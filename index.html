@@ -1044,6 +1044,124 @@
       .tip, .top-bar, .gallery-card, .gallery-media img, .bar-fill, .chip-btn { transition: none; }
       html { scroll-behavior: auto; }
     }
+
+    /* Open 3D Datasets Showcase */
+    .ds-toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem;
+      margin-block-end: 1rem;
+    }
+    .ds-filters {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.45rem;
+    }
+    .ds-meta-strip {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.45rem;
+      margin-block-start: 0.6rem;
+    }
+    .ds-links {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.45rem;
+      align-items: center;
+    }
+    .ds-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(265px, 1fr));
+      gap: 1rem;
+    }
+    .ds-card {
+      container-type: inline-size;
+      content-visibility: auto;
+      contain-intrinsic-size: auto 280px auto 340px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      overflow: hidden;
+      display: grid;
+      grid-template-rows: auto auto 1fr auto;
+      transition: transform 0.16s ease, box-shadow 0.16s ease, border-color 0.16s ease;
+    }
+    @supports not (content-visibility: auto) {
+      .ds-card { contain: layout style paint; }
+    }
+    .ds-card[hidden] { display: none; }
+    .ds-card:hover {
+      transform: translateY(-2px);
+      border-color: var(--accent);
+      box-shadow: var(--shadow);
+    }
+    .ds-card > img {
+      width: 100%;
+      height: auto;
+      aspect-ratio: 4 / 3;
+      object-fit: cover;
+      background: #c0c2c5;
+      display: block;
+    }
+    .ds-card > header {
+      padding: 0.75rem 0.9rem 0.25rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.35rem;
+    }
+    .ds-card > header h3 {
+      margin: 0;
+      font-size: 0.98rem;
+      line-height: 1.28;
+      color: var(--ink);
+    }
+    .ds-card > div.ds-stats {
+      padding: 0.15rem 0.9rem 0.65rem;
+      font-size: 0.81rem;
+      line-height: 1.45;
+      color: var(--muted);
+    }
+    .ds-card > div.ds-stats code {
+      font-family: var(--mono);
+      font-size: 0.76rem;
+      color: var(--ink);
+    }
+    .ds-card > footer {
+      padding: 0.65rem 0.9rem 0.85rem;
+      border-top: 1px solid var(--border);
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.38rem;
+      align-items: center;
+    }
+    .ds-card > footer a.mini-btn {
+      text-decoration: none;
+      display: inline-flex;
+      align-items: center;
+    }
+    .ds-card > footer .mini-btn.primary {
+      background: var(--accent);
+      color: #ffffff;
+      border-color: var(--accent);
+    }
+    .ds-card > footer .mini-btn.primary:hover {
+      filter: brightness(1.08);
+    }
+    .ds-lic {
+      font-family: var(--mono);
+      font-size: 0.68rem;
+      font-weight: 600;
+      padding: 0.12rem 0.42rem;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      color: var(--muted);
+      background: var(--surface-alt);
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .ds-card { transition: none; }
+    }
   </style>
 </head>
 <body>
@@ -1060,6 +1178,7 @@
           <ul>
             <li><a href="#viewport" data-en="3D Viewport" data-vi="Xoay 3D">3D Viewport</a></li>
             <li><a href="#gallery" data-en="Gallery" data-vi="Thư viện">Gallery</a></li>
+            <li><a href="#datasets" data-en="Datasets" data-vi="Dữ liệu 3D">Datasets</a></li>
             <li><a href="#labs" data-en="Proof Labs" data-vi="Thí nghiệm">Proof Labs</a></li>
             <li><a href="#mcp">MCP</a></li>
             <li><a href="#onboard" data-en="Agent Onboard" data-vi="Onboard Agent">Agent Onboard</a></li>
@@ -1352,6 +1471,373 @@
     </section>
 
     <!-- WOW #4: Interactive Proof Labs (Analytic STEP + Agentic CAD CI) -->
+
+    <!-- Open 3D & CAD Datasets Showcase (15 NASA PD & Khronos CC0 Models) -->
+    <section id="datasets" aria-labelledby="ds-heading">
+      <div class="section-head">
+        <div>
+          <h2 id="ds-heading" data-en="Open 3D &amp; CAD Datasets — 15 Models (~5.0M Triangles)" data-vi="Kho dữ liệu 3D &amp; CAD mở — 15 mô hình (~5.0 triệu tam giác)">Open 3D &amp; CAD Datasets &mdash; 15 Models (~5.0M Triangles)</h2>
+          <p class="section-intro" data-en="Converted live by pure-Alien build/bob-alien (v9-wave2, swaps=0) from NASA 3D Resources (Public Domain) and Khronos glTF-Sample-Assets (CC0 1.0). Click Orbit 3D on any of the 13 compact GLBs to load and spin it right in the WebGL2 viewport above." data-vi="Chuyển đổi thật bằng build/bob-alien thuần Alien (v9-wave2, swaps=0) từ NASA 3D Resources (Public Domain) và Khronos glTF-Sample-Assets (CC0 1.0). Bấm Xoay 3D trên bất kỳ mô hình nào trong 13 bản LOD để tải và xoay trực tiếp trong khung WebGL2 phía trên.">
+            Converted live by pure-Alien <code>build/bob-alien</code> (<code>v9-wave2</code>, <code>swaps=0</code>) from NASA 3D Resources (Public Domain) and Khronos glTF-Sample-Assets (CC0 1.0). Click <strong>Orbit 3D</strong> on any of the 13 compact GLBs to load and spin it right in the WebGL2 viewport above.
+          </p>
+          <div class="ds-meta-strip">
+            <span class="pill">275.19 MB raw &rarr; 124.23 MB full GLB (2.22&times;)</span>
+            <span class="pill">4,954,604 triangles</span>
+            <span class="pill">13/15 in-repo LODs (9.60 MB)</span>
+            <span class="pill">100% Public Domain / CC0 1.0</span>
+          </div>
+        </div>
+        <div class="ds-links">
+          <a class="mini-btn" href="https://github.com/tuannx/bob-alien/tree/main/datasets" target="_blank" rel="noopener">GitHub datasets/</a>
+          <a class="mini-btn" href="https://github.com/tuannx/bob-alien/tree/datasets-full" target="_blank" rel="noopener">datasets-full (126 MB)</a>
+          <a class="mini-btn" href="datasets/catalog.json">catalog.json</a>
+        </div>
+      </div>
+
+      <div class="ds-toolbar">
+        <div class="ds-filters" role="group" aria-label="Filter datasets by category">
+          <button type="button" class="chip-btn" data-ds-filter="all" aria-pressed="true" data-en="All (15)" data-vi="Tất cả (15)">All (15)</button>
+          <button type="button" class="chip-btn" data-ds-filter="spacecraft" aria-pressed="false" data-en="Spacecraft &amp; Rover (5)" data-vi="Tàu vũ trụ &amp; Rover (5)">Spacecraft &amp; Rover (5)</button>
+          <button type="button" class="chip-btn" data-ds-filter="planetary" aria-pressed="false" data-en="Planetary &amp; Bodies (5)" data-vi="Hành tinh &amp; Tiểu hành tinh (5)">Planetary &amp; Bodies (5)</button>
+          <button type="button" class="chip-btn" data-ds-filter="pbr" aria-pressed="false" data-en="Khronos CC0 (3)" data-vi="Khronos CC0 (3)">Khronos CC0 (3)</button>
+          <button type="button" class="chip-btn" data-ds-filter="astro" aria-pressed="false" data-en="Astrophysics &amp; Tool (2)" data-vi="Thiên văn &amp; Dụng cụ (2)">Astrophysics &amp; Tool (2)</button>
+        </div>
+      </div>
+
+      <div class="ds-grid">
+        <article class="ds-card" data-ds-cat="astro">
+          <img src="datasets/renders/nasa_pillars_of_creation.png" width="360" height="270" loading="lazy" decoding="async" alt="Pillars of Creation (Full) rendered by bob-alien">
+          <header>
+            <div class="app-card-top">
+              <span class="app-tag">Space/Astrophysics</span>
+              <span class="ds-lic">PD</span>
+            </div>
+            <h3>Pillars of Creation (Full)</h3>
+          </header>
+          <div class="ds-stats">
+            <div>Raw <code>stl</code> 52.04 MB &middot; <code>1,040,834</code> tris &middot; WT ok</div>
+            <div>Full GLB: <code>25.34 MB</code> (<code>2.05&times;</code>) &middot; 3363 ms / 991 MB RSS</div>
+            <div>LOD: <span>release only (high-genus / multi-comp)</span></div>
+          </div>
+          <footer>
+            
+            <a class="mini-btn" href="https://raw.githubusercontent.com/tuannx/bob-alien/datasets-full/nasa_pillars_of_creation.glb" target="_blank" rel="noopener" data-en="Full GLB" data-vi="GLB full">Full GLB</a>
+            
+            
+            <a class="mini-btn" href="datasets/nasa_pillars_of_creation/nasa_pillars_of_creation.pipe">.pipe</a>
+          </footer>
+        </article>
+        <article class="ds-card" data-ds-cat="planetary">
+          <img src="datasets/renders/nasa_moon_tycho.png" width="360" height="270" loading="lazy" decoding="async" alt="Moon — Tycho Crater rendered by bob-alien">
+          <header>
+            <div class="app-card-top">
+              <span class="app-tag">Planetary Terrain</span>
+              <span class="ds-lic">PD</span>
+            </div>
+            <h3>Moon — Tycho Crater</h3>
+          </header>
+          <div class="ds-stats">
+            <div>Raw <code>stl</code> 47.50 MB &middot; <code>950,000</code> tris &middot; WT ok</div>
+            <div>Full GLB: <code>22.96 MB</code> (<code>2.07&times;</code>) &middot; 3936 ms / 1180 MB RSS</div>
+            <div>LOD: <code>30,000</code> tris (538 KB, err <code>0.0010%</code>)</div>
+          </div>
+          <footer>
+            <button type="button" class="mini-btn primary ds-orbit-btn" data-ds-orbit="nasa_moon_tycho" data-en="Orbit 3D" data-vi="Xoay 3D">Orbit 3D</button>
+            <a class="mini-btn" href="https://raw.githubusercontent.com/tuannx/bob-alien/datasets-full/nasa_moon_tycho.glb" target="_blank" rel="noopener" data-en="Full GLB" data-vi="GLB full">Full GLB</a>
+            <a class="mini-btn" href="datasets/nasa_moon_tycho/nasa_moon_tycho_lod.glb" download>LOD</a>
+            
+            <a class="mini-btn" href="datasets/nasa_moon_tycho/nasa_moon_tycho.pipe">.pipe</a>
+          </footer>
+        </article>
+        <article class="ds-card" data-ds-cat="planetary">
+          <img src="datasets/renders/nasa_asteroid_vesta.png" width="360" height="270" loading="lazy" decoding="async" alt="Asteroid 4 Vesta (A) rendered by bob-alien">
+          <header>
+            <div class="app-card-top">
+              <span class="app-tag">Small Body</span>
+              <span class="ds-lic">PD</span>
+            </div>
+            <h3>Asteroid 4 Vesta (A)</h3>
+          </header>
+          <div class="ds-stats">
+            <div>Raw <code>stl</code> 40.00 MB &middot; <code>800,000</code> tris &middot; WT ok</div>
+            <div>Full GLB: <code>19.22 MB</code> (<code>2.08&times;</code>) &middot; 3020 ms / 792 MB RSS</div>
+            <div>LOD: <code>25,000</code> tris (453 KB, err <code>0.0019%</code>)</div>
+          </div>
+          <footer>
+            <button type="button" class="mini-btn primary ds-orbit-btn" data-ds-orbit="nasa_asteroid_vesta" data-en="Orbit 3D" data-vi="Xoay 3D">Orbit 3D</button>
+            <a class="mini-btn" href="https://raw.githubusercontent.com/tuannx/bob-alien/datasets-full/nasa_asteroid_vesta.glb" target="_blank" rel="noopener" data-en="Full GLB" data-vi="GLB full">Full GLB</a>
+            <a class="mini-btn" href="datasets/nasa_asteroid_vesta/nasa_asteroid_vesta_lod.glb" download>LOD</a>
+            
+            <a class="mini-btn" href="datasets/nasa_asteroid_vesta/nasa_asteroid_vesta.pipe">.pipe</a>
+          </footer>
+        </article>
+        <article class="ds-card" data-ds-cat="spacecraft">
+          <img src="datasets/renders/nasa_roman_telescope.png" width="360" height="270" loading="lazy" decoding="async" alt="Nancy Grace Roman Space Telescope rendered by bob-alien">
+          <header>
+            <div class="app-card-top">
+              <span class="app-tag">Spacecraft</span>
+              <span class="ds-lic">PD</span>
+            </div>
+            <h3>Nancy Grace Roman Space Telescope</h3>
+          </header>
+          <div class="ds-stats">
+            <div>Raw <code>stl</code> 27.24 MB &middot; <code>544,774</code> tris &middot; WT ok</div>
+            <div>Full GLB: <code>14.10 MB</code> (<code>1.93&times;</code>) &middot; 1867 ms / 556 MB RSS</div>
+            <div>LOD: <code>30,000</code> tris (899 KB, err <code>0.0082%</code>)</div>
+          </div>
+          <footer>
+            <button type="button" class="mini-btn primary ds-orbit-btn" data-ds-orbit="nasa_roman_telescope" data-en="Orbit 3D" data-vi="Xoay 3D">Orbit 3D</button>
+            <a class="mini-btn" href="https://raw.githubusercontent.com/tuannx/bob-alien/datasets-full/nasa_roman_telescope.glb" target="_blank" rel="noopener" data-en="Full GLB" data-vi="GLB full">Full GLB</a>
+            <a class="mini-btn" href="datasets/nasa_roman_telescope/nasa_roman_telescope_lod.glb" download>LOD</a>
+            
+            <a class="mini-btn" href="datasets/nasa_roman_telescope/nasa_roman_telescope.pipe">.pipe</a>
+          </footer>
+        </article>
+        <article class="ds-card" data-ds-cat="spacecraft">
+          <img src="datasets/renders/nasa_dart_spacecraft.png" width="360" height="270" loading="lazy" decoding="async" alt="DART Spacecraft rendered by bob-alien">
+          <header>
+            <div class="app-card-top">
+              <span class="app-tag">Spacecraft</span>
+              <span class="ds-lic">PD</span>
+            </div>
+            <h3>DART Spacecraft</h3>
+          </header>
+          <div class="ds-stats">
+            <div>Raw <code>stl</code> 22.32 MB &middot; <code>446,184</code> tris &middot; 374 comp</div>
+            <div>Full GLB: <code>12.36 MB</code> (<code>1.81&times;</code>) &middot; 1095 ms / 455 MB RSS</div>
+            <div>LOD: <span>release only (high-genus / multi-comp)</span></div>
+          </div>
+          <footer>
+            
+            <a class="mini-btn" href="https://raw.githubusercontent.com/tuannx/bob-alien/datasets-full/nasa_dart_spacecraft.glb" target="_blank" rel="noopener" data-en="Full GLB" data-vi="GLB full">Full GLB</a>
+            
+            
+            <a class="mini-btn" href="datasets/nasa_dart_spacecraft/nasa_dart_spacecraft.pipe">.pipe</a>
+          </footer>
+        </article>
+        <article class="ds-card" data-ds-cat="planetary">
+          <img src="datasets/renders/nasa_mars_gale_crater.png" width="360" height="270" loading="lazy" decoding="async" alt="Mars — Gale Crater rendered by bob-alien">
+          <header>
+            <div class="app-card-top">
+              <span class="app-tag">Planetary Terrain</span>
+              <span class="ds-lic">PD</span>
+            </div>
+            <h3>Mars — Gale Crater</h3>
+          </header>
+          <div class="ds-stats">
+            <div>Raw <code>stl</code> 20.00 MB &middot; <code>399,998</code> tris &middot; WT ok</div>
+            <div>Full GLB: <code>9.77 MB</code> (<code>2.05&times;</code>) &middot; 793 ms / 448 MB RSS</div>
+            <div>LOD: <code>25,000</code> tris (456 KB, err <code>0.0038%</code>)</div>
+          </div>
+          <footer>
+            <button type="button" class="mini-btn primary ds-orbit-btn" data-ds-orbit="nasa_mars_gale_crater" data-en="Orbit 3D" data-vi="Xoay 3D">Orbit 3D</button>
+            <a class="mini-btn" href="https://raw.githubusercontent.com/tuannx/bob-alien/datasets-full/nasa_mars_gale_crater.glb" target="_blank" rel="noopener" data-en="Full GLB" data-vi="GLB full">Full GLB</a>
+            <a class="mini-btn" href="datasets/nasa_mars_gale_crater/nasa_mars_gale_crater_lod.glb" download>LOD</a>
+            
+            <a class="mini-btn" href="datasets/nasa_mars_gale_crater/nasa_mars_gale_crater.pipe">.pipe</a>
+          </footer>
+        </article>
+        <article class="ds-card" data-ds-cat="spacecraft">
+          <img src="datasets/renders/nasa_curiosity_rover.png" width="360" height="270" loading="lazy" decoding="async" alt="Mars Curiosity Rover (200uM) rendered by bob-alien">
+          <header>
+            <div class="app-card-top">
+              <span class="app-tag">Rover</span>
+              <span class="ds-lic">PD</span>
+            </div>
+            <h3>Mars Curiosity Rover (200uM)</h3>
+          </header>
+          <div class="ds-stats">
+            <div>Raw <code>stl</code> 19.25 MB &middot; <code>384,538</code> tris &middot; WT ok</div>
+            <div>Full GLB: <code>10.71 MB</code> (<code>1.8&times;</code>) &middot; 1521 ms / 439 MB RSS</div>
+            <div>LOD: <code>30,000</code> tris (1.17 MB, err <code>0.0422%</code>)</div>
+          </div>
+          <footer>
+            <button type="button" class="mini-btn primary ds-orbit-btn" data-ds-orbit="nasa_curiosity_rover" data-en="Orbit 3D" data-vi="Xoay 3D">Orbit 3D</button>
+            <a class="mini-btn" href="https://raw.githubusercontent.com/tuannx/bob-alien/datasets-full/nasa_curiosity_rover.glb" target="_blank" rel="noopener" data-en="Full GLB" data-vi="GLB full">Full GLB</a>
+            <a class="mini-btn" href="datasets/nasa_curiosity_rover/nasa_curiosity_rover_lod.glb" download>LOD</a>
+            
+            <a class="mini-btn" href="datasets/nasa_curiosity_rover/nasa_curiosity_rover.pipe">.pipe</a>
+          </footer>
+        </article>
+        <article class="ds-card" data-ds-cat="planetary">
+          <img src="datasets/renders/nasa_apollo11_landing.png" width="360" height="270" loading="lazy" decoding="async" alt="Apollo 11 Landing Site rendered by bob-alien">
+          <header>
+            <div class="app-card-top">
+              <span class="app-tag">Planetary Terrain</span>
+              <span class="ds-lic">PD</span>
+            </div>
+            <h3>Apollo 11 Landing Site</h3>
+          </header>
+          <div class="ds-stats">
+            <div>Raw <code>stl</code> 7.14 MB &middot; <code>142,540</code> tris &middot; WT · winding fixed</div>
+            <div>Full GLB: <code>3.53 MB</code> (<code>2.02&times;</code>) &middot; 872 ms / 352 MB RSS</div>
+            <div>LOD: <code>25,000</code> tris (468 KB, err <code>0.0007%</code>)</div>
+          </div>
+          <footer>
+            <button type="button" class="mini-btn primary ds-orbit-btn" data-ds-orbit="nasa_apollo11_landing" data-en="Orbit 3D" data-vi="Xoay 3D">Orbit 3D</button>
+            <a class="mini-btn" href="https://raw.githubusercontent.com/tuannx/bob-alien/datasets-full/nasa_apollo11_landing.glb" target="_blank" rel="noopener" data-en="Full GLB" data-vi="GLB full">Full GLB</a>
+            <a class="mini-btn" href="datasets/nasa_apollo11_landing/nasa_apollo11_landing_lod.glb" download>LOD</a>
+            
+            <a class="mini-btn" href="datasets/nasa_apollo11_landing/nasa_apollo11_landing.pipe">.pipe</a>
+          </footer>
+        </article>
+        <article class="ds-card" data-ds-cat="pbr">
+          <img src="datasets/renders/khronos_toy_car.png" width="360" height="270" loading="lazy" decoding="async" alt="Khronos Toy Car rendered by bob-alien">
+          <header>
+            <div class="app-card-top">
+              <span class="app-tag">PBR Showcase</span>
+              <span class="ds-lic">CC0 1.0</span>
+            </div>
+            <h3>Khronos Toy Car</h3>
+          </header>
+          <div class="ds-stats">
+            <div>Raw <code>glb</code> 5.42 MB &middot; <code>88,837</code> tris &middot; 47 comp</div>
+            <div>Full GLB: <code>2.17 MB</code> (<code>2.5&times;</code>) &middot; 274 ms / 127 MB RSS</div>
+            <div>LOD: <code>88,837</code> tris (2.17 MB, err <code>0.0000%</code>)</div>
+          </div>
+          <footer>
+            <button type="button" class="mini-btn primary ds-orbit-btn" data-ds-orbit="khronos_toy_car" data-en="Orbit 3D" data-vi="Xoay 3D">Orbit 3D</button>
+            <a class="mini-btn" href="https://raw.githubusercontent.com/tuannx/bob-alien/datasets-full/khronos_toy_car.glb" target="_blank" rel="noopener" data-en="Full GLB" data-vi="GLB full">Full GLB</a>
+            <a class="mini-btn" href="datasets/khronos_toy_car/khronos_toy_car.glb" download>LOD</a>
+            
+            <a class="mini-btn" href="datasets/khronos_toy_car/khronos_toy_car.pipe">.pipe</a>
+          </footer>
+        </article>
+        <article class="ds-card" data-ds-cat="spacecraft">
+          <img src="datasets/renders/nasa_orion_capsule.png" width="360" height="270" loading="lazy" decoding="async" alt="Orion Spacecraft Capsule rendered by bob-alien">
+          <header>
+            <div class="app-card-top">
+              <span class="app-tag">Spacecraft</span>
+              <span class="ds-lic">PD</span>
+            </div>
+            <h3>Orion Spacecraft Capsule</h3>
+          </header>
+          <div class="ds-stats">
+            <div>Raw <code>stl</code> 2.59 MB &middot; <code>51,736</code> tris &middot; WT ok</div>
+            <div>Full GLB: <code>1.14 MB</code> (<code>2.28&times;</code>) &middot; 116 ms / 68 MB RSS</div>
+            <div>LOD: <code>20,000</code> tris (434 KB, err <code>0.0008%</code>)</div>
+          </div>
+          <footer>
+            <button type="button" class="mini-btn primary ds-orbit-btn" data-ds-orbit="nasa_orion_capsule" data-en="Orbit 3D" data-vi="Xoay 3D">Orbit 3D</button>
+            <a class="mini-btn" href="https://raw.githubusercontent.com/tuannx/bob-alien/datasets-full/nasa_orion_capsule.glb" target="_blank" rel="noopener" data-en="Full GLB" data-vi="GLB full">Full GLB</a>
+            <a class="mini-btn" href="datasets/nasa_orion_capsule/nasa_orion_capsule_lod.glb" download>LOD</a>
+            <a class="mini-btn" href="https://raw.githubusercontent.com/tuannx/bob-alien/datasets-full/nasa_orion_capsule.3mf" target="_blank" rel="noopener">.3mf</a>
+            <a class="mini-btn" href="datasets/nasa_orion_capsule/nasa_orion_capsule.pipe">.pipe</a>
+          </footer>
+        </article>
+        <article class="ds-card" data-ds-cat="planetary">
+          <img src="datasets/renders/nasa_asteroid_bennu.png" width="360" height="270" loading="lazy" decoding="async" alt="Asteroid 101955 Bennu rendered by bob-alien">
+          <header>
+            <div class="app-card-top">
+              <span class="app-tag">Small Body</span>
+              <span class="ds-lic">PD</span>
+            </div>
+            <h3>Asteroid 101955 Bennu</h3>
+          </header>
+          <div class="ds-stats">
+            <div>Raw <code>stl</code> 2.46 MB &middot; <code>49,152</code> tris &middot; WT ok</div>
+            <div>Full GLB: <code>0.89 MB</code> (<code>2.77&times;</code>) &middot; 211 ms / 62 MB RSS</div>
+            <div>LOD: <code>49,152</code> tris (866 KB, err <code>0.0000%</code>)</div>
+          </div>
+          <footer>
+            <button type="button" class="mini-btn primary ds-orbit-btn" data-ds-orbit="nasa_asteroid_bennu" data-en="Orbit 3D" data-vi="Xoay 3D">Orbit 3D</button>
+            <a class="mini-btn" href="https://raw.githubusercontent.com/tuannx/bob-alien/datasets-full/nasa_asteroid_bennu.glb" target="_blank" rel="noopener" data-en="Full GLB" data-vi="GLB full">Full GLB</a>
+            <a class="mini-btn" href="datasets/nasa_asteroid_bennu/nasa_asteroid_bennu.glb" download>LOD</a>
+            <a class="mini-btn" href="https://raw.githubusercontent.com/tuannx/bob-alien/datasets-full/nasa_asteroid_bennu.3mf" target="_blank" rel="noopener">.3mf</a>
+            <a class="mini-btn" href="datasets/nasa_asteroid_bennu/nasa_asteroid_bennu.pipe">.pipe</a>
+          </footer>
+        </article>
+        <article class="ds-card" data-ds-cat="spacecraft">
+          <img src="datasets/renders/nasa_jwst_printable.png" width="360" height="270" loading="lazy" decoding="async" alt="James Webb Space Telescope (Parts) rendered by bob-alien">
+          <header>
+            <div class="app-card-top">
+              <span class="app-tag">Spacecraft</span>
+              <span class="ds-lic">PD</span>
+            </div>
+            <h3>James Webb Space Telescope (Parts)</h3>
+          </header>
+          <div class="ds-stats">
+            <div>Raw <code>stl</code> 1.40 MB &middot; <code>26,629</code> tris &middot; 5 comp</div>
+            <div>Full GLB: <code>0.99 MB</code> (<code>1.42&times;</code>) &middot; 103 ms / 40 MB RSS</div>
+            <div>LOD: <code>26,629</code> tris (965 KB, err <code>0.0000%</code>)</div>
+          </div>
+          <footer>
+            <button type="button" class="mini-btn primary ds-orbit-btn" data-ds-orbit="nasa_jwst_printable" data-en="Orbit 3D" data-vi="Xoay 3D">Orbit 3D</button>
+            <a class="mini-btn" href="https://raw.githubusercontent.com/tuannx/bob-alien/datasets-full/nasa_jwst_printable.glb" target="_blank" rel="noopener" data-en="Full GLB" data-vi="GLB full">Full GLB</a>
+            <a class="mini-btn" href="datasets/nasa_jwst_printable/nasa_jwst_printable.glb" download>LOD</a>
+            
+            <a class="mini-btn" href="datasets/nasa_jwst_printable/nasa_jwst_printable.pipe">.pipe</a>
+          </footer>
+        </article>
+        <article class="ds-card" data-ds-cat="astro">
+          <img src="datasets/renders/nasa_iss_wrench.png" width="360" height="270" loading="lazy" decoding="async" alt="ISS 3D-Printed Ratchet Wrench rendered by bob-alien">
+          <header>
+            <div class="app-card-top">
+              <span class="app-tag">Space Tool / CAD</span>
+              <span class="ds-lic">PD</span>
+            </div>
+            <h3>ISS 3D-Printed Ratchet Wrench</h3>
+          </header>
+          <div class="ds-stats">
+            <div>Raw <code>stl</code> 0.73 MB &middot; <code>14,564</code> tris &middot; WT ok</div>
+            <div>Full GLB: <code>0.31 MB</code> (<code>2.32&times;</code>) &middot; 50 ms / 24 MB RSS</div>
+            <div>LOD: <code>14,564</code> tris (307 KB, err <code>0.0000%</code>)</div>
+          </div>
+          <footer>
+            <button type="button" class="mini-btn primary ds-orbit-btn" data-ds-orbit="nasa_iss_wrench" data-en="Orbit 3D" data-vi="Xoay 3D">Orbit 3D</button>
+            <a class="mini-btn" href="https://raw.githubusercontent.com/tuannx/bob-alien/datasets-full/nasa_iss_wrench.glb" target="_blank" rel="noopener" data-en="Full GLB" data-vi="GLB full">Full GLB</a>
+            <a class="mini-btn" href="datasets/nasa_iss_wrench/nasa_iss_wrench.glb" download>LOD</a>
+            <a class="mini-btn" href="https://raw.githubusercontent.com/tuannx/bob-alien/datasets-full/nasa_iss_wrench.3mf" target="_blank" rel="noopener">.3mf</a>
+            <a class="mini-btn" href="datasets/nasa_iss_wrench/nasa_iss_wrench.pipe">.pipe</a>
+          </footer>
+        </article>
+        <article class="ds-card" data-ds-cat="pbr">
+          <img src="datasets/renders/khronos_antique_camera.png" width="360" height="270" loading="lazy" decoding="async" alt="Khronos Antique Camera rendered by bob-alien">
+          <header>
+            <div class="app-card-top">
+              <span class="app-tag">PBR Showcase</span>
+              <span class="ds-lic">CC0 1.0</span>
+            </div>
+            <h3>Khronos Antique Camera</h3>
+          </header>
+          <div class="ds-stats">
+            <div>Raw <code>glb</code> 17.54 MB &middot; <code>13,946</code> tris &middot; 52 comp</div>
+            <div>Full GLB: <code>0.60 MB</code> (<code>29.44&times;</code>) &middot; 83 ms / 58 MB RSS</div>
+            <div>LOD: <code>13,946</code> tris (582 KB, err <code>0.0000%</code>)</div>
+          </div>
+          <footer>
+            <button type="button" class="mini-btn primary ds-orbit-btn" data-ds-orbit="khronos_antique_camera" data-en="Orbit 3D" data-vi="Xoay 3D">Orbit 3D</button>
+            <a class="mini-btn" href="https://raw.githubusercontent.com/tuannx/bob-alien/datasets-full/khronos_antique_camera.glb" target="_blank" rel="noopener" data-en="Full GLB" data-vi="GLB full">Full GLB</a>
+            <a class="mini-btn" href="datasets/khronos_antique_camera/khronos_antique_camera.glb" download>LOD</a>
+            
+            <a class="mini-btn" href="datasets/khronos_antique_camera/khronos_antique_camera.pipe">.pipe</a>
+          </footer>
+        </article>
+        <article class="ds-card" data-ds-cat="pbr">
+          <img src="datasets/renders/khronos_lantern.png" width="360" height="270" loading="lazy" decoding="async" alt="Khronos Lantern rendered by bob-alien">
+          <header>
+            <div class="app-card-top">
+              <span class="app-tag">PBR Showcase</span>
+              <span class="ds-lic">CC0 1.0</span>
+            </div>
+            <h3>Khronos Lantern</h3>
+          </header>
+          <div class="ds-stats">
+            <div>Raw <code>glb</code> 9.56 MB &middot; <code>872</code> tris &middot; 7 comp</div>
+            <div>Full GLB: <code>0.15 MB</code> (<code>65.82&times;</code>) &middot; 55 ms / 38 MB RSS</div>
+            <div>LOD: <code>872</code> tris (142 KB, err <code>0.0000%</code>)</div>
+          </div>
+          <footer>
+            <button type="button" class="mini-btn primary ds-orbit-btn" data-ds-orbit="khronos_lantern" data-en="Orbit 3D" data-vi="Xoay 3D">Orbit 3D</button>
+            <a class="mini-btn" href="https://raw.githubusercontent.com/tuannx/bob-alien/datasets-full/khronos_lantern.glb" target="_blank" rel="noopener" data-en="Full GLB" data-vi="GLB full">Full GLB</a>
+            <a class="mini-btn" href="datasets/khronos_lantern/khronos_lantern.glb" download>LOD</a>
+            
+            <a class="mini-btn" href="datasets/khronos_lantern/khronos_lantern.pipe">.pipe</a>
+          </footer>
+        </article>
+      </div>
+    </section>
+
     <section id="labs" aria-labelledby="labs-heading">
       <div class="section-head">
         <div>
@@ -2137,6 +2623,7 @@ OPEN_ISSUES=ISSUE-02(P1 -O2 ELF 9.00MB vs 5.5MB; cold RSS 4.40MB ok), ISSUE-04(P
       }
 
       async function loadModel(key) {
+        activeDatasetMeta = null;
         activeModelKey = key;
         const meta = MODEL_META[key];
         yaw = meta.yaw; pitch = meta.pitch; dist = meta.dist;
@@ -2194,12 +2681,189 @@ OPEN_ISSUES=ISSUE-02(P1 -O2 ELF 9.00MB vs 5.5MB; cold RSS 4.40MB ok), ISSUE-04(P
         vpSpinBtn.setAttribute('aria-pressed', String(autoSpin));
       });
       vpResetBtn.addEventListener('click', () => {
+        if (activeDatasetMeta) { yaw = 0.65; pitch = 0.42; dist = 3.25; return; }
         const meta = MODEL_META[activeModelKey];
         yaw = meta.yaw; pitch = meta.pitch; dist = meta.dist;
       });
+      const BOB_DATASETS = {"nasa_pillars_of_creation": {"id": "nasa_pillars_of_creation", "title": "Pillars of Creation (Full)", "url": null, "full_url": "https://raw.githubusercontent.com/tuannx/bob-alien/datasets-full/nasa_pillars_of_creation.glb", "pipe_url": "datasets/nasa_pillars_of_creation/nasa_pillars_of_creation.pipe", "png": "datasets/renders/nasa_pillars_of_creation.png", "source": "NASA 3D Resources", "license": "Public Domain", "category": "Space/Astrophysics", "raw_faces": "1,040,834", "raw_size": "52.04 MB", "full_size": "25.34 MB", "lod_size": "25.34 MB", "time": "Convert 3363 ms / 991 MB RSS", "mat": [0.76, 0.54, 0.4, 0.0], "mat_preset": "clay", "desc_en": "NASA 3D Resources (Public Domain). Raw stl 52.04 MB (1,040,834 tris) converted by bob-alien to 25.34 MB indexed GLB (2.05× smaller, swaps=0).", "desc_vi": "NASA 3D Resources (Public Domain). File gốc stl 52.04 MB (1,040,834 tam giác) convert bởi bob-alien ra 25.34 MB GLB (2.05× nhỏ hơn, swaps=0).", "cmd": "curl -fLO https://raw.githubusercontent.com/tuannx/bob-alien/datasets-full/nasa_pillars_of_creation.glb\n./build/bob-alien inspect --json nasa_pillars_of_creation.glb\n./build/bob-alien render --out preview.png nasa_pillars_of_creation.pipe", "code": "# Pillars of Creation (Full) — NASA 3D Resources (Public Domain)\nmodel = load(\"nasa_pillars_of_creation.glb\") | mat(\"clay\")\nrender(size=(400, 300), spp=12, view=\"iso\")"}, "nasa_moon_tycho": {"id": "nasa_moon_tycho", "title": "Moon — Tycho Crater", "url": "datasets/nasa_moon_tycho/nasa_moon_tycho_lod.glb", "full_url": "https://raw.githubusercontent.com/tuannx/bob-alien/datasets-full/nasa_moon_tycho.glb", "pipe_url": "datasets/nasa_moon_tycho/nasa_moon_tycho.pipe", "png": "datasets/renders/nasa_moon_tycho.png", "source": "NASA 3D Resources", "license": "Public Domain", "category": "Planetary Terrain", "raw_faces": "950,000", "raw_size": "47.50 MB", "full_size": "22.96 MB", "lod_size": "538 KB", "time": "Convert 3936 ms / 1180 MB RSS", "mat": [0.85, 0.85, 0.84, 0.08], "mat_preset": "marble", "desc_en": "NASA 3D Resources (Public Domain). Raw stl 47.50 MB (950,000 tris) converted by bob-alien to 22.96 MB indexed GLB (2.07× smaller, swaps=0).", "desc_vi": "NASA 3D Resources (Public Domain). File gốc stl 47.50 MB (950,000 tam giác) convert bởi bob-alien ra 22.96 MB GLB (2.07× nhỏ hơn, swaps=0).", "cmd": "curl -fLO https://raw.githubusercontent.com/tuannx/bob-alien/datasets-full/nasa_moon_tycho.glb\n./build/bob-alien inspect --json nasa_moon_tycho.glb\n./build/bob-alien render --out preview.png nasa_moon_tycho.pipe", "code": "# Moon — Tycho Crater — NASA 3D Resources (Public Domain)\nmodel = load(\"nasa_moon_tycho_lod.glb\") | mat(\"marble\")\nrender(size=(400, 300), spp=12, view=\"iso\")"}, "nasa_asteroid_vesta": {"id": "nasa_asteroid_vesta", "title": "Asteroid 4 Vesta (A)", "url": "datasets/nasa_asteroid_vesta/nasa_asteroid_vesta_lod.glb", "full_url": "https://raw.githubusercontent.com/tuannx/bob-alien/datasets-full/nasa_asteroid_vesta.glb", "pipe_url": "datasets/nasa_asteroid_vesta/nasa_asteroid_vesta.pipe", "png": "datasets/renders/nasa_asteroid_vesta.png", "source": "NASA 3D Resources (Dawn)", "license": "Public Domain", "category": "Small Body", "raw_faces": "800,000", "raw_size": "40.00 MB", "full_size": "19.22 MB", "lod_size": "453 KB", "time": "Convert 3020 ms / 792 MB RSS", "mat": [0.76, 0.54, 0.4, 0.0], "mat_preset": "clay", "desc_en": "NASA 3D Resources (Dawn) (Public Domain). Raw stl 40.00 MB (800,000 tris) converted by bob-alien to 19.22 MB indexed GLB (2.08× smaller, swaps=0).", "desc_vi": "NASA 3D Resources (Dawn) (Public Domain). File gốc stl 40.00 MB (800,000 tam giác) convert bởi bob-alien ra 19.22 MB GLB (2.08× nhỏ hơn, swaps=0).", "cmd": "curl -fLO https://raw.githubusercontent.com/tuannx/bob-alien/datasets-full/nasa_asteroid_vesta.glb\n./build/bob-alien inspect --json nasa_asteroid_vesta.glb\n./build/bob-alien render --out preview.png nasa_asteroid_vesta.pipe", "code": "# Asteroid 4 Vesta (A) — NASA 3D Resources (Dawn) (Public Domain)\nmodel = load(\"nasa_asteroid_vesta_lod.glb\") | mat(\"clay\")\nrender(size=(400, 300), spp=12, view=\"iso\")"}, "nasa_roman_telescope": {"id": "nasa_roman_telescope", "title": "Nancy Grace Roman Space Telescope", "url": "datasets/nasa_roman_telescope/nasa_roman_telescope_lod.glb", "full_url": "https://raw.githubusercontent.com/tuannx/bob-alien/datasets-full/nasa_roman_telescope.glb", "pipe_url": "datasets/nasa_roman_telescope/nasa_roman_telescope.pipe", "png": "datasets/renders/nasa_roman_telescope.png", "source": "NASA 3D Resources (GSFC)", "license": "Public Domain", "category": "Spacecraft", "raw_faces": "544,774", "raw_size": "27.24 MB", "full_size": "14.10 MB", "lod_size": "899 KB", "time": "Convert 1867 ms / 556 MB RSS", "mat": [0.78, 0.8, 0.84, 0.88], "mat_preset": "aluminum", "desc_en": "NASA 3D Resources (GSFC) (Public Domain). Raw stl 27.24 MB (544,774 tris) converted by bob-alien to 14.10 MB indexed GLB (1.93× smaller, swaps=0).", "desc_vi": "NASA 3D Resources (GSFC) (Public Domain). File gốc stl 27.24 MB (544,774 tam giác) convert bởi bob-alien ra 14.10 MB GLB (1.93× nhỏ hơn, swaps=0).", "cmd": "curl -fLO https://raw.githubusercontent.com/tuannx/bob-alien/datasets-full/nasa_roman_telescope.glb\n./build/bob-alien inspect --json nasa_roman_telescope.glb\n./build/bob-alien render --out preview.png nasa_roman_telescope.pipe", "code": "# Nancy Grace Roman Space Telescope — NASA 3D Resources (GSFC) (Public Domain)\nmodel = load(\"nasa_roman_telescope_lod.glb\") | mat(\"aluminum\")\nrender(size=(400, 300), spp=12, view=\"iso\")"}, "nasa_dart_spacecraft": {"id": "nasa_dart_spacecraft", "title": "DART Spacecraft", "url": null, "full_url": "https://raw.githubusercontent.com/tuannx/bob-alien/datasets-full/nasa_dart_spacecraft.glb", "pipe_url": "datasets/nasa_dart_spacecraft/nasa_dart_spacecraft.pipe", "png": "datasets/renders/nasa_dart_spacecraft.png", "source": "NASA 3D Resources (APL/GSFC)", "license": "Public Domain", "category": "Spacecraft", "raw_faces": "446,184", "raw_size": "22.32 MB", "full_size": "12.36 MB", "lod_size": "12.36 MB", "time": "Convert 1095 ms / 455 MB RSS", "mat": [0.68, 0.71, 0.76, 0.86], "mat_preset": "brushed_steel", "desc_en": "NASA 3D Resources (APL/GSFC) (Public Domain). Raw stl 22.32 MB (446,184 tris) converted by bob-alien to 12.36 MB indexed GLB (1.81× smaller, swaps=0).", "desc_vi": "NASA 3D Resources (APL/GSFC) (Public Domain). File gốc stl 22.32 MB (446,184 tam giác) convert bởi bob-alien ra 12.36 MB GLB (1.81× nhỏ hơn, swaps=0).", "cmd": "curl -fLO https://raw.githubusercontent.com/tuannx/bob-alien/datasets-full/nasa_dart_spacecraft.glb\n./build/bob-alien inspect --json nasa_dart_spacecraft.glb\n./build/bob-alien render --out preview.png nasa_dart_spacecraft.pipe", "code": "# DART Spacecraft — NASA 3D Resources (APL/GSFC) (Public Domain)\nmodel = load(\"nasa_dart_spacecraft.glb\") | mat(\"brushed_steel\")\nrender(size=(400, 300), spp=12, view=\"iso\")"}, "nasa_mars_gale_crater": {"id": "nasa_mars_gale_crater", "title": "Mars — Gale Crater", "url": "datasets/nasa_mars_gale_crater/nasa_mars_gale_crater_lod.glb", "full_url": "https://raw.githubusercontent.com/tuannx/bob-alien/datasets-full/nasa_mars_gale_crater.glb", "pipe_url": "datasets/nasa_mars_gale_crater/nasa_mars_gale_crater.pipe", "png": "datasets/renders/nasa_mars_gale_crater.png", "source": "NASA 3D Resources (JPL)", "license": "Public Domain", "category": "Planetary Terrain", "raw_faces": "399,998", "raw_size": "20.00 MB", "full_size": "9.77 MB", "lod_size": "456 KB", "time": "Convert 793 ms / 448 MB RSS", "mat": [0.74, 0.39, 0.28, 0.02], "mat_preset": "brick", "desc_en": "NASA 3D Resources (JPL) (Public Domain). Raw stl 20.00 MB (399,998 tris) converted by bob-alien to 9.77 MB indexed GLB (2.05× smaller, swaps=0).", "desc_vi": "NASA 3D Resources (JPL) (Public Domain). File gốc stl 20.00 MB (399,998 tam giác) convert bởi bob-alien ra 9.77 MB GLB (2.05× nhỏ hơn, swaps=0).", "cmd": "curl -fLO https://raw.githubusercontent.com/tuannx/bob-alien/datasets-full/nasa_mars_gale_crater.glb\n./build/bob-alien inspect --json nasa_mars_gale_crater.glb\n./build/bob-alien render --out preview.png nasa_mars_gale_crater.pipe", "code": "# Mars — Gale Crater — NASA 3D Resources (JPL) (Public Domain)\nmodel = load(\"nasa_mars_gale_crater_lod.glb\") | mat(\"brick\")\nrender(size=(400, 300), spp=12, view=\"iso\")"}, "nasa_curiosity_rover": {"id": "nasa_curiosity_rover", "title": "Mars Curiosity Rover (200uM)", "url": "datasets/nasa_curiosity_rover/nasa_curiosity_rover_lod.glb", "full_url": "https://raw.githubusercontent.com/tuannx/bob-alien/datasets-full/nasa_curiosity_rover.glb", "pipe_url": "datasets/nasa_curiosity_rover/nasa_curiosity_rover.pipe", "png": "datasets/renders/nasa_curiosity_rover.png", "source": "NASA 3D Resources (JPL)", "license": "Public Domain", "category": "Rover", "raw_faces": "384,538", "raw_size": "19.25 MB", "full_size": "10.71 MB", "lod_size": "1.17 MB", "time": "Convert 1521 ms / 439 MB RSS", "mat": [0.78, 0.8, 0.84, 0.88], "mat_preset": "aluminum", "desc_en": "NASA 3D Resources (JPL) (Public Domain). Raw stl 19.25 MB (384,538 tris) converted by bob-alien to 10.71 MB indexed GLB (1.8× smaller, swaps=0).", "desc_vi": "NASA 3D Resources (JPL) (Public Domain). File gốc stl 19.25 MB (384,538 tam giác) convert bởi bob-alien ra 10.71 MB GLB (1.8× nhỏ hơn, swaps=0).", "cmd": "curl -fLO https://raw.githubusercontent.com/tuannx/bob-alien/datasets-full/nasa_curiosity_rover.glb\n./build/bob-alien inspect --json nasa_curiosity_rover.glb\n./build/bob-alien render --out preview.png nasa_curiosity_rover.pipe", "code": "# Mars Curiosity Rover (200uM) — NASA 3D Resources (JPL) (Public Domain)\nmodel = load(\"nasa_curiosity_rover_lod.glb\") | mat(\"aluminum\")\nrender(size=(400, 300), spp=12, view=\"iso\")"}, "nasa_apollo11_landing": {"id": "nasa_apollo11_landing", "title": "Apollo 11 Landing Site", "url": "datasets/nasa_apollo11_landing/nasa_apollo11_landing_lod.glb", "full_url": "https://raw.githubusercontent.com/tuannx/bob-alien/datasets-full/nasa_apollo11_landing.glb", "pipe_url": "datasets/nasa_apollo11_landing/nasa_apollo11_landing.pipe", "png": "datasets/renders/nasa_apollo11_landing.png", "source": "NASA 3D Resources", "license": "Public Domain", "category": "Planetary Terrain", "raw_faces": "142,540", "raw_size": "7.14 MB", "full_size": "3.53 MB", "lod_size": "468 KB", "time": "Convert 872 ms / 352 MB RSS", "mat": [0.85, 0.85, 0.84, 0.08], "mat_preset": "marble", "desc_en": "NASA 3D Resources (Public Domain). Raw stl 7.14 MB (142,540 tris) converted by bob-alien to 3.53 MB indexed GLB (2.02× smaller, swaps=0).", "desc_vi": "NASA 3D Resources (Public Domain). File gốc stl 7.14 MB (142,540 tam giác) convert bởi bob-alien ra 3.53 MB GLB (2.02× nhỏ hơn, swaps=0).", "cmd": "curl -fLO https://raw.githubusercontent.com/tuannx/bob-alien/datasets-full/nasa_apollo11_landing.glb\n./build/bob-alien inspect --json nasa_apollo11_landing.glb\n./build/bob-alien render --out preview.png nasa_apollo11_landing.pipe", "code": "# Apollo 11 Landing Site — NASA 3D Resources (Public Domain)\nmodel = load(\"nasa_apollo11_landing_lod.glb\") | mat(\"marble\")\nrender(size=(400, 300), spp=12, view=\"iso\")"}, "khronos_toy_car": {"id": "khronos_toy_car", "title": "Khronos Toy Car", "url": "datasets/khronos_toy_car/khronos_toy_car.glb", "full_url": "https://raw.githubusercontent.com/tuannx/bob-alien/datasets-full/khronos_toy_car.glb", "pipe_url": "datasets/khronos_toy_car/khronos_toy_car.pipe", "png": "datasets/renders/khronos_toy_car.png", "source": "Khronos glTF-Sample-Assets", "license": "CC0 1.0", "category": "PBR Showcase", "raw_faces": "88,837", "raw_size": "5.42 MB", "full_size": "2.17 MB", "lod_size": "2.17 MB", "time": "Convert 274 ms / 127 MB RSS", "mat": [0.22, 0.58, 0.74, 0.1], "mat_preset": "plastic", "desc_en": "Khronos glTF-Sample-Assets (CC0 1.0). Raw glb 5.42 MB (88,837 tris) converted by bob-alien to 2.17 MB indexed GLB (2.5× smaller, swaps=0).", "desc_vi": "Khronos glTF-Sample-Assets (CC0 1.0). File gốc glb 5.42 MB (88,837 tam giác) convert bởi bob-alien ra 2.17 MB GLB (2.5× nhỏ hơn, swaps=0).", "cmd": "curl -fLO https://raw.githubusercontent.com/tuannx/bob-alien/datasets-full/khronos_toy_car.glb\n./build/bob-alien inspect --json khronos_toy_car.glb\n./build/bob-alien render --out preview.png khronos_toy_car.pipe", "code": "# Khronos Toy Car — Khronos glTF-Sample-Assets (CC0 1.0)\nmodel = load(\"khronos_toy_car.glb\") | mat(\"plastic\")\nrender(size=(400, 300), spp=12, view=\"iso\")"}, "nasa_orion_capsule": {"id": "nasa_orion_capsule", "title": "Orion Spacecraft Capsule", "url": "datasets/nasa_orion_capsule/nasa_orion_capsule_lod.glb", "full_url": "https://raw.githubusercontent.com/tuannx/bob-alien/datasets-full/nasa_orion_capsule.glb", "pipe_url": "datasets/nasa_orion_capsule/nasa_orion_capsule.pipe", "png": "datasets/renders/nasa_orion_capsule.png", "source": "NASA 3D Resources (JSC)", "license": "Public Domain", "category": "Spacecraft", "raw_faces": "51,736", "raw_size": "2.59 MB", "full_size": "1.14 MB", "lod_size": "434 KB", "time": "Convert 116 ms / 68 MB RSS", "mat": [0.88, 0.9, 0.93, 0.95], "mat_preset": "chrome", "desc_en": "NASA 3D Resources (JSC) (Public Domain). Raw stl 2.59 MB (51,736 tris) converted by bob-alien to 1.14 MB indexed GLB (2.28× smaller, swaps=0).", "desc_vi": "NASA 3D Resources (JSC) (Public Domain). File gốc stl 2.59 MB (51,736 tam giác) convert bởi bob-alien ra 1.14 MB GLB (2.28× nhỏ hơn, swaps=0).", "cmd": "curl -fLO https://raw.githubusercontent.com/tuannx/bob-alien/datasets-full/nasa_orion_capsule.glb\n./build/bob-alien inspect --json nasa_orion_capsule.glb\n./build/bob-alien render --out preview.png nasa_orion_capsule.pipe", "code": "# Orion Spacecraft Capsule — NASA 3D Resources (JSC) (Public Domain)\nmodel = load(\"nasa_orion_capsule_lod.glb\") | mat(\"chrome\")\nrender(size=(400, 300), spp=12, view=\"iso\")"}, "nasa_asteroid_bennu": {"id": "nasa_asteroid_bennu", "title": "Asteroid 101955 Bennu", "url": "datasets/nasa_asteroid_bennu/nasa_asteroid_bennu.glb", "full_url": "https://raw.githubusercontent.com/tuannx/bob-alien/datasets-full/nasa_asteroid_bennu.glb", "pipe_url": "datasets/nasa_asteroid_bennu/nasa_asteroid_bennu.pipe", "png": "datasets/renders/nasa_asteroid_bennu.png", "source": "NASA 3D Resources (OSIRIS-REx)", "license": "Public Domain", "category": "Small Body", "raw_faces": "49,152", "raw_size": "2.46 MB", "full_size": "0.89 MB", "lod_size": "866 KB", "time": "Convert 211 ms / 62 MB RSS", "mat": [0.76, 0.54, 0.4, 0.0], "mat_preset": "clay", "desc_en": "NASA 3D Resources (OSIRIS-REx) (Public Domain). Raw stl 2.46 MB (49,152 tris) converted by bob-alien to 0.89 MB indexed GLB (2.77× smaller, swaps=0).", "desc_vi": "NASA 3D Resources (OSIRIS-REx) (Public Domain). File gốc stl 2.46 MB (49,152 tam giác) convert bởi bob-alien ra 0.89 MB GLB (2.77× nhỏ hơn, swaps=0).", "cmd": "curl -fLO https://raw.githubusercontent.com/tuannx/bob-alien/datasets-full/nasa_asteroid_bennu.glb\n./build/bob-alien inspect --json nasa_asteroid_bennu.glb\n./build/bob-alien render --out preview.png nasa_asteroid_bennu.pipe", "code": "# Asteroid 101955 Bennu — NASA 3D Resources (OSIRIS-REx) (Public Domain)\nmodel = load(\"nasa_asteroid_bennu.glb\") | mat(\"clay\")\nrender(size=(400, 300), spp=12, view=\"iso\")"}, "nasa_jwst_printable": {"id": "nasa_jwst_printable", "title": "James Webb Space Telescope (Parts)", "url": "datasets/nasa_jwst_printable/nasa_jwst_printable.glb", "full_url": "https://raw.githubusercontent.com/tuannx/bob-alien/datasets-full/nasa_jwst_printable.glb", "pipe_url": "datasets/nasa_jwst_printable/nasa_jwst_printable.pipe", "png": "datasets/renders/nasa_jwst_printable.png", "source": "NASA 3D Resources (GSFC)", "license": "Public Domain", "category": "Spacecraft", "raw_faces": "26,629", "raw_size": "1.40 MB", "full_size": "0.99 MB", "lod_size": "965 KB", "time": "Convert 103 ms / 40 MB RSS", "mat": [0.92, 0.73, 0.28, 0.92], "mat_preset": "gold", "desc_en": "NASA 3D Resources (GSFC) (Public Domain). Raw stl 1.40 MB (26,629 tris) converted by bob-alien to 0.99 MB indexed GLB (1.42× smaller, swaps=0).", "desc_vi": "NASA 3D Resources (GSFC) (Public Domain). File gốc stl 1.40 MB (26,629 tam giác) convert bởi bob-alien ra 0.99 MB GLB (1.42× nhỏ hơn, swaps=0).", "cmd": "curl -fLO https://raw.githubusercontent.com/tuannx/bob-alien/datasets-full/nasa_jwst_printable.glb\n./build/bob-alien inspect --json nasa_jwst_printable.glb\n./build/bob-alien render --out preview.png nasa_jwst_printable.pipe", "code": "# James Webb Space Telescope (Parts) — NASA 3D Resources (GSFC) (Public Domain)\nmodel = load(\"nasa_jwst_printable.glb\") | mat(\"gold\")\nrender(size=(400, 300), spp=12, view=\"iso\")"}, "nasa_iss_wrench": {"id": "nasa_iss_wrench", "title": "ISS 3D-Printed Ratchet Wrench", "url": "datasets/nasa_iss_wrench/nasa_iss_wrench.glb", "full_url": "https://raw.githubusercontent.com/tuannx/bob-alien/datasets-full/nasa_iss_wrench.glb", "pipe_url": "datasets/nasa_iss_wrench/nasa_iss_wrench.pipe", "png": "datasets/renders/nasa_iss_wrench.png", "source": "NASA 3D Resources (JSC)", "license": "Public Domain", "category": "Space Tool / CAD", "raw_faces": "14,564", "raw_size": "0.73 MB", "full_size": "0.31 MB", "lod_size": "307 KB", "time": "Convert 50 ms / 24 MB RSS", "mat": [0.72, 0.74, 0.78, 0.9], "mat_preset": "steel", "desc_en": "NASA 3D Resources (JSC) (Public Domain). Raw stl 0.73 MB (14,564 tris) converted by bob-alien to 0.31 MB indexed GLB (2.32× smaller, swaps=0).", "desc_vi": "NASA 3D Resources (JSC) (Public Domain). File gốc stl 0.73 MB (14,564 tam giác) convert bởi bob-alien ra 0.31 MB GLB (2.32× nhỏ hơn, swaps=0).", "cmd": "curl -fLO https://raw.githubusercontent.com/tuannx/bob-alien/datasets-full/nasa_iss_wrench.glb\n./build/bob-alien inspect --json nasa_iss_wrench.glb\n./build/bob-alien render --out preview.png nasa_iss_wrench.pipe", "code": "# ISS 3D-Printed Ratchet Wrench — NASA 3D Resources (JSC) (Public Domain)\nmodel = load(\"nasa_iss_wrench.glb\") | mat(\"steel\")\nrender(size=(400, 300), spp=12, view=\"iso\")"}, "khronos_antique_camera": {"id": "khronos_antique_camera", "title": "Khronos Antique Camera", "url": "datasets/khronos_antique_camera/khronos_antique_camera.glb", "full_url": "https://raw.githubusercontent.com/tuannx/bob-alien/datasets-full/khronos_antique_camera.glb", "pipe_url": "datasets/khronos_antique_camera/khronos_antique_camera.pipe", "png": "datasets/renders/khronos_antique_camera.png", "source": "Khronos glTF-Sample-Assets (UX3D)", "license": "CC0 1.0", "category": "PBR Showcase", "raw_faces": "13,946", "raw_size": "17.54 MB", "full_size": "0.60 MB", "lod_size": "582 KB", "time": "Convert 83 ms / 58 MB RSS", "mat": [0.46, 0.3, 0.2, 0.06], "mat_preset": "leather", "desc_en": "Khronos glTF-Sample-Assets (UX3D) (CC0 1.0). Raw glb 17.54 MB (13,946 tris) converted by bob-alien to 0.60 MB indexed GLB (29.44× smaller, swaps=0).", "desc_vi": "Khronos glTF-Sample-Assets (UX3D) (CC0 1.0). File gốc glb 17.54 MB (13,946 tam giác) convert bởi bob-alien ra 0.60 MB GLB (29.44× nhỏ hơn, swaps=0).", "cmd": "curl -fLO https://raw.githubusercontent.com/tuannx/bob-alien/datasets-full/khronos_antique_camera.glb\n./build/bob-alien inspect --json khronos_antique_camera.glb\n./build/bob-alien render --out preview.png khronos_antique_camera.pipe", "code": "# Khronos Antique Camera — Khronos glTF-Sample-Assets (UX3D) (CC0 1.0)\nmodel = load(\"khronos_antique_camera.glb\") | mat(\"leather\")\nrender(size=(400, 300), spp=12, view=\"iso\")"}, "khronos_lantern": {"id": "khronos_lantern", "title": "Khronos Lantern", "url": "datasets/khronos_lantern/khronos_lantern.glb", "full_url": "https://raw.githubusercontent.com/tuannx/bob-alien/datasets-full/khronos_lantern.glb", "pipe_url": "datasets/khronos_lantern/khronos_lantern.pipe", "png": "datasets/renders/khronos_lantern.png", "source": "Khronos glTF-Sample-Assets (Microsoft)", "license": "CC0 1.0", "category": "PBR Showcase", "raw_faces": "872", "raw_size": "9.56 MB", "full_size": "0.15 MB", "lod_size": "142 KB", "time": "Convert 55 ms / 38 MB RSS", "mat": [0.84, 0.66, 0.3, 0.9], "mat_preset": "brass", "desc_en": "Khronos glTF-Sample-Assets (Microsoft) (CC0 1.0). Raw glb 9.56 MB (872 tris) converted by bob-alien to 0.15 MB indexed GLB (65.82× smaller, swaps=0).", "desc_vi": "Khronos glTF-Sample-Assets (Microsoft) (CC0 1.0). File gốc glb 9.56 MB (872 tam giác) convert bởi bob-alien ra 0.15 MB GLB (65.82× nhỏ hơn, swaps=0).", "cmd": "curl -fLO https://raw.githubusercontent.com/tuannx/bob-alien/datasets-full/khronos_lantern.glb\n./build/bob-alien inspect --json khronos_lantern.glb\n./build/bob-alien render --out preview.png khronos_lantern.pipe", "code": "# Khronos Lantern — Khronos glTF-Sample-Assets (Microsoft) (CC0 1.0)\nmodel = load(\"khronos_lantern.glb\") | mat(\"brass\")\nrender(size=(400, 300), spp=12, view=\"iso\")"}};
+      let activeDatasetMeta = null;
+
       vpInspectBtn.addEventListener('click', () => {
+        if (activeDatasetMeta) {
+          mTag.textContent = activeDatasetMeta.category + ' · ' + activeDatasetMeta.license;
+          mTitle.textContent = activeDatasetMeta.title;
+          mImg.src = activeDatasetMeta.png;
+          mImg.alt = activeDatasetMeta.title;
+          mDesc.textContent = currentLang === 'vi' ? activeDatasetMeta.desc_vi : activeDatasetMeta.desc_en;
+          mMetric.textContent = activeDatasetMeta.raw_faces + ' tris · ' + activeDatasetMeta.time;
+          mCmd.textContent = activeDatasetMeta.cmd;
+          mCode.textContent = activeDatasetMeta.code;
+          modal.showModal();
+          return;
+        }
         const item = BOB_GALLERY.find((g) => g.id === activeModelKey);
         if (item) openModal(item);
+      });
+
+      function parseGlbToMesh(buf, fallbackCol) {
+        const dv = new DataView(buf);
+        if (dv.getUint32(0, true) !== 0x46546c67) throw new Error('Invalid GLB header');
+        let off = 12, gltf = null, bin = null;
+        while (off + 8 <= buf.byteLength) {
+          const clen = dv.getUint32(off, true);
+          const ctype = dv.getUint32(off + 4, true);
+          off += 8;
+          if (ctype === 0x4e4f534a) gltf = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, off, clen)));
+          else if (ctype === 0x004e4942) bin = new Uint8Array(buf, off, clen);
+          off += clen;
+        }
+        if (!gltf || !bin) throw new Error('Missing GLB JSON or BIN chunk');
+        const readAcc = (idx) => {
+          const acc = gltf.accessors[idx];
+          const bv = gltf.bufferViews[acc.bufferView];
+          const byteOff = (bv.byteOffset || 0) + (acc.byteOffset || 0);
+          const nComp = acc.type === 'VEC3' ? 3 : acc.type === 'VEC2' ? 2 : acc.type === 'VEC4' ? 4 : 1;
+          const base = bin.byteOffset + byteOff;
+          if (acc.componentType === 5126) {
+            const stride = bv.byteStride || nComp * 4;
+            if (stride === nComp * 4) return new Float32Array(bin.buffer, base, acc.count * nComp);
+            const out = new Float32Array(acc.count * nComp);
+            const fdv = new DataView(bin.buffer, base, acc.count * stride);
+            for (let i = 0; i < acc.count; i++)
+              for (let k = 0; k < nComp; k++) out[i * nComp + k] = fdv.getFloat32(i * stride + k * 4, true);
+            return out;
+          }
+          if (acc.componentType === 5125) return new Uint32Array(bin.buffer, base, acc.count * nComp);
+          if (acc.componentType === 5123) return new Uint16Array(bin.buffer, base, acc.count * nComp);
+          return new Uint8Array(bin.buffer, base, acc.count * nComp);
+        };
+        const tris = [];
+        let totalVerts = 0, totalTris = 0;
+        let minX = Infinity, minY = Infinity, minZ = Infinity, maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+        for (const mesh of (gltf.meshes || [])) {
+          for (const prim of (mesh.primitives || [])) {
+            if (prim.attributes.POSITION === undefined) continue;
+            const pArr = readAcc(prim.attributes.POSITION);
+            const nArr = prim.attributes.NORMAL !== undefined ? readAcc(prim.attributes.NORMAL) : null;
+            const iArr = prim.indices !== undefined ? readAcc(prim.indices) : null;
+            const nV = pArr.length / 3;
+            const nT = iArr ? Math.floor(iArr.length / 3) : Math.floor(nV / 3);
+            const matDef = (prim.material !== undefined && gltf.materials) ? gltf.materials[prim.material] : null;
+            let col = fallbackCol;
+            if (matDef && matDef.name !== 'default' && matDef.pbrMetallicRoughness && matDef.pbrMetallicRoughness.baseColorFactor) {
+              const bc = matDef.pbrMetallicRoughness.baseColorFactor;
+              const met = matDef.pbrMetallicRoughness.metallicFactor ?? 0.2;
+              if (!(bc[0] > 0.99 && bc[1] > 0.99 && bc[2] > 0.99)) col = [bc[0], bc[1], bc[2], met];
+            }
+            for (let i = 0; i < nV; i++) {
+              const x = pArr[i * 3], y = pArr[i * 3 + 1], z = pArr[i * 3 + 2];
+              if (x < minX) minX = x; if (x > maxX) maxX = x;
+              if (y < minY) minY = y; if (y > maxY) maxY = y;
+              if (z < minZ) minZ = z; if (z > maxZ) maxZ = z;
+            }
+            totalVerts += nV;
+            totalTris += nT;
+            tris.push({ pArr, nArr, iArr, nT, col });
+          }
+        }
+        const cx = (minX + maxX) * 0.5, cy = (minY + maxY) * 0.5, cz = (minZ + maxZ) * 0.5;
+        const span = Math.max(maxX - minX, maxY - minY, maxZ - minZ) || 1;
+        const sc = 1.9 / span;
+        const pos = new Float32Array(totalTris * 9);
+        const nrm = new Float32Array(totalTris * 9);
+        const colBuf = new Float32Array(totalTris * 12);
+        const buildWire = totalTris <= 35000;
+        const wire = buildWire ? new Float32Array(totalTris * 18) : new Float32Array(0);
+        let tOff = 0;
+        for (const chunk of tris) {
+          const { pArr, nArr, iArr, nT, col } = chunk;
+          for (let t = 0; t < nT; t++) {
+            const i0 = iArr ? iArr[t * 3] : t * 3;
+            const i1 = iArr ? iArr[t * 3 + 1] : t * 3 + 1;
+            const i2 = iArr ? iArr[t * 3 + 2] : t * 3 + 2;
+            const x0 = (pArr[i0 * 3] - cx) * sc, y0 = (pArr[i0 * 3 + 1] - cy) * sc, z0 = (pArr[i0 * 3 + 2] - cz) * sc;
+            const x1 = (pArr[i1 * 3] - cx) * sc, y1 = (pArr[i1 * 3 + 1] - cy) * sc, z1 = (pArr[i1 * 3 + 2] - cz) * sc;
+            const x2 = (pArr[i2 * 3] - cx) * sc, y2 = (pArr[i2 * 3 + 1] - cy) * sc, z2 = (pArr[i2 * 3 + 2] - cz) * sc;
+            const p = tOff * 9;
+            pos[p] = x0; pos[p + 1] = y0; pos[p + 2] = z0;
+            pos[p + 3] = x1; pos[p + 4] = y1; pos[p + 5] = z1;
+            pos[p + 6] = x2; pos[p + 7] = y2; pos[p + 8] = z2;
+            if (nArr) {
+              for (const [k, idx] of [[0, i0], [1, i1], [2, i2]]) {
+                nrm[p + k * 3] = nArr[idx * 3]; nrm[p + k * 3 + 1] = nArr[idx * 3 + 1]; nrm[p + k * 3 + 2] = nArr[idx * 3 + 2];
+              }
+            } else {
+              const ax = x1 - x0, ay = y1 - y0, az = z1 - z0, bx = x2 - x0, by = y2 - y0, bz = z2 - z0;
+              let nx = ay * bz - az * by, ny = az * bx - ax * bz, nz = ax * by - ay * bx;
+              const l = Math.hypot(nx, ny, nz) || 1; nx /= l; ny /= l; nz /= l;
+              for (let k = 0; k < 3; k++) { nrm[p + k * 3] = nx; nrm[p + k * 3 + 1] = ny; nrm[p + k * 3 + 2] = nz; }
+            }
+            for (let k = 0; k < 3; k++) {
+              colBuf[tOff * 12 + k * 4] = col[0]; colBuf[tOff * 12 + k * 4 + 1] = col[1];
+              colBuf[tOff * 12 + k * 4 + 2] = col[2]; colBuf[tOff * 12 + k * 4 + 3] = col[3];
+            }
+            if (buildWire) {
+              const w = tOff * 18;
+              wire[w] = x0; wire[w + 1] = y0; wire[w + 2] = z0; wire[w + 3] = x1; wire[w + 4] = y1; wire[w + 5] = z1;
+              wire[w + 6] = x1; wire[w + 7] = y1; wire[w + 8] = z1; wire[w + 9] = x2; wire[w + 10] = y2; wire[w + 11] = z2;
+              wire[w + 12] = x2; wire[w + 13] = y2; wire[w + 14] = z2; wire[w + 15] = x0; wire[w + 16] = y0; wire[w + 17] = z0;
+            }
+            tOff++;
+          }
+        }
+        return { nV: totalVerts, nT: totalTris, pos, nrm, col: colBuf, wire, hasWire: buildWire, gl: null };
+      }
+
+      const dsMeshCache = new Map();
+      async function loadDatasetModel(dsId) {
+        const meta = BOB_DATASETS[dsId];
+        if (!meta || !meta.url) return;
+        activeDatasetMeta = meta;
+        document.querySelectorAll('.viewport-toolbar [data-model]').forEach((b) => b.setAttribute('aria-pressed', 'false'));
+        vpTitle.textContent = meta.title;
+        vpDesc.setAttribute('data-en', meta.desc_en);
+        vpDesc.setAttribute('data-vi', meta.desc_vi);
+        vpDesc.textContent = currentLang === 'vi' ? meta.desc_vi : meta.desc_en;
+        vpSize.textContent = meta.lod_size;
+        vpTime.textContent = meta.time;
+        const prevBackend = vpBackend.textContent;
+        vpBackend.textContent = 'Loading ' + meta.lod_size + '…';
+        document.getElementById('viewport').scrollIntoView({ behavior: 'smooth' });
+        try {
+          let m = dsMeshCache.get(dsId);
+          if (!m) {
+            const resp = await fetch(meta.url);
+            if (!resp.ok) throw new Error('HTTP ' + resp.status);
+            m = parseGlbToMesh(await resp.arrayBuffer(), meta.mat);
+            dsMeshCache.set(dsId, m);
+          }
+          uploadGl(m);
+          meshData = m;
+          yaw = 0.65; pitch = 0.42; dist = 3.25;
+          vpTris.textContent = m.nT.toLocaleString();
+          vpVerts.textContent = m.nV.toLocaleString();
+          vpBackend.textContent = (gl instanceof WebGL2RenderingContext ? 'WebGL2' : 'WebGL') + ' · Dataset GLB';
+          if (vpMode === 'wire' && !m.hasWire) {
+            vpMode = 'solid';
+            document.querySelectorAll('[data-mode]').forEach((b) => b.setAttribute('aria-pressed', String(b.getAttribute('data-mode') === 'solid')));
+          }
+        } catch (err) {
+          vpBackend.textContent = 'Load failed (' + (err && err.message ? err.message : 'offline') + ')';
+          setTimeout(() => { vpBackend.textContent = prevBackend; }, 4000);
+        }
+      }
+
+      document.querySelectorAll('[data-ds-orbit]').forEach((btn) => {
+        btn.addEventListener('click', () => loadDatasetModel(btn.getAttribute('data-ds-orbit')));
+      });
+      document.querySelectorAll('[data-ds-filter]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const f = btn.getAttribute('data-ds-filter');
+          document.querySelectorAll('[data-ds-filter]').forEach((b) => b.setAttribute('aria-pressed', String(b === btn)));
+          document.querySelectorAll('.ds-card').forEach((card) => {
+            card.hidden = (f !== 'all' && card.getAttribute('data-ds-cat') !== f);
+          });
+        });
       });
 
       let lastT = performance.now();
@@ -2215,7 +2879,7 @@ OPEN_ISSUES=ISSUE-02(P1 -O2 ELF 9.00MB vs 5.5MB; cold RSS 4.40MB ok), ISSUE-04(P
           gl.enable(gl.DEPTH_TEST);
           const eye = [Math.cos(pitch) * Math.sin(yaw) * dist, Math.sin(pitch) * dist, Math.cos(pitch) * Math.cos(yaw) * dist];
           const mvp = mat4Mul(mat4Perspective(0.68, canvas.width / Math.max(1, canvas.height), 0.1, 20), mat4LookAt(eye, [0, 0, 0]));
-          if (vpMode !== 'wire') {
+          if (vpMode !== 'wire' || meshData.hasWire === false) {
             gl.useProgram(prog);
             gl.uniformMatrix4fv(u.uMvp, false, mvp);
             gl.uniformMatrix3fv(u.uNrmMat, false, new Float32Array([1,0,0, 0,1,0, 0,0,1]));
