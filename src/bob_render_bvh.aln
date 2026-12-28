@@ -614,6 +614,19 @@
 
   ;; Filter and compute AABBs only for finite triangles (fixes P0 NaN/Inf BVH crashes).
   ;; Writes valid count into idx[n] and returns (tuple boxes idx).
+  ;; Match bob-v1.3.1 exact f32 below()/middle() rounding so BVH leaf & emit_tri order match ref!
+  (def- f32-rd ((x f64)) -> f64
+    (f32-bits->f64 (f64->f32-bits x)))
+
+  (def- f32-below ((x f64)) -> f64
+    (let* ((b (fxand (f64->f32-bits x) 4294967295))
+           (f (f32-bits->f64 b)))
+      (cond
+        ((f64= f 0.0) (f32-bits->f64 2147483649))
+        ((f64> f 0.0) (f32-bits->f64 (fx- b 1)))
+        ((fx= b 4286578688) f)
+        (t (f32-bits->f64 (fx+ b 1))))))
+
   (def- init-tri-boxes-valid ((geom &f64-vec) (k i64) (n i64) (valid i64)
                               (boxes !f64-vec) (idx !i64-vec)) -> (tuple f64-vec i64-vec)
     (if (fx>= k n)
@@ -633,8 +646,12 @@
                       (bb/f64-finite-p rx) (bb/f64-finite-p ry) (bb/f64-finite-p rz))))
         (if (not ok)
           (init-tri-boxes-valid geom (fx+ k 1) n valid boxes idx)
-          (let* ((lx (fmin2 (fmin2 px qx) rx)) (ly (fmin2 (fmin2 py qy) ry)) (lz (fmin2 (fmin2 pz qz) rz))
-                 (hx (fmax2 (fmax2 px qx) rx)) (hy (fmax2 (fmax2 py qy) ry)) (hz (fmax2 (fmax2 pz qz) rz))
+          (let* ((lx (f32-below (fmin2 (fmin2 px qx) rx)))
+                 (ly (f32-below (fmin2 (fmin2 py qy) ry)))
+                 (lz (f32-below (fmin2 (fmin2 pz qz) rz)))
+                 (hx (fneg (f32-below (fneg (fmax2 (fmax2 px qx) rx)))))
+                 (hy (fneg (f32-below (fneg (fmax2 (fmax2 py qy) ry)))))
+                 (hz (fneg (f32-below (fneg (fmax2 (fmax2 pz qz) rz)))))
                  ((b1 !f64-vec) (set-box6 boxes (fx* k 6) lx ly lz hx hy hz))
                  ((i1 !i64-vec) (i64-vec-set idx valid k)))
             (init-tri-boxes-valid geom (fx+ k 1) n (fx+ valid 1) b1 i1))))))
@@ -646,7 +663,7 @@
       (let* ((bo (fx* (i64-vec-ref idx k) 6))
              (lx (f64-vec-ref boxes bo)) (ly (f64-vec-ref boxes (fx+ bo 1))) (lz (f64-vec-ref boxes (fx+ bo 2)))
              (hx (f64-vec-ref boxes (fx+ bo 3))) (hy (f64-vec-ref boxes (fx+ bo 4))) (hz (f64-vec-ref boxes (fx+ bo 5)))
-             (cx (f64* (f64+ lx hx) 0.5)) (cy (f64* (f64+ ly hy) 0.5)) (cz (f64* (f64+ lz hz) 0.5))
+             (cx (f32-rd (f64+ lx hx))) (cy (f32-rd (f64+ ly hy))) (cz (f32-rd (f64+ lz hz)))
              ((s1 !f64-vec) (if (f64< lx (f64-vec-ref sah 324)) (f64-vec-set sah 324 lx) sah))
              ((s2 !f64-vec) (if (f64< ly (f64-vec-ref s1 325)) (f64-vec-set s1 325 ly) s1))
              ((s3 !f64-vec) (if (f64< lz (f64-vec-ref s2 326)) (f64-vec-set s2 326 lz) s2))
@@ -671,14 +688,13 @@
              ((s2 !f64-vec) (f64-vec-set s1 (fx+ 216 i) 0.0)))
         (sah-reset-all s2 (fx+ i 1)))))
 
-  ;; v1.3.1 SAH integer bit-binning (f132ebd): add 2048.0 so mantissa bits [12..15] give floor(x) with zero f64->int.
-  (def- clamp-bin ((x f64)) -> i64
-    (if (f64> x 0.0)
-      (if (f64< x 12.0)
-        (let ((b (fxand (fxshr (f64->f32-bits (f64+ x 2048.0)) 12) 15)))
-          (if (fx> b 11) 11 b))
-        11)
-      0))
+  ;; Exact bob-v1.3.1 f32 SAH bit-binning: ((f32(cm - clo) * sc) + 2048.0).bits >> 12 & 15.
+  (def- bvh-bin-f32 ((cm f64) (clo f64) (sc f64)) -> i64
+    (let ((pos (f32-rd (f64* (f32-rd (f64- cm clo)) sc))))
+      (cond
+        ((fle pos 0.0) 0)
+        ((fge pos 12.0) 12)
+        (t (fxand (fxshr (f64->f32-bits (f32-rd (f64+ pos 2048.0))) 12) 15)))))
 
   (def- sah-grow-bin ((boxes &f64-vec) (bo i64) (b i64) (sah !f64-vec)) -> !f64-vec
     (if (fx< b -1)
@@ -703,9 +719,12 @@
       (let* ((bo (fx* (i64-vec-ref idx k) 6))
              (lx (f64-vec-ref boxes bo)) (ly (f64-vec-ref boxes (fx+ bo 1))) (lz (f64-vec-ref boxes (fx+ bo 2)))
              (hx (f64-vec-ref boxes (fx+ bo 3))) (hy (f64-vec-ref boxes (fx+ bo 4))) (hz (f64-vec-ref boxes (fx+ bo 5)))
-             (bx (clamp-bin (f64* (f64- (f64* (f64+ lx hx) 0.5) (f64-vec-ref sah 339)) (f64-vec-ref sah 342))))
-             (by (fx+ 12 (clamp-bin (f64* (f64- (f64* (f64+ ly hy) 0.5) (f64-vec-ref sah 340)) (f64-vec-ref sah 343)))))
-             (bz (fx+ 24 (clamp-bin (f64* (f64- (f64* (f64+ lz hz) 0.5) (f64-vec-ref sah 341)) (f64-vec-ref sah 344)))))
+             (bx0 (bvh-bin-f32 (f32-rd (f64+ lx hx)) (f64-vec-ref sah 339) (f64-vec-ref sah 342)))
+             (by0 (bvh-bin-f32 (f32-rd (f64+ ly hy)) (f64-vec-ref sah 340) (f64-vec-ref sah 343)))
+             (bz0 (bvh-bin-f32 (f32-rd (f64+ lz hz)) (f64-vec-ref sah 341) (f64-vec-ref sah 344)))
+             (bx (if (fx> bx0 11) 11 bx0))
+             (by (fx+ 12 (if (fx> by0 11) 11 by0)))
+             (bz (fx+ 24 (if (fx> bz0 11) 11 bz0)))
              ((s1 !f64-vec) (sah-grow-bin boxes bo bx sah))
              ((s2 !f64-vec) (sah-grow-bin boxes bo by s1))
              ((s3 !f64-vec) (sah-grow-bin boxes bo bz s2)))
@@ -763,16 +782,16 @@
                               1.0e300 1.0e300 1.0e300 -1.0e300 -1.0e300 -1.0e300 bc ba bs)))
         (sah-best-all3 s2 count-f (fx+ axis 1)))))
 
-  ;; Self-tail-recursive SAH partition (writes final mid into idx[slot], zero mutual recursion bloat).
+  ;; Self-tail-recursive SAH partition (writes final mid into idx[slot], exact f32 bin test matching ref!).
   (def- bvh-part-in-place ((boxes &f64-vec) (axis i64) (mid i64) (b i64) (slot i64)
-                           (idx !i64-vec) (clo f64) (sc f64) (split f64)) -> !i64-vec
+                           (idx !i64-vec) (clo f64) (sc f64) (split i64)) -> !i64-vec
     (if (fx>= mid b)
       (i64-vec-set idx slot mid)
       (let* ((ti (i64-vec-ref idx mid))
              (bo (fx+ (fx* ti 6) axis))
-             (cm (f64* (f64+ (f64-vec-ref boxes bo) (f64-vec-ref boxes (fx+ bo 3))) 0.5))
-             (pos (f64* (f64- cm clo) sc)))
-        (if (f64< pos split)
+             (cm (f32-rd (f64+ (f64-vec-ref boxes bo) (f64-vec-ref boxes (fx+ bo 3)))))
+             (bi (bvh-bin-f32 cm clo sc)))
+        (if (fx< bi split)
           (bvh-part-in-place boxes axis (fx+ mid 1) b slot idx clo sc split)
           (let* ((nb (fx- b 1))
                  (tb (i64-vec-ref idx nb))
@@ -907,12 +926,12 @@
                  (clx (f64-vec-ref st-f fo))
                  (cly (f64-vec-ref st-f (fx+ fo 1)))
                  (clz (f64-vec-ref st-f (fx+ fo 2)))
-                 (szx (f64- (f64-vec-ref st-f (fx+ fo 3)) clx))
-                 (szy (f64- (f64-vec-ref st-f (fx+ fo 4)) cly))
-                 (szz (f64- (f64-vec-ref st-f (fx+ fo 5)) clz))
-                 (scx (if (and (bb/f64-finite-p szx) (f64> szx 1.0e-12)) (f64/ 12.0 szx) 0.0))
-                 (scy (if (and (bb/f64-finite-p szy) (f64> szy 1.0e-12)) (f64/ 12.0 szy) 0.0))
-                 (scz (if (and (bb/f64-finite-p szz) (f64> szz 1.0e-12)) (f64/ 12.0 szz) 0.0))
+                 (szx (f32-rd (f64- (f64-vec-ref st-f (fx+ fo 3)) clx)))
+                 (szy (f32-rd (f64- (f64-vec-ref st-f (fx+ fo 4)) cly)))
+                 (szz (f32-rd (f64- (f64-vec-ref st-f (fx+ fo 5)) clz)))
+                 (scx (if (and (bb/f64-finite-p szx) (f64> szx 1.0e-12)) (f32-rd (f64/ 12.0 szx)) 0.0))
+                 (scy (if (and (bb/f64-finite-p szy) (f64> szy 1.0e-12)) (f32-rd (f64/ 12.0 szy)) 0.0))
+                 (scz (if (and (bb/f64-finite-p szz) (f64> szz 1.0e-12)) (f32-rd (f64/ 12.0 szz)) 0.0))
                  ((sh0 !f64-vec) (set-box6 (sah-reset-all sah 0) 339 clx cly clz scx scy scz))
                  (step (fx+ (fxshr count 14) 1))
                  ((sh1 !f64-vec) (sah-fill-all3 boxes idx s e step 0.0 sh0))
@@ -922,7 +941,7 @@
                  (best-cost (f64-vec-ref sh3 336))
                  (best-axis-f (f64-vec-ref sh3 337))
                  (best-axis (cond ((f64< best-axis-f 0.5) 0) ((f64< best-axis-f 1.5) 1) (t 2)))
-                 (best-split (f64-vec-ref sh3 338))
+                 (best-split (bb/safe-f64->i64 (f64+ (f64-vec-ref sh3 338) 0.5)))
                  (leaf-cost (f64* (box-area-at nbox (fx* ni 6)) seen-f))
                  (same (fge best-cost 1.0e299)))
             (if (and (or same (fge best-cost (f64* leaf-cost 1.2))) (fx<= count 16))

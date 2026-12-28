@@ -1,8 +1,8 @@
 {
   "schema_version": "1.0.0",
   "project": "bob-alien",
-  "updated_at": "2026-12-27T21:38:43Z",
-  "latest_snapshot_label": "v8-beyond-all",
+  "updated_at": "2026-12-28T15:11:42Z",
+  "latest_snapshot_label": "v9-wave2",
   "issues": [
     {
       "id": "ISSUE-01",
@@ -103,7 +103,7 @@
           "unit": "MB",
           "baseline_v2": 6.939,
           "pre_fix_v3": 8.024,
-          "current": 9.015,
+          "current": 8.379,
           "passed": false
         },
         {
@@ -115,7 +115,7 @@
           "unit": "MB",
           "baseline_v2": 4.348,
           "pre_fix_v3": 6.46,
-          "current": 4.4,
+          "current": 2.404,
           "passed": true
         },
         {
@@ -127,11 +127,11 @@
           "unit": "ms",
           "baseline_v2": 0.429,
           "pre_fix_v3": 0.479,
-          "current": 0.4619,
+          "current": 0.4656,
           "passed": true
         }
       ],
-      "remaining_score_upside_pts": 3.5
+      "remaining_score_upside_pts": 3.36
     },
     {
       "id": "ISSUE-03",
@@ -171,7 +171,7 @@
           "unit": "MB",
           "baseline_v2": 277.804,
           "pre_fix_v3": 277.776,
-          "current": 31.488,
+          "current": 28.004,
           "passed": true
         },
         {
@@ -183,7 +183,7 @@
           "unit": "MB",
           "baseline_v2": 239.028,
           "pre_fix_v3": 201.748,
-          "current": 109.616,
+          "current": 105.9,
           "passed": true
         },
         {
@@ -195,7 +195,7 @@
           "unit": "MB",
           "baseline_v2": 238.676,
           "pre_fix_v3": 118.86,
-          "current": 23.488,
+          "current": 17.896,
           "passed": true
         },
         {
@@ -207,7 +207,7 @@
           "unit": "MB",
           "baseline_v2": 116.22,
           "pre_fix_v3": 135.116,
-          "current": 46.136,
+          "current": 37.408,
           "passed": true
         }
       ],
@@ -243,8 +243,8 @@
           "unit": "ms",
           "baseline_v2": 1453.411,
           "pre_fix_v3": 413.477,
-          "current": 390.467,
-          "passed": false
+          "current": 276.276,
+          "passed": true
         },
         {
           "id": "render_320_dn_on",
@@ -255,8 +255,8 @@
           "unit": "ms",
           "baseline_v2": 3309.235,
           "pre_fix_v3": 868.017,
-          "current": 763.59,
-          "passed": false
+          "current": 601.742,
+          "passed": true
         },
         {
           "id": "render_user_ratio",
@@ -267,11 +267,11 @@
           "unit": "x",
           "baseline_v2": 2.637,
           "pre_fix_v3": 2.458,
-          "current": 1.822,
-          "passed": true
+          "current": 2.004,
+          "passed": false
         }
       ],
-      "remaining_score_upside_pts": 1.1
+      "remaining_score_upside_pts": 0.0
     },
     {
       "id": "ISSUE-05",
@@ -305,7 +305,7 @@
           "unit": "ms",
           "baseline_v2": 39.8,
           "pre_fix_v3": 42.251,
-          "current": 18.213,
+          "current": 17.153,
           "passed": true
         },
         {
@@ -317,7 +317,7 @@
           "unit": "ms",
           "baseline_v2": 192.13,
           "pre_fix_v3": 181.74,
-          "current": 108.3,
+          "current": 108.14,
           "passed": true
         },
         {
@@ -329,7 +329,7 @@
           "unit": "ms",
           "baseline_v2": 7573.54,
           "pre_fix_v3": 6861.2,
-          "current": 2982.1,
+          "current": 2870.42,
           "passed": true
         }
       ],

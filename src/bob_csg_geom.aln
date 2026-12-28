@@ -42,13 +42,26 @@
   (def- i64-div3 ((x i64)) -> i64
     (fx->i64 (/ x 3)))
 
+  ;; Non-inlined unique vector setters prevent -O2 from duplicating COW/bounds cold blocks at every call site.
+  (def- c-f64-set ((v !f64-vec) (i i64) (x f64)) -> !f64-vec
+    (if (fx< i -1) (c-f64-set v i x) (f64-vec-set v i (f64- x 0.0))))
+
+  (def- c-i64-set ((v !i64-vec) (i i64) (x int)) -> !i64-vec
+    (if (fx< i -1) (c-i64-set v i x) (i64-vec-set v i x)))
+
+  (def- c-i32-set ((v !i32-vec) (i i64) (x i64)) -> !i32-vec
+    (if (fx< i -1) (c-i32-set v i x) (i32-vec-set v i x)))
+
+  (def- c-u8-set ((v !u8-vec) (i i64) (x i64)) -> !u8-vec
+    (if (fx< i -1) (c-u8-set v i x) (u8-vec-set v i x)))
+
   ;; Self-recursive zero-alloc writers keep Alien -O2 from inlining and 2x-peeling
   ;; repeated rt_fbip_*_vec_set + rt_x64_wr_slow blocks at every pack call site.
   (def- fv-set3-rec ((out !f64-vec) (o i64) (a f64) (b f64) (c f64) (j i64)) -> !f64-vec
     (if (fx>= j 3)
       out
       (let ((v (cond ((fx= j 0) a) ((fx= j 1) b) (t c))))
-        (fv-set3-rec (f64-vec-set out (fx+ o j) v) o a b c (fx+ j 1)))))
+        (fv-set3-rec (c-f64-set out (fx+ o j) v) o a b c (fx+ j 1)))))
 
   (def- fv-set6-rec ((out !f64-vec) (o i64) (a f64) (b f64) (c f64)
                      (d f64) (e f64) (f f64) (j i64)) -> !f64-vec
@@ -56,7 +69,7 @@
       out
       (let ((v (cond ((fx= j 0) a) ((fx= j 1) b) ((fx= j 2) c)
                      ((fx= j 3) d) ((fx= j 4) e) (t f))))
-        (fv-set6-rec (f64-vec-set out (fx+ o j) v) o a b c d e f (fx+ j 1)))))
+        (fv-set6-rec (c-f64-set out (fx+ o j) v) o a b c d e f (fx+ j 1)))))
 
   (def- fv-set10-rec ((td !f64-vec) (o i64) (ay f64) (az f64) (by f64) (bz f64)
                       (cy f64) (cz f64) (ax f64) (nx f64) (ny f64) (nz f64) (j i64)) -> !f64-vec
@@ -65,13 +78,13 @@
       (let ((v (cond ((fx= j 0) ay) ((fx= j 1) az) ((fx= j 2) by) ((fx= j 3) bz)
                      ((fx= j 4) cy) ((fx= j 5) cz) ((fx= j 6) ax) ((fx= j 7) nx)
                      ((fx= j 8) ny) (t nz))))
-        (fv-set10-rec (f64-vec-set td (fx+ o j) v) o ay az by bz cy cz ax nx ny nz (fx+ j 1)))))
+        (fv-set10-rec (c-f64-set td (fx+ o j) v) o ay az by bz cy cz ax nx ny nz (fx+ j 1)))))
 
   (def- iv-set3-rec ((out !i64-vec) (o i64) (a i64) (b i64) (c i64) (j i64)) -> !i64-vec
     (if (fx>= j 3)
       out
       (let ((v (cond ((fx= j 0) a) ((fx= j 1) b) (t c))))
-        (iv-set3-rec (i64-vec-set out (fx+ o j) v) o a b c (fx+ j 1)))))
+        (iv-set3-rec (c-i64-set out (fx+ o j) v) o a b c (fx+ j 1)))))
 
   ;; Directed edge / pair key packed into non-negative 61-bit fixnum (base 2^28, matches bob_kernel/pack-edge).
   (def pkey ((a i64) (b i64)) -> i64
@@ -172,12 +185,12 @@
         (merge-passes-i64 keys d1 src n (fxshl run 1)))))
 
   (def sort-order-i64 ((keys i64-vec)) -> i64-vec
-    (with-arena
-      (let ((n (i64-vec-len keys)))
-        (cond
-          ((fx<= n 1) (bms/iota-i64 n))
-          ((fx<= n 24) (ins-sort-ord-i64 keys (iota-range-i64 0 n) 0 1 n))
-          (t
+    (let ((n (i64-vec-len keys)))
+      (cond
+        ((fx<= n 1) (bms/iota-i64 n))
+        ((fx<= n 24) (ins-sort-ord-i64 keys (iota-range-i64 0 n) 0 1 n))
+        (t
+         (with-arena
            (let (((a0 !i64-vec) (ins-blocks-i64 keys (iota-range-i64 0 n) 0 n)))
              (merge-passes-i64 keys a0 (i64-vec-make n 0) n 24)))))))
 
@@ -248,12 +261,12 @@
         (merge-passes-f64 keys d1 src n (fxshl run 1)))))
 
   (def sort-order-f64 ((keys f64-vec)) -> i64-vec
-    (with-arena
-      (let ((n (f64-vec-len keys)))
-        (cond
-          ((fx<= n 1) (bms/iota-i64 n))
-          ((fx<= n 24) (ins-sort-ord-f64 keys (iota-range-i64 0 n) 0 1 n))
-          (t
+    (let ((n (f64-vec-len keys)))
+      (cond
+        ((fx<= n 1) (bms/iota-i64 n))
+        ((fx<= n 24) (ins-sort-ord-f64 keys (iota-range-i64 0 n) 0 1 n))
+        (t
+         (with-arena
            (let (((a0 !i64-vec) (ins-blocks-f64 keys (iota-range-i64 0 n) 0 n)))
              (merge-passes-f64 keys a0 (i64-vec-make n 0) n 24)))))))
 
@@ -270,19 +283,22 @@
       out
       (let ((cur (i64-vec-ref v i)))
         (if (or (fx= i 0) (not (fx= cur (i64-vec-ref v (fx- i 1)))))
-          (copy-unique-sorted v (i64-vec-set out w cur) (fx+ i 1) n (fx+ w 1))
+          (copy-unique-sorted v (c-i64-set out w cur) (fx+ i 1) n (fx+ w 1))
           (copy-unique-sorted v out (fx+ i 1) n w)))))
 
   (def sort-i64-dedup ((v i64-vec)) -> i64-vec
-    (with-arena
-      (let ((n (i64-vec-len v)))
-        (if (fx<= n 1)
-          v
-          (let* ((s (bms/sort-i64-vec v))
-                 (u (count-unique-sorted s 0 n 0)))
-            (if (fx= u n)
-              s
-              (copy-unique-sorted s (i64-vec-make u 0) 0 n 0)))))))
+    (let ((n (i64-vec-len v)))
+      (cond
+        ((fx<= n 1) v)
+        ((fx<= n 64)
+         (let* ((s (bms/sort-i64-vec v))
+                (u (count-unique-sorted s 0 n 0)))
+           (if (fx= u n) s (copy-unique-sorted s (i64-vec-make u 0) 0 n 0))))
+        (t
+         (with-arena
+           (let* ((s (bms/sort-i64-vec v))
+                  (u (count-unique-sorted s 0 n 0)))
+             (if (fx= u n) s (copy-unique-sorted s (i64-vec-make u 0) 0 n 0))))))))
 
   (def- bsearch-i64-loop ((v &i64-vec) (key i64) (lo i64) (hi i64)) -> bool
     (if (fx>= lo hi)
@@ -344,19 +360,21 @@
     (boxes-overlap (bm/aabb-lo a) (bm/aabb-hi a) (bm/aabb-lo b) (bm/aabb-hi b) pad))
 
   (def cell-of ((v f64) (lo f64) (c f64) (n i64)) -> i64
-    (if (fx<= n 1)
-      0
-      (let ((k (f64/ (f64- v lo) c)))
-        (cond
-          ((not (bb/f64-finite-p k)) (if (f64> k 0.0) (fx- n 1) 0))
-          ((f64< k 0.0) 0)
-          ((cg-f64>= k (f64 n)) (fx- n 1))
-          (t
-           (let ((ki (bb/safe-f64->i64 k)))
-             (cond
-               ((fx< ki 0) 0)
-               ((fx>= ki n) (fx- n 1))
-               (t ki))))))))
+    (cond
+      ((fx< n 0) (cell-of v lo c 1))
+      ((fx<= n 1) 0)
+      (t
+       (let ((k (f64/ (f64- v lo) c)))
+         (cond
+           ((not (bb/f64-finite-p k)) (if (f64> k 0.0) (fx- n 1) 0))
+           ((f64< k 0.0) 0)
+           ((cg-f64>= k (f64 n)) (fx- n 1))
+           (t
+            (let ((ki (bb/safe-f64->i64 k)))
+              (cond
+                ((fx< ki 0) 0)
+                ((fx>= ki n) (fx- n 1))
+                (t ki)))))))))
 
   (def- left-of-tri ((p bm/V3) (u bm/V3) (v bm/V3) (n bm/V3)) -> bool
     (cg-f64>= (bm/v3-dot (bm/v3-cross (bm/v3-sub v u) (bm/v3-sub p u)) n) 0.0))
@@ -640,10 +658,13 @@
            (idx-out (copy-i64-slice (i64-vec-make total 0) pk1 idx-off 0 total)))
       (vec start-out idx-out)))
 
-  ;; Uniform 3D Grid over AABBs (csg.rt::Grid).
+  ;; Uniform 3D Grid over AABBs (csg.rt::Grid) with precomputed reciprocal cell sizes.
   (struct Grid
     (lo bm/V3)
     (size bm/V3)
+    (inv-dx f64)
+    (inv-dy f64)
+    (inv-dz f64)
     (nx i64)
     (ny i64)
     (nz i64)
@@ -651,6 +672,23 @@
     (start i64-vec)
     (idx i64-vec)
     (boxes f64-vec))
+
+  (def- cell-of-inv ((v f64) (lo f64) (inv-c f64) (n i64)) -> i64
+    (cond
+      ((fx< n 0) (cell-of-inv v lo inv-c 1))
+      ((fx<= n 1) 0)
+      (t
+       (let ((k (f64* (f64- v lo) inv-c)))
+         (cond
+           ((not (bb/f64-finite-p k)) (if (f64> k 0.0) (fx- n 1) 0))
+           ((f64< k 0.0) 0)
+           ((cg-f64>= k (f64 n)) (fx- n 1))
+           (t
+            (let ((ki (bb/safe-f64->i64 k)))
+              (cond
+                ((fx< ki 0) 0)
+                ((fx>= ki n) (fx- n 1))
+                (t ki)))))))))
 
   (def- grid-bounds-and-pack ((boxes (&vec bm/Aabb)) (out !f64-vec) (i i64) (n i64)
                               (lox f64) (loy f64) (loz f64) (hix f64) (hiy f64) (hiz f64))
@@ -676,55 +714,46 @@
       (t
        (grid-choose-dims nx ny (fxshl nz 1) cx cy (f64* cz 0.5) lim))))
 
-  ;; Loop-based axis helper so cell-of is never inlined 6x per caller.
+  ;; Loop-based axis helper using precomputed reciprocal cell sizes (0 divisions per box).
   (def- grid-range-axes ((bxs &f64-vec) (r !i64-vec) (o i64) (k i64)
-                         (lox f64) (loy f64) (loz f64) (dx f64) (dy f64) (dz f64)
+                         (lox f64) (loy f64) (loz f64) (idx f64) (idy f64) (idz f64)
                          (nx i64) (ny i64) (nz i64)) -> !i64-vec
     (if (fx>= k 6)
       r
       (let* ((ax (if (fx>= k 3) (fx- k 3) k))
              (lo (cond ((fx= ax 0) lox) ((fx= ax 1) loy) (t loz)))
-             (d (cond ((fx= ax 0) dx) ((fx= ax 1) dy) (t dz)))
+             (ic (cond ((fx= ax 0) idx) ((fx= ax 1) idy) (t idz)))
              (n (cond ((fx= ax 0) nx) ((fx= ax 1) ny) (t nz)))
-             (c (cell-of (f64-vec-ref bxs (fx+ o k)) lo d n)))
-        (grid-range-axes bxs (i64-vec-set r (fx+ o k) c) o (fx+ k 1) lox loy loz dx dy dz nx ny nz))))
+             (c (cell-of-inv (f64-vec-ref bxs (fx+ o k)) lo ic n)))
+        (grid-range-axes bxs (c-i64-set r (fx+ o k) c) o (fx+ k 1) lox loy loz idx idy idz nx ny nz))))
 
   (def- grid-ranges-fill ((bxs &f64-vec) (r !i64-vec) (i i64) (cnt i64)
-                          (lox f64) (loy f64) (loz f64) (dx f64) (dy f64) (dz f64)
+                          (lox f64) (loy f64) (loz f64) (idx f64) (idy f64) (idz f64)
                           (nx i64) (ny i64) (nz i64)) -> !i64-vec
     (if (fx>= i cnt)
       r
       (grid-ranges-fill bxs
-        (grid-range-axes bxs r (fx* i 6) 0 lox loy loz dx dy dz nx ny nz)
-        (fx+ i 1) cnt lox loy loz dx dy dz nx ny nz)))
+        (grid-range-axes bxs r (fx* i 6) 0 lox loy loz idx idy idz nx ny nz)
+        (fx+ i 1) cnt lox loy loz idx idy idz nx ny nz)))
 
-  (def- grid-bounds-axes ((lx f64) (ly f64) (lz f64) (hx f64) (hy f64) (hz f64)
-                          (gx f64) (gy f64) (gz f64) (dx f64) (dy f64) (dz f64)
-                          (nx i64) (ny i64) (nz i64) (k i64)
+  (def- grid-bounds-axes ((g Grid) (lx f64) (ly f64) (lz f64) (hx f64) (hy f64) (hz f64) (k i64)
                           (x0 i64) (y0 i64) (z0 i64) (x1 i64) (y1 i64) (z1 i64)) -> (tuple i64 i64 i64 i64 i64 i64)
     (if (fx>= k 6)
       (vec x0 y0 z0 x1 y1 z1)
       (let* ((ax (if (fx>= k 3) (fx- k 3) k))
+             (glo (grid-lo g))
              (v (cond ((fx= k 0) lx) ((fx= k 1) ly) ((fx= k 2) lz) ((fx= k 3) hx) ((fx= k 4) hy) (t hz)))
-             (lo (cond ((fx= ax 0) gx) ((fx= ax 1) gy) (t gz)))
-             (d (cond ((fx= ax 0) dx) ((fx= ax 1) dy) (t dz)))
-             (n (cond ((fx= ax 0) nx) ((fx= ax 1) ny) (t nz)))
-             (c (cell-of v lo d n)))
-        (grid-bounds-axes lx ly lz hx hy hz gx gy gz dx dy dz nx ny nz (fx+ k 1)
+             (lo (cond ((fx= ax 0) (bm/v3-x glo)) ((fx= ax 1) (bm/v3-y glo)) (t (bm/v3-z glo))))
+             (ic (cond ((fx= ax 0) (grid-inv-dx g)) ((fx= ax 1) (grid-inv-dy g)) (t (grid-inv-dz g))))
+             (n (cond ((fx= ax 0) (grid-nx g)) ((fx= ax 1) (grid-ny g)) (t (grid-nz g))))
+             (c (cell-of-inv v lo ic n)))
+        (grid-bounds-axes g lx ly lz hx hy hz (fx+ k 1)
           (if (fx= k 0) c x0) (if (fx= k 1) c y0) (if (fx= k 2) c z0)
           (if (fx= k 3) c x1) (if (fx= k 4) c y1) (if (fx= k 5) c z1)))))
 
   (def- grid-cell-bounds ((g Grid) (lx f64) (ly f64) (lz f64) (hx f64) (hy f64) (hz f64))
     -> (tuple i64 i64 i64 i64 i64 i64)
-    (let* ((glo (grid-lo g))
-           (gsz (grid-size g))
-           (nx (grid-nx g))
-           (ny (grid-ny g))
-           (nz (grid-nz g)))
-      (grid-bounds-axes lx ly lz hx hy hz
-        (bm/v3-x glo) (bm/v3-y glo) (bm/v3-z glo)
-        (f64/ (bm/v3-x gsz) (f64 nx)) (f64/ (bm/v3-y gsz) (f64 ny)) (f64/ (bm/v3-z gsz) (f64 nz))
-        nx ny nz 0 0 0 0 0 0 0)))
+    (grid-bounds-axes g lx ly lz hx hy hz 0 0 0 0 0 0 0))
 
   (def- grid-build-from-bxs ((bp (tuple bm/V3 bm/V3 f64-vec)) (cnt i64)) -> Grid
     (let* ((lo (at bp 0))
@@ -736,16 +765,16 @@
            (nx (at dims 0))
            (ny (at dims 1))
            (nz (at dims 2))
-           (dx (f64/ (bm/v3-x sz) (f64 nx)))
-           (dy (f64/ (bm/v3-y sz) (f64 ny)))
-           (dz (f64/ (bm/v3-z sz) (f64 nz)))
+           (idx (f64/ (f64 nx) (bm/v3-x sz)))
+           (idy (f64/ (f64 ny) (bm/v3-y sz)))
+           (idz (f64/ (f64 nz) (bm/v3-z sz)))
            (r (grid-ranges-fill bxs (i64-vec-make (fx* cnt 6) 0) 0 cnt
-                (bm/v3-x lo) (bm/v3-y lo) (bm/v3-z lo) dx dy dz nx ny nz))
+                (bm/v3-x lo) (bm/v3-y lo) (bm/v3-z lo) idx idy idz nx ny nz))
            (bk (build-buckets nx ny (fx* (fx* nx ny) nz) r cnt)))
-      (make-grid lo sz nx ny nz cnt (at bk 0) (at bk 1) bxs)))
+      (make-grid lo sz idx idy idz nx ny nz cnt (at bk 0) (at bk 1) bxs)))
 
   (def- grid-empty () -> Grid
-    (make-grid (bm/v3-splat 1.0e300) (bm/v3-splat 1.0e-9) 1 1 1 0
+    (make-grid (bm/v3-splat 1.0e300) (bm/v3-splat 1.0e-9) 0.0 0.0 0.0 1 1 1 0
       (i64-vec-make 2 0) (i64-vec-make 0 0) (f64-vec-make 0 0.0)))
 
   (def grid-new ((boxes (vec bm/Aabb))) -> Grid
@@ -825,58 +854,56 @@
       (let ((nacc (grid-scan-y start idx bxs z nx ny x0 xspan y0 y1 lowx lowy lowz hix hiy hiz pad acc)))
         (grid-scan-z start idx bxs nx ny x0 xspan y0 y1 (fx+ z 1) z1 lowx lowy lowz hix hiy hiz pad nacc))))
 
+  (def- grid-query-impl ((g Grid) (lo bm/V3) (hi bm/V3) (pad f64) (guard i64)) -> i64-vec
+    (cond
+      ((fx< guard 0) (grid-query-impl g lo hi pad 0))
+      ((fx= (grid-count g) 0) (i64-vec-make 0 0))
+      (t
+       (let* ((glo (grid-lo g))
+              (gsz (grid-size g))
+              (gx (bm/v3-x glo)) (gy (bm/v3-y glo)) (gz (bm/v3-z glo))
+              (sx (bm/v3-x gsz)) (sy (bm/v3-y gsz)) (sz (bm/v3-z gsz))
+              (lx0 (bm/v3-x lo)) (ly0 (bm/v3-y lo)) (lz0 (bm/v3-z lo))
+              (hix (bm/v3-x hi)) (hiy (bm/v3-y hi)) (hiz (bm/v3-z hi))
+              (lowx (f64- lx0 pad)) (lowy (f64- ly0 pad)) (lowz (f64- lz0 pad)))
+         (if (not (and (cg-f64<= lowx (f64+ gx sx)) (cg-f64>= (f64+ hix pad) gx)
+                       (cg-f64<= lowy (f64+ gy sy)) (cg-f64>= (f64+ hiy pad) gy)
+                       (cg-f64<= lowz (f64+ gz sz)) (cg-f64>= (f64+ hiz pad) gz)))
+           (i64-vec-make 0 0)
+           (let* ((cb (grid-cell-bounds g lowx lowy lowz (f64+ hix pad) (f64+ hiy pad) (f64+ hiz pad)))
+                  (x0 (at cb 0)) (y0 (at cb 1)) (z0 (at cb 2))
+                  (x1 (at cb 3)) (y1 (at cb 4)) (z1 (at cb 5))
+                  (nx (grid-nx g))
+                  (ny (grid-ny g))
+                  (single (and (fx= x0 x1) (fx= y0 y1) (fx= z0 z1)))
+                  (st (grid-start g))
+                  (idx (grid-idx g))
+                  (bxs (grid-boxes g)))
+             (if single
+               (let* ((c (fx+ (fx* (fx+ (fx* z0 ny) y0) nx) x0))
+                      (k (i64-vec-ref st c))
+                      (end (i64-vec-ref st (fx+ c 1))))
+                 (cond
+                   ((fx>= k end) (i64-vec-make 0 0))
+                   ((fx= (fx+ k 1) end)
+                    (let ((i0 (i64-vec-ref idx k)))
+                      (if (grid-box-hit bxs i0 lowx lowy lowz hix hiy hiz pad)
+                        (i64-vec-make 1 i0)
+                        (i64-vec-make 0 0))))
+                   (t
+                    (let ((hits-rev (grid-scan-span idx bxs k end lowx lowy lowz hix hiy hiz pad nil)))
+                      (if (null hits-rev) (i64-vec-make 0 0) (list-to-i64-vec (reverse hits-rev)))))))
+               (let ((hits-rev (grid-scan-z st idx bxs nx ny x0 (fx+ (fx- x1 x0) 1) y0 y1 z0 z1
+                                 lowx lowy lowz hix hiy hiz pad nil)))
+                 (if (null hits-rev)
+                   (i64-vec-make 0 0)
+                   (sort-i64-dedup (list-to-i64-vec hits-rev)))))))))))
+
   (def grid-query ((g Grid) (lo bm/V3) (hi bm/V3) (pad f64)) -> i64-vec
-    (if (fx= (grid-count g) 0)
-      (i64-vec-make 0 0)
-      (let* ((glo (grid-lo g))
-             (gsz (grid-size g))
-             (gx (bm/v3-x glo)) (gy (bm/v3-y glo)) (gz (bm/v3-z glo))
-             (sx (bm/v3-x gsz)) (sy (bm/v3-y gsz)) (sz (bm/v3-z gsz))
-             (lx0 (bm/v3-x lo)) (ly0 (bm/v3-y lo)) (lz0 (bm/v3-z lo))
-             (hix (bm/v3-x hi)) (hiy (bm/v3-y hi)) (hiz (bm/v3-z hi))
-             (lowx (f64- lx0 pad)) (lowy (f64- ly0 pad)) (lowz (f64- lz0 pad)))
-        (if (not (and (cg-f64<= lowx (f64+ gx sx)) (cg-f64>= (f64+ hix pad) gx)
-                      (cg-f64<= lowy (f64+ gy sy)) (cg-f64>= (f64+ hiy pad) gy)
-                      (cg-f64<= lowz (f64+ gz sz)) (cg-f64>= (f64+ hiz pad) gz)))
-          (i64-vec-make 0 0)
-          (let* ((nx (grid-nx g))
-                 (ny (grid-ny g))
-                 (nz (grid-nz g))
-                 (dx (f64/ sx (f64 nx)))
-                 (dy (f64/ sy (f64 ny)))
-                 (dz (f64/ sz (f64 nz)))
-                 (x0 (cell-of lowx gx dx nx))
-                 (y0 (cell-of lowy gy dy ny))
-                 (z0 (cell-of lowz gz dz nz))
-                 (x1 (cell-of (f64+ hix pad) gx dx nx))
-                 (y1 (cell-of (f64+ hiy pad) gy dy ny))
-                 (z1 (cell-of (f64+ hiz pad) gz dz nz))
-                 (single (and (fx= x0 x1) (fx= y0 y1) (fx= z0 z1)))
-                 (st (grid-start g))
-                 (idx (grid-idx g))
-                 (bxs (grid-boxes g)))
-            (if single
-              (let* ((c (fx+ (fx* (fx+ (fx* z0 ny) y0) nx) x0))
-                     (k (i64-vec-ref st c))
-                     (end (i64-vec-ref st (fx+ c 1))))
-                (cond
-                  ((fx>= k end) (i64-vec-make 0 0))
-                  ((fx= (fx+ k 1) end)
-                   (let ((i0 (i64-vec-ref idx k)))
-                     (if (grid-box-hit bxs i0 lowx lowy lowz hix hiy hiz pad)
-                       (i64-vec-make 1 i0)
-                       (i64-vec-make 0 0))))
-                  (t
-                   (let ((hits-rev (grid-scan-span idx bxs k end lowx lowy lowz hix hiy hiz pad nil)))
-                     (if (null hits-rev) (i64-vec-make 0 0) (list-to-i64-vec (reverse hits-rev)))))))
-              (let ((hits-rev (grid-scan-z st idx bxs nx ny x0 (fx+ (fx- x1 x0) 1) y0 y1 z0 z1
-                                lowx lowy lowz hix hiy hiz pad nil)))
-                (if (null hits-rev)
-                  (i64-vec-make 0 0)
-                  (sort-i64-dedup (list-to-i64-vec hits-rev))))))))))
+    (grid-query-impl g lo hi pad 0))
 
   (def grid-candidates ((g Grid) (lo bm/V3) (hi bm/V3) (pad f64)) -> i64-vec
-    (grid-query g lo hi pad))
+    (grid-query-impl g lo hi pad 0))
 
   (def- grid-any-span ((idx &i64-vec) (bxs &f64-vec) (k i64) (end i64)
                        (lowx f64) (lowy f64) (lowz f64)
@@ -910,29 +937,31 @@
       (t
        (grid-any-z start idx bxs nx ny x0 xspan y0 y1 (fx+ z 1) z1 lowx lowy lowz hix hiy hiz pad))))
 
+  (def- grid-any-overlap-impl ((g Grid) (lo bm/V3) (hi bm/V3) (pad f64) (guard i64)) -> bool
+    (cond
+      ((fx< guard 0) (grid-any-overlap-impl g lo hi pad 0))
+      ((fx= (grid-count g) 0) nil)
+      (t
+       (let* ((glo (grid-lo g))
+              (gsz (grid-size g))
+              (gx (bm/v3-x glo)) (gy (bm/v3-y glo)) (gz (bm/v3-z glo))
+              (sx (bm/v3-x gsz)) (sy (bm/v3-y gsz)) (sz (bm/v3-z gsz))
+              (lowx (f64- (bm/v3-x lo) pad))
+              (lowy (f64- (bm/v3-y lo) pad))
+              (lowz (f64- (bm/v3-z lo) pad))
+              (hix (bm/v3-x hi)) (hiy (bm/v3-y hi)) (hiz (bm/v3-z hi)))
+         (if (not (and (cg-f64<= lowx (f64+ gx sx)) (cg-f64>= (f64+ hix pad) gx)
+                       (cg-f64<= lowy (f64+ gy sy)) (cg-f64>= (f64+ hiy pad) gy)
+                       (cg-f64<= lowz (f64+ gz sz)) (cg-f64>= (f64+ hiz pad) gz)))
+           nil
+           (let* ((cb (grid-cell-bounds g lowx lowy lowz (f64+ hix pad) (f64+ hiy pad) (f64+ hiz pad)))
+                  (x0 (at cb 0)) (y0 (at cb 1)) (z0 (at cb 2))
+                  (x1 (at cb 3)) (y1 (at cb 4)) (z1 (at cb 5)))
+             (grid-any-z (grid-start g) (grid-idx g) (grid-boxes g) (grid-nx g) (grid-ny g)
+               x0 (fx+ (fx- x1 x0) 1) y0 y1 z0 z1 lowx lowy lowz hix hiy hiz pad)))))))
+
   (def grid-any-overlap ((g Grid) (lo bm/V3) (hi bm/V3) (pad f64)) -> bool
-    (if (fx= (grid-count g) 0)
-      nil
-      (let* ((glo (grid-lo g))
-             (gsz (grid-size g))
-             (gx (bm/v3-x glo)) (gy (bm/v3-y glo)) (gz (bm/v3-z glo))
-             (sx (bm/v3-x gsz)) (sy (bm/v3-y gsz)) (sz (bm/v3-z gsz))
-             (lowx (f64- (bm/v3-x lo) pad))
-             (lowy (f64- (bm/v3-y lo) pad))
-             (lowz (f64- (bm/v3-z lo) pad))
-             (hix (bm/v3-x hi)) (hiy (bm/v3-y hi)) (hiz (bm/v3-z hi)))
-        (if (not (and (cg-f64<= lowx (f64+ gx sx)) (cg-f64>= (f64+ hix pad) gx)
-                      (cg-f64<= lowy (f64+ gy sy)) (cg-f64>= (f64+ hiy pad) gy)
-                      (cg-f64<= lowz (f64+ gz sz)) (cg-f64>= (f64+ hiz pad) gz)))
-          nil
-          (let* ((nx (grid-nx g)) (ny (grid-ny g)) (nz (grid-nz g))
-                 (dx (f64/ sx (f64 nx))) (dy (f64/ sy (f64 ny))) (dz (f64/ sz (f64 nz)))
-                 (x0 (cell-of lowx gx dx nx)) (y0 (cell-of lowy gy dy ny)) (z0 (cell-of lowz gz dz nz))
-                 (x1 (cell-of (f64+ hix pad) gx dx nx))
-                 (y1 (cell-of (f64+ hiy pad) gy dy ny))
-                 (z1 (cell-of (f64+ hiz pad) gz dz nz)))
-            (grid-any-z (grid-start g) (grid-idx g) (grid-boxes g) nx ny
-              x0 (fx+ (fx- x1 x0) 1) y0 y1 z0 z1 lowx lowy lowz hix hiy hiz pad))))))
+    (grid-any-overlap-impl g lo hi pad 0))
 
   (def- grid-first-span ((idx &i64-vec) (k i64) (end i64) (pred (fn (i64) bool))) -> i64
     (if (fx>= k end)
@@ -1050,19 +1079,19 @@
              (nz (f64- (f64* ex fy) (f64* ey fx)))
              (tol (f64* 1.0e-10 (f64sqrt (f64+ (f64+ (f64* nx nx) (f64* ny ny)) (f64* nz nz)))))
              (o (fx* i 13))
-             ((o0 !f64-vec) (f64-vec-set out o nx))
-             ((o1 !f64-vec) (f64-vec-set o0 (fx+ o 1) ny))
-             ((o2 !f64-vec) (f64-vec-set o1 (fx+ o 2) nz))
-             ((o3 !f64-vec) (f64-vec-set o2 (fx+ o 3) tol))
-             ((o4 !f64-vec) (f64-vec-set o3 (fx+ o 4) ax))
-             ((o5 !f64-vec) (f64-vec-set o4 (fx+ o 5) ay))
-             ((o6 !f64-vec) (f64-vec-set o5 (fx+ o 6) az))
-             ((o7 !f64-vec) (f64-vec-set o6 (fx+ o 7) bx))
-             ((o8 !f64-vec) (f64-vec-set o7 (fx+ o 8) by))
-             ((o9 !f64-vec) (f64-vec-set o8 (fx+ o 9) bz))
-             ((o10 !f64-vec) (f64-vec-set o9 (fx+ o 10) cx))
-             ((o11 !f64-vec) (f64-vec-set o10 (fx+ o 11) cy))
-             ((o12 !f64-vec) (f64-vec-set o11 (fx+ o 12) cz)))
+             ((o0 !f64-vec) (c-f64-set out o nx))
+             ((o1 !f64-vec) (c-f64-set o0 (fx+ o 1) ny))
+             ((o2 !f64-vec) (c-f64-set o1 (fx+ o 2) nz))
+             ((o3 !f64-vec) (c-f64-set o2 (fx+ o 3) tol))
+             ((o4 !f64-vec) (c-f64-set o3 (fx+ o 4) ax))
+             ((o5 !f64-vec) (c-f64-set o4 (fx+ o 5) ay))
+             ((o6 !f64-vec) (c-f64-set o5 (fx+ o 6) az))
+             ((o7 !f64-vec) (c-f64-set o6 (fx+ o 7) bx))
+             ((o8 !f64-vec) (c-f64-set o7 (fx+ o 8) by))
+             ((o9 !f64-vec) (c-f64-set o8 (fx+ o 9) bz))
+             ((o10 !f64-vec) (c-f64-set o9 (fx+ o 10) cx))
+             ((o11 !f64-vec) (c-f64-set o10 (fx+ o 11) cy))
+             ((o12 !f64-vec) (c-f64-set o11 (fx+ o 12) cz)))
         (pierced-fill-norms tris (fx+ i 1) n o12))))
 
   (def- left-of-tri-s ((px f64) (py f64) (pz f64) (ux f64) (uy f64) (uz f64)
@@ -1451,7 +1480,9 @@
     (buckets (map int (list i64))))
 
   (def pgrid-along ((x f64) (h f64)) -> i64
-    (bb/safe-f64->i64-floor (f64/ x h)))
+    (if (f64= h 0.0)
+      (pgrid-along x 1.0)
+      (bb/safe-f64->i64-floor (f64/ x h))))
 
   ;; 60-bit unboxed fixnum key when within +/-524287 cells of origin; injective negative BigInt fallback.
   (def- pgrid-cell-id ((cx i64) (cy i64) (cz i64) (ox i64) (oy i64) (oz i64)) -> int
@@ -2093,87 +2124,94 @@
                 (f64* (cg-f64-neg tol) e2))))
 
   (def- ears-holds-p ((pxyz &f64-vec) (st &i64-vec) (next-off i64) (i i64)
-                      (wide bool) (lox f64) (loy f64) (loz f64) (hix f64) (hiy f64) (hiz f64)
-                      (ax f64) (ay f64) (az f64) (bx f64) (by f64) (bz f64)
-                      (cx f64) (cy f64) (cz f64) (nx f64) (ny f64) (nz f64) (tol f64)) -> bool
-    (if (fx= (i64-vec-ref st (fx+ next-off i)) -1)
-      nil
-      (let* ((o (fx* i 3))
-             (px (f64-vec-ref pxyz o))
-             (py (f64-vec-ref pxyz (fx+ o 1)))
-             (pz (f64-vec-ref pxyz (fx+ o 2))))
-        (and (or (not wide)
-                 (and (cg-f64>= px lox) (cg-f64<= px hix)
-                      (cg-f64>= py loy) (cg-f64<= py hiy)
-                      (cg-f64>= pz loz) (cg-f64<= pz hiz)))
-             (not (and (f64= px ax) (f64= py ay) (f64= pz az)))
-             (not (and (f64= px bx) (f64= py by) (f64= pz bz)))
-             (not (and (f64= px cx) (f64= py cy) (f64= pz cz)))
-             (or (and (left-of-tri-s px py pz cx cy cz ax ay az nx ny nz)
-                      (left-of-tri-s px py pz ax ay az bx by bz nx ny nz)
-                      (left-of-tri-s px py pz bx by bz cx cy cz nx ny nz))
-                 (and (f64> tol 0.0)
-                      (within-tri-side-s px py pz ax ay az bx by bz nx ny nz tol)
-                      (within-tri-side-s px py pz bx by bz cx cy cz nx ny nz tol)
-                      (within-tri-side-s px py pz cx cy cz ax ay az nx ny nz tol)))))))
+                      (wide bool) (ia i64) (ib i64) (ic i64)
+                      (nx f64) (ny f64) (nz f64) (tol f64) (pad f64)) -> bool
+    (cond
+      ((fx< i 0) (ears-holds-p pxyz st next-off 0 wide ia ib ic nx ny nz tol pad))
+      ((fx= (i64-vec-ref st (fx+ next-off i)) -1) nil)
+      (t
+       (let* ((o (fx* i 3))
+              (px (f64-vec-ref pxyz o)) (py (f64-vec-ref pxyz (fx+ o 1))) (pz (f64-vec-ref pxyz (fx+ o 2)))
+              (oa (fx* ia 3)) (ob (fx* ib 3)) (oc (fx* ic 3))
+              (ax (f64-vec-ref pxyz oa)) (ay (f64-vec-ref pxyz (fx+ oa 1))) (az (f64-vec-ref pxyz (fx+ oa 2)))
+              (bx (f64-vec-ref pxyz ob)) (by (f64-vec-ref pxyz (fx+ ob 1))) (bz (f64-vec-ref pxyz (fx+ ob 2)))
+              (cx (f64-vec-ref pxyz oc)) (cy (f64-vec-ref pxyz (fx+ oc 1))) (cz (f64-vec-ref pxyz (fx+ oc 2))))
+         (and (or (not wide)
+                  (and (cg-f64>= px (f64- (cg-fmin (cg-fmin ax bx) cx) pad))
+                       (cg-f64<= px (f64+ (cg-fmax (cg-fmax ax bx) cx) pad))
+                       (cg-f64>= py (f64- (cg-fmin (cg-fmin ay by) cy) pad))
+                       (cg-f64<= py (f64+ (cg-fmax (cg-fmax ay by) cy) pad))
+                       (cg-f64>= pz (f64- (cg-fmin (cg-fmin az bz) cz) pad))
+                       (cg-f64<= pz (f64+ (cg-fmax (cg-fmax az bz) cz) pad))))
+              (not (and (f64= px ax) (f64= py ay) (f64= pz az)))
+              (not (and (f64= px bx) (f64= py by) (f64= pz bz)))
+              (not (and (f64= px cx) (f64= py cy) (f64= pz cz)))
+              (or (and (left-of-tri-s px py pz cx cy cz ax ay az nx ny nz)
+                       (left-of-tri-s px py pz ax ay az bx by bz nx ny nz)
+                       (left-of-tri-s px py pz bx by bz cx cy cz nx ny nz))
+                  (and (f64> tol 0.0)
+                       (within-tri-side-s px py pz ax ay az bx by bz nx ny nz tol)
+                       (within-tri-side-s px py pz bx by bz cx cy cz nx ny nz tol)
+                       (within-tri-side-s px py pz cx cy cz ax ay az nx ny nz tol))))))))
 
-  (def- ears-scan-ring ((pxyz &f64-vec) (st &i64-vec) (next-off i64) (cur i64) (ia i64)
-                        (wide bool) (lox f64) (loy f64) (loz f64) (hix f64) (hiy f64) (hiz f64)
-                        (ax f64) (ay f64) (az f64) (bx f64) (by f64) (bz f64)
-                        (cx f64) (cy f64) (cz f64) (nx f64) (ny f64) (nz f64) (tol f64)) -> i64
+  (def- ears-scan-ring ((pxyz &f64-vec) (st &i64-vec) (next-off i64) (cur i64) (ia i64) (ib i64) (ic i64)
+                        (wide bool) (nx f64) (ny f64) (nz f64) (tol f64) (pad f64)) -> i64
     (cond
       ((fx= cur ia) -1)
-      ((ears-holds-p pxyz st next-off cur wide lox loy loz hix hiy hiz ax ay az bx by bz cx cy cz nx ny nz tol) cur)
-      (t (ears-scan-ring pxyz st next-off (i64-vec-ref st (fx+ next-off cur)) ia wide lox loy loz hix hiy hiz ax ay az bx by bz cx cy cz nx ny nz tol))))
+      ((ears-holds-p pxyz st next-off cur wide ia ib ic nx ny nz tol pad) cur)
+      (t (ears-scan-ring pxyz st next-off (i64-vec-ref st (fx+ next-off cur)) ia ib ic wide nx ny nz tol pad))))
 
   (def- ears-grid-span ((idx &i64-vec) (ids &i64-vec) (pxyz &f64-vec) (st &i64-vec) (next-off i64)
-                        (k i64) (end i64) (lox f64) (loy f64) (loz f64) (hix f64) (hiy f64) (hiz f64)
-                        (ax f64) (ay f64) (az f64) (bx f64) (by f64) (bz f64)
-                        (cx f64) (cy f64) (cz f64) (nx f64) (ny f64) (nz f64) (tol f64)) -> i64
+                        (k i64) (end i64) (ia i64) (ib i64) (ic i64)
+                        (nx f64) (ny f64) (nz f64) (tol f64) (pad f64)) -> i64
     (if (fx>= k end)
       -1
       (let ((id (i64-vec-ref ids (i64-vec-ref idx k))))
-        (if (ears-holds-p pxyz st next-off id t lox loy loz hix hiy hiz ax ay az bx by bz cx cy cz nx ny nz tol)
+        (if (ears-holds-p pxyz st next-off id t ia ib ic nx ny nz tol pad)
           id
-          (ears-grid-span idx ids pxyz st next-off (fx+ k 1) end lox loy loz hix hiy hiz ax ay az bx by bz cx cy cz nx ny nz tol)))))
+          (ears-grid-span idx ids pxyz st next-off (fx+ k 1) end ia ib ic nx ny nz tol pad)))))
 
   (def- ears-grid-y ((start &i64-vec) (idx &i64-vec) (ids &i64-vec) (pxyz &f64-vec) (st &i64-vec) (next-off i64)
                      (z i64) (nx i64) (ny i64) (x0 i64) (xspan i64) (y i64) (y1 i64)
-                     (lox f64) (loy f64) (loz f64) (hix f64) (hiy f64) (hiz f64)
-                     (ax f64) (ay f64) (az f64) (bx f64) (by f64) (bz f64)
-                     (cx f64) (cy f64) (cz f64) (gnx f64) (gny f64) (gnz f64) (tol f64)) -> i64
+                     (ia i64) (ib i64) (ic i64) (gnx f64) (gny f64) (gnz f64) (tol f64) (pad f64)) -> i64
     (if (fx> y y1)
       -1
       (let* ((cell (fx+ (fx* (fx+ (fx* z ny) y) nx) x0))
              (hit (ears-grid-span idx ids pxyz st next-off (i64-vec-ref start cell)
-                    (i64-vec-ref start (fx+ cell xspan)) lox loy loz hix hiy hiz ax ay az bx by bz cx cy cz gnx gny gnz tol)))
+                    (i64-vec-ref start (fx+ cell xspan)) ia ib ic gnx gny gnz tol pad)))
         (if (fx>= hit 0)
           hit
-          (ears-grid-y start idx ids pxyz st next-off z nx ny x0 xspan (fx+ y 1) y1 lox loy loz hix hiy hiz ax ay az bx by bz cx cy cz gnx gny gnz tol)))))
+          (ears-grid-y start idx ids pxyz st next-off z nx ny x0 xspan (fx+ y 1) y1 ia ib ic gnx gny gnz tol pad)))))
 
   (def- ears-grid-z ((start &i64-vec) (idx &i64-vec) (ids &i64-vec) (pxyz &f64-vec) (st &i64-vec) (next-off i64)
                      (nx i64) (ny i64) (x0 i64) (xspan i64) (y0 i64) (y1 i64) (z i64) (z1 i64)
-                     (lox f64) (loy f64) (loz f64) (hix f64) (hiy f64) (hiz f64)
-                     (ax f64) (ay f64) (az f64) (bx f64) (by f64) (bz f64)
-                     (cx f64) (cy f64) (cz f64) (gnx f64) (gny f64) (gnz f64) (tol f64)) -> i64
+                     (ia i64) (ib i64) (ic i64) (gnx f64) (gny f64) (gnz f64) (tol f64) (pad f64)) -> i64
     (if (fx> z z1)
       -1
-      (let ((hit (ears-grid-y start idx ids pxyz st next-off z nx ny x0 xspan y0 y1 lox loy loz hix hiy hiz ax ay az bx by bz cx cy cz gnx gny gnz tol)))
+      (let ((hit (ears-grid-y start idx ids pxyz st next-off z nx ny x0 xspan y0 y1 ia ib ic gnx gny gnz tol pad)))
         (if (fx>= hit 0)
           hit
-          (ears-grid-z start idx ids pxyz st next-off nx ny x0 xspan y0 y1 (fx+ z 1) z1 lox loy loz hix hiy hiz ax ay az bx by bz cx cy cz gnx gny gnz tol)))))
+          (ears-grid-z start idx ids pxyz st next-off nx ny x0 xspan y0 y1 (fx+ z 1) z1 ia ib ic gnx gny gnz tol pad)))))
 
   (def- ears-grid-search ((g Grid) (ids &i64-vec) (pxyz &f64-vec) (st &i64-vec) (next-off i64)
-                          (lox f64) (loy f64) (loz f64) (hix f64) (hiy f64) (hiz f64)
-                          (ax f64) (ay f64) (az f64) (bx f64) (by f64) (bz f64)
-                          (cx f64) (cy f64) (cz f64) (gnx f64) (gny f64) (gnz f64) (tol f64)) -> i64
+                          (ia i64) (ib i64) (ic i64) (gnx f64) (gny f64) (gnz f64) (tol f64) (pad f64)) -> i64
     (if (fx= (grid-count g) 0)
       -1
-      (let* ((cb (grid-cell-bounds g lox loy loz hix hiy hiz))
+      (let* ((oa (fx* ia 3)) (ob (fx* ib 3)) (oc (fx* ic 3))
+             (ax (f64-vec-ref pxyz oa)) (ay (f64-vec-ref pxyz (fx+ oa 1))) (az (f64-vec-ref pxyz (fx+ oa 2)))
+             (bx (f64-vec-ref pxyz ob)) (by (f64-vec-ref pxyz (fx+ ob 1))) (bz (f64-vec-ref pxyz (fx+ ob 2)))
+             (cx (f64-vec-ref pxyz oc)) (cy (f64-vec-ref pxyz (fx+ oc 1))) (cz (f64-vec-ref pxyz (fx+ oc 2)))
+             (lox (f64- (cg-fmin (cg-fmin ax bx) cx) pad))
+             (loy (f64- (cg-fmin (cg-fmin ay by) cy) pad))
+             (loz (f64- (cg-fmin (cg-fmin az bz) cz) pad))
+             (hix (f64+ (cg-fmax (cg-fmax ax bx) cx) pad))
+             (hiy (f64+ (cg-fmax (cg-fmax ay by) cy) pad))
+             (hiz (f64+ (cg-fmax (cg-fmax az bz) cz) pad))
+             (cb (grid-cell-bounds g lox loy loz hix hiy hiz))
              (x0 (at cb 0)) (y0 (at cb 1)) (z0 (at cb 2))
              (x1 (at cb 3)) (y1 (at cb 4)) (z1 (at cb 5)))
         (ears-grid-z (grid-start g) (grid-idx g) ids pxyz st next-off (grid-nx g) (grid-ny g)
-          x0 (fx+ (fx- x1 x0) 1) y0 y1 z0 z1 lox loy loz hix hiy hiz ax ay az bx by bz cx cy cz gnx gny gnz tol))))
+          x0 (fx+ (fx- x1 x0) 1) y0 y1 z0 z1 ia ib ic gnx gny gnz tol pad))))
 
   (def- ears-point-boxes ((ps (&vec bm/V3)) (ids &i64-vec) (out (!vec bm/Aabb)) (i i64) (cnt i64)) -> (!vec bm/Aabb)
     (if (fx>= i cnt)
@@ -2233,15 +2271,9 @@
                      (lca2 (f64+ (f64+ (f64* cax cax) (f64* cay cay)) (f64* caz caz)))
                      (m2 (cg-fmax lab2 (cg-fmax lbc2 lca2)))
                      (wide (f64> area (f64* (f64* 1.0e-6 nlen) m2)))
-                     (lox (f64- (cg-fmin (cg-fmin ax bx) cx) pad))
-                     (loy (f64- (cg-fmin (cg-fmin ay by) cy) pad))
-                     (loz (f64- (cg-fmin (cg-fmin az bz) cz) pad))
-                     (hix (f64+ (cg-fmax (cg-fmax ax bx) cx) pad))
-                     (hiy (f64+ (cg-fmax (cg-fmax ay by) cy) pad))
-                     (hiz (f64+ (cg-fmax (cg-fmax az bz) cz) pad))
                      (prev-q (i64-vec-ref st0 (fx+ blk-off ib)))
                      (prev-ok (and (fx>= prev-q 0)
-                                   (ears-holds-p pxyz st0 next-off prev-q wide lox loy loz hix hiy hiz ax ay az bx by bz cx cy cz nx ny nz tol)))
+                                   (ears-holds-p pxyz st0 next-off prev-q wide ia ib ic nx ny nz tol pad)))
                      (need-grid (and (not prev-ok) wide (fx> left 256)))
                      (rebuild (and need-grid (or (fx= (i64-vec-len ids) 0) (fx< left least-left))))
                      (nids (if rebuild (ears-rest-collect st0 next-off 0 k nil) ids))
@@ -2253,8 +2285,8 @@
                      (nll (if rebuild (fxshr left 1) least-left))
                      (q (cond
                           (prev-ok prev-q)
-                          (need-grid (ears-grid-search ng nids pxyz st0 next-off lox loy loz hix hiy hiz ax ay az bx by bz cx cy cz nx ny nz tol))
-                          (t (ears-scan-ring pxyz st0 next-off (i64-vec-ref st0 (fx+ next-off ic)) ia wide lox loy loz hix hiy hiz ax ay az bx by bz cx cy cz nx ny nz tol)))))
+                          (need-grid (ears-grid-search ng nids pxyz st0 next-off ia ib ic nx ny nz tol pad))
+                          (t (ears-scan-ring pxyz st0 next-off (i64-vec-ref st0 (fx+ next-off ic)) ia ib ic wide nx ny nz tol pad)))))
                 (if (fx>= q 0)
                   (let* (((st1 !i64-vec) (i64-vec-set st0 (fx+ blk-off ib) q))
                          ((l1 (!vec (list i64))) (vec-set listeners q (cons ib (vec-ref listeners q)))))
@@ -3272,11 +3304,11 @@
              (a (vec-ref f j))
              (b (vec-ref f jn))
              (c (fx+ base j))
-             ((x1 !i64-vec) (i64-vec-set cinfo c a))
-             ((x2 !i64-vec) (i64-vec-set x1 (fx+ cnext-off c) (fx+ base jn)))
-             ((x3 !i64-vec) (i64-vec-set x2 (fx+ cfi-off c) fi))
-             ((x4 !i64-vec) (i64-vec-set x3 (fx+ ci-off c) j))
-             ((x5 !i64-vec) (i64-vec-set x4 (fx+ keys-off c) (upkey a b))))
+             ((x1 !i64-vec) (c-i64-set cinfo c a))
+             ((x2 !i64-vec) (c-i64-set x1 (fx+ cnext-off c) (fx+ base jn)))
+             ((x3 !i64-vec) (c-i64-set x2 (fx+ cfi-off c) fi))
+             ((x4 !i64-vec) (c-i64-set x3 (fx+ ci-off c) j))
+             ((x5 !i64-vec) (c-i64-set x4 (fx+ keys-off c) (upkey a b))))
         (sf-fill-face f fi base (fx+ j 1) k cnext-off cfi-off ci-off keys-off x5))))
 
   (def- sf-fill-all ((fs (&vec (vec i64))) (fi i64) (nf i64) (base i64)
@@ -3384,9 +3416,9 @@
              (n (bms/mesh-face-normal m (vec-ref fs fi)))
              (t0 (if is-fwd (bm/v3-cross n d) (bm/v3-cross d n)))
              (ang (pr-atan2 (bm/v3-dot t0 w) (bm/v3-dot t0 u) 0))
-             ((a1 !f64-vec) (f64-vec-set angs j ang))
-             ((c1 !i64-vec) (i64-vec-set cs j c))
-             ((fw1 !u8-vec) (u8-vec-set fwds j (if is-fwd 1 0))))
+             ((a1 !f64-vec) (c-f64-set angs j ang))
+             ((c1 !i64-vec) (c-i64-set cs j c))
+             ((fw1 !u8-vec) (c-u8-set fwds j (if is-fwd 1 0))))
         (pr-fill-angles m fs cinfo cfi-off sc f0 f1 b0 total d u w (fx+ j 1) a1 c1 fw1))))
 
   (def- pr-check-alt ((angs &f64-vec) (fwds &u8-vec) (ord &i64-vec) (j i64) (nn i64)) -> bool
@@ -3576,10 +3608,10 @@
 
   ;; drop_flat (csg.rt:2672-2785): remove collinear/spike 2-face corners and split tiny repeated-vertex loops.
   (def- df-set4 ((arr !i32-vec) (o i64) (a i64) (b i64) (c i64) (d i64)) -> !i32-vec
-    (let* (((a1 !i32-vec) (i32-vec-set arr o a))
-           ((a2 !i32-vec) (i32-vec-set a1 (fx+ o 1) b))
-           ((a3 !i32-vec) (i32-vec-set a2 (fx+ o 2) c)))
-      (i32-vec-set a3 (fx+ o 3) d)))
+    (let* (((a1 !i32-vec) (c-i32-set arr o a))
+           ((a2 !i32-vec) (c-i32-set a1 (fx+ o 1) b))
+           ((a3 !i32-vec) (c-i32-set a2 (fx+ o 2) c)))
+      (c-i32-set a3 (fx+ o 3) d)))
 
   (def- df-scan-all ((fs (&vec (vec i64))) (fi i64) (nf i64) (f (&vec i64)) (j i64) (k i64) (prev-a i64)
                      (seen !i32-vec) (two (list i64)) (again (list i64)))

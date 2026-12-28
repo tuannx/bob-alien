@@ -23,25 +23,32 @@ TOOL_BINS := \
 	build/bob-vitals \
 	build/bob-matrix
 
-.PHONY: all build build-size build-fbx build-tools verify-kernel fmt-check check test test-phase2 test-phase34 test-tools test-v8-step diff-test diff-phase2 diff-phase34 bench audit-bench redteam stress perf-full vitals vitals-check matrix-check matrix-refresh qa clean
+.PHONY: all build build-size build-fbx build-tools verify-ir verify-ir-tools verify-kernel verify-geom fmt-check check test test-phase2 test-phase34 test-tools test-v8-step diff-test diff-phase2 diff-phase34 bench audit-bench redteam redteam-v9 stress perf-full vitals vitals-check matrix-check matrix-refresh qa clean
 
 all: build build-tools
 
+# Shipped ELFs omit --verify-ir because Alien v0.1.1 embeds extra (7, 0x2820)
+# RW function descriptors when --verify-ir is enabled (+230,480 B / +177,232 B RW
+# on bob-alien, +181,880 B on bob-alien-small, +156,528 B on bob-totex,
+# +92,752 B on bob-mcp, +18,376 B on bob-cad; bob-vitals/bob-fbx-build also
+# drop RW descriptors by -7,984 B / -3,032 B). Full AIR/backend verification
+# stays active via `make verify-ir` and `make verify-ir-tools` (both in `make qa`).
 build: build/bob-alien
 
 build/bob-alien: src/*.aln
 	mkdir -p build
-	$(ALIEN) -O2 --strict-types --verify-ir $(LIB_FLAGS) --file src/bob_main.aln --out-elf build/bob-alien
+	$(ALIEN) -O2 --strict-types $(LIB_FLAGS) --file src/bob_main.aln --out-elf build/bob-alien
 
 # Size-optimized opt-in build (v0.1.1 -Os)
 build-size: build/bob-alien-small
 
 build/bob-alien-small: src/*.aln
 	mkdir -p build
-	$(ALIEN) -Os --strict-types --verify-ir $(LIB_FLAGS) --file src/bob_main.aln --out-elf build/bob-alien-small
+	$(ALIEN) -Os --strict-types $(LIB_FLAGS) --file src/bob_main.aln --out-elf build/bob-alien-small
 
 build-fbx: build/bob-alien-fbx
 
+# bob-fbx-build omits --verify-ir by default; `make verify-ir-tools` runs it via --verify-ir to a temp ELF.
 build/bob-alien-fbx: build/bob-fbx-build src/*.aln tools/fbx/*.aln
 	mkdir -p build
 	build/bob-fbx-build --alien-home $(ALIEN_HOME) --out build/bob-alien-fbx
@@ -50,35 +57,35 @@ build-tools: $(TOOL_BINS)
 
 build/bob-srgb-convert: tools/srgb_convert.aln
 	mkdir -p build
-	$(ALIEN) -O2 --strict-types --verify-ir $(TOOLS_LIB) --file tools/srgb_convert.aln --out-elf $@
+	$(ALIEN) -O2 --strict-types $(TOOLS_LIB) --file tools/srgb_convert.aln --out-elf $@
 
 build/bob-totex: tools/totex.aln
 	mkdir -p build
-	$(ALIEN) -O2 --strict-types --verify-ir $(TOOLS_LIB) --file tools/totex.aln --out-elf $@
+	$(ALIEN) -O2 --strict-types $(TOOLS_LIB) --file tools/totex.aln --out-elf $@
 
 build/bob-cad: tools/bob_cad.aln src/bob_step_brep.aln
 	mkdir -p build
-	$(ALIEN) -O2 --strict-types --verify-ir $(TOOLS_LIB) --file tools/bob_cad.aln --out-elf $@
+	$(ALIEN) -O2 --strict-types $(TOOLS_LIB) --file tools/bob_cad.aln --out-elf $@
 
 build/bob-glb-uv: tools/glb_uv.aln
 	mkdir -p build
-	$(ALIEN) -O2 --strict-types --verify-ir $(TOOLS_LIB) --file tools/glb_uv.aln --out-elf $@
+	$(ALIEN) -O2 --strict-types $(TOOLS_LIB) --file tools/glb_uv.aln --out-elf $@
 
 build/bob-glb-shapes: tools/glb_shapes.aln
 	mkdir -p build
-	$(ALIEN) -O2 --strict-types --verify-ir $(TOOLS_LIB) --file tools/glb_shapes.aln --out-elf $@
+	$(ALIEN) -O2 --strict-types $(TOOLS_LIB) --file tools/glb_shapes.aln --out-elf $@
 
 build/bob-glb-merge: tools/glb_merge.aln
 	mkdir -p build
-	$(ALIEN) -O2 --strict-types --verify-ir $(TOOLS_LIB) --file tools/glb_merge.aln --out-elf $@
+	$(ALIEN) -O2 --strict-types $(TOOLS_LIB) --file tools/glb_merge.aln --out-elf $@
 
 build/bob-fbx-build: tools/fbx/build_fbx.aln
 	mkdir -p build
-	$(ALIEN) -O2 --strict-types --verify-ir $(TOOLS_LIB) --file tools/fbx/build_fbx.aln --out-elf $@
+	$(ALIEN) -O2 --strict-types $(TOOLS_LIB) --file tools/fbx/build_fbx.aln --out-elf $@
 
 build/bob-mcp: tools/mcp/bob_mcp.aln
 	mkdir -p build
-	$(ALIEN) -O2 --strict-types --verify-ir $(TOOLS_LIB) --file tools/mcp/bob_mcp.aln --out-elf $@
+	$(ALIEN) -O2 --strict-types $(TOOLS_LIB) --file tools/mcp/bob_mcp.aln --out-elf $@
 
 # --acr cannot be combined with --verify-ir on Alien v0.1.1
 build/bob-live: tools/live/bob_live.aln tools/live/bob-live.html
@@ -87,18 +94,49 @@ build/bob-live: tools/live/bob_live.aln tools/live/bob-live.html
 
 build/bob-vitals: tools/vitals_tracker.aln
 	mkdir -p build
-	$(ALIEN) -O2 --strict-types --verify-ir $(TOOLS_LIB) --file tools/vitals_tracker.aln --out-elf $@
+	$(ALIEN) -O2 --strict-types $(TOOLS_LIB) --file tools/vitals_tracker.aln --out-elf $@
 
 build/bob-matrix: tools/competitor_matrix.aln
 	mkdir -p build
-	$(ALIEN) -O2 --strict-types --verify-ir $(TOOLS_LIB) --file tools/competitor_matrix.aln --out-elf $@
+	$(ALIEN) -O2 --strict-types $(TOOLS_LIB) --file tools/competitor_matrix.aln --out-elf $@
+
+# --check-only rejects --verify-ir on Alien v0.1.1, so compile to a temp ELF and remove it.
+verify-ir:
+	set -e; tmp=$$(mktemp /tmp/bob_verify_ir.XXXXXX.elf); trap 'rm -f "$$tmp"' EXIT; \
+	$(ALIEN) -O2 --strict-types --verify-ir $(LIB_FLAGS) --file src/bob_main.aln --out-elf "$$tmp"
+
+verify-ir-tools:
+	set -e; tmp=$$(mktemp /tmp/bob_verify_ir_tool.XXXXXX.elf); tmp_fbx=""; trap 'rm -f "$$tmp" "$$tmp_fbx"' EXIT; \
+	for src in tools/srgb_convert.aln tools/totex.aln tools/bob_cad.aln tools/glb_uv.aln tools/glb_shapes.aln tools/glb_merge.aln tools/fbx/build_fbx.aln tools/mcp/bob_mcp.aln tools/vitals_tracker.aln tools/competitor_matrix.aln; do \
+		echo "verify-ir: $$src"; \
+		$(ALIEN) -O2 --strict-types --verify-ir $(TOOLS_LIB) --file "$$src" --out-elf "$$tmp"; \
+	done; \
+	echo "verify-ir: bob-alien-fbx overlay"; \
+	tmp_fbx=$$(mktemp /tmp/bob_fbx_build.XXXXXX.elf); \
+	$(ALIEN) -O2 --strict-types $(TOOLS_LIB) --file tools/fbx/build_fbx.aln --out-elf "$$tmp_fbx"; \
+	"$$tmp_fbx" --alien-home $(ALIEN_HOME) --verify-ir --out "$$tmp"
 
 verify-kernel:
 	$(ALIEN) --verify-native --strict-types --caps none $(LIB_FLAGS) --file src/bob_kernel.aln
 
+verify-geom:
+	if [ -f src/bob_geom_verified.aln ]; then \
+		$(ALIEN) --verify-native --strict-types --caps none $(LIB_FLAGS) --file src/bob_geom_verified.aln; \
+	else \
+		echo "verify-geom: src/bob_geom_verified.aln not present yet; skipping"; \
+	fi
+	if [ -f tests/test_geom_verified.aln ]; then \
+		mkdir -p build && \
+		$(ALIEN) -O2 --strict-types $(LIB_FLAGS) --file tests/test_geom_verified.aln --out-elf build/test-geom-verified && \
+		build/test-geom-verified; \
+	else \
+		echo "verify-geom: tests/test_geom_verified.aln not present yet; skipping"; \
+	fi
+
 fmt-check:
 	$(ALIEN_FMT) --check src/*.aln tests/*.aln tools/*.aln tools/live/*.aln tools/mcp/*.aln tools/fbx/*.aln
 
+# Fast type/uniqueness/caps check only; run `make verify-ir` / `make verify-ir-tools` (or `make qa`) for IR verification.
 check:
 	$(ALIEN) --check-only --strict-types $(LIB_FLAGS) --file src/bob_main.aln
 
@@ -145,6 +183,10 @@ redteam: build
 	$(ALIEN) -O2 --strict-types --verify-ir --lib-dir $(ALIEN_LIB) --file tests/redteam_suite.aln --out-elf build/redteam-suite
 	build/redteam-suite --bob-alien build/bob-alien --bob-ref $(BOB_REF) --ref-repo $(BOB_REPO)
 
+redteam-v9: build build-tools
+	$(ALIEN) -O2 --strict-types --verify-ir $(LIB_FLAGS) --file tests/redteam_v9_independent.aln --out-elf build/redteam-v9
+	build/redteam-v9 --bob $(CURDIR)/build/bob-alien --bob-cad $(CURDIR)/build/bob-cad --bob-mcp $(CURDIR)/build/bob-mcp --bob-live $(CURDIR)/build/bob-live --tools-dir $(CURDIR)/build
+
 stress: build
 	$(ALIEN) -O2 --strict-types --verify-ir $(LIB_FLAGS) --file tests/stress_aggressive.aln --out-elf build/bob-stress
 	build/bob-stress --bob-alien build/bob-alien
@@ -165,7 +207,8 @@ matrix-check: build/bob-matrix
 matrix-refresh: build/bob-matrix
 	build/bob-matrix --refresh
 
-qa: fmt-check check verify-kernel test test-phase2 test-phase34 test-v8-step test-tools diff-test diff-phase2 diff-phase34 redteam stress vitals-check matrix-check
+# Note: `verify-geom` and `redteam-v9` are standalone targets while Wave 2 verification lands.
+qa: fmt-check check verify-ir verify-ir-tools verify-kernel test test-phase2 test-phase34 test-v8-step test-tools diff-test diff-phase2 diff-phase34 redteam stress vitals-check matrix-check
 
 clean:
-	rm -rf build/bob-alien build/bob-alien-small build/bob-alien-fbx $(TOOL_BINS) build/test-live build/test-mcp build/redteam-suite build/bob-stress build/bob-perf
+	rm -rf build/bob-alien build/bob-alien-small build/bob-alien-fbx $(TOOL_BINS) build/test-live build/test-mcp build/test-geom-verified build/redteam-suite build/redteam-v9 build/bob-stress build/bob-perf

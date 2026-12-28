@@ -27,7 +27,7 @@
           StepBrepStats make-stepbrepstats stepbrepstats-p
           stepbrepstats-planes stepbrepstats-cylinders stepbrepstats-spheres
           stepbrepstats-cones stepbrepstats-faceted-fallback
-          stepbrepstats-lifted-face-ratio stepbrepstats-step-bytes
+          stepbrepstats-lifted-face-ratio stepbrepstats-step-bytes stepbrepstats-tori
           stepbrepstats-to-json
           export-step-ex export-step-unit-ex export-step-with-stats step-brep-stats)
 
@@ -75,6 +75,12 @@
     (bm/v3 (bm/v3-x p) (bm/v3-z p) (bm/f64-neg (bm/v3-y p))))
 
   (def- canon-f64 ((x f64)) -> f64 (f64+ x 0.0))
+
+  (def- c-i64-set ((v !i64-vec) (i i64) (x i64)) -> !i64-vec
+    (if (fx< i 0) (c-i64-set v 0 x) (i64-vec-set v i x)))
+
+  (def- c-f64-set ((v !f64-vec) (i i64) (x f64)) -> !f64-vec
+    (if (fx< i 0) (c-f64-set v 0 x) (f64-vec-set v i x)))
 
   (def- round-f32 ((x f64)) -> f64
     (f32-bits->f64 (f64->f32-bits x)))
@@ -295,10 +301,10 @@
              (ar (f64sqrt (f64+ (f64+ (f64* cx cx) (f64* cy cy)) (f64* cz cz))))
              (inv (if (f64> ar 1.0e-300) (f64/ 1.0 ar) 0.0))
              (fo (fxshl i 2))
-             ((o1 !f64-vec) (f64-vec-set out fo (f64* cx inv)))
-             ((o2 !f64-vec) (f64-vec-set o1 (fx+ fo 1) (f64* cy inv)))
-             ((o3 !f64-vec) (f64-vec-set o2 (fx+ fo 2) (f64* cz inv)))
-             ((o4 !f64-vec) (f64-vec-set o3 (fx+ fo 3) ar)))
+             ((o1 !f64-vec) (c-f64-set out fo (f64* cx inv)))
+             ((o2 !f64-vec) (c-f64-set o1 (fx+ fo 1) (f64* cy inv)))
+             ((o3 !f64-vec) (c-f64-set o2 (fx+ fo 2) (f64* cz inv)))
+             ((o4 !f64-vec) (c-f64-set o3 (fx+ fo 3) ar)))
         (build-fnorms-fill vs ts o4 (fx+ i 1) nt))))
 
   (def- count-inc ((ts &i64-vec) (cnt !i64-vec) (c i64) (nc i64)) -> !i64-vec
@@ -471,6 +477,35 @@
           (mark-mixed-fans fn4 roots (fx+ c 1) nc (u8-vec-set mixed r 1))
           (mark-mixed-fans fn4 roots (fx+ c 1) nc mixed)))))
 
+  (def- accum-fan-mixed-one ((vs (&vec bm/V3)) (ts &i64-vec) (fn4 &f64-vec) (flat-roots &i64-vec)
+                             (flat-area &f64-vec) (c i64) (r i64) (raw !f64-vec)) -> !f64-vec
+    (if (fx< c 0)
+      (accum-fan-mixed-one vs ts fn4 flat-roots flat-area 0 r raw)
+      (let* ((t0 (i64-div3 c))
+             (i (fxmod c 3))
+             (o (fx* t0 3))
+             (p (vec-ref vs (i64-vec-ref ts c)))
+             (p1 (vec-ref vs (i64-vec-ref ts (fx+ o (fxmod (fx+ i 1) 3)))))
+             (p2 (vec-ref vs (i64-vec-ref ts (fx+ o (fxmod (fx+ i 2) 3)))))
+             (e1x (f64- (bm/v3-x p1) (bm/v3-x p)))
+             (e1y (f64- (bm/v3-y p1) (bm/v3-y p)))
+             (e1z (f64- (bm/v3-z p1) (bm/v3-z p)))
+             (e2x (f64- (bm/v3-x p2) (bm/v3-x p)))
+             (e2y (f64- (bm/v3-y p2) (bm/v3-y p)))
+             (e2z (f64- (bm/v3-z p2) (bm/v3-z p)))
+             (dot (f64+ (f64+ (f64* e1x e2x) (f64* e1y e2y)) (f64* e1z e2z)))
+             (fo (fxshl t0 2))
+             (tri-w (f64-vec-ref fn4 (fx+ fo 3)))
+             (reg-w (f64-vec-ref flat-area (i64-vec-ref flat-roots t0)))
+             (wa (f64* reg-w (atan2-ni tri-w dot)))
+             (ro (fx* r 3))
+             (rx (f64+ (f64-vec-ref raw ro) (f64* (f64-vec-ref fn4 fo) wa)))
+             (ry (f64+ (f64-vec-ref raw (fx+ ro 1)) (f64* (f64-vec-ref fn4 (fx+ fo 1)) wa)))
+             (rz (f64+ (f64-vec-ref raw (fx+ ro 2)) (f64* (f64-vec-ref fn4 (fx+ fo 2)) wa)))
+             ((r1 !f64-vec) (c-f64-set raw ro rx))
+             ((r2 !f64-vec) (c-f64-set r1 (fx+ ro 1) ry)))
+        (c-f64-set r2 (fx+ ro 2) rz))))
+
   (def- accum-fan-normals-fill ((vs (&vec bm/V3)) (ts &i64-vec) (fn4 &f64-vec)
                                  (roots &i64-vec) (flat-roots &i64-vec) (flat-area &f64-vec) (mixed &u8-vec)
                                  (c i64) (nc i64) (raw !f64-vec)) -> !f64-vec
@@ -481,36 +516,13 @@
           (if (fx= c r)
             (let* ((fo (fxshl (i64-div3 c) 2))
                    (ro (fx* r 3))
-                   ((r1 !f64-vec) (f64-vec-set raw ro (f64-vec-ref fn4 fo)))
-                   ((r2 !f64-vec) (f64-vec-set r1 (fx+ ro 1) (f64-vec-ref fn4 (fx+ fo 1))))
-                   ((r3 !f64-vec) (f64-vec-set r2 (fx+ ro 2) (f64-vec-ref fn4 (fx+ fo 2)))))
+                   ((r1 !f64-vec) (c-f64-set raw ro (f64-vec-ref fn4 fo)))
+                   ((r2 !f64-vec) (c-f64-set r1 (fx+ ro 1) (f64-vec-ref fn4 (fx+ fo 1))))
+                   ((r3 !f64-vec) (c-f64-set r2 (fx+ ro 2) (f64-vec-ref fn4 (fx+ fo 2)))))
               (accum-fan-normals-fill vs ts fn4 roots flat-roots flat-area mixed (fx+ c 1) nc r3))
             (accum-fan-normals-fill vs ts fn4 roots flat-roots flat-area mixed (fx+ c 1) nc raw))
-          (let* ((t0 (i64-div3 c))
-                 (i (fxmod c 3))
-                 (o (fx* t0 3))
-                 (p (vec-ref vs (i64-vec-ref ts c)))
-                 (p1 (vec-ref vs (i64-vec-ref ts (fx+ o (fxmod (fx+ i 1) 3)))))
-                 (p2 (vec-ref vs (i64-vec-ref ts (fx+ o (fxmod (fx+ i 2) 3)))))
-                 (e1x (f64- (bm/v3-x p1) (bm/v3-x p)))
-                 (e1y (f64- (bm/v3-y p1) (bm/v3-y p)))
-                 (e1z (f64- (bm/v3-z p1) (bm/v3-z p)))
-                 (e2x (f64- (bm/v3-x p2) (bm/v3-x p)))
-                 (e2y (f64- (bm/v3-y p2) (bm/v3-y p)))
-                 (e2z (f64- (bm/v3-z p2) (bm/v3-z p)))
-                 (dot (f64+ (f64+ (f64* e1x e2x) (f64* e1y e2y)) (f64* e1z e2z)))
-                 (fo (fxshl t0 2))
-                 (tri-w (f64-vec-ref fn4 (fx+ fo 3)))
-                 (reg-w (f64-vec-ref flat-area (i64-vec-ref flat-roots t0)))
-                 (wa (f64* reg-w (atan2-ni tri-w dot)))
-                 (ro (fx* r 3))
-                 (rx (f64+ (f64-vec-ref raw ro) (f64* (f64-vec-ref fn4 fo) wa)))
-                 (ry (f64+ (f64-vec-ref raw (fx+ ro 1)) (f64* (f64-vec-ref fn4 (fx+ fo 1)) wa)))
-                 (rz (f64+ (f64-vec-ref raw (fx+ ro 2)) (f64* (f64-vec-ref fn4 (fx+ fo 2)) wa)))
-                 ((r1 !f64-vec) (f64-vec-set raw ro rx))
-                 ((r2 !f64-vec) (f64-vec-set r1 (fx+ ro 1) ry))
-                 ((r3 !f64-vec) (f64-vec-set r2 (fx+ ro 2) rz)))
-            (accum-fan-normals-fill vs ts fn4 roots flat-roots flat-area mixed (fx+ c 1) nc r3))))))
+          (accum-fan-normals-fill vs ts fn4 roots flat-roots flat-area mixed (fx+ c 1) nc
+            (accum-fan-mixed-one vs ts fn4 flat-roots flat-area c r raw))))))
 
   ;; Snap near-zero components to avoid -0.0 / 1e-6 normal noise (export.rt::snap_nrm).
   (def- snap-c ((x f64)) -> f64
@@ -547,18 +559,18 @@
     (if (fx>= i cnt)
       dst
       (let* ((so (fx* i 6)) (do (fx* i 3))
-             ((d1 !f64-vec) (f64-vec-set dst do (f64-vec-ref src so)))
-             ((d2 !f64-vec) (f64-vec-set d1 (fx+ do 1) (f64-vec-ref src (fx+ so 1))))
-             ((d3 !f64-vec) (f64-vec-set d2 (fx+ do 2) (f64-vec-ref src (fx+ so 2)))))
+             ((d1 !f64-vec) (c-f64-set dst do (f64-vec-ref src so)))
+             ((d2 !f64-vec) (c-f64-set d1 (fx+ do 1) (f64-vec-ref src (fx+ so 1))))
+             ((d3 !f64-vec) (c-f64-set d2 (fx+ do 2) (f64-vec-ref src (fx+ so 2)))))
         (copy-pn-pos d3 src (fx+ i 1) cnt))))
 
   (def- copy-pn-nrm ((dst !f64-vec) (src &f64-vec) (i i64) (cnt i64)) -> !f64-vec
     (if (fx>= i cnt)
       dst
       (let* ((so (fx+ (fx* i 6) 3)) (do (fx* i 3))
-             ((d1 !f64-vec) (f64-vec-set dst do (f64-vec-ref src so)))
-             ((d2 !f64-vec) (f64-vec-set d1 (fx+ do 1) (f64-vec-ref src (fx+ so 1))))
-             ((d3 !f64-vec) (f64-vec-set d2 (fx+ do 2) (f64-vec-ref src (fx+ so 2)))))
+             ((d1 !f64-vec) (c-f64-set dst do (f64-vec-ref src so)))
+             ((d2 !f64-vec) (c-f64-set d1 (fx+ do 1) (f64-vec-ref src (fx+ so 1))))
+             ((d3 !f64-vec) (c-f64-set d2 (fx+ do 2) (f64-vec-ref src (fx+ so 2)))))
         (copy-pn-nrm d3 src (fx+ i 1) cnt))))
 
   (def- slice-i64-off ((dst !i64-vec) (src &i64-vec) (src-off i64) (i i64) (cnt i64)) -> !i64-vec
@@ -597,7 +609,7 @@
       (let ((r (if use-smooth (i64-vec-ref roots i) i)))
         (if (and use-smooth (fx< r i))
           (let* ((prev-c (i64-vec-ref ht (fx+ idx-off r)))
-                 ((h1 !i64-vec) (i64-vec-set ht (fx+ idx-off i) prev-c)))
+                 ((h1 !i64-vec) (c-i64-set ht (fx+ idx-off i) prev-c)))
             (weld-packed-loop vs ts fn4 use-smooth roots raw before-off idx-off orig-off mask
               (fx+ i 1) nc cnt h1 out-pn))
           (let* ((vi (i64-vec-ref ts i))
@@ -628,14 +640,14 @@
                  (head (i64-vec-ref ht bkt))
                  (hit (ht-find-match ht out-pn before-off head px py pz nx ny nz)))
             (if (fx>= hit 0)
-              (let (((h1 !i64-vec) (i64-vec-set ht (fx+ idx-off i) hit)))
+              (let (((h1 !i64-vec) (c-i64-set ht (fx+ idx-off i) hit)))
                 (weld-packed-loop vs ts fn4 use-smooth roots raw before-off idx-off orig-off mask
                   (fx+ i 1) nc cnt h1 out-pn))
               (let* (((p6 !f64-vec) (weld-store-pn! out-pn (fx* cnt 6) px py pz nx ny nz))
-                     ((h1 !i64-vec) (i64-vec-set ht (fx+ before-off cnt) head))
-                     ((h2 !i64-vec) (i64-vec-set h1 bkt cnt))
-                     ((h3 !i64-vec) (i64-vec-set h2 (fx+ orig-off cnt) vi))
-                     ((h4 !i64-vec) (i64-vec-set h3 (fx+ idx-off i) cnt)))
+                     ((h1 !i64-vec) (c-i64-set ht (fx+ before-off cnt) head))
+                     ((h2 !i64-vec) (c-i64-set h1 bkt cnt))
+                     ((h3 !i64-vec) (c-i64-set h2 (fx+ orig-off cnt) vi))
+                     ((h4 !i64-vec) (c-i64-set h3 (fx+ idx-off i) cnt)))
                 (weld-packed-loop vs ts fn4 use-smooth roots raw before-off idx-off orig-off mask
                   (fx+ i 1) nc (fx+ cnt 1) h4 p6))))))))
 
@@ -1314,7 +1326,7 @@
       (let ((r (if use-smooth (i64-vec-ref roots i) i)))
         (if (and use-smooth (not has-uv) (not keep-src) (fx< r i))
           (let* ((prev-c (i64-vec-ref ht (fx+ idx-off r)))
-                 ((h1 !i64-vec) (i64-vec-set ht (fx+ idx-off i) prev-c)))
+                 ((h1 !i64-vec) (c-i64-set ht (fx+ idx-off i) prev-c)))
             (weld-ex-loop vs ts fn4 uvs has-uv keep-src use-smooth roots raw before-off idx-off orig-off mask
               (fx+ i 1) nc cnt h1 out-pnu))
           (let* ((vi (i64-vec-ref ts i))
@@ -1339,14 +1351,14 @@
                  (head (i64-vec-ref ht bkt))
                  (hit (ht-find-ex ht out-pnu before-off orig-off head px py pz nx ny nz has-uv ux uy uz keep-src vi)))
             (if (fx>= hit 0)
-              (let (((h1 !i64-vec) (i64-vec-set ht (fx+ idx-off i) hit)))
+              (let (((h1 !i64-vec) (c-i64-set ht (fx+ idx-off i) hit)))
                 (weld-ex-loop vs ts fn4 uvs has-uv keep-src use-smooth roots raw before-off idx-off orig-off mask
                   (fx+ i 1) nc cnt h1 out-pnu))
               (let* (((p3 !f64-vec) (weld-store-pnu! out-pnu (fx* cnt 9) px py pz nx ny nz ux uy uz))
-                     ((h1 !i64-vec) (i64-vec-set ht (fx+ before-off cnt) head))
-                     ((h2 !i64-vec) (i64-vec-set h1 bkt cnt))
-                     ((h3 !i64-vec) (i64-vec-set h2 (fx+ orig-off cnt) vi))
-                     ((h4 !i64-vec) (i64-vec-set h3 (fx+ idx-off i) cnt)))
+                     ((h1 !i64-vec) (c-i64-set ht (fx+ before-off cnt) head))
+                     ((h2 !i64-vec) (c-i64-set h1 bkt cnt))
+                     ((h3 !i64-vec) (c-i64-set h2 (fx+ orig-off cnt) vi))
+                     ((h4 !i64-vec) (c-i64-set h3 (fx+ idx-off i) cnt)))
                 (weld-ex-loop vs ts fn4 uvs has-uv keep-src use-smooth roots raw before-off idx-off orig-off mask
                   (fx+ i 1) nc (fx+ cnt 1) h4 p3))))))))
 
@@ -1385,9 +1397,11 @@
   ;; --------------------------------------------------------------------------
 
   (def- level-u8 ((x f64) (light bool)) -> i64
-    (let* ((v (if light (bcd/lin-to-srgb (bm/fclamp x 0.0 1.0)) x))
-           (i (bb/safe-f64->i64-floor (f64+ (f64* v 255.0) 0.5))))
-      (cond ((fx< i 0) 0) ((fx> i 255) 255) (t i))))
+    (if (f64< x -1.0e200)
+      (level-u8 0.0 light)
+      (let* ((v (if light (bcd/lin-to-srgb (bm/fclamp x 0.0 1.0)) x))
+             (i (bb/safe-f64->i64-floor (f64+ (f64* v 255.0) 0.5))))
+        (cond ((fx< i 0) 0) ((fx> i 255) 255) (t i)))))
 
   (def- pic-rgb-fill ((im buv/Img) (k i64) (i i64) (np i64) (out !u8-vec)) -> !u8-vec
     (if (fx>= i np)
@@ -2219,6 +2233,35 @@
            ((nsb1 !strbuf) (sb-kv-q4! (sb-kv-v3! nsb0 nil "translation" (yup (glbcamera-pos c))) nil "rotation" q)))
       (vec (strbuf-to-str csb1) (strbuf-to-str (strbuf-push-byte! nsb1 125)))))
 
+  (def- glb-assemble-json ((exts1 (list str)) (cams-s str) (all-roots (list i64)) (all-nodes (list str))
+                           (meshes-l (list str)) (mats-l (list str)) (accs-final (list str)) (views-final (list str))
+                           (bin-len i64) (imgs-j (list str)) (texs-j (list str)) (skins-j (list str))
+                           (clips-j (list str)) (lights-l (list str)) (bin-final-s str)) -> str
+    (let* (((js0 !strbuf) (sb-str-ni! (strbuf-new 1024) "{\"asset\":{\"version\":\"2.0\",\"generator\":\"bob\"},"))
+           ((js1 !strbuf) (if (null exts1) js0 (sb-str-ni! (push-list-strs (sb-str-ni! js0 "\"extensionsUsed\":[") exts1 t) "],")))
+           ((js2 !strbuf) (sb-str-ni! (sb-str-ni! js1 cams-s) "\"scene\":0,\"scenes\":[{"))
+           ((js3 !strbuf) (sb-str-ni! (if (null all-roots) js2 (sb-kv-ints! js2 t "nodes" all-roots)) "}]"))
+           ((js4 !strbuf) (sb-json-list-sec! js3 "nodes" all-nodes))
+           ((js5 !strbuf)
+            (if (fx= bin-len 0)
+              js4
+              (let* (((g1 !strbuf) (sb-json-list-sec! js4 "meshes" meshes-l))
+                     ((g2 !strbuf) (sb-json-list-sec! g1 "materials" mats-l))
+                     ((g3 !strbuf) (sb-json-list-sec! g2 "accessors" accs-final))
+                     ((g4 !strbuf) (sb-json-list-sec! g3 "bufferViews" views-final)))
+                (sb-str-ni! (sb-kv-i64! (sb-str-ni! g4 ",\"buffers\":[{") t "byteLength" bin-len) "}]"))))
+           ((js6 !strbuf) (sb-json-list-sec! (sb-json-list-sec! js5 "images" imgs-j) "textures" texs-j))
+           ((js7 !strbuf) (sb-json-list-sec! (sb-json-list-sec! js6 "skins" skins-j) "animations" clips-j))
+           ((js8 !strbuf) (if (null lights-l)
+                            js7
+                            (sb-str-ni! (sb-csv-strs-ni! (sb-str-ni! js7 ",\"extensions\":{\"KHR_lights_punctual\":{\"lights\":[") lights-l t) "]}}")))
+           (json-s (strbuf-to-str (sb-byte-ni! js8 125)))
+           (juv (bb/str->u8-vec json-s))
+           (buv (bb/str->u8-vec bin-final-s)))
+      (match (bk/glb-build juv buv)
+        ((bk/GlbSome out-uv) (bb/u8-vec->str out-uv))
+        (bk/GlbNone ""))))
+
   (def export-glb-ex ((parts (vec (pair str bms/Mesh))) (scene-opt (bb/Opt GlbScene)) (extras GlbExtras))
     -> GlbExportOut
     (let* ((uvs-map (glbextras-uvs extras))
@@ -2344,31 +2387,8 @@
                    (append all-nodes0 (list (strbuf-to-str usb2))))
                  all-nodes0))
              (all-roots (if wrap-units (list (length all-nodes0)) all-roots0))
-             (bin-len (len bin-final-s))
-             ((js0 !strbuf) (sb-str-ni! (strbuf-new 1024) "{\"asset\":{\"version\":\"2.0\",\"generator\":\"bob\"},"))
-             ((js1 !strbuf) (if (null exts1) js0 (sb-str-ni! (push-list-strs (sb-str-ni! js0 "\"extensionsUsed\":[") exts1 t) "],")))
-             ((js2 !strbuf) (sb-str-ni! (sb-str-ni! js1 cams-s) "\"scene\":0,\"scenes\":[{"))
-             ((js3 !strbuf) (sb-str-ni! (if (null all-roots) js2 (sb-kv-ints! js2 t "nodes" all-roots)) "}]"))
-             ((js4 !strbuf) (sb-json-list-sec! js3 "nodes" all-nodes))
-             ((js5 !strbuf)
-              (if (fx= bin-len 0)
-                js4
-                (let* (((g1 !strbuf) (sb-json-list-sec! js4 "meshes" meshes-l))
-                       ((g2 !strbuf) (sb-json-list-sec! g1 "materials" mats-l))
-                       ((g3 !strbuf) (sb-json-list-sec! g2 "accessors" accs-final))
-                       ((g4 !strbuf) (sb-json-list-sec! g3 "bufferViews" views-final)))
-                  (sb-str-ni! (sb-kv-i64! (sb-str-ni! g4 ",\"buffers\":[{") t "byteLength" bin-len) "}]"))))
-             ((js6 !strbuf) (sb-json-list-sec! (sb-json-list-sec! js5 "images" imgs-j) "textures" texs-j))
-             ((js7 !strbuf) (sb-json-list-sec! (sb-json-list-sec! js6 "skins" skins-j) "animations" clips-j))
-             ((js8 !strbuf) (if (null lights-l)
-                              js7
-                              (sb-str-ni! (sb-csv-strs-ni! (sb-str-ni! js7 ",\"extensions\":{\"KHR_lights_punctual\":{\"lights\":[") lights-l t) "]}}")))
-             (json-s (strbuf-to-str (sb-byte-ni! js8 125)))
-             (juv (bb/str->u8-vec json-s))
-             (buv (bb/str->u8-vec bin-final-s))
-             (out-s (match (bk/glb-build juv buv)
-                      ((bk/GlbSome out-uv) (bb/u8-vec->str out-uv))
-                      (bk/GlbNone ""))))
+             (out-s (glb-assemble-json exts1 cams-s all-roots all-nodes meshes-l mats-l accs-final views-final
+                      (len bin-final-s) imgs-j texs-j skins-j clips-j lights-l bin-final-s)))
         (make-glbexportout out-s clips-out)))
 
   (def export-glb ((parts (vec (pair str bms/Mesh))) (scene-opt (bb/Opt GlbScene))) -> str
@@ -2385,7 +2405,8 @@
     (cones i64)
     (faceted-fallback i64)
     (lifted-face-ratio f64)
-    (step-bytes i64))
+    (step-bytes i64)
+    (tori i64))
 
   (def- wrap-sbp-stats ((s sbp/StepBrepStats)) -> StepBrepStats
     (make-stepbrepstats
@@ -2395,7 +2416,8 @@
       (sbp/stepbrepstats-cones s)
       (sbp/stepbrepstats-faceted-fallback s)
       (sbp/stepbrepstats-lifted-face-ratio s)
-      (sbp/stepbrepstats-step-bytes s)))
+      (sbp/stepbrepstats-step-bytes s)
+      (sbp/stepbrepstats-tori s)))
 
   (def stepbrepstats-to-json ((st StepBrepStats)) -> str
     (sbp/stepbrepstats-to-json
@@ -2406,7 +2428,8 @@
         (stepbrepstats-cones st)
         (stepbrepstats-faceted-fallback st)
         (stepbrepstats-lifted-face-ratio st)
-        (stepbrepstats-step-bytes st))))
+        (stepbrepstats-step-bytes st)
+        (stepbrepstats-tori st))))
 
   (def export-step-with-stats ((parts (vec (pair str bms/Mesh))) (unit str) (mode str))
     -> (bb/Res (tuple str StepBrepStats) str)

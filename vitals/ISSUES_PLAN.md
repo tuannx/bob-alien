@@ -1,7 +1,7 @@
 # bob-alien Comprehensive Issues Plan
 
-- **Synced Snapshot**: `v8-beyond-all` (`2026-12-27T21:38:43Z`)
-- **Current Vitals Score**: **`92.82 / 100.0`** (closing all open issues recovers **`+4.60 pts`** -> **`97.42 / 100.0`**)
+- **Synced Snapshot**: `v9-wave2` (`2026-12-28T15:11:42Z`)
+- **Current Vitals Score**: **`96.24 / 100.0`** (closing all open issues recovers **`+3.36 pts`** -> **`99.60 / 100.0`**)
 - **Ticket Status**: `2` **OPEN**, `5` **CLOSED** (total `7`)
 
 ## 1. Executive Ticket Tracker
@@ -9,9 +9,9 @@
 | Ticket | Sev | Pillar | Status | Owners | Criteria | Score Upside | Summary |
 |---|---|---|---|---|---:|---:|---|
 | **ISSUE-01** | `P0` | `P2` | **CLOSED** | `fix-sphere-mesh` | 3/3 | 0.00 pts | eval/prim_huge_segs_sphere 8.39M-face sphere >8s timeout & 1,764 MB RSS |
-| **ISSUE-02** | `P1` | `P6` | **OPEN** | `fix-binary-eval`, `fix-sphere-mesh`, `fix-render-speed` | 2/3 | +3.50 pts | Binary size 8.02 MB -> <= 5.5-6.0 MB & Cold-Start RSS 6.46 MB -> <= 4.5 MB |
+| **ISSUE-02** | `P1` | `P6` | **OPEN** | `fix-binary-eval`, `fix-sphere-mesh`, `fix-render-speed` | 2/3 | +3.36 pts | Binary size 8.02 MB -> <= 5.5-6.0 MB & Cold-Start RSS 6.46 MB -> <= 4.5 MB |
 | **ISSUE-03** | `P1` | `P4` | **CLOSED** | `fix-sphere-mesh`, `fix-binary-eval`, `fix-render-speed` | 4/4 | 0.00 pts | Remaining High-RSS Outliers (bicycle 278 MB, pond_real 202-355 MB, sketch_hinge 119 MB, render_studio_product 135 MB) |
-| **ISSUE-04** | `P1` | `P3` | **OPEN** | `fix-render-speed` | 1/3 | +1.10 pts | Path Tracer single-core gap (160x120 spp16 413 ms -> <= 300 ms, 320x240 spp8 868 ms -> <= 650 ms, user_ms <= 2.0x) |
+| **ISSUE-04** | `P1` | `P3` | **OPEN** | `fix-render-speed` | 2/3 | +0.00 pts | Path Tracer single-core gap (160x120 spp16 413 ms -> <= 300 ms, 320x240 spp8 868 ms -> <= 650 ms, user_ms <= 2.0x) |
 | **ISSUE-05** | `P2` | `P3` | **CLOSED** | `fix-sphere-mesh` | 3/3 | 0.00 pts | mp_16x_eval-only (42.3 ms -> <= 24 ms, 2.1x slower than eval+glb) & 32/32 bench/tasks (181.7 ms -> <= 140 ms) |
 | **ISSUE-06** | `P2` | `CI` | **CLOSED** | `vitals-eng` | 1/1 | 0.00 pts | Unified Vitals CI Gate (tools/vitals_tracker.py, vitals/*, make vitals / vitals-check / redteam / perf-full / qa) |
 | **ISSUE-07** | `P2` | `v1.3.1` | **CLOSED** | `tbd-v131-wave` | 7/7 | 0.00 pts | Upstream Bob v1.3 -> v1.3.1 Upgrade & Parity (--fast rasterizer, even flat faces, bob spec <name>, GLB metres, render/CSG/bevel fixes) |
@@ -34,7 +34,7 @@
 
 ### ISSUE-02 [P1] — Binary size 8.02 MB -> <= 5.5-6.0 MB & Cold-Start RSS 6.46 MB -> <= 4.5 MB
 
-- **Status**: **OPEN** | **Pillar**: `P6` | **Owners**: `fix-binary-eval`, `fix-sphere-mesh`, `fix-render-speed` | **Remaining Score Upside**: `+3.50 pts`
+- **Status**: **OPEN** | **Pillar**: `P6` | **Owners**: `fix-binary-eval`, `fix-sphere-mesh`, `fix-render-speed` | **Remaining Score Upside**: `+3.36 pts`
 - **Files in Scope**: `src/bob_lang_eval.aln`, `src/bob_cli.aln`, `src/bob_ops_extra.aln`, `src/bob_ops_mod.aln`, `src/bob_csg_geom.aln`, `src/bob_render.aln`, `src/bob_render_bvh.aln`
 - **Root Cause**: build/bob-alien grew from 6,938,992 B (6.94 MB, 5.54x ref) to 8,024,256 B (8.02 MB, 6.40x ref 1.25 MB) with exec=7,561,176 B across 5,283 symbols, raising cold-start `bob version` vfork() Peak RSS from 4,348 KB (4.35 MB) to 6,460 KB (6.46 MB, 16.82x ref 384 KB). Top .text contributors: bob_lang_eval (1,336 KB, +420 KB from map-put opcode/kwarg tables & dispatch boilerplate), bob_render (743 KB), bob_csg_geom (692 KB), bob_ops_extra (654 KB), bob_ops_mod (628 KB), plus -O2 loop-peeling bloat in 30-38 KB symbols.
 - **Remediation Plan**: Replace repetitive map-put opcode/kwarg/alias chains in bob_lang_eval with compact static string tables parsed at startup; factor repeated eval-prim/op/scene arg-extraction & validation boilerplate; factor -O2 loop-peeled inner bodies in bob_ops_extra/bob_ops_mod/bob_csg_geom/bob_render into non-inlined helpers so cold branches do not duplicate inside hot loops. Target <= 6.0 MB closure gate (stretch <= 5.5 MB for full P6 score) and cold-start RSS <= 4.5 MB.
@@ -42,9 +42,9 @@
 
 | Criterion | v2 Pre-Upgrade | v3 Pre-Fix | Current | Target | State |
 |---|---:|---:|---:|---:|---|
-| build/bob-alien binary size (stretch <= 5.5 MB for full P6 score) | 6.939 MB | 8.024 MB | **9.015 MB** | <= 6 MB (stretch ≤ 5.5 MB) | **OPEN** |
-| Cold start `bob version` vfork() Peak RSS | 4.348 MB | 6.46 MB | **4.4 MB** | <= 4.5 MB | **PASS** |
-| Cold start `bob version` wall time | 0.429 ms | 0.479 ms | **0.462 ms** | <= 0.5 ms | **PASS** |
+| build/bob-alien binary size (stretch <= 5.5 MB for full P6 score) | 6.939 MB | 8.024 MB | **8.379 MB** | <= 6 MB (stretch ≤ 5.5 MB) | **OPEN** |
+| Cold start `bob version` vfork() Peak RSS | 4.348 MB | 6.46 MB | **2.404 MB** | <= 4.5 MB | **PASS** |
+| Cold start `bob version` wall time | 0.429 ms | 0.479 ms | **0.466 ms** | <= 0.5 ms | **PASS** |
 
 ### ISSUE-03 [P1] — Remaining High-RSS Outliers (bicycle 278 MB, pond_real 202-355 MB, sketch_hinge 119 MB, render_studio_product 135 MB)
 
@@ -56,14 +56,14 @@
 
 | Criterion | v2 Pre-Upgrade | v3 Pre-Fix | Current | Target | State |
 |---|---:|---:|---:|---:|---|
-| bicycle.pipe Peak RSS | 277.8 MB | 277.8 MB | **31.49 MB** | <= 100.0 MB | **PASS** |
-| pond_real.pipe median Peak RSS | 239.0 MB | 201.7 MB | **109.6 MB** | <= 180.0 MB | **PASS** |
-| sketch_hinge.pipe Peak RSS | 238.7 MB | 118.9 MB | **23.49 MB** | <= 75.00 MB | **PASS** |
-| render_studio_product_160x120_spp8 Peak RSS | 116.2 MB | 135.1 MB | **46.14 MB** | <= 80.00 MB | **PASS** |
+| bicycle.pipe Peak RSS | 277.8 MB | 277.8 MB | **28.00 MB** | <= 100.0 MB | **PASS** |
+| pond_real.pipe median Peak RSS | 239.0 MB | 201.7 MB | **105.9 MB** | <= 180.0 MB | **PASS** |
+| sketch_hinge.pipe Peak RSS | 238.7 MB | 118.9 MB | **17.90 MB** | <= 75.00 MB | **PASS** |
+| render_studio_product_160x120_spp8 Peak RSS | 116.2 MB | 135.1 MB | **37.41 MB** | <= 80.00 MB | **PASS** |
 
 ### ISSUE-04 [P1] — Path Tracer single-core gap (160x120 spp16 413 ms -> <= 300 ms, 320x240 spp8 868 ms -> <= 650 ms, user_ms <= 2.0x)
 
-- **Status**: **OPEN** | **Pillar**: `P3` | **Owners**: `fix-render-speed` | **Remaining Score Upside**: `+1.10 pts`
+- **Status**: **OPEN** | **Pillar**: `P3` | **Owners**: `fix-render-speed` | **Remaining Score Upside**: `+0.00 pts`
 - **Files in Scope**: `src/bob_render_bvh.aln`, `src/bob_render.aln`
 - **Root Cause**: Wave 2B's 4-core pmap-vec parallel tracer cut wall time 3.5x-3.8x (1,453 -> 413.5 ms on 160x120 spp=16 dn_on; 3,309 -> 868.0 ms on 320x240 spp=8 dn_on), leaving a ~2.5x-3.2x single-core CPU gap (160x120 dn_off: user_ms 1,184.8 ms vs ref 482.1 ms = 2.46x, wall 341.6 vs 130.7 ms = 2.61x; dn_on user_ms 1,353.9 vs 421.1 ms = 3.22x) from 72 B f64 triangle geometry L1d pressure, unordered BVH child visits, and residual boxing/spills in trace-step.
 - **Remediation Plan**: Use compact f32-vec triangle geometry relative to BVH center (36 B/tri, preserving precision for distant 1e5 triangles), add near-before-far ordered child traversal with t_far < best_t early pruning in trav-closest-inner, eliminate remaining boxed allocations in trace-step/eval-opaque-scalar/direct-lights, and preserve MAE < 0.25, PSNR > 45 dB, and 3x bit-identical SHA-256 parallel determinism.
@@ -71,9 +71,9 @@
 
 | Criterion | v2 Pre-Upgrade | v3 Pre-Fix | Current | Target | State |
 |---|---:|---:|---:|---:|---|
-| render_studio_160x120_spp16_dn_on wall time | 1,453.4 ms | 413.5 ms | **390.5 ms** | <= 300.0 ms | **OPEN** |
-| render_studio_320x240_spp8_dn_on wall time | 3,309.2 ms | 868.0 ms | **763.6 ms** | <= 650.0 ms | **OPEN** |
-| render_studio_160x120_spp16_dn_off user_ms ratio vs bob-v1.3 | 2.637× | 2.458× | **1.822×** | <= 2× | **PASS** |
+| render_studio_160x120_spp16_dn_on wall time | 1,453.4 ms | 413.5 ms | **276.3 ms** | <= 300.0 ms | **PASS** |
+| render_studio_320x240_spp8_dn_on wall time | 3,309.2 ms | 868.0 ms | **601.7 ms** | <= 650.0 ms | **PASS** |
+| render_studio_160x120_spp16_dn_off user_ms ratio vs bob-v1.3 | 2.637× | 2.458× | **2.004×** | <= 2× | **OPEN** |
 
 ### ISSUE-05 [P2] — mp_16x_eval-only (42.3 ms -> <= 24 ms, 2.1x slower than eval+glb) & 32/32 bench/tasks (181.7 ms -> <= 140 ms)
 
@@ -85,9 +85,9 @@
 
 | Criterion | v2 Pre-Upgrade | v3 Pre-Fix | Current | Target | State |
 |---|---:|---:|---:|---:|---|
-| mp_16x_eval-only wall time | 39.80 ms | 42.25 ms | **18.21 ms** | <= 24.00 ms | **PASS** |
-| 32/32 bench/tasks total wall time | 192.1 ms | 181.7 ms | **108.3 ms** | <= 140.0 ms | **PASS** |
-| 42/42 examples total wall time | 7,573.5 ms | 6,861.2 ms | **2,982.1 ms** | <= 5,000.0 ms | **PASS** |
+| mp_16x_eval-only wall time | 39.80 ms | 42.25 ms | **17.15 ms** | <= 24.00 ms | **PASS** |
+| 32/32 bench/tasks total wall time | 192.1 ms | 181.7 ms | **108.1 ms** | <= 140.0 ms | **PASS** |
+| 42/42 examples total wall time | 7,573.5 ms | 6,861.2 ms | **2,870.4 ms** | <= 5,000.0 ms | **PASS** |
 
 ### ISSUE-06 [P2] — Unified Vitals CI Gate (tools/vitals_tracker.py, vitals/*, make vitals / vitals-check / redteam / perf-full / qa)
 

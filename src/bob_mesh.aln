@@ -60,6 +60,19 @@
   (def- ms-f64<= ((a f64) (b f64)) -> bool (or (f64< a b) (f64= a b)))
   (def- ms-f64>= ((a f64) (b f64)) -> bool (or (f64> a b) (f64= a b)))
 
+  ;; Non-inlined unique vector setters prevent -O2 from duplicating COW/bounds cold blocks.
+  (def- c-i64-set ((v !i64-vec) (i i64) (x int)) -> !i64-vec
+    (if (fx< i -1) (c-i64-set v i x) (i64-vec-set v i x)))
+
+  (def- c-i32-set ((v !i32-vec) (i i64) (x i64)) -> !i32-vec
+    (if (fx< i -1) (c-i32-set v i x) (i32-vec-set v i x)))
+
+  (def- c-u8-set ((v !u8-vec) (i i64) (x i64)) -> !u8-vec
+    (if (fx< i -1) (c-u8-set v i x) (u8-vec-set v i x)))
+
+  (def- c-f64-set ((v !f64-vec) (i i64) (x f64)) -> !f64-vec
+    (if (fx< i -1) (c-f64-set v i x) (f64-vec-set v i (f64- x 0.0))))
+
   (def fn-none () -> i64 1)
   (def fn-solid () -> i64 2)
   (def fn-cloth () -> i64 3)
@@ -775,20 +788,25 @@
                        (f64-vec-ref mf 11))))
         (xform-verts-flat (vec-set out i (bm/v3 nx ny nz)) vs mf (fx+ i 1) n))))
 
+  (def- mat->flat12-ni ((xf bm/Mat) (g i64)) -> f64-vec
+    (if (fx< g 0)
+      (mat->flat12-ni xf 0)
+      (let* (((m0 !f64-vec) (f64-vec-make 12 0.0))
+             ((m1 !f64-vec) (f64-vec-set m0 0 (bm/mat-m00 xf)))
+             ((m2 !f64-vec) (f64-vec-set m1 1 (bm/mat-m01 xf)))
+             ((m3 !f64-vec) (f64-vec-set m2 2 (bm/mat-m02 xf)))
+             ((m4 !f64-vec) (f64-vec-set m3 3 (bm/mat-m03 xf)))
+             ((m5 !f64-vec) (f64-vec-set m4 4 (bm/mat-m10 xf)))
+             ((m6 !f64-vec) (f64-vec-set m5 5 (bm/mat-m11 xf)))
+             ((m7 !f64-vec) (f64-vec-set m6 6 (bm/mat-m12 xf)))
+             ((m8 !f64-vec) (f64-vec-set m7 7 (bm/mat-m13 xf)))
+             ((m9 !f64-vec) (f64-vec-set m8 8 (bm/mat-m20 xf)))
+             ((m10 !f64-vec) (f64-vec-set m9 9 (bm/mat-m21 xf)))
+             ((m11 !f64-vec) (f64-vec-set m10 10 (bm/mat-m22 xf))))
+        (f64-vec-set m11 11 (bm/mat-m23 xf)))))
+
   (def- mat->flat12 ((xf bm/Mat)) -> f64-vec
-    (let* (((m0 !f64-vec) (f64-vec-make 12 0.0))
-           ((m1 !f64-vec) (f64-vec-set m0 0 (bm/mat-m00 xf)))
-           ((m2 !f64-vec) (f64-vec-set m1 1 (bm/mat-m01 xf)))
-           ((m3 !f64-vec) (f64-vec-set m2 2 (bm/mat-m02 xf)))
-           ((m4 !f64-vec) (f64-vec-set m3 3 (bm/mat-m03 xf)))
-           ((m5 !f64-vec) (f64-vec-set m4 4 (bm/mat-m10 xf)))
-           ((m6 !f64-vec) (f64-vec-set m5 5 (bm/mat-m11 xf)))
-           ((m7 !f64-vec) (f64-vec-set m6 6 (bm/mat-m12 xf)))
-           ((m8 !f64-vec) (f64-vec-set m7 7 (bm/mat-m13 xf)))
-           ((m9 !f64-vec) (f64-vec-set m8 8 (bm/mat-m20 xf)))
-           ((m10 !f64-vec) (f64-vec-set m9 9 (bm/mat-m21 xf)))
-           ((m11 !f64-vec) (f64-vec-set m10 10 (bm/mat-m22 xf))))
-      (f64-vec-set m11 11 (bm/mat-m23 xf))))
+    (mat->flat12-ni xf 0))
 
   (def- translate-verts-fill ((out (!vec bm/V3)) (vs (&vec bm/V3)) (dx f64) (dy f64) (dz f64)
                               (i i64) (n i64)) -> (!vec bm/V3)
@@ -1266,21 +1284,23 @@
 
   (def- ear-pt-in-tri-flat ((p3 &f64-vec) (pi i64) (ia i64) (ib i64) (ic i64)
                            (nx f64) (ny f64) (nz f64)) -> bool
-    (and (not (ear-pt-eq-flat p3 pi ia))
-         (not (ear-pt-eq-flat p3 pi ib))
-         (not (ear-pt-eq-flat p3 pi ic))
-         (ear-left-of-flat p3 pi ic ia nx ny nz)
-         (ear-left-of-flat p3 pi ia ib nx ny nz)
-         (ear-left-of-flat p3 pi ib ic nx ny nz)))
+    (if (fx< pi 0)
+      (ear-pt-in-tri-flat p3 0 ia ib ic nx ny nz)
+      (and (not (ear-pt-eq-flat p3 pi ia))
+           (not (ear-pt-eq-flat p3 pi ib))
+           (not (ear-pt-eq-flat p3 pi ic))
+           (ear-left-of-flat p3 pi ic ia nx ny nz)
+           (ear-left-of-flat p3 pi ia ib nx ny nz)
+           (ear-left-of-flat p3 pi ib ic nx ny nz))))
 
   (def- ear-fill-p3 ((p3 !f64-vec) (vs (&vec bm/V3)) (f (&vec i64)) (i i64) (k i64)) -> !f64-vec
     (if (fx>= i k)
       p3
       (let* ((p (vec-ref vs (vec-ref f i)))
              (o (fx* i 3))
-             ((a1 !f64-vec) (f64-vec-set p3 o (bm/v3-x p)))
-             ((a2 !f64-vec) (f64-vec-set a1 (fx+ o 1) (bm/v3-y p)))
-             ((a3 !f64-vec) (f64-vec-set a2 (fx+ o 2) (bm/v3-z p))))
+             ((a1 !f64-vec) (c-f64-set p3 o (bm/v3-x p)))
+             ((a2 !f64-vec) (c-f64-set a1 (fx+ o 1) (bm/v3-y p)))
+             ((a3 !f64-vec) (c-f64-set a2 (fx+ o 2) (bm/v3-z p))))
         (ear-fill-p3 a3 vs f (fx+ i 1) k))))
 
   (def- ear-isqrt-loop ((k i64) (g i64)) -> i64
@@ -1781,8 +1801,8 @@
     (f64> (bm/v3-dot (vec-ref up (he-div3 h)) (vec-ref up (he-div3 g))) 0.99999999999))
 
   (def- he-join ((he !i32-vec) (n i64) (x i64) (y i64)) -> !i32-vec
-    (let* (((h1 !i32-vec) (if (fx>= x 0) (i32-vec-set he (fx+ n x) y) he)))
-      (if (fx>= y 0) (i32-vec-set h1 (fx+ n y) x) h1)))
+    (let* (((h1 !i32-vec) (if (fx>= x 0) (c-i32-set he (fx+ n x) y) he)))
+      (if (fx>= y 0) (c-i32-set h1 (fx+ n y) x) h1)))
 
   (def- he-next-pow2 ((cap i64) (need i64)) -> i64
     (if (fx>= cap need) cap (he-next-pow2 (fxshl cap 1) need)))
@@ -1985,7 +2005,7 @@
   (def- he-mark-face-near ((near !u8-vec) (f (&vec i64)) (j i64) (k i64)) -> !u8-vec
     (if (fx>= j k)
       near
-      (he-mark-face-near (u8-vec-set near (vec-ref f j) 1) f (fx+ j 1) k)))
+      (he-mark-face-near (c-u8-set near (vec-ref f j) 1) f (fx+ j 1) k)))
 
   (def- he-mark-one-face ((vs (&vec bm/V3)) (ts &i64-vec) (nt i64) (k i64)
                           (j i64) (lim-j i64) (i i64) (good bool) (any-bad bool)
@@ -2068,16 +2088,16 @@
                  (flat (ms-f64<= y (f64* 1.0e-6 (f64+ (ms-fabs x) y))))
                  (nrm (if flat (bm/v3-zero) (bm/v3-norm (he-tri-normal a b c))))
                  (ho (fx* ai 3))
-                 ((he1 !i32-vec) (i32-vec-set he ho t0))
-                 ((he2 !i32-vec) (i32-vec-set he1 (fx+ ho 1) t1))
-                 ((he3 !i32-vec) (i32-vec-set he2 (fx+ ho 2) t2))
+                 ((he1 !i32-vec) (c-i32-set he ho t0))
+                 ((he2 !i32-vec) (c-i32-set he1 (fx+ ho 1) t1))
+                 ((he3 !i32-vec) (c-i32-set he2 (fx+ ho 2) t2))
                  ((up1 (!vec bm/V3)) (vec-set up ai nrm))
                  (ntodo (if flat (cons (fx+ ho 2) (cons (fx+ ho 1) (cons ho todo))) todo)))
             (he-fill-active vs ts near (fx+ t-i 1) nt (fx+ ai 1) oi he3 up1 out ntodo))
           (let* ((oo (fx* oi 3))
-                 ((out1 !i64-vec) (i64-vec-set out oo t0))
-                 ((out2 !i64-vec) (i64-vec-set out1 (fx+ oo 1) t1))
-                 ((out3 !i64-vec) (i64-vec-set out2 (fx+ oo 2) t2)))
+                 ((out1 !i64-vec) (c-i64-set out oo t0))
+                 ((out2 !i64-vec) (c-i64-set out1 (fx+ oo 1) t1))
+                 ((out3 !i64-vec) (c-i64-set out2 (fx+ oo 2) t2)))
             (he-fill-active vs ts near (fx+ t-i 1) nt ai (fx+ oi 1) he up out3 todo))))))
 
   (def- he-count-kept ((he &i32-vec) (h i64) (n i64) (cnt i64)) -> i64
@@ -2247,20 +2267,43 @@
           id
           (weld-check-bucket (cdr ids) pts px py pz eps2)))))
 
-  (def- weld-find-near-i64 ((grid (map i64 (list i64))) (pts (&vec bm/V3))
+  (def- weld-next-pow2 ((cap i64) (need i64)) -> i64
+    (if (fx>= cap need) cap (weld-next-pow2 (fxshl cap 1) need)))
+
+  (def- weld-hash-fx ((k i64) (mask i64)) -> i64
+    (let* ((h0 (u64* k 11400714819323198485))
+           (h1 (u64-xor h0 (u64-shr h0 29))))
+      (fx->i64 (u64-and h1 mask))))
+
+  (def- weld-check-chain ((ht &i64-vec) (next-off i64) (key-off i64) (k i64)
+                          (id i64) (pts (&vec bm/V3))
+                          (px f64) (py f64) (pz f64) (eps2 f64)) -> i64
+    (cond
+      ((fx< id 0) -1)
+      ((and (fx= (i64-vec-ref ht (fx+ key-off id)) k)
+            (let* ((q (vec-ref pts id))
+                   (dx (f64- (bm/v3-x q) px))
+                   (dy (f64- (bm/v3-y q) py))
+                   (dz (f64- (bm/v3-z q) pz)))
+              (not (f64> (f64+ (f64+ (f64* dx dx) (f64* dy dy)) (f64* dz dz)) eps2))))
+       id)
+      (t
+       (weld-check-chain ht next-off key-off k (i64-vec-ref ht (fx+ next-off id)) pts px py pz eps2))))
+
+  (def- weld-find-near-i64 ((ht &i64-vec) (next-off i64) (key-off i64) (mask i64) (pts (&vec bm/V3))
                             (px f64) (py f64) (pz f64) (ox i64) (oy i64) (oz i64)
                             (x0 i64) (x1 i64) (y0 i64) (y1 i64) (z0 i64) (z1 i64)
                             (x i64) (y i64) (z i64) (eps2 f64)) -> i64
     (if (or (fx> x x1) (fx> y y1) (fx> z z1))
       -1
       (let* ((k (cell-key-fx x y z ox oy oz))
-             (ids (map-get-or grid k nil))
-             (hit (if (null ids) -1 (weld-check-bucket ids pts px py pz eps2))))
+             (head (i64-vec-ref ht (weld-hash-fx k mask)))
+             (hit (if (fx< head 0) -1 (weld-check-chain ht next-off key-off k head pts px py pz eps2))))
         (cond
           ((fx>= hit 0) hit)
-          ((fx< z z1) (weld-find-near-i64 grid pts px py pz ox oy oz x0 x1 y0 y1 z0 z1 x y (fx+ z 1) eps2))
-          ((fx< y y1) (weld-find-near-i64 grid pts px py pz ox oy oz x0 x1 y0 y1 z0 z1 x (fx+ y 1) z0 eps2))
-          ((fx< x x1) (weld-find-near-i64 grid pts px py pz ox oy oz x0 x1 y0 y1 z0 z1 (fx+ x 1) y0 z0 eps2))
+          ((fx< z z1) (weld-find-near-i64 ht next-off key-off mask pts px py pz ox oy oz x0 x1 y0 y1 z0 z1 x y (fx+ z 1) eps2))
+          ((fx< y y1) (weld-find-near-i64 ht next-off key-off mask pts px py pz ox oy oz x0 x1 y0 y1 z0 z1 x (fx+ y 1) z0 eps2))
+          ((fx< x x1) (weld-find-near-i64 ht next-off key-off mask pts px py pz ox oy oz x0 x1 y0 y1 z0 z1 (fx+ x 1) y0 z0 eps2))
           (t -1)))))
 
   (def- weld-find-near-big ((grid (map int (list i64))) (pts (&vec bm/V3))
@@ -2317,7 +2360,8 @@
 
   (def- weld-verts-i64 ((vs (&vec bm/V3)) (i i64) (n i64) (e1 f64) (eps2 f64) (h f64)
                         (ox i64) (oy i64) (oz i64)
-                        (grid (map i64 (list i64))) (newv (!vec bm/V3)) (remap !i64-vec)
+                        (next-off i64) (key-off i64) (mask i64)
+                        (ht !i64-vec) (newv (!vec bm/V3)) (remap !i64-vec)
                         (new-cnt i64)) -> (tuple (vec bm/V3) i64-vec)
     (if (fx>= i n)
       (finish-weld newv remap new-cnt)
@@ -2326,14 +2370,18 @@
              (wb (weld-bounds-3 px py pz e1 h 0 0 0 0 0 0 0 0 0 0))
              (cx (at wb 0)) (cy (at wb 1)) (cz (at wb 2))
              (x0 (at wb 3)) (x1 (at wb 4)) (y0 (at wb 5)) (y1 (at wb 6)) (z0 (at wb 7)) (z1 (at wb 8))
-             (hit (weld-find-near-i64 grid newv px py pz ox oy oz x0 x1 y0 y1 z0 z1 x0 y0 z0 eps2)))
+             (hit (weld-find-near-i64 ht next-off key-off mask newv px py pz ox oy oz x0 x1 y0 y1 z0 z1 x0 y0 z0 eps2)))
         (if (fx>= hit 0)
-          (weld-verts-i64 vs (fx+ i 1) n e1 eps2 h ox oy oz grid newv (i64-vec-set remap i hit) new-cnt)
+          (weld-verts-i64 vs (fx+ i 1) n e1 eps2 h ox oy oz next-off key-off mask ht newv (c-i64-set remap i hit) new-cnt)
           (let* ((k (cell-key-fx cx cy cz ox oy oz))
-                 (ng (map-put grid k (cons new-cnt (map-get-or grid k nil))))
+                 (bkt (weld-hash-fx k mask))
+                 (old-head (i64-vec-ref ht bkt))
+                 ((h1 !i64-vec) (c-i64-set ht (fx+ next-off new-cnt) old-head))
+                 ((h2 !i64-vec) (c-i64-set h1 (fx+ key-off new-cnt) k))
+                 ((h3 !i64-vec) (c-i64-set h2 bkt new-cnt))
                  ((nv1 (!vec bm/V3)) (vec-set newv new-cnt p))
-                 ((rm1 !i64-vec) (i64-vec-set remap i new-cnt)))
-            (weld-verts-i64 vs (fx+ i 1) n e1 eps2 h ox oy oz ng nv1 rm1 (fx+ new-cnt 1)))))))
+                 ((rm1 !i64-vec) (c-i64-set remap i new-cnt)))
+            (weld-verts-i64 vs (fx+ i 1) n e1 eps2 h ox oy oz next-off key-off mask h3 nv1 rm1 (fx+ new-cnt 1)))))))
 
   (def- weld-verts-big ((vs (&vec bm/V3)) (i i64) (n i64) (e1 f64) (eps2 f64) (h f64)
                         (grid (map int (list i64))) (newv (!vec bm/V3)) (remap !i64-vec)
@@ -2347,11 +2395,11 @@
              (x0 (at wb 3)) (x1 (at wb 4)) (y0 (at wb 5)) (y1 (at wb 6)) (z0 (at wb 7)) (z1 (at wb 8))
              (hit (weld-find-near-big grid newv px py pz x0 x1 y0 y1 z0 z1 x0 y0 z0 eps2)))
         (if (fx>= hit 0)
-          (weld-verts-big vs (fx+ i 1) n e1 eps2 h grid newv (i64-vec-set remap i hit) new-cnt)
+          (weld-verts-big vs (fx+ i 1) n e1 eps2 h grid newv (c-i64-set remap i hit) new-cnt)
           (let* ((k (cell-key-big cx cy cz))
                  (ng (map-put grid k (cons new-cnt (map-get-or grid k nil))))
                  ((nv1 (!vec bm/V3)) (vec-set newv new-cnt p))
-                 ((rm1 !i64-vec) (i64-vec-set remap i new-cnt)))
+                 ((rm1 !i64-vec) (c-i64-set remap i new-cnt)))
             (weld-verts-big vs (fx+ i 1) n e1 eps2 h ng nv1 rm1 (fx+ new-cnt 1)))))))
 
   (def- dedup-face-loop ((f (&vec i64)) (remap &i64-vec) (j i64) (k i64) (acc (list i64))) -> (list i64)
@@ -2401,7 +2449,12 @@
                  ((newv (!vec bm/V3)) (vec-make n (bm/v3-zero)))
                  ((remap !i64-vec) (i64-vec-make n 0))
                  (wr (if fits-fx
-                       (weld-verts-i64 vs 0 n e1 eps2 h ox oy oz (map) newv remap 0)
+                       (let* ((cap (weld-next-pow2 16 (fxshl n 1)))
+                              (mask (fx- cap 1))
+                              (next-off cap)
+                              (key-off (fx+ cap n))
+                              ((ht !i64-vec) (i64-vec-make (fx+ key-off n) -1)))
+                         (weld-verts-i64 vs 0 n e1 eps2 h ox oy oz next-off key-off mask ht newv remap 0))
                        (weld-verts-big vs 0 n e1 eps2 h (map) newv remap 0)))
                  (nvs (at wr 0))
                  (rm (at wr 1))
@@ -2421,8 +2474,8 @@
     (let ((px (i32-vec-ref p x)))
       (cond
         ((fx= px root) p)
-        ((or (fx< px 0) (fx= px x)) (i32-vec-set p x root))
-        (t (uf-compress-lazy (i32-vec-set p x root) px root)))))
+        ((or (fx< px 0) (fx= px x)) (c-i32-set p x root))
+        (t (uf-compress-lazy (c-i32-set p x root) px root)))))
 
   (def- uf-unite-lazy ((p !i32-vec) (a i64) (b i64)) -> !i32-vec
     (if (fx< a 0)
@@ -2434,12 +2487,12 @@
           (let* ((pa (uf-find-lazy p a))
                  (pb (uf-find-lazy p b)))
             (if (fx= pa pb)
-              (let (((p0 !i32-vec) (if (fx< (i32-vec-ref p pa) 0) (i32-vec-set p pa pa) p)))
+              (let (((p0 !i32-vec) (if (fx< (i32-vec-ref p pa) 0) (c-i32-set p pa pa) p)))
                 (uf-compress-lazy p0 a pa))
               (let* ((lo (if (fx< pa pb) pa pb))
                      (hi (if (fx< pa pb) pb pa))
-                     ((p0 !i32-vec) (if (fx< (i32-vec-ref p lo) 0) (i32-vec-set p lo lo) p))
-                     ((p1 !i32-vec) (i32-vec-set p0 hi lo)))
+                     ((p0 !i32-vec) (if (fx< (i32-vec-ref p lo) 0) (c-i32-set p lo lo) p))
+                     ((p1 !i32-vec) (c-i32-set p0 hi lo)))
                 (uf-compress-lazy (uf-compress-lazy p1 a lo) b lo))))))))
 
   (def- count-shells-parent ((parent &i32-vec) (i i64) (n i64) (nv i64) (sh i64)) -> (tuple i64 i64)

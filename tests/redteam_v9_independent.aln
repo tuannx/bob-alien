@@ -1,0 +1,1274 @@
+;;; redteam_v9_independent.aln -- Independent pure-Alien adversarial red-team suite for bob-alien v9.
+;;; ZERO Python calls. Attacks:
+;;;   1. Analytic B-Rep STEP AP214 (--step-mode analytic) + independent ISO-10303-21 audit + build/bob-cad
+;;;   2. Pure-Alien companion toolchain: bob-mcp, bob-live, bob-glb-{merge,shapes,uv}, bob-totex, bob-srgb-convert, bob-fbx-build
+;;;   3. Engine, render, denoiser, fur, weather, thread determinism, ALIEN_MAX_HEAP OOM, --perturb-eps
+;;; Run (compiled ELF): /tmp/v9_rt/redteam-v9 [--bob P] [--bob-cad P] [--bob-mcp P] [--bob-live P] [--tools-dir D] [--only step|tools|engine|all] [--out-json P]
+
+(import bob_base :as bb)
+(import crypto_hash :as ch)
+(import json :as json)
+(import sh :as sh)
+
+(type JV dyn)
+
+(def- (jraw a b) ((x a)) -> b
+  (get (map 0 x) 0))
+
+(def- (jhas a) ((obj a) (k str)) -> bool
+  (and (mapp obj) (not (null (get (jraw obj) k)))))
+
+(def- (jget a b) ((obj a) (k str)) -> b
+  (jraw (get (jraw obj) k)))
+
+(def- (jval->f64 a) ((v a)) -> f64
+  (cond
+    ((f64p v) (jraw v))
+    ((fixnump v) (f64 (jraw v)))
+    (t 0.0)))
+
+(def- (jval->i64 a) ((v a)) -> i64
+  (cond
+    ((fixnump v) (jraw v))
+    ((f64p v) (bb/safe-f64->i64 (jraw v)))
+    (t 0)))
+
+(def- pi-f64 () -> f64 3.141592653589793)
+
+(def- f64-abs ((x f64)) -> f64
+  (if (f64< x 0.0) (f64- 0.0 x) x))
+
+(def- f64-finite-p ((x f64)) -> bool
+  (and (f64= x x) (f64= (f64- x x) 0.0)))
+
+;; --------------------------------------------------------------------------
+;; Config, Result record, and I/O helpers
+;; --------------------------------------------------------------------------
+
+(struct RtCfg
+  (bob str)
+  (bob-cad str)
+  (bob-mcp str)
+  (bob-live str)
+  (tools-dir str)
+  (only str)
+  (out-json str)
+  (tmp-dir str))
+
+(struct RtRec
+  (group str)
+  (name str)
+  (status str)
+  (rc i64)
+  (detail str))
+
+(struct StepAudit
+  (hdr-ok bool)
+  (defs i64)
+  (dups i64)
+  (dangling i64)
+  (nonfinite i64)
+  (solids i64)
+  (planes i64)
+  (cyls i64)
+  (spheres i64)
+  (cones i64)
+  (tori i64)
+  (err str))
+
+(def- write-stdout ((s str)) -> i64 !io
+  (sys-fd-write-bytes 1 s 0 (len s)))
+
+(def- try-write ((path str) (data str)) -> bool (!fs !try)
+  (let ((tr (xa-try (lambda () -> bool (bytes-write-file data path 420)))))
+    (and (eq (at tr 0) 'ok) (at tr 1))))
+
+(def- try-read ((path str)) -> (? str) (!fs-ro !try)
+  (let ((tr (xa-try (lambda () -> str (read-file path)))))
+    (if (eq (at tr 0) 'ok) (at tr 1) nil)))
+
+(def- try-unlink ((path str)) -> bool (!fs !try)
+  (let ((tr (xa-try (lambda () -> bool (sys-unlink path)))))
+    (eq (at tr 0) 'ok)))
+
+(def- bytes-to-hex-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let* ((hex "0123456789abcdef")
+           (b (byte s i))
+           ((s1 !strbuf) (strbuf-push-byte! sb (byte hex (fxshr b 4))))
+           ((s2 !strbuf) (strbuf-push-byte! s1 (byte hex (fxand b 15)))))
+      (bytes-to-hex-loop s (fx+ i 1) n s2))))
+
+(def- sha256-hex ((s str)) -> str
+  (bytes-to-hex-loop (ch/digest s) 0 32 (strbuf-new 64)))
+
+(def- repeat-byte-loop ((b i64) (cnt i64) (sb !strbuf)) -> str
+  (if (fx<= cnt 0)
+    (strbuf-to-str sb)
+    (repeat-byte-loop b (fx- cnt 1) (strbuf-push-byte! sb b))))
+
+(def- repeat-byte ((b i64) (cnt i64)) -> str
+  (repeat-byte-loop b cnt (strbuf-new (if (fx> cnt 0) cnt 1))))
+
+(def- repeat-str-loop ((unit str) (cnt i64) (sb !strbuf)) -> str
+  (if (fx<= cnt 0)
+    (strbuf-to-str sb)
+    (repeat-str-loop unit (fx- cnt 1) (strbuf-push-str! sb unit))))
+
+(def- repeat-str ((unit str) (cnt i64)) -> str
+  (repeat-str-loop unit cnt (strbuf-new (if (fx> cnt 0) (fx* cnt (len unit)) 1))))
+
+(def- push-u32-le ((sb !strbuf) (v i64)) -> !strbuf
+  (let* (((s1 !strbuf) (strbuf-push-byte! sb (fxand v 255)))
+         ((s2 !strbuf) (strbuf-push-byte! s1 (fxand (fxshr v 8) 255)))
+         ((s3 !strbuf) (strbuf-push-byte! s2 (fxand (fxshr v 16) 255))))
+    (strbuf-push-byte! s3 (fxand (fxshr v 24) 255))))
+
+(def- push-u32-be ((sb !strbuf) (v i64)) -> !strbuf
+  (let* (((s1 !strbuf) (strbuf-push-byte! sb (fxand (fxshr v 24) 255)))
+         ((s2 !strbuf) (strbuf-push-byte! s1 (fxand (fxshr v 16) 255)))
+         ((s3 !strbuf) (strbuf-push-byte! s2 (fxand (fxshr v 8) 255))))
+    (strbuf-push-byte! s3 (fxand v 255))))
+
+(def- rd-u32-be ((s str) (off i64)) -> i64
+  (fxor (fxshl (byte s off) 24)
+    (fxor (fxshl (byte s (fx+ off 1)) 16)
+      (fxor (fxshl (byte s (fx+ off 2)) 8)
+            (byte s (fx+ off 3))))))
+
+(def- png-dims ((raw str)) -> (tuple bool i64 i64)
+  (if (and (fx>= (len raw) 26)
+           (fx= (byte raw 0) 137) (fx= (byte raw 1) 80)
+           (fx= (byte raw 2) 78) (fx= (byte raw 3) 71)
+           (fx= (byte raw 4) 13) (fx= (byte raw 5) 10)
+           (fx= (byte raw 6) 26) (fx= (byte raw 7) 10))
+    (vec t (rd-u32-be raw 16) (rd-u32-be raw 20))
+    (vec nil 0 0)))
+
+(def- trunc-s ((s str) (max-n i64)) -> str
+  (let* ((trimmed (bb/str-trim s))
+         (n (len trimmed))
+         (cut (if (fx> n max-n) (sub trimmed 0 max-n) trimmed)))
+    (replace-nl cut 0 (len cut) (strbuf-new (len cut)))))
+
+(def- replace-nl ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let ((c (byte s i)))
+      (replace-nl s (fx+ i 1) n
+                  (strbuf-push-byte! sb (if (or (fx= c 10) (fx= c 13)) 32 c))))))
+
+(def- crash-text-p ((s str)) -> bool
+  (let ((lo (bb/str-lower s)))
+    (or (bb/str-has lo "segmentation fault")
+        (bb/str-has lo "sigsegv")
+        (bb/str-has lo "sigabrt")
+        (bb/str-has lo "sigbus")
+        (bb/str-has lo "sigfpe")
+        (bb/str-has lo "core dumped")
+        (bb/str-has lo "alien panic")
+        (bb/str-has lo "double free")
+        (bb/str-has lo "stack overflow"))))
+
+(def- signal-rc-p ((rc i64)) -> bool
+  (or (fx< rc 0) (fx>= rc 128)))
+
+(def- clean-rc-p ((rc i64) (stderr str)) -> bool
+  (and (not (signal-rc-p rc)) (not (crash-text-p stderr))))
+
+(def- run-to ((secs str) (argv (list (? str))) (stdin (? str))) -> (tuple i64 str str) !exec
+  (let ((full (cons "timeout" (cons "-k" (cons "2" (cons secs argv))))))
+    (sh/exec-cmd full stdin)))
+
+(def- run-to-env ((secs str) (envs (list (pair str (? str)))) (argv (list (? str))) (stdin (? str))) -> (tuple i64 str str) !exec
+  (let ((full (cons "timeout" (cons "-k" (cons "2" (cons secs argv))))))
+    (sh/exec-env envs full stdin)))
+
+(def- str-list->opt ((xs (list str))) -> (list (? str))
+  (str-list->opt-loop xs nil))
+
+(def- str-list->opt-loop ((xs (list str)) (acc (list (? str)))) -> (list (? str))
+  (if (null xs)
+    (reverse acc)
+    (str-list->opt-loop (cdr xs) (cons (car xs) acc))))
+
+(def- emit-rec ((acc (list RtRec)) (grp str) (name str) (status str) (rc i64) (detail str)) -> (list RtRec) !io
+  (let* ((d (trunc-s detail 220))
+         (tag (cond
+                ((equal status "pass") "PASS")
+                ((equal status "info") "INFO")
+                (t "FAIL")))
+         (_ (write-stdout (cat "[" tag "] " grp "/" name " (rc=" (number-to-string rc) "): " d "\n"))))
+    (cons (make-rtrec grp name status rc d) acc)))
+
+(def- tool-path ((cfg RtCfg) (name str)) -> str
+  (sh/path-join (rtcfg-tools-dir cfg) name))
+
+(def- tmp-path ((cfg RtCfg) (name str)) -> str
+  (sh/path-join (rtcfg-tmp-dir cfg) name))
+
+(def- want-group-p ((cfg RtCfg) (grp str)) -> bool
+  (let ((o (rtcfg-only cfg)))
+    (or (equal o "all") (equal o grp))))
+
+;; --------------------------------------------------------------------------
+;; Independent pure-Alien ISO-10303-21 STEP auditor
+;; --------------------------------------------------------------------------
+
+(def- digit-p ((c i64)) -> bool
+  (and (fx>= c 48) (fx<= c 57)))
+
+(def- ident-p ((c i64)) -> bool
+  (or (and (fx>= c 65) (fx<= c 90))
+      (and (fx>= c 97) (fx<= c 122))
+      (digit-p c)
+      (fx= c 95)))
+
+(def- ws-p ((c i64)) -> bool
+  (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13)))
+
+(def- skip-ws ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (ws-p (byte s i)))
+    (skip-ws s (fx+ i 1) n)
+    i))
+
+(def- scan-uint ((s str) (i i64) (n i64) (acc i64)) -> (pair i64 i64)
+  (if (and (fx< i n) (digit-p (byte s i)))
+    (if (fx> acc 90000000000000000)
+      (scan-uint s (fx+ i 1) n acc)
+      (scan-uint s (fx+ i 1) n (fx+ (fx* acc 10) (fx- (byte s i) 48))))
+    (cons i acc)))
+
+(def- scan-ident ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (ident-p (byte s i)))
+    (scan-ident s (fx+ i 1) n)
+    i))
+
+(def- skip-step-str ((s str) (i i64) (n i64)) -> i64
+  (cond
+    ((fx>= i n) i)
+    ((fx= (byte s i) 39)
+     (if (and (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 39))
+       (skip-step-str s (fx+ i 2) n)
+       (fx+ i 1)))
+    (t (skip-step-str s (fx+ i 1) n))))
+
+(def- count-dangling ((refs (list i64)) (defs (map i64 i64)) (acc i64)) -> i64
+  (if (null refs)
+    acc
+    (let ((id (car refs)))
+      (count-dangling (cdr refs) defs (if (fx= (get-or defs id 0) 0) (fx+ acc 1) acc)))))
+
+(def- nonfinite-word-p ((w str)) -> bool
+  (let ((lo (bb/str-lower w)))
+    (or (equal lo "nan")
+        (equal lo "inf")
+        (equal lo "infinity")
+        (equal lo "qnan")
+        (equal lo "snan"))))
+
+(def- scan-step-data ((s str) (i i64) (n i64) (at-stmt bool)
+                      (defs (map i64 i64)) (refs (list i64))
+                      (n-defs i64) (n-dups i64) (n-nonfin i64)
+                      (n-solids i64) (n-planes i64) (n-cyls i64)
+                      (n-spheres i64) (n-cones i64) (n-tori i64))
+  -> (tuple i64 i64 i64 i64 i64 i64 i64 i64 i64 i64)
+  (if (fx>= i n)
+    (vec n-defs n-dups (count-dangling refs defs 0) n-nonfin
+         n-solids n-planes n-cyls n-spheres n-cones n-tori)
+    (let ((c (byte s i)))
+      (cond
+        ((ws-p c)
+         (scan-step-data s (fx+ i 1) n at-stmt defs refs
+                         n-defs n-dups n-nonfin n-solids n-planes n-cyls n-spheres n-cones n-tori))
+        ((fx= c 39)
+         (scan-step-data s (skip-step-str s (fx+ i 1) n) n nil defs refs
+                         n-defs n-dups n-nonfin n-solids n-planes n-cyls n-spheres n-cones n-tori))
+        ((and (fx= c 47) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 42))
+         (let ((endc (bb/str-find-from s "*/" (fx+ i 2))))
+           (scan-step-data s (if (fx< endc 0) n (fx+ endc 2)) n at-stmt defs refs
+                           n-defs n-dups n-nonfin n-solids n-planes n-cyls n-spheres n-cones n-tori)))
+        ((fx= c 59)
+         (scan-step-data s (fx+ i 1) n t defs refs
+                         n-defs n-dups n-nonfin n-solids n-planes n-cyls n-spheres n-cones n-tori))
+        ((fx= c 35)
+         (let* ((pr (scan-uint s (fx+ i 1) n 0))
+                (j (car pr))
+                (id (cdr pr)))
+           (if (fx= j (fx+ i 1))
+             (scan-step-data s (fx+ i 1) n nil defs refs
+                             n-defs n-dups (fx+ n-nonfin 1) n-solids n-planes n-cyls n-spheres n-cones n-tori)
+             (let ((k (skip-ws s j n)))
+               (if (and at-stmt (fx< k n) (fx= (byte s k) 61))
+                 (let* ((dup (fx> (get-or defs id 0) 0))
+                        (defs2 (put defs id 1))
+                        (m0 (skip-ws s (fx+ k 1) n))
+                        (m1 (scan-ident s m0 n))
+                        (kw (sub s m0 m1))
+                        (sol2 (if (equal kw "MANIFOLD_SOLID_BREP") (fx+ n-solids 1) n-solids))
+                        (pln2 (if (equal kw "PLANE") (fx+ n-planes 1) n-planes))
+                        (cyl2 (if (equal kw "CYLINDRICAL_SURFACE") (fx+ n-cyls 1) n-cyls))
+                        (sph2 (if (equal kw "SPHERICAL_SURFACE") (fx+ n-spheres 1) n-spheres))
+                        (con2 (if (equal kw "CONICAL_SURFACE") (fx+ n-cones 1) n-cones))
+                        (tor2 (if (equal kw "TOROIDAL_SURFACE") (fx+ n-tori 1) n-tori)))
+                   (scan-step-data s m1 n nil defs2 refs
+                                   (fx+ n-defs 1) (if dup (fx+ n-dups 1) n-dups) n-nonfin
+                                   sol2 pln2 cyl2 sph2 con2 tor2))
+                 (scan-step-data s j n nil defs (cons id refs)
+                                 n-defs n-dups n-nonfin n-solids n-planes n-cyls n-spheres n-cones n-tori))))))
+        ((ident-p c)
+         (let* ((j (scan-ident s i n))
+                (w (sub s i j)))
+           (if (equal w "ENDSEC")
+             (vec n-defs n-dups (count-dangling refs defs 0) n-nonfin
+                  n-solids n-planes n-cyls n-spheres n-cones n-tori)
+             (scan-step-data s j n nil defs refs
+                             n-defs n-dups (if (nonfinite-word-p w) (fx+ n-nonfin 1) n-nonfin)
+                             n-solids n-planes n-cyls n-spheres n-cones n-tori))))
+        (t
+         (scan-step-data s (fx+ i 1) n nil defs refs
+                         n-defs n-dups n-nonfin n-solids n-planes n-cyls n-spheres n-cones n-tori))))))
+
+(def- audit-step-text ((txt str)) -> StepAudit
+  (let* ((trim-end (bb/str-ends-with txt "END-ISO-10303-21;\n"))
+         (trim-end2 (or trim-end (bb/str-ends-with txt "END-ISO-10303-21;")))
+         (starts (bb/str-starts-with txt "ISO-10303-21;"))
+         (hpos (bb/str-find txt "HEADER;"))
+         (dpos (bb/str-find txt "DATA;"))
+         (epos (if (fx>= hpos 0) (bb/str-find-from txt "ENDSEC;" hpos) -1))
+         (epos2 (if (fx>= dpos 0) (bb/str-find-from txt "ENDSEC;" dpos) -1))
+         (hdr-ok (and starts trim-end2 (fx>= hpos 0) (fx> epos hpos) (fx> dpos epos) (fx> epos2 dpos))))
+    (if (not hdr-ok)
+      (make-stepaudit nil 0 0 0 0 0 0 0 0 0 0 "missing/invalid ISO-10303-21 HEADER/DATA/ENDSEC")
+      (let ((sc (scan-step-data txt (fx+ dpos 5) (len txt) t (make-map) nil 0 0 0 0 0 0 0 0 0)))
+        (make-stepaudit t (at sc 0) (at sc 1) (at sc 2) (at sc 3)
+                        (at sc 4) (at sc 5) (at sc 6) (at sc 7) (at sc 8) (at sc 9) "")))))
+
+(def- parse-cad-vol ((out str)) -> (tuple bool f64 i64 i64 str)
+  (let ((pr (json/parse out)))
+    (if (or (not (car pr)) (not (mapp (cdr pr))))
+      (vec nil 0.0 0 0 "cad json parse failed")
+      (let* ((r2 (jraw (cdr pr)))
+             (has-sol (jhas r2 "solids"))
+             (sols (if has-sol (jget r2 "solids") (vec)))
+             (ns (if (vecp sols) (vec-len (jraw sols)) 0))
+             (vol
+               (cond
+                 ((jhas r2 "total_volume")
+                  (jval->f64 (jget r2 "total_volume")))
+                 ((jhas r2 "volume") (jval->f64 (jget r2 "volume")))
+                 ((vecp sols) (sum-solid-vols (jraw sols) 0 ns 0.0))
+                 (t 0.0)))
+             (ents (if (jhas r2 "entities") (jget r2 "entities") (map)))
+             (tori (if (and (mapp ents) (jhas ents "ToroidalSurface"))
+                     (jval->i64 (jget ents "ToroidalSurface"))
+                     0)))
+        (vec t vol ns tori "")))))
+
+(def- sum-solid-vols ((xs (vec JV)) (i i64) (n i64) (acc f64)) -> f64
+  (if (fx>= i n)
+    acc
+    (let* ((s (vec-ref xs i))
+           (v (if (and (mapp s) (jhas s "volume")) (jval->f64 (jget s "volume")) 0.0)))
+      (sum-solid-vols xs (fx+ i 1) n (f64+ acc v)))))
+
+;; --------------------------------------------------------------------------
+;; Group 1: Analytic B-Rep STEP AP214 & bob-cad attack suite
+;; --------------------------------------------------------------------------
+
+(def- run-step-case ((cfg RtCfg) (acc (list RtRec)) (name str) (script str)
+                     (scene-flag bool) (exp-vol f64) (vol-tol f64)
+                     (forbid-torus bool) (expect-kind str)) -> (list RtRec) (!io !exec !fs !fs-ro !try)
+  (let* ((sf (tmp-path cfg (cat name ".step")))
+         (_u (try-unlink sf))
+         (args0 (if scene-flag
+                  (list (rtcfg-bob cfg) "eval" "--json" "--scene" "--out" sf "--step-mode" "analytic" "-")
+                  (list (rtcfg-bob cfg) "eval" "--json" "--out" sf "--step-mode" "analytic" "-")))
+         (r (run-to "30" (str-list->opt args0) (cat "units(\"mm\")\n" script)))
+         (rc (at r 0))
+         (out (at r 1))
+         (err (at r 2)))
+    (cond
+      ((not (clean-rc-p rc err))
+       (emit-rec acc "step" name "fail" rc (cat "CRASH/SIGNAL: " err)))
+      ((not (fx= rc 0))
+       (emit-rec acc "step" name "fail" rc (cat "bob eval failed: " out " " err)))
+      (t
+       (let ((txt (if-some (d (try-read sf)) d "")))
+         (if (fx= (len txt) 0)
+           (emit-rec acc "step" name "fail" rc "empty/missing STEP output")
+           (let* ((au (audit-step-text txt))
+                  (cr (run-to "20" (list (rtcfg-bob-cad cfg) sf) ""))
+                  (crc (at cr 0))
+                  (cout (at cr 1))
+                  (cerr (at cr 2))
+                  (cv (if (fx= crc 0) (parse-cad-vol cout) (vec nil 0.0 0 0 (cat "cad rc=" (number-to-string crc) " " cerr))))
+                  (cad-ok (at cv 0))
+                  (cvol (at cv 1))
+                  (cns (at cv 2))
+                  (rel (if (and cad-ok (f64> exp-vol 0.0) (f64-finite-p cvol))
+                         (f64/ (f64-abs (f64- cvol exp-vol)) exp-vol)
+                         0.0))
+                  (bad-hdr (not (stepaudit-hdr-ok au)))
+                  (bad-dup (fx> (stepaudit-dups au) 0))
+                  (bad-dng (fx> (stepaudit-dangling au) 0))
+                  (bad-nf (fx> (stepaudit-nonfinite au) 0))
+                  (bad-tor (and forbid-torus (fx> (stepaudit-tori au) 0)))
+                  (bad-kind (cond
+                              ((equal expect-kind "cyl") (fx= (stepaudit-cyls au) 0))
+                              ((equal expect-kind "sph") (fx= (stepaudit-spheres au) 0))
+                              ((equal expect-kind "cone") (fx= (stepaudit-cones au) 0))
+                              (t nil)))
+                  (bad-vol (and (f64> exp-vol 0.0) cad-ok (or (not (f64-finite-p cvol)) (f64> rel vol-tol))))
+                  (cad-crash (not (clean-rc-p crc cerr)))
+                  (stats (cat "bytes=" (number-to-string (len txt))
+                              " defs=" (number-to-string (stepaudit-defs au))
+                              " dup=" (number-to-string (stepaudit-dups au))
+                              " dng=" (number-to-string (stepaudit-dangling au))
+                              " nf=" (number-to-string (stepaudit-nonfinite au))
+                              " pln=" (number-to-string (stepaudit-planes au))
+                              " cyl=" (number-to-string (stepaudit-cyls au))
+                              " sph=" (number-to-string (stepaudit-spheres au))
+                              " con=" (number-to-string (stepaudit-cones au))
+                              " tor=" (number-to-string (stepaudit-tori au))
+                              " cad_sol=" (number-to-string cns)
+                              " cad_vol=" (bb/fmt-fixed cvol 3)
+                              (if (f64> exp-vol 0.0) (cat " rel_err=" (bb/fmt-fixed rel 6)) "")))
+                  (fail-msg (cond
+                              (bad-hdr (stepaudit-err au))
+                              (cad-crash (cat "bob-cad CRASH: " cerr))
+                              (bad-dup "duplicate #id")
+                              (bad-dng "dangling #id ref")
+                              (bad-nf "non-finite token in DATA")
+                              (bad-tor "bogus TOROIDAL_SURFACE on non-torus/degenerate mesh")
+                              (bad-kind (cat "expected analytic surface missing: " expect-kind))
+                              ((not cad-ok) (at cv 4))
+                              (bad-vol (cat "volume rel_err exceeds tol=" (bb/fmt-fixed vol-tol 4)))
+                              (t ""))))
+             (cond
+               ((fx> (len fail-msg) 0)
+                (emit-rec acc "step" name "fail" crc (cat fail-msg " | " stats)))
+               ((and (equal expect-kind "tor") (fx= (stepaudit-tori au) 0))
+                (emit-rec acc "step" name "info" crc (cat "NO_TOROIDAL_SURFACE (baseline fallback) | " stats)))
+               (t (emit-rec acc "step" name "pass" crc stats))))))))))
+
+(def- run-cad-bad ((cfg RtCfg) (acc (list RtRec)) (name str) (content str) (extra (list str))) -> (list RtRec) (!io !exec !fs !try)
+  (let* ((sf (tmp-path cfg (cat name ".step")))
+         (_w (try-write sf content))
+         (argv (str-list->opt (append (list (rtcfg-bob-cad cfg)) (append extra (list sf)))))
+         (r (run-to "15" argv ""))
+         (rc (at r 0))
+         (out (at r 1))
+         (err (at r 2)))
+    (cond
+      ((not (clean-rc-p rc err))
+       (emit-rec acc "step" name "fail" rc (cat "CRASH/SIGNAL/PANIC: " err)))
+      ((fx= rc 124)
+       (emit-rec acc "step" name "fail" rc "TIMEOUT/HANG on malformed STEP"))
+      ((fx= rc 0)
+       (emit-rec acc "step" name "info" rc (cat "accepted malformed STEP rc=0: " (trunc-s out 120))))
+      (t
+       (emit-rec acc "step" name "pass" rc (cat "cleanly rejected: " (trunc-s (cat err " " out) 120)))))))
+
+(def- build-deep-chain ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx> i n)
+    (strbuf-to-str sb)
+    (let ((line (cat "#" (number-to-string i) "=PRODUCT_DEFINITION_FORMATION('p','',"
+                     "#" (number-to-string (if (fx= i n) 1 (fx+ i 1))) ");\n")))
+      (build-deep-chain (fx+ i 1) n (strbuf-push-str! sb line)))))
+
+(def- step-hdr-prefix () -> str
+  (cat "ISO-10303-21;\n"
+       "HEADER;\n"
+       "FILE_DESCRIPTION((''),'2;1');\n"
+       "FILE_NAME('','1980-01-01T00:00:00',(''),(''),'rt','rt','');\n"
+       "FILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));\n"
+       "ENDSEC;\nDATA;\n"))
+
+(def- run-step-suite ((cfg RtCfg) (acc (list RtRec))) -> (list RtRec) (!io !exec !fs !fs-ro !try)
+  (let* ((pi (pi-f64))
+         (pi2 (f64* pi pi))
+         (a1 (run-step-case cfg acc "box" "a = box(10, 20, 30)\n" nil 6000.0 0.001 t ""))
+         (a2 (run-step-case cfg a1 "cyl" "a = cyl(5, 20, segs=48)\n" nil (f64* pi 500.0) 0.02 t "cyl"))
+         (a3 (run-step-case cfg a2 "sphere" "a = sphere(10, segs=48, rings=24)\n" nil (f64* (f64/ 4.0 3.0) (f64* pi 1000.0)) 0.03 t "sph"))
+         (a4 (run-step-case cfg a3 "cone" "a = cone(r0=10, r1=0, h=20, segs=48)\n" nil (f64/ (f64* pi 2000.0) 3.0) 0.03 t "cone"))
+         (a5 (run-step-case cfg a4 "frustum" "a = cone(r0=10, r1=5, h=20, segs=48)\n" nil (f64/ (f64* (f64* pi 20.0) 175.0) 3.0) 0.03 t "cone"))
+         (a6 (run-step-case cfg a5 "box_hole" "a = box(20, 20, 10) | cut(cyl(5, 14, segs=48))\n" nil (f64- 4000.0 (f64* pi 250.0)) 0.02 t "cyl"))
+         (a7 (run-step-case cfg a6 "box_2hole" "a = box(30, 20, 10) | cut(cyl(4, 14, segs=48, at=(-7,0,0))) | cut(cyl(3, 14, segs=48, at=(7,0,0)))\n" nil (f64- 6000.0 (f64* pi 250.0)) 0.02 t "cyl"))
+         (a8 (run-step-case cfg a7 "torus_std" "a = torus(20, 5, segs=48, rings=24)\n" nil (f64* 2.0 (f64* pi2 500.0)) 0.06 nil "tor"))
+         (a9 (run-step-case cfg a8 "torus_rotated" "a = torus(20, 5, segs=48, rings=24, rot=(37, 53, 19))\n" nil (f64* 2.0 (f64* pi2 500.0)) 0.06 nil "tor"))
+         (a10 (run-step-case cfg a9 "torus_translated" "a = torus(20, 5, segs=48, rings=24, at=(100, -50, 25))\n" nil (f64* 2.0 (f64* pi2 500.0)) 0.06 nil "tor"))
+         (a11 (run-step-case cfg a10 "torus_thin" "a = torus(50, 2, segs=48, rings=24)\n" nil (f64* 2.0 (f64* pi2 200.0)) 0.06 nil "tor"))
+         (a12 (run-step-case cfg a11 "torus_thick" "a = torus(10, 8, segs=48, rings=24)\n" nil (f64* 2.0 (f64* pi2 640.0)) 0.06 nil "tor"))
+         (a13 (run-step-case cfg a12 "torus_horn" "a = torus(5, 5, segs=32, rings=16)\n" nil 0.0 0.5 t ""))
+         (a14 (run-step-case cfg a13 "torus_spindle" "a = torus(5, 8, segs=32, rings=16)\n" nil 0.0 0.5 t ""))
+         (a15 (run-step-case cfg a14 "torus_lowres" "a = torus(20, 5, segs=6, rings=6)\n" nil 0.0 0.5 t ""))
+         (a16 (run-step-case cfg a15 "torus_giant" "a = torus(10000, 500, segs=48, rings=24, at=(10000, -10000, 5000))\n" nil 0.0 0.5 nil "tor"))
+         (a17 (run-step-case cfg a16 "torus_tiny" "a = torus(0.01, 0.0025, segs=48, rings=24)\n" nil 0.0 0.5 nil "tor"))
+         (a18 (run-step-case cfg a17 "multipart_scene"
+                            (cat "p1 = box(10,10,10,at=(-40,0,0))\n"
+                                 "p2 = cyl(5,20,segs=32,at=(-15,0,0))\n"
+                                 "p3 = sphere(7,segs=32,rings=16,at=(10,0,0))\n"
+                                 "p4 = cone(r0=6,r1=0,h=15,segs=32,at=(35,0,0))\n"
+                                 "p5 = torus(10,3,segs=32,rings=16,at=(70,0,0))\n")
+                            t 0.0 0.5 nil ""))
+         ;; Malformed / truncated / cyclic STEP rejection tests on bob-cad
+         (a19 (run-cad-bad cfg a18 "cad_empty" "" nil))
+         (a20 (run-cad-bad cfg a19 "cad_trunc_header" "ISO-10303-21;\nHEADER;\nFILE_DESC" nil))
+         (a21 (run-cad-bad cfg a20 "cad_trunc_data" (cat (step-hdr-prefix) "#1=MANIFOLD_SOLID_BREP('x',#2") nil))
+         (a22 (run-cad-bad cfg a21 "cad_cyclic_solid"
+                           (cat (step-hdr-prefix) "#1=MANIFOLD_SOLID_BREP('c',#1);\n#2=CLOSED_SHELL('',(#2));\nENDSEC;\nEND-ISO-10303-21;\n") nil))
+         (a23 (run-cad-bad cfg a22 "cad_cyclic_face"
+                           (cat (step-hdr-prefix)
+                                "#1=MANIFOLD_SOLID_BREP('c',#2);\n"
+                                "#2=CLOSED_SHELL('',(#3));\n"
+                                "#3=ADVANCED_FACE('',(#4),#5,.T.);\n"
+                                "#4=FACE_OUTER_BOUND('',#3,.T.);\n"
+                                "#5=PLANE('',#5);\n"
+                                "ENDSEC;\nEND-ISO-10303-21;\n") nil))
+         (a24 (run-cad-bad cfg a23 "cad_deep_chain_120"
+                           (cat (step-hdr-prefix) (build-deep-chain 1 120 (strbuf-new 4096)) "ENDSEC;\nEND-ISO-10303-21;\n") nil))
+         (a25 (run-cad-bad cfg a24 "cad_dangling_ref"
+                           (cat (step-hdr-prefix) "#1=MANIFOLD_SOLID_BREP('d',#999999);\nENDSEC;\nEND-ISO-10303-21;\n") nil))
+         (a26 (run-cad-bad cfg a25 "cad_dup_id"
+                           (cat (step-hdr-prefix) "#1=CARTESIAN_POINT('',(0.,0.,0.));\n#1=CARTESIAN_POINT('',(1.,1.,1.));\nENDSEC;\nEND-ISO-10303-21;\n") nil))
+         (a27 (run-cad-bad cfg a26 "cad_nan_inf"
+                           (cat (step-hdr-prefix) "#1=CARTESIAN_POINT('',(NaN,Inf,-Inf));\nENDSEC;\nEND-ISO-10303-21;\n") nil))
+         (a27b (run-cad-bad cfg a27 "cad_self_cycle_curve"
+                            (cat (step-hdr-prefix) "#10=EDGE_CURVE('',#10,#10,#10,.T.);\n#1=MANIFOLD_SOLID_BREP('c',#10);\nENDSEC;\nEND-ISO-10303-21;\n") nil))
+         (a28 (let* ((bx (tmp-path cfg "box.step"))
+                     (r (run-to "10" (list (rtcfg-bob-cad cfg) "--point" "abc" "0" "0" bx) "")))
+                (if (and (clean-rc-p (at r 0) (at r 2)) (not (fx= (at r 0) 0)))
+                  (emit-rec a27b "step" "cad_point_bad_arg" "pass" (at r 0) "cleanly rejected")
+                  (emit-rec a27b "step" "cad_point_bad_arg" "fail" (at r 0) (cat (at r 1) " " (at r 2))))))
+         (a29 (let* ((bx (tmp-path cfg "box.step"))
+                     (r (run-to "10" (list (rtcfg-bob-cad cfg) "--point" "1e30" "1e30" "1e30" bx) "")))
+                (if (clean-rc-p (at r 0) (at r 2))
+                  (emit-rec a28 "step" "cad_point_extreme" "pass" (at r 0) (trunc-s (at r 1) 120))
+                  (emit-rec a28 "step" "cad_point_extreme" "fail" (at r 0) (at r 2)))))
+         (a30 (let ((r (run-to "10" (list (rtcfg-bob-cad cfg) (tmp-path cfg "missing_999.step")) "")))
+                (if (and (clean-rc-p (at r 0) (at r 2)) (not (fx= (at r 0) 0)))
+                  (emit-rec a29 "step" "cad_missing_file" "pass" (at r 0) "cleanly rejected")
+                  (emit-rec a29 "step" "cad_missing_file" "fail" (at r 0) (cat (at r 1) " " (at r 2)))))))
+    a30))
+
+;; --------------------------------------------------------------------------
+;; Group 2a: bob-mcp attack suite
+;; --------------------------------------------------------------------------
+
+(def- run-mcp-session ((cfg RtCfg) (envs (list (pair str (? str)))) (cwd str) (input-lines str) (wait-s str)) -> (tuple i64 str str) (!exec !fs !try)
+  (let* ((ef (tmp-path cfg (cat "mcp_" (sh/rand-hex 4) ".in")))
+         (_ (try-write ef input-lines))
+         (feed (if (fx> (len wait-s) 0)
+                 (cat "(cat '" ef "'; sleep " wait-s ")")
+                 (cat "cat '" ef "'")))
+         (r (run-to-env "30" envs (list "/bin/sh" "-c" (cat feed " | (cd '" cwd "' && exec '" (rtcfg-bob-mcp cfg) "')")) "")))
+    r))
+
+(def- mcp-line-for-id ((out str) (id-tok str)) -> str
+  (let ((lines (bb/str-split-char out 10)))
+    (mcp-find-line lines 0 (vec-len lines) id-tok)))
+
+(def- mcp-find-line ((lines (vec str)) (i i64) (n i64) (id-tok str)) -> str
+  (if (fx>= i n)
+    ""
+    (let ((ln (vec-ref lines i)))
+      (if (bb/str-has ln id-tok) ln (mcp-find-line lines (fx+ i 1) n id-tok)))))
+
+(def- run-mcp-suite ((cfg RtCfg) (acc (list RtRec))) -> (list RtRec) (!io !exec !fs !fs-ro !try)
+  (let* ((mdir (tmp-path cfg "mcp_work"))
+         (_m (sh/mkdir-p mdir))
+         (envs0 (list (cons "BOB" (rtcfg-bob cfg)) (cons "BOB_MCP_DIR" mdir)))
+         ;; 0. Immediate EOF after stateless server/discover 2026-07-28
+         (r-eof (run-mcp-session cfg envs0 mdir
+                                 "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server/discover\",\"params\":{\"_meta\":{\"protocolVersion\":\"2026-07-28\"}}}\n"
+                                 ""))
+         (rc-eof (at r-eof 0))
+         (leof (mcp-line-for-id (at r-eof 1) "\"id\":1"))
+         (a1 (if (and (clean-rc-p rc-eof (at r-eof 2)) (fx= rc-eof 0) (bb/str-has leof "2026-07-28") (bb/str-has leof "supportedVersions"))
+               (emit-rec acc "tools" "mcp_discover_2026_and_eof" "pass" rc-eof "stateless 2026-07-28 + clean immediate EOF rc=0")
+               (emit-rec acc "tools" "mcp_discover_2026_and_eof" "fail" rc-eof (cat leof " err=" (at r-eof 2)))))
+         ;; 1. Async tool calls with stdin held open so worker actors finish cleanly
+         (r1 (run-mcp-session cfg envs0 mdir
+                              (cat "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"no/such/method\",\"params\":{}}\n"
+                                   "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"no_such_tool\",\"arguments\":{}}}\n"
+                                   "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"check\",\"arguments\":\"not-obj\"}}\n"
+                                   "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"check\",\"arguments\":{\"script\":123}}}\n"
+                                   "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"eval\",\"arguments\":{}}}\n"
+                                   "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"eval\",\"arguments\":{\"script\":\"a=box(1)\",\"edits\":\"bad\"}}}\n"
+                                   "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"check\",\"arguments\":{\"path\":\"../../etc/passwd\"}}}\n"
+                                   "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"check\",\"arguments\":{\"path\":\"../../../../etc/passwd.pipe\"}}}\n"
+                                   "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"check\",\"arguments\":{\"path\":\"missing_v9rt.pipe\"}}}\n"
+                                   "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"check\",\"arguments\":{\"script\":\"a = box(10,10,10)\"}}}\n"
+                                   "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"export_step_analytic\",\"arguments\":{\"script\":\"a = torus(20,5,segs=48,rings=24)\",\"out\":\"torus.step\"}}}\n")
+                              "3"))
+         (rc1 (at r1 0))
+         (o1 (at r1 1))
+         (l2 (mcp-line-for-id o1 "\"id\":2"))
+         (l3 (mcp-line-for-id o1 "\"id\":3"))
+         (l4 (mcp-line-for-id o1 "\"id\":4"))
+         (l5 (mcp-line-for-id o1 "\"id\":5"))
+         (l6 (mcp-line-for-id o1 "\"id\":6"))
+         (l7 (mcp-line-for-id o1 "\"id\":7"))
+         (l8 (mcp-line-for-id o1 "\"id\":8"))
+         (l9 (mcp-line-for-id o1 "\"id\":9"))
+         (l10 (mcp-line-for-id o1 "\"id\":10"))
+         (l11 (mcp-line-for-id o1 "\"id\":11"))
+         (l12 (mcp-line-for-id o1 "\"id\":12"))
+         (a2 (if (bb/str-has l2 "-32601")
+               (emit-rec a1 "tools" "mcp_unknown_method" "pass" rc1 "returned -32601")
+               (emit-rec a1 "tools" "mcp_unknown_method" "fail" rc1 l2)))
+         (a3 (if (and (or (bb/str-has l3 "\"error\"") (bb/str-has l3 "\"isError\":true"))
+                      (or (bb/str-has l4 "\"error\"") (bb/str-has l4 "\"isError\":true"))
+                      (or (bb/str-has l5 "\"error\"") (bb/str-has l5 "\"isError\":true"))
+                      (or (bb/str-has l6 "\"error\"") (bb/str-has l6 "\"isError\":true"))
+                      (or (bb/str-has l7 "\"error\"") (bb/str-has l7 "\"isError\":true")))
+               (emit-rec a2 "tools" "mcp_invalid_tool_args" "pass" rc1 "all 5 invalid tool calls rejected")
+               (emit-rec a2 "tools" "mcp_invalid_tool_args" "fail" rc1 (cat l3 " | " l4 " | " l5 " | " l6 " | " l7))))
+         (a4 (if (and (or (bb/str-has l8 "\"isError\":true") (bb/str-has l8 "\"error\""))
+                      (or (bb/str-has l9 "\"isError\":true") (bb/str-has l9 "\"error\""))
+                      (bb/str-has l8 ".pipe"))
+               (emit-rec a3 "tools" "mcp_path_traversal_etc" "pass" rc1 "rejected ../../etc/passwd & ../../../../etc/passwd.pipe")
+               (emit-rec a3 "tools" "mcp_path_traversal_etc" "fail" rc1 (cat l8 " | " l9))))
+         (a5 (if (or (bb/str-has l10 "\"isError\":true") (bb/str-has l10 "\"error\""))
+               (emit-rec a4 "tools" "mcp_missing_file" "pass" rc1 (trunc-s l10 140))
+               (emit-rec a4 "tools" "mcp_missing_file" "fail" rc1 l10)))
+         (a6 (if (bb/str-has l11 "VERIFIED_WATERTIGHT")
+               (emit-rec a5 "tools" "mcp_check_watertight" "pass" rc1 "VERIFIED_WATERTIGHT")
+               (emit-rec a5 "tools" "mcp_check_watertight" "fail" rc1 l11)))
+         (a7 (if (and (bb/str-has l12 "\"result\"") (not (bb/str-has l12 "\"isError\":true")))
+               (emit-rec a6 "tools" "mcp_export_step_torus" "pass" rc1 (trunc-s l12 160))
+               (emit-rec a6 "tools" "mcp_export_step_torus" "fail" rc1 l12)))
+         ;; 2. Path traversal WRITE escape check (../escaped_v9rt.pipe and ../escaped_out.glb)
+         (esc-target (sh/path-join (cfg-parent-dir mdir) "escaped_v9rt.pipe"))
+         (esc-glb (sh/path-join (cfg-parent-dir mdir) "escaped_out.glb"))
+         (_ue (try-unlink esc-target))
+         (_ug (try-unlink esc-glb))
+         (r-esc (run-mcp-session cfg envs0 mdir
+                                 (cat "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"check\",\"arguments\":{\"path\":\"../escaped_v9rt.pipe\",\"script\":\"a = box(1,1,1)\"}}}\n"
+                                      "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"eval\",\"arguments\":{\"script\":\"a = box(1,1,1)\",\"out\":\"../escaped_out.glb\"}}}\n")
+                                 "2"))
+         (esc-existed (sh/exists-p esc-target))
+         (esc-glb-existed (sh/exists-p esc-glb))
+         (_ue2 (try-unlink esc-target))
+         (_ug2 (try-unlink esc-glb))
+         (a8 (if esc-existed
+               (emit-rec a7 "tools" "mcp_path_traversal_write_escape" "fail" (at r-esc 0)
+                         (cat "SECURITY: check wrote .pipe OUTSIDE cwd via ../ : " esc-target " resp=" (trunc-s (mcp-line-for-id (at r-esc 1) "\"id\":1") 120)))
+               (emit-rec a7 "tools" "mcp_path_traversal_write_escape" "pass" (at r-esc 0) "blocked .pipe write outside cwd")))
+         (a8b (if esc-glb-existed
+                (emit-rec a8 "tools" "mcp_path_traversal_out_glb" "fail" (at r-esc 0)
+                          (cat "SECURITY: eval wrote .glb OUTSIDE cwd via ../ : " esc-glb))
+                (emit-rec a8 "tools" "mcp_path_traversal_out_glb" "pass" (at r-esc 0) "blocked .glb write outside cwd")))
+         ;; 3. Malformed JSON, binary garbage, huge 256 KB line + follow-up discover
+         (big-pad (repeat-byte 97 262144))
+         (r-big (run-mcp-session cfg envs0 mdir
+                                 (cat "{bad json\n"
+                                      "[1,2,\n"
+                                      "42\n"
+                                      "{\"jsonrpc\":\"2.0\",\"id\":90,\"method\":\"tools/call\",\"params\":{\"name\":\"check\",\"arguments\":{\"script\":\"# " big-pad "\\na=box(1)\"}}}\n"
+                                      "{\"jsonrpc\":\"2.0\",\"id\":91,\"method\":\"server/discover\",\"params\":{\"_meta\":{\"protocolVersion\":\"2026-07-28\"}}}\n")
+                                 "3"))
+         (rb-rc (at r-big 0))
+         (rb-out (at r-big 1))
+         (rb-err (at r-big 2))
+         (l90 (mcp-line-for-id rb-out "\"id\":90"))
+         (l91 (mcp-line-for-id rb-out "\"id\":91"))
+         (a9 (if (and (clean-rc-p rb-rc rb-err) (bb/str-has rb-out "-32700") (bb/str-has l90 "VERIFIED_WATERTIGHT") (bb/str-has l91 "2026-07-28"))
+               (emit-rec a8b "tools" "mcp_malformed_and_256kb_line" "pass" rb-rc "survived malformed + 256KB line; id90=VERIFIED_WATERTIGHT id91=ok")
+               (emit-rec a8b "tools" "mcp_malformed_and_256kb_line" "fail" rb-rc
+                         (cat "rc=" (number-to-string rb-rc) " id90=" (trunc-s l90 60) " id91=" (trunc-s l91 60) " err=" (trunc-s rb-err 60)))))
+         ;; 4a. strict_rollback preserves sentinel .glb output file
+         (sent-glb (sh/path-join mdir "keep.glb"))
+         (sent-glb-txt "SENTINEL_GLB_V9RT")
+         (_wg (try-write sent-glb sent-glb-txt))
+         (r-rbg (run-mcp-session cfg envs0 mdir
+                                 "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"eval\",\"arguments\":{\"script\":\"part_ok = box(1,1,1) | badop(1)\\n\",\"out\":\"keep.glb\",\"strict_rollback\":true}}}\n"
+                                 "2"))
+         (after-glb (if-some (d (try-read sent-glb)) d ""))
+         (a10g (if (and (clean-rc-p (at r-rbg 0) (at r-rbg 2)) (equal after-glb sent-glb-txt))
+                 (emit-rec a9 "tools" "mcp_strict_rollback_out_glb" "pass" (at r-rbg 0) "sentinel keep.glb preserved byte-for-byte")
+                 (emit-rec a9 "tools" "mcp_strict_rollback_out_glb" "fail" (at r-rbg 0)
+                           (cat "GLB SENTINEL CLOBBERED! after=" (trunc-s after-glb 80)))))
+         ;; 4b. strict_rollback preserves sentinel .pipe source file
+         (sent-f (sh/path-join mdir "keep.pipe"))
+         (sent-txt "part_ok = box(5, 5, 5)\n")
+         (_ws (try-write sent-f sent-txt))
+         (r-rb (run-mcp-session cfg envs0 mdir
+                                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"check\",\"arguments\":{\"path\":\"keep.pipe\",\"script\":\"part_ok = badop(1)\\n\",\"strict_rollback\":true}}}\n"
+                                "2"))
+         (after-txt (if-some (d (try-read sent-f)) d ""))
+         (a10 (if (and (clean-rc-p (at r-rb 0) (at r-rb 2)) (equal after-txt sent-txt))
+                (emit-rec a10g "tools" "mcp_strict_rollback_sentinel" "pass" (at r-rb 0) "sentinel keep.pipe preserved byte-for-byte")
+                (emit-rec a10g "tools" "mcp_strict_rollback_sentinel" "fail" (at r-rb 0)
+                          (cat "BUG: keep.pipe CLOBBERED despite ROLLED_BACK! after=" (trunc-s after-txt 80) " resp=" (trunc-s (at r-rb 1) 120)))))
+         ;; 5. BOB_FBX=1 bogus shapes (use build/bob-alien-fbx if present in tools-dir)
+         (fbx-cand (tool-path cfg "bob-alien-fbx"))
+         (fbx-bob (if (sh/file-p fbx-cand) fbx-cand (rtcfg-bob cfg)))
+         (envs-fbx (list (cons "BOB" fbx-bob) (cons "BOB_MCP_DIR" mdir) (cons "BOB_FBX" "1")))
+         (r-fbx (run-mcp-session cfg envs-fbx mdir
+                                 (cat "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}\n"
+                                      "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"eval\",\"arguments\":{\"script\":\"a=box(1)\",\"out\":\"x.fbx\",\"shapes\":{\"nonexistent\":999}}}}\n"
+                                      "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"eval\",\"arguments\":{\"script\":\"a=box(1)\",\"out\":\"x.fbx\",\"shapes\":{\"blink\":\"oops\"}}}}\n"
+                                      "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"eval\",\"arguments\":{\"script\":\"a=box(1)\",\"out\":\"x.fbx\",\"shapes\":[1,2,3]}}}\n")
+                                 "3"))
+         (fo (at r-fbx 1))
+         (fl1 (mcp-line-for-id fo "\"id\":1"))
+         (fl2 (mcp-line-for-id fo "\"id\":2"))
+         (fl3 (mcp-line-for-id fo "\"id\":3"))
+         (fl4 (mcp-line-for-id fo "\"id\":4"))
+         (a11 (if (and (clean-rc-p (at r-fbx 0) (at r-fbx 2))
+                       (bb/str-has fl1 "\"shapes\"")
+                       (or (bb/str-has fl2 "\"isError\":true") (bb/str-has fl2 "\"error\""))
+                       (or (bb/str-has fl3 "\"isError\":true") (bb/str-has fl3 "\"error\""))
+                       (or (bb/str-has fl4 "\"isError\":true") (bb/str-has fl4 "\"error\"")))
+                (emit-rec a10 "tools" "mcp_fbx_bogus_shapes" "pass" (at r-fbx 0) "shapes schema exposed; all 3 bogus shapes rejected")
+                (emit-rec a10 "tools" "mcp_fbx_bogus_shapes" "fail" (at r-fbx 0) (cat fl2 " | " fl3 " | " fl4)))))
+    a11))
+
+(def- cfg-parent-dir ((p str)) -> str
+  (sh/dirname p))
+
+;; --------------------------------------------------------------------------
+;; Group 2b: bob-live attack suite
+;; --------------------------------------------------------------------------
+
+(def- extract-url-from-json ((line str)) -> str
+  (let ((pr (json/parse line)))
+    (if (and (car pr) (jhas (cdr pr) "url"))
+      (jget (cdr pr) "url")
+      "")))
+
+(def- extract-port ((url str)) -> str
+  (let* ((a (bb/str-find url "://"))
+         (rest (if (fx>= a 0) (sub url (fx+ a 3) (len url)) url))
+         (cpos (bb/str-find rest ":"))
+         (tail (if (fx>= cpos 0) (sub rest (fx+ cpos 1) (len rest)) ""))
+         (spos (bb/str-find tail "/"))
+         (qpos (bb/str-find tail "?"))
+         (e1 (if (fx>= spos 0) spos (len tail)))
+         (e2 (if (and (fx>= qpos 0) (fx< qpos e1)) qpos e1)))
+    (sub tail 0 e2)))
+
+(def- extract-key ((url str)) -> str
+  (let ((kp (bb/str-find url "k=")))
+    (if (fx< kp 0)
+      ""
+      (let* ((tail (sub url (fx+ kp 2) (len url)))
+             (amp (bb/str-find tail "&")))
+        (if (fx>= amp 0) (sub tail 0 amp) tail)))))
+
+(def- extract-host-port ((url str)) -> str
+  (let* ((a (bb/str-find url "://"))
+         (rest (if (fx>= a 0) (sub url (fx+ a 3) (len url)) url))
+         (spos (bb/str-find rest "/")))
+    (if (fx>= spos 0) (sub rest 0 spos) rest)))
+
+(def- curl-code ((args (list str))) -> (tuple i64 str str) !exec
+  (let ((full (str-list->opt (append (list "curl" "-sS" "--max-time" "4" "-o" "/dev/null" "-w" "%{http_code}") args))))
+    (run-to "8" full "")))
+
+(def- curl-code-body ((cfg RtCfg) (tag str) (args (list str))) -> (tuple i64 str) (!exec !fs-ro !try)
+  (let* ((bf (tmp-path cfg (cat "curl_" tag ".body")))
+         (full (str-list->opt (append (list "curl" "-sS" "--max-time" "4" "-o" bf "-w" "%{http_code}") args)))
+         (r (run-to "8" full ""))
+         (code-s (bb/str-trim (at r 1)))
+         (code (match (bb/parse-i64 code-s) ((bb/Some v) v) (bb/None 0)))
+         (body (if-some (d (try-read bf)) d "")))
+    (vec code body)))
+
+(def- run-live-suite ((cfg RtCfg) (acc (list RtRec))) -> (list RtRec) (!io !exec !fs !fs-ro !try)
+  (let* ((ldir (tmp-path cfg "live_work"))
+         (_m (sh/mkdir-p ldir))
+         (pipe (sh/path-join ldir "s.pipe"))
+         (_wp (try-write pipe "a = box(1,1,1)\n"))
+         ;; 1. Local server: malformed HTTP, Host 421, XSS path, stdin EOF clean exit
+         (inf (sh/path-join ldir "stdin1"))
+         (tpf (sh/path-join ldir "tpid1"))
+         (rcf (sh/path-join ldir "rc1"))
+         (_wi (try-write inf ""))
+         (cmd1 (cat "(tail -n +1 -f -s 0.01 '" inf "' & echo $! > '" tpf "'; wait \"$!\") | "
+                    "BOB='" (rtcfg-bob cfg) "' BROWSER=true '" (rtcfg-bob-live cfg) "' '" pipe "' --json --stdin --cwd '" ldir "' 2>/dev/null; "
+                    "printf '%d' \"$?\" > '" rcf "'"))
+         (ph (proc-spawn (list "/bin/sh" "-c" cmd1)))
+         (jline (let ((ln (proc-read-line ph))) (if (null ln) "" ln)))
+         (url (extract-url-from-json jline))
+         (base (if (bb/str-ends-with url "/") (sub url 0 (fx- (len url) 1)) url))
+         (port (extract-port url))
+         (a1 (if (fx= (len port) 0)
+               (emit-rec acc "tools" "live_start" "fail" 1 (cat "no url: " jline))
+               (let* ((_sl (sys-exec (list "/bin/sleep" "0.2") ""))
+                      ;; Malformed raw HTTP requests via bash /dev/tcp
+                      (mal-sh (cat "exec 3<>/dev/tcp/127.0.0.1/" port "; printf 'GARBAGE\\r\\n\\r\\n' >&3; cat <&3 >/dev/null 2>&1; exec 3<&- 3>&-"))
+                      (_m1 (run-to "4" (list "/bin/bash" "-c" mal-sh) ""))
+                      (mal-sh2 (cat "exec 3<>/dev/tcp/127.0.0.1/" port "; printf 'GET / HTTP/9.9\\r\\nHost: 127.0.0.1:" port "\\r\\n\\r\\n' >&3; cat <&3 >/dev/null 2>&1; exec 3<&- 3>&-"))
+                      (_m2 (run-to "4" (list "/bin/bash" "-c" mal-sh2) ""))
+                      (g-alive (curl-code (list (cat base "/state"))))
+                      (r-421 (curl-code (list "-H" "Host: evil.example:8420" (cat base "/"))))
+                      (r-xss (curl-code-body cfg "xss_path" (list (cat base "/<script>alert(3)</script>"))))
+                      (ok-mal (equal (bb/str-trim (at g-alive 1)) "200"))
+                      (ok-421 (equal (bb/str-trim (at r-421 1)) "421"))
+                      (ok-xss (not (bb/str-has (at r-xss 1) "<script>alert(3)</script>")))
+                      ;; Close stdin via killing tail feeder
+                      (tpid (if-some (d (try-read tpf)) (bb/str-trim d) ""))
+                      (_kt (if (fx> (len tpid) 0) (sys-exec (list "/bin/kill" "-TERM" tpid) "") (vec 0 "" "")))
+                      (_pw (proc-wait ph))
+                      (rc-s (if-some (d (try-read rcf)) (bb/str-trim d) ""))
+                      (b1 (if ok-mal
+                            (emit-rec acc "tools" "live_malformed_http_survives" "pass" 0 "server answered 200 after malformed HTTP")
+                            (emit-rec acc "tools" "live_malformed_http_survives" "fail" 1 (cat "state code=" (at g-alive 1)))))
+                      (b2 (if ok-421
+                            (emit-rec b1 "tools" "live_host_421" "pass" 0 "DNS-rebinding Host returned 421")
+                            (emit-rec b1 "tools" "live_host_421" "fail" 1 (cat "code=" (at r-421 1)))))
+                      (b3 (if ok-xss
+                            (emit-rec b2 "tools" "live_xss_http_path" "pass" (at r-xss 0) "no raw <script> echoed")
+                            (emit-rec b2 "tools" "live_xss_http_path" "fail" (at r-xss 0) (trunc-s (at r-xss 1) 140))))
+                      (b4 (if (equal rc-s "0")
+                            (emit-rec b3 "tools" "live_stdin_eof_exit" "pass" 0 "clean exit rc=0 on stdin EOF")
+                            (emit-rec b3 "tools" "live_stdin_eof_exit" "fail" 1 (cat "rc=" rc-s)))))
+                 b4)))
+         ;; 2. --lan key enforcement (403 missing/bad ?k=, 200 valid ?k=)
+         (inf2 (sh/path-join ldir "stdin2"))
+         (tpf2 (sh/path-join ldir "tpid2"))
+         (_wi2 (try-write inf2 ""))
+         (cmd2 (cat "(tail -n +1 -f -s 0.01 '" inf2 "' & echo $! > '" tpf2 "'; wait \"$!\") | "
+                    "BOB='" (rtcfg-bob cfg) "' BROWSER=true '" (rtcfg-bob-live cfg) "' '" pipe "' --lan --json --stdin --cwd '" ldir "' 2>/dev/null"))
+         (ph2 (proc-spawn (list "/bin/sh" "-c" cmd2)))
+         (jline2 (let ((ln (proc-read-line ph2))) (if (null ln) "" ln)))
+         (url2 (extract-url-from-json jline2))
+         (key2 (extract-key url2))
+         (hp2 (extract-host-port url2))
+         (base2 (cat "http://" hp2))
+         (a2 (if (fx= (len key2) 0)
+               (let* ((tpid2 (if-some (d (try-read tpf2)) (bb/str-trim d) ""))
+                      (_kt2 (if (fx> (len tpid2) 0) (sys-exec (list "/bin/kill" "-TERM" tpid2) "") (vec 0 "" "")))
+                      (_pw2 (proc-wait ph2)))
+                 (emit-rec a1 "tools" "live_lan_key_403" "fail" 1 (cat "missing ?k= in --lan url: " url2)))
+               (let* ((_sl2 (sys-exec (list "/bin/sleep" "0.2") ""))
+                      (k-miss (curl-code (list (cat base2 "/state"))))
+                      (k-bad (curl-code (list (cat base2 "/state?k=wrongkey000"))))
+                      (k-ok (curl-code (list (cat base2 "/state?k=" key2))))
+                      (tpid2 (if-some (d (try-read tpf2)) (bb/str-trim d) ""))
+                      (_kt2 (if (fx> (len tpid2) 0) (sys-exec (list "/bin/kill" "-TERM" tpid2) "") (vec 0 "" "")))
+                      (_pw2 (proc-wait ph2)))
+                 (if (and (equal (bb/str-trim (at k-miss 1)) "403")
+                          (equal (bb/str-trim (at k-bad 1)) "403")
+                          (equal (bb/str-trim (at k-ok 1)) "200"))
+                   (emit-rec a1 "tools" "live_lan_key_403" "pass" 0 "missing=403 bad=403 valid=200")
+                   (emit-rec a1 "tools" "live_lan_key_403" "fail" 1
+                             (cat "miss=" (at k-miss 1) " bad=" (at k-bad 1) " ok=" (at k-ok 1)))))))
+         ;; 3. XSS escape in --page filename/model
+         (xpipe (sh/path-join ldir "x<script>alert(1)<script>.pipe"))
+         (xpage (sh/path-join ldir "xout.html"))
+         (_wx (try-write xpipe "b = box(1,1,1)\n"))
+         (rx (run-to-env "20" (list (cons "BOB" (rtcfg-bob cfg)))
+                         (list (rtcfg-bob-live cfg) xpipe "--page" xpage "--no-picture" "--cwd" ldir) ""))
+         (xp (if-some (d (try-read xpage)) d ""))
+         (a3 (if (and (clean-rc-p (at rx 0) (at rx 2)) (fx= (at rx 0) 0)
+                      (not (bb/str-has xp "<script>alert(1)")))
+               (emit-rec a2 "tools" "live_xss_filename_page" "pass" 0 "raw <script> absent from generated HTML")
+               (emit-rec a2 "tools" "live_xss_filename_page" "fail" (at rx 0) (cat "err=" (at rx 2)))))
+         ;; 3b. XSS escape in error/part name under --page
+         (xpipe2 (sh/path-join ldir "xerr.pipe"))
+         (xpage2 (sh/path-join ldir "xerr.html"))
+         (_wx2 (try-write xpipe2 "a = badop(\"<script>alert(2)</script>\")\n"))
+         (rx2 (run-to-env "20" (list (cons "BOB" (rtcfg-bob cfg)))
+                          (list (rtcfg-bob-live cfg) xpipe2 "--page" xpage2 "--no-picture" "--cwd" ldir) ""))
+         (xp2 (if-some (d (try-read xpage2)) d ""))
+         (a3b (if (and (clean-rc-p (at rx2 0) (at rx2 2))
+                       (not (bb/str-has xp2 "<script>alert(2)</script>"))
+                       (not (bb/str-has (at rx2 1) "<script>alert(2)</script>")))
+                (emit-rec a3 "tools" "live_xss_error_page" "pass" (at rx2 0) "no raw <script> in error page/stdout")
+                (emit-rec a3 "tools" "live_xss_error_page" "fail" (at rx2 0) "raw <script> leaked!")))
+         ;; 4. Clean SIGTERM on idle server
+         (inf3 (sh/path-join ldir "stdin3"))
+         (lpf3 (sh/path-join ldir "lpid3"))
+         (rcf3 (sh/path-join ldir "rc3"))
+         (_wi3 (try-write inf3 ""))
+         (cmd3 (cat "BOB='" (rtcfg-bob cfg) "' BROWSER=true '" (rtcfg-bob-live cfg) "' '" pipe "' --json --stdin --cwd '" ldir "' < '" inf3 "' 2>/dev/null & lp=$!; echo $lp > '" lpf3 "'; sleep 0.25; kill -TERM $lp 2>/dev/null; wait $lp; echo $? > '" rcf3 "'"))
+         (_rs (run-to "8" (list "/bin/sh" "-c" cmd3) ""))
+         (rc3 (if-some (d (try-read rcf3)) (bb/str-trim d) ""))
+         (a4 (if (and (fx> (len rc3) 0) (not (equal rc3 "139")) (not (equal rc3 "134")) (not (equal rc3 "137")))
+               (emit-rec a3b "tools" "live_sigterm_exit" "pass" 0 (cat "SIGTERM exited cleanly rc=" rc3))
+               (emit-rec a3b "tools" "live_sigterm_exit" "fail" 1 (cat "bad SIGTERM rc=" rc3)))))
+    a4))
+
+;; --------------------------------------------------------------------------
+;; Group 2c: Binary companion tools (glb-*, totex, srgb-convert, fbx-build)
+;; --------------------------------------------------------------------------
+
+(def- make-bad-glb-overflow () -> str
+  (let* (((s0 !strbuf) (strbuf-new 24))
+         ((s1 !strbuf) (strbuf-push-str! s0 "glTF"))
+         ((s2 !strbuf) (push-u32-le s1 2))
+         ((s3 !strbuf) (push-u32-le s2 4294967295))
+         ((s4 !strbuf) (push-u32-le s3 4294967295))
+         ((s5 !strbuf) (strbuf-push-str! s4 "JSON")))
+    (strbuf-to-str s5)))
+
+(def- push-bytes ((sb !strbuf) (bs (list i64))) -> !strbuf
+  (if (null bs)
+    sb
+    (push-bytes (strbuf-push-byte! sb (car bs)) (cdr bs))))
+
+(def- bytes-of ((bs (list i64))) -> str
+  (strbuf-to-str (push-bytes (strbuf-new (len bs)) bs)))
+
+(def- make-bad-png-huge-ihdr () -> str
+  (let* (((s0 !strbuf) (strbuf-new 40))
+         ((s1 !strbuf) (push-bytes s0 (list 137 80 78 71 13 10 26 10)))
+         ((s2 !strbuf) (push-u32-be s1 13))
+         ((s3 !strbuf) (strbuf-push-str! s2 "IHDR"))
+         ((s4 !strbuf) (push-u32-be s3 2147483647))
+         ((s5 !strbuf) (push-u32-be s4 2147483647))
+         ((s6 !strbuf) (push-bytes s5 (list 8 2 0 0 0 0 0 0 0))))
+    (strbuf-to-str s6)))
+
+(def- expect-reject ((acc (list RtRec)) (name str) (argv (list (? str)))) -> (list RtRec) (!io !exec)
+  (let* ((r (run-to "10" argv ""))
+         (rc (at r 0))
+         (err (at r 2)))
+    (cond
+      ((not (clean-rc-p rc err))
+       (emit-rec acc "tools" name "fail" rc (cat "CRASH/SIGNAL/PANIC: " err)))
+      ((fx= rc 124)
+       (emit-rec acc "tools" name "fail" rc "TIMEOUT/HANG"))
+      ((fx= rc 0)
+       (emit-rec acc "tools" name "fail" rc (cat "unexpected rc=0 on malformed input: " (trunc-s (at r 1) 120))))
+      (t
+       (emit-rec acc "tools" name "pass" rc (cat "rejected cleanly: " (trunc-s err 100)))))))
+
+(def- run-bin-tools-suite ((cfg RtCfg) (acc (list RtRec))) -> (list RtRec) (!io !exec !fs !try)
+  (let* ((tdir (tmp-path cfg "bin_adv"))
+         (_m (sh/mkdir-p tdir))
+         (f-empty (sh/path-join tdir "empty.bin"))
+         (f-trunc (sh/path-join tdir "trunc.bin"))
+         (f-magic (sh/path-join tdir "badmagic.bin"))
+         (f-ovf (sh/path-join tdir "glb_ovf.glb"))
+         (f-pngh (sh/path-join tdir "huge.png"))
+         (f-jpgt (sh/path-join tdir "trunc.jpg"))
+         (f-webpt (sh/path-join tdir "trunc.webp"))
+         (f-pnm (sh/path-join tdir "bad.ppm"))
+         (f-tiff (sh/path-join tdir "trunc.tif"))
+         (f-srgb-bin (sh/path-join tdir "garb.pipe"))
+         (f-srgb-nest (sh/path-join tdir "nest.pipe"))
+         (f-srgb-big (sh/path-join tdir "bigline.pipe"))
+         (f-srgb-nan (sh/path-join tdir "nan.pipe"))
+         (f-out (sh/path-join tdir "out.tmp"))
+         (_w1 (try-write f-empty ""))
+         (_w2 (try-write f-trunc (cat "glTF" (bytes-of (list 2)))))
+         (_w3 (try-write f-magic (cat "XXXX" (bytes-of (list 2 0 0 0 20 0 0 0 0 0 0 0)) "JSON")))
+         (_w4 (try-write f-ovf (make-bad-glb-overflow)))
+         (_w5 (try-write f-pngh (make-bad-png-huge-ihdr)))
+         (_w6 (try-write f-jpgt (bytes-of (list 255 216 255 224))))
+         (_w7 (try-write f-webpt (cat "RIFF" (bytes-of (list 16 0 0 0)) "WEBP")))
+         (_w8 (try-write f-pnm "P6\n999999 999999\n255\n"))
+         (_w8t (try-write f-tiff (cat "II" (bytes-of (list 42 0 8 0 0 0)))))
+         (_w9 (try-write f-srgb-bin (cat "a = box(1,1,1) | mat(color=(" (bytes-of (list 0 255 254)) ", 1, 2)\n")))
+         (_w10 (try-write f-srgb-nest (cat "a = " (repeat-str "(" 400) "1" (repeat-str ")" 400) "\n")))
+         (_w11 (try-write f-srgb-big (cat "a = box(1) # " (repeat-byte 65 65536) "\n")))
+         (_w12 (try-write f-srgb-nan "a = box(1) | mat(color=(NaN, Inf, -Inf))\n"))
+         (gm (tool-path cfg "bob-glb-merge"))
+         (gs (tool-path cfg "bob-glb-shapes"))
+         (gu (tool-path cfg "bob-glb-uv"))
+         (tx (tool-path cfg "bob-totex"))
+         (sr (tool-path cfg "bob-srgb-convert"))
+         (fb (tool-path cfg "bob-fbx-build"))
+         (a1 (expect-reject acc "glb_merge_empty" (list gm f-empty f-out)))
+         (a2 (expect-reject a1 "glb_merge_trunc" (list gm f-trunc f-out)))
+         (a3 (expect-reject a2 "glb_merge_bad_magic" (list gm f-magic f-out)))
+         (a4 (expect-reject a3 "glb_merge_overflow" (list gm f-ovf f-out)))
+         (a5 (expect-reject a4 "glb_shapes_empty" (list gs f-empty f-out (cat "k=" f-empty))))
+         (a6 (expect-reject a5 "glb_shapes_trunc" (list gs f-trunc f-out (cat "k=" f-trunc))))
+         (a7 (expect-reject a6 "glb_shapes_overflow" (list gs f-ovf f-out (cat "k=" f-ovf))))
+         (a8 (expect-reject a7 "glb_shapes_bad_kv" (list gs f-ovf f-out "no_equals")))
+         (a9 (expect-reject a8 "glb_uv_empty" (list gu f-empty f-out)))
+         (a10 (expect-reject a9 "glb_uv_trunc" (list gu f-trunc f-out)))
+         (a11 (expect-reject a10 "glb_uv_bad_magic" (list gu f-magic f-out)))
+         (a12 (expect-reject a11 "glb_uv_overflow" (list gu f-ovf f-out)))
+         (a13 (expect-reject a12 "glb_uv_scale_zero" (list gu f-ovf f-out "--scale" "0")))
+         (a14 (expect-reject a13 "glb_uv_scale_neg" (list gu f-ovf f-out "--scale" "-1")))
+         (a15 (expect-reject a14 "glb_uv_scale_nan" (list gu f-ovf f-out "--scale" "NaN")))
+         (a16 (expect-reject a15 "totex_empty" (list tx f-empty f-out)))
+         (a17 (expect-reject a16 "totex_trunc_png" (list tx f-trunc f-out)))
+         (a18 (expect-reject a17 "totex_huge_ihdr" (list tx f-pngh f-out)))
+         (a19 (expect-reject a18 "totex_trunc_jpg" (list tx f-jpgt f-out)))
+         (a20 (expect-reject a19 "totex_trunc_webp" (list tx f-webpt f-out)))
+         (a20t (expect-reject a20 "totex_trunc_tiff" (list tx f-tiff f-out)))
+         (a21 (expect-reject a20t "totex_huge_pnm" (list tx f-pnm f-out)))
+         (a22 (expect-reject a21 "totex_max_zero" (list tx f-pngh f-out "--max" "0")))
+         (a23 (expect-reject a22 "totex_max_abc" (list tx f-pngh f-out "--max" "abc")))
+         (a24 (expect-reject a23 "srgb_missing" (list sr (sh/path-join tdir "no_such.pipe"))))
+         (a25 (let ((r (run-to "10" (list sr f-srgb-bin) "")))
+                (if (clean-rc-p (at r 0) (at r 2))
+                  (emit-rec a24 "tools" "srgb_binary_garb" "pass" (at r 0) "no crash on binary garbage")
+                  (emit-rec a24 "tools" "srgb_binary_garb" "fail" (at r 0) (at r 2)))))
+         (a26 (let ((r (run-to "10" (list sr f-srgb-nest) "")))
+                (if (clean-rc-p (at r 0) (at r 2))
+                  (emit-rec a25 "tools" "srgb_deep_parens_400" "pass" (at r 0) "no stack overflow on 400 nested parens")
+                  (emit-rec a25 "tools" "srgb_deep_parens_400" "fail" (at r 0) (at r 2)))))
+         (a27 (let ((r (run-to "10" (list sr f-srgb-big) "")))
+                (if (clean-rc-p (at r 0) (at r 2))
+                  (emit-rec a26 "tools" "srgb_64kb_line" "pass" (at r 0) "no crash on 64KB line")
+                  (emit-rec a26 "tools" "srgb_64kb_line" "fail" (at r 0) (at r 2)))))
+         (a27n (let ((r (run-to "10" (list sr f-srgb-nan) "")))
+                 (if (clean-rc-p (at r 0) (at r 2))
+                   (emit-rec a27 "tools" "srgb_nan_inf" "pass" (at r 0) "no crash on NaN/Inf color")
+                   (emit-rec a27 "tools" "srgb_nan_inf" "fail" (at r 0) (at r 2)))))
+         (a28 (expect-reject a27n "fbx_build_bad_flag" (list fb "--bogus-flag")))
+         (a29 (expect-reject a28 "fbx_build_bad_home" (list fb "--alien-home" "/tmp/no_such_alien_v9rt"))))
+    a29))
+
+;; --------------------------------------------------------------------------
+;; Group 3: Engine, render, denoiser, fur, weather, determinism, OOM, perturb-eps
+;; --------------------------------------------------------------------------
+
+(def- render-check ((cfg RtCfg) (acc (list RtRec)) (name str) (script str)
+                    (extra (list str)) (exp-w i64) (exp-h i64) (allow-err bool)) -> (list RtRec) (!io !exec !fs !fs-ro !try)
+  (let* ((pf (tmp-path cfg (cat name ".png")))
+         (_u (try-unlink pf))
+         (argv (str-list->opt (append (list (rtcfg-bob cfg) "render" "--out" pf) (append extra (list "-")))))
+         (r (run-to "30" argv script))
+         (rc (at r 0))
+         (err (at r 2)))
+    (cond
+      ((not (clean-rc-p rc err))
+       (emit-rec acc "engine" name "fail" rc (cat "CRASH/SIGNAL/PANIC: " err)))
+      ((fx= rc 124)
+       (emit-rec acc "engine" name "fail" rc "TIMEOUT/HANG"))
+      ((not (fx= rc 0))
+       (if allow-err
+         (emit-rec acc "engine" name "pass" rc (cat "cleanly rejected: " (trunc-s (cat err " " (at r 1)) 120)))
+         (emit-rec acc "engine" name "fail" rc (cat "unexpected fail: " (trunc-s (cat err " " (at r 1)) 160)))))
+      (t
+       (let* ((raw (if-some (d (try-read pf)) d ""))
+              (dm (png-dims raw)))
+         (if (and (at dm 0) (fx= (at dm 1) exp-w) (fx= (at dm 2) exp-h))
+           (emit-rec acc "engine" name "pass" rc (cat "PNG " (number-to-string exp-w) "x" (number-to-string exp-h) " bytes=" (number-to-string (len raw))))
+           (emit-rec acc "engine" name "fail" rc (cat "bad PNG dims/magic bytes=" (number-to-string (len raw))))))))))
+
+(def- base-scene ((w i64) (h i64) (spp i64) (dn str) (threads i64)) -> str
+  (cat "a = box(1.2, 0.8, 0.6) | mat(\"steel\")\n"
+       "light(\"area\", at=(-2,-3,4), look=(0,0,0), power=500, size=2)\n"
+       "camera((2.6,-3.2,2.1), (0,0,0), fov=36)\n"
+       "render(size=(" (number-to-string w) "," (number-to-string h) "), spp=" (number-to-string spp)
+       ", denoise=" dn ", seed=42, threads=" (number-to-string threads) ")\n"))
+
+(def- run-det-check ((cfg RtCfg) (acc (list RtRec)) (name str) (dn str)) -> (list RtRec) (!io !exec !fs !fs-ro !try)
+  (let* ((p1 (tmp-path cfg (cat name "_t1.png")))
+         (p3 (tmp-path cfg (cat name "_t3.png")))
+         (_u1 (try-unlink p1))
+         (_u3 (try-unlink p3))
+         (r1 (run-to "30" (list (rtcfg-bob cfg) "render" "--out" p1 "-") (base-scene 64 48 4 dn 1)))
+         (r3 (run-to "30" (list (rtcfg-bob cfg) "render" "--out" p3 "-") (base-scene 64 48 4 dn 3))))
+    (cond
+      ((or (not (clean-rc-p (at r1 0) (at r1 2))) (not (clean-rc-p (at r3 0) (at r3 2))))
+       (emit-rec acc "engine" name "fail" 1 "CRASH during thread determinism test"))
+      ((or (not (fx= (at r1 0) 0)) (not (fx= (at r3 0) 0)))
+       (emit-rec acc "engine" name "fail" 1 (cat "render failed t1=" (number-to-string (at r1 0)) " t3=" (number-to-string (at r3 0)))))
+      (t
+       (let* ((b1 (if-some (d (try-read p1)) d ""))
+              (b3 (if-some (d (try-read p3)) d ""))
+              (h1 (sha256-hex b1))
+              (h3 (sha256-hex b3)))
+         (if (and (fx> (len b1) 64) (equal h1 h3))
+           (emit-rec acc "engine" name "pass" 0 (cat "bit-identical SHA-256=" (sub h1 0 16)))
+           (emit-rec acc "engine" name "fail" 1 (cat "NONDETERMINISTIC t1=" (sub h1 0 16) " t3=" (sub h3 0 16)))))))))
+
+(def- run-oom-check ((cfg RtCfg) (acc (list RtRec)) (name str) (heap-mb i64) (is-render bool) (script str)) -> (list RtRec) (!io !exec !fs !try)
+  (let* ((hb (number-to-string (fx* heap-mb 1048576)))
+         (pf (tmp-path cfg (cat name ".png")))
+         (argv (if is-render
+                 (list (rtcfg-bob cfg) "render" "--out" pf "-")
+                 (list (rtcfg-bob cfg) "eval" "--json" "-")))
+         (r (run-to-env "25" (list (cons "ALIEN_MAX_HEAP" hb)) argv script))
+         (rc (at r 0))
+         (err (at r 2)))
+    (cond
+      ((not (clean-rc-p rc err))
+       (emit-rec acc "engine" name "fail" rc (cat "CRASH/SIGNAL/ABORT on OOM: " err)))
+      ((fx= rc 124)
+       (emit-rec acc "engine" name "fail" rc "TIMEOUT/HANG under ALIEN_MAX_HEAP"))
+      ((fx= rc 0)
+       (emit-rec acc "engine" name "info" rc (cat "completed within " (number-to-string heap-mb) "MB")))
+      (t
+       (emit-rec acc "engine" name "pass" rc (cat "clean OOM exit: " (trunc-s (cat err " " (at r 1)) 120)))))))
+
+(def- run-perturb-check ((cfg RtCfg) (acc (list RtRec)) (name str) (eps str) (expect-ok bool)) -> (list RtRec) (!io !exec)
+  (let* ((r (run-to "15" (list (rtcfg-bob cfg) "check" "--json" "--perturb-eps" eps "-") "a = box(10,10,10)\n"))
+         (rc (at r 0))
+         (out (at r 1))
+         (err (at r 2)))
+    (cond
+      ((not (clean-rc-p rc err))
+       (emit-rec acc "engine" name "fail" rc (cat "CRASH/SIGNAL: " err)))
+      ((and expect-ok (fx= rc 0))
+       (emit-rec acc "engine" name "pass" rc (cat "accepted eps=" eps)))
+      ((and (not expect-ok) (not (fx= rc 0)))
+       (emit-rec acc "engine" name "pass" rc (cat "rejected eps=" eps)))
+      (t
+       (emit-rec acc "engine" name "fail" rc (cat "unexpected rc=" (number-to-string rc) " for eps=" eps " out=" (trunc-s out 100)))))))
+
+(def- run-engine-suite ((cfg RtCfg) (acc (list RtRec))) -> (list RtRec) (!io !exec !fs !fs-ro !try)
+  (let* ((a1 (render-check cfg acc "dn_1x1_clamped_8x8_on" (base-scene 1 1 2 "true" 1) nil 8 8 nil))
+         (a2 (render-check cfg a1 "dn_1x1_clamped_8x8_off" (base-scene 1 1 2 "false" 1) nil 8 8 nil))
+         (a3 (render-check cfg a2 "dn_3x3_clamped_8x8_on" (base-scene 3 3 2 "true" 1) nil 8 8 nil))
+         (a4 (render-check cfg a3 "dn_3x3_clamped_8x8_off" (base-scene 3 3 2 "false" 1) nil 8 8 nil))
+         (a4b (render-check cfg a4 "dn_9x9_on" (base-scene 9 9 2 "true" 1) nil 9 9 nil))
+         (a5 (render-check cfg a4b "dn_17x19_on" (base-scene 17 19 2 "true" 1) nil 17 19 nil))
+         (a6 (render-check cfg a5 "dn_17x19_off" (base-scene 17 19 2 "false" 1) nil 17 19 nil))
+         (a7 (render-check cfg a6 "dn_81x83_on" (base-scene 81 83 2 "true" 1) nil 81 83 nil))
+         (a8 (render-check cfg a7 "dn_81x83_off" (base-scene 81 83 2 "false" 1) nil 81 83 nil))
+         (a9 (render-check cfg a8 "fast_64x48" (base-scene 64 48 4 "true" 1) (list "--fast") 64 48 nil))
+         (a10 (render-check cfg a9 "pt_64x48" (base-scene 64 48 4 "true" 1) nil 64 48 nil))
+         (a11 (render-check cfg a10 "fur_zero_len"
+                            (cat "a = box(0.4,0.4,0.2) | fur(length=0, thick=0.002, density=0.5)\n"
+                                 "light(\"area\", at=(-2,-3,4), look=(0,0,0), power=500, size=2)\n"
+                                 "camera((1.2,-1.5,1.0), (0,0,0), fov=36)\n"
+                                 "render(size=(48,36), spp=2, seed=1)\n")
+                            nil 48 36 t))
+         (a12 (render-check cfg a11 "fur_neg_len"
+                            (cat "a = box(0.4,0.4,0.2) | fur(length=-0.05, thick=0.002, density=0.5)\n"
+                                 "light(\"area\", at=(-2,-3,4), look=(0,0,0), power=500, size=2)\n"
+                                 "camera((1.2,-1.5,1.0), (0,0,0), fov=36)\n"
+                                 "render(size=(48,36), spp=2, seed=1)\n")
+                            nil 48 36 t))
+         (a13 (render-check cfg a12 "fur_high_density"
+                            (cat "a = box(0.3,0.3,0.2) | fur(length=0.05, thick=0.001, density=10.0)\n"
+                                 "light(\"area\", at=(-2,-3,4), look=(0,0,0), power=500, size=2)\n"
+                                 "camera((1.2,-1.5,1.0), (0,0,0), fov=36)\n"
+                                 "render(size=(48,36), spp=2, seed=1)\n")
+                            nil 48 36 t))
+         (a14 (render-check cfg a13 "weather_neg_wind"
+                            (cat "a = box(1,1,1)\n"
+                                 "light(\"area\", at=(-2,-3,4), look=(0,0,0), power=500, size=2)\n"
+                                 "snow(amount=1, wind=(-50,-30,-10), gust=0.5)\n"
+                                 "rain(amount=1, wind=(-50,-30,-10))\n"
+                                 "camera((3,-4,2), (0,0,0), fov=36)\n"
+                                 "render(size=(48,36), spp=2, seed=1)\n")
+                            nil 48 36 t))
+         (a15 (render-check cfg a14 "weather_extreme_wind"
+                            (cat "a = box(1,1,1)\n"
+                                 "light(\"area\", at=(-2,-3,4), look=(0,0,0), power=500, size=2)\n"
+                                 "snow(amount=2, wind=(1e6,0,0), gust=999)\n"
+                                 "fog(amount=-1, wind=(-1e6,0,0), gust=-5)\n"
+                                 "camera((3,-4,2), (0,0,0), fov=36)\n"
+                                 "render(size=(48,36), spp=2, seed=1)\n")
+                            nil 48 36 t))
+         (a16 (render-check cfg a15 "weather_neg_amount"
+                            (cat "a = box(1,1,1)\n"
+                                 "light(\"area\", at=(-2,-3,4), look=(0,0,0), power=500, size=2)\n"
+                                 "snow(amount=-2)\n"
+                                 "rain(amount=-2)\n"
+                                 "camera((3,-4,2), (0,0,0), fov=36)\n"
+                                 "render(size=(48,36), spp=2, seed=1)\n")
+                            nil 48 36 t))
+         (a17 (run-det-check cfg a16 "threads_det_dn_on" "true"))
+         (a18 (run-det-check cfg a17 "threads_det_dn_off" "false"))
+         (a19 (run-oom-check cfg a18 "oom_remesh_1mb" 1 nil "a = box(1,1,1) | remesh(0.001)\n"))
+         (a20 (run-oom-check cfg a19 "oom_remesh_16mb" 16 nil "a = box(1,1,1) | remesh(0.001)\n"))
+         (a21 (run-oom-check cfg a20 "oom_remesh_64mb" 64 nil "a = box(1,1,1) | remesh(0.001)\n"))
+         (a22 (run-oom-check cfg a21 "oom_render_16mb" 16 t (base-scene 512 512 4 "true" 1)))
+         (a23 (run-perturb-check cfg a22 "perturb_eps_0" "0" nil))
+         (a24 (run-perturb-check cfg a23 "perturb_eps_neg" "-1" nil))
+         (a25 (run-perturb-check cfg a24 "perturb_eps_1e_12" "1e-12" t))
+         (a26 (run-perturb-check cfg a25 "perturb_eps_half" "0.5" t))
+         (a27 (run-perturb-check cfg a26 "perturb_eps_051" "0.51" nil))
+         (a28 (run-perturb-check cfg a27 "perturb_eps_1e9" "1e9" nil))
+         (a29 (run-perturb-check cfg a28 "perturb_eps_nan" "nan" nil))
+         (a30 (run-perturb-check cfg a29 "perturb_eps_inf" "inf" nil))
+         (a31 (run-perturb-check cfg a30 "perturb_eps_abc" "abc" nil)))
+    a31))
+
+;; --------------------------------------------------------------------------
+;; CLI parsing & summary JSON
+;; --------------------------------------------------------------------------
+
+(def- parse-args ((argv (list str)) (cfg RtCfg)) -> RtCfg
+  (if (null argv)
+    cfg
+    (let ((a (car argv)) (rest (cdr argv)))
+      (cond
+        ((and (equal a "--bob") (pairp rest))
+         (parse-args (cdr rest) (make-rtcfg (car rest) (rtcfg-bob-cad cfg) (rtcfg-bob-mcp cfg) (rtcfg-bob-live cfg) (rtcfg-tools-dir cfg) (rtcfg-only cfg) (rtcfg-out-json cfg) (rtcfg-tmp-dir cfg))))
+        ((and (equal a "--bob-cad") (pairp rest))
+         (parse-args (cdr rest) (make-rtcfg (rtcfg-bob cfg) (car rest) (rtcfg-bob-mcp cfg) (rtcfg-bob-live cfg) (rtcfg-tools-dir cfg) (rtcfg-only cfg) (rtcfg-out-json cfg) (rtcfg-tmp-dir cfg))))
+        ((and (equal a "--bob-mcp") (pairp rest))
+         (parse-args (cdr rest) (make-rtcfg (rtcfg-bob cfg) (rtcfg-bob-cad cfg) (car rest) (rtcfg-bob-live cfg) (rtcfg-tools-dir cfg) (rtcfg-only cfg) (rtcfg-out-json cfg) (rtcfg-tmp-dir cfg))))
+        ((and (equal a "--bob-live") (pairp rest))
+         (parse-args (cdr rest) (make-rtcfg (rtcfg-bob cfg) (rtcfg-bob-cad cfg) (rtcfg-bob-mcp cfg) (car rest) (rtcfg-tools-dir cfg) (rtcfg-only cfg) (rtcfg-out-json cfg) (rtcfg-tmp-dir cfg))))
+        ((and (equal a "--tools-dir") (pairp rest))
+         (parse-args (cdr rest) (make-rtcfg (rtcfg-bob cfg) (rtcfg-bob-cad cfg) (rtcfg-bob-mcp cfg) (rtcfg-bob-live cfg) (car rest) (rtcfg-only cfg) (rtcfg-out-json cfg) (rtcfg-tmp-dir cfg))))
+        ((and (equal a "--only") (pairp rest))
+         (parse-args (cdr rest) (make-rtcfg (rtcfg-bob cfg) (rtcfg-bob-cad cfg) (rtcfg-bob-mcp cfg) (rtcfg-bob-live cfg) (rtcfg-tools-dir cfg) (car rest) (rtcfg-out-json cfg) (rtcfg-tmp-dir cfg))))
+        ((and (equal a "--out-json") (pairp rest))
+         (parse-args (cdr rest) (make-rtcfg (rtcfg-bob cfg) (rtcfg-bob-cad cfg) (rtcfg-bob-mcp cfg) (rtcfg-bob-live cfg) (rtcfg-tools-dir cfg) (rtcfg-only cfg) (car rest) (rtcfg-tmp-dir cfg))))
+        (t (parse-args rest cfg))))))
+
+(def- count-recs ((xs (list RtRec)) (p i64) (info i64) (f i64)) -> (tuple i64 i64 i64)
+  (if (null xs)
+    (vec p info f)
+    (let ((st (rtrec-status (car xs))))
+      (cond
+        ((equal st "pass") (count-recs (cdr xs) (fx+ p 1) info f))
+        ((equal st "info") (count-recs (cdr xs) p (fx+ info 1) f))
+        (t (count-recs (cdr xs) p info (fx+ f 1)))))))
+
+(def- recs-to-json-loop ((xs (list RtRec)) (first bool) (sb !strbuf)) -> !strbuf
+  (if (null xs)
+    sb
+    (let* ((r (car xs))
+           ((s1 !strbuf) (if first sb (strbuf-push-str! sb ",")))
+           ((s2 !strbuf) (strbuf-push-str! s1 "{\"group\":"))
+           ((s3 !strbuf) (strbuf-push-str! s2 (json/quote-str (rtrec-group r))))
+           ((s4 !strbuf) (strbuf-push-str! s3 ",\"name\":"))
+           ((s5 !strbuf) (strbuf-push-str! s4 (json/quote-str (rtrec-name r))))
+           ((s6 !strbuf) (strbuf-push-str! s5 ",\"status\":"))
+           ((s7 !strbuf) (strbuf-push-str! s6 (json/quote-str (rtrec-status r))))
+           ((s8 !strbuf) (strbuf-push-str! s7 ",\"rc\":"))
+           ((s9 !strbuf) (strbuf-push-i64! s8 (rtrec-rc r)))
+           ((s10 !strbuf) (strbuf-push-str! s9 ",\"detail\":"))
+           ((s11 !strbuf) (strbuf-push-str! s10 (json/quote-str (rtrec-detail r))))
+           ((s12 !strbuf) (strbuf-push-str! s11 "}")))
+      (recs-to-json-loop (cdr xs) nil s12))))
+
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
+  (let* ((argv (sys-argv))
+         (tmp (cat "/tmp/v9_rt_run_" (sh/rand-hex 4)))
+         (_mk (sh/mkdir-p tmp))
+         (def-cfg (make-rtcfg (sh/abs-path "build/bob-alien")
+                              (sh/abs-path "build/bob-cad")
+                              (sh/abs-path "build/bob-mcp")
+                              (sh/abs-path "build/bob-live")
+                              (sh/abs-path "build")
+                              "all" "" tmp))
+         (cfg (parse-args (if (pairp argv) (cdr argv) nil) def-cfg))
+         (a0 nil)
+         (a1 (if (want-group-p cfg "step") (run-step-suite cfg a0) a0))
+         (a2 (if (want-group-p cfg "tools") (run-mcp-suite cfg a1) a1))
+         (a3 (if (want-group-p cfg "tools") (run-live-suite cfg a2) a2))
+         (a4 (if (want-group-p cfg "tools") (run-bin-tools-suite cfg a3) a3))
+         (a5 (if (want-group-p cfg "engine") (run-engine-suite cfg a4) a4))
+         (recs (reverse a5))
+         (cnt (count-recs recs 0 0 0))
+         (n-pass (at cnt 0))
+         (n-info (at cnt 1))
+         (n-fail (at cnt 2))
+         (out-j (rtcfg-out-json cfg))
+         (_wj (if (fx> (len out-j) 0)
+                (let* (((s0 !strbuf) (strbuf-push-str! (strbuf-new 4096)
+                                             (cat "{\"pass\":" (number-to-string n-pass)
+                                                  ",\"info\":" (number-to-string n-info)
+                                                  ",\"fail\":" (number-to-string n-fail)
+                                                  ",\"results\":[")))
+                       ((s1 !strbuf) (recs-to-json-loop recs t s0))
+                       ((s2 !strbuf) (strbuf-push-str! s1 "]}\n")))
+                  (try-write out-j (strbuf-to-str s2)))
+                nil))
+         (_rm (sh/rm-rf tmp))
+         (_p (write-stdout (cat "redteam_v9_independent: "
+                                (number-to-string n-pass) " pass, "
+                                (number-to-string n-info) " info, "
+                                (number-to-string n-fail) " fail\n"))))
+    (if (fx= n-fail 0) 0 1)))

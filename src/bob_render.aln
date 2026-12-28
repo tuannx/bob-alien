@@ -1737,7 +1737,7 @@
                  (rx (f64-vec-ref st1 300)) (ry (f64-vec-ref st1 301)) (rz (f64-vec-ref st1 302))
                  (lpdf (f64-vec-ref st1 303)))
              (nee-strand-lights-loop c (fx+ i 1) nl pick-k many
-               (nee-commit-cold-stk c dist rx ry rz lpdf many nil st1))))))))
+               (nee-commit-cold-stk c dist rx ry rz lpdf many nil t st1))))))))
 
   (def- nee-strand-lights-all ((c Ctx) (nl i64) (stk !f64-vec)) -> !f64-vec
     (let ((bounce (rb/stk-dec-i64 (f64-vec-ref stk 344))))
@@ -1795,9 +1795,9 @@
 
   ;; Shared cold NEE shading + shadow ray + power-heuristic + clamp + accum tail (keeps nee-lights-all inline!).
   (def- nee-commit-cold-stk ((c Ctx) (dist f64) (rx f64) (ry f64) (rz f64)
-                             (lpdf f64) (many f64) (div-lpdf bool) (stk !f64-vec)) -> !f64-vec
+                             (lpdf f64) (many f64) (div-lpdf bool) (do-worth bool) (stk !f64-vec)) -> !f64-vec
     (if (fx< (f64-vec-len stk) 0)
-      (nee-commit-cold-stk c dist rx ry rz lpdf many div-lpdf stk)
+      (nee-commit-cold-stk c dist rx ry rz lpdf many div-lpdf do-worth stk)
       (let* (((st2 !f64-vec) (rb/eval-opaque-pdf-stk stk))
              (fx0 (f64-vec-ref st2 288)) (fy0 (f64-vec-ref st2 289)) (fz0 (f64-vec-ref st2 290)))
         (if (fle (fmax2 (fmax2 fx0 fy0) fz0) 0.0)
@@ -1805,7 +1805,7 @@
           (let* ((bpdf (f64-vec-ref st2 291))
                  (scale0 (if div-lpdf (f64/ 1.0 (fmax2 lpdf 1.0e-30)) many))
                  (bounce0 (rb/stk-dec-i64 (f64-vec-ref st2 344)))
-                 ((st2w !f64-vec) (if (and (fx>= bounce0 1) (f64> (ctx-exp c) 0.0))
+                 ((st2w !f64-vec) (if (and do-worth (fx>= bounce0 1) (f64> (ctx-exp c) 0.0))
                                     (worth-check-stk c fx0 fy0 fz0 rx ry rz scale0 st2)
                                     (f64-vec-set st2 595 1.0)))
                  (more (f64-vec-ref st2w 595)))
@@ -1859,7 +1859,7 @@
                     (rx (f64-vec-ref st1 300)) (ry (f64-vec-ref st1 301)) (rz (f64-vec-ref st1 302))
                     (lpdf (f64-vec-ref st1 303)))
                 (nee-lights-picked-loop c m (fx+ i 1) k picks
-                  (nee-commit-cold-stk c dist rx ry rz lpdf many nil st1)))))))))
+                  (nee-commit-cold-stk c dist rx ry rz lpdf many nil t st1)))))))))
 
   (def- nee-lights-picked ((c Ctx) (picks i64) (stk !f64-vec)) -> !f64-vec
     (if (fx< (f64-vec-len stk) 0)
@@ -1894,7 +1894,7 @@
               st0
               (let* ((ele (env-le env (car ep) (cdr ep)))
                      ((s1 !f64-vec) (stk-set-3 st0 296 wix wiy wiz)))
-                (nee-commit-cold-stk c 1.0e30 (bm/v3-x ele) (bm/v3-y ele) (bm/v3-z ele) epdf 1.0 t s1))))))))
+                (nee-commit-cold-stk c 1.0e30 (bm/v3-x ele) (bm/v3-y ele) (bm/v3-z ele) epdf 1.0 t nil s1))))))))
 
   ;; Non-inlined 2-arg out-of-line emissive-triangle NEE (ZERO f64/Mat args! Updates l in stk[327..329]).
   (def- nee-emit-stk ((c Ctx) (stk !f64-vec)) -> !f64-vec
@@ -1914,7 +1914,7 @@
                st0
                (let* ((ele (at em-s 2))
                       ((s1 !f64-vec) (stk-set-3 st0 296 wix wiy wiz)))
-                 (nee-commit-cold-stk c (at em-s 1) (bm/v3-x ele) (bm/v3-y ele) (bm/v3-z ele) (at em-s 3) 1.0 t s1)))))))))
+                 (nee-commit-cold-stk c (at em-s 1) (bm/v3-x ele) (bm/v3-y ele) (bm/v3-z ele) (at em-s 3) 1.0 t t s1)))))))))
 
   ;; Zero-alloc scalarized multiscatter rough dielectric glass retry loop (render.rt lines 2604-2617).
   ;; Reads n(309..311), sng(312..314), wo(357..359), h(288..290); writes nd(296..298), refl(299).
@@ -2531,7 +2531,7 @@
                                   (elum (bm/v3-lum (bm/v3-scale (bms/material-emissive raw) (bms/material-emission-strength raw))))
                                   (ca (fmax2 (fneg (f64+ (f64+ (f64* (f64-vec-ref sg1 312) (f64-vec-ref sg1 321))
                                                                (f64* (f64-vec-ref sg1 313) (f64-vec-ref sg1 322)))
-                                                         (f64* (f64-vec-ref sg1 314) (f64-vec-ref sg1 323)))) 1.0e-6))
+                                                         (f64* (f64-vec-ref sg1 314) (f64-vec-ref sg1 323)))) 1.0e-9))
                                   (epdf (f64/ (f64* (f64* elum dt) dt) (f64* (ctx-emit-total c) ca))))
                              (rb/power-heuristic prev-pdf epdf))
                            1.0))
@@ -2599,6 +2599,38 @@
       (f64* (murk (renderair-low a) high oz dz t1)
             (air-streaks a unit (bm/v3 (f64+ ox (f64* dx at0)) (f64+ oy (f64* dy at0)) (f64+ oz (f64* dz at0)))))))
 
+  (def- halo-em-sl ((lpos bm/V3) (p bm/V3) (em-r f64) (em-le bm/V3) (em-pdf f64) (sp !f64-vec)) -> !f64-vec
+    (if (fx< (f64-vec-len sp) 0)
+      (halo-em-sl lpos p em-r em-le em-pdf sp)
+      (let* ((dv (bm/v3-sub lpos p))
+             (dist2 (fmax2 (bm/v3-len2 dv) 1.0e-12))
+             (dist (f64sqrt dist2))
+             (pw (f64/ (f64* (f64* 12.566370614359172 em-r) em-r) (fmax2 em-pdf 1.0e-9)))
+             (rad-s (f64/ pw (f64* 12.566370614359172 dist2)))
+             ((q1 !f64-vec) (f64-vec-set sp 295 1.0))
+             ((q2 !f64-vec) (stk-set-3 q1 296 (f64/ (bm/v3-x dv) dist) (f64/ (bm/v3-y dv) dist) (f64/ (bm/v3-z dv) dist)))
+             ((q3 !f64-vec) (f64-vec-set q2 299 dist)))
+        (stk-set-3 q3 300 (f64* (bm/v3-x em-le) rad-s) (f64* (bm/v3-y em-le) rad-s) (f64* (bm/v3-z em-le) rad-s)))))
+
+  (def- halo-scatter-k ((wd RenderWorld) (a RenderAir) (unit f64) (o bm/V3) (d bm/V3)
+                        (p bm/V3) (tt f64) (wt f64) (wix f64) (wiy f64) (wiz f64)) -> f64
+    (if (and (f64< tt -1.0e300) (f64> tt 1.0e300))
+      (halo-scatter-k wd a unit o d p tt wt wix wiy wiz)
+      (let* ((q (bm/v3-sub (bm/v3-scale p unit) (bm/v3-scale (renderair-wind a) (renderair-t a))))
+             (nv (bm/noisesample-val (rb/value-noise (bm/v3 (f64* (bm/v3-x q) 0.7) (f64* (bm/v3-y q) 0.7) (f64* (bm/v3-z q) 1.2)))))
+             (fh (renderworld-fog-height wd))
+             (k0 (f64* (f64* (renderworld-fog wd) (if (f64> fh 0.0) (bm/m-exp (f64/ (fneg (bm/v3-z p)) fh)) 1.0))
+                       (f64+ 0.4 (f64* 1.2 nv))))
+             (low-v (renderair-low a))
+             (k1 (if (f64> low-v 0.0)
+                   (f64+ k0 (f64* (f64* (f64* 2.5 low-v) (bm/m-exp (f64/ (fneg (f64* (bm/v3-z p) unit)) 0.22)))
+                                  (air-streaks a unit p)))
+                   k0))
+             (tr-od (f64+ (murk (renderworld-fog wd) fh (bm/v3-z o) (bm/v3-z d) tt)
+                          (murk low-v (f64/ 0.22 unit) (bm/v3-z o) (bm/v3-z d) tt)))
+             (ph (rb/ahead (f64+ (f64+ (f64* wix (bm/v3-x d)) (f64* wiy (bm/v3-y d))) (f64* wiz (bm/v3-z d))) 0.5)))
+        (f64* (f64* (f64* k1 wt) (bm/m-exp (fneg tr-od))) ph))))
+
   ;; Cold out-of-line Kulla-Fajardo single-scattering halo loop (render.rt::halo).
   ;; Caller has saved stk[304..317] & stk[374] into locals and restores them afterwards.
   (def- halo-lights-loop ((c Ctx) (wd RenderWorld) (ac AirCtx) (o bm/V3) (d bm/V3) (end f64)
@@ -2607,8 +2639,6 @@
       (stk-set-3 stk 288 hr hg hb)
       (let* ((nl (vec-len (ctx-lights c)))
              (is-em (fx>= i nl))
-             (a (airctx-air ac))
-             (unit (airctx-unit ac))
              (em-pair (if is-em
                         (sample-emitter c o (rb/rng-stk-to-rng stk))
                         (cons (bb/None) (rb/rng-stk-to-rng stk))))
@@ -2626,7 +2656,7 @@
                  (is-sun (and (not is-em) (fx= (rlight-kind (vec-ref (ctx-lights c) i)) 3)))
                  (v (bm/v3-sub lpos o))
                  (mid (bm/v3-dot v d))
-                 (h (fmax2 (f64sqrt (fabs1 (f64- (bm/v3-len2 v) (f64* mid mid)))) (f64/ 0.02 unit)))
+                 (h (fmax2 (f64sqrt (fabs1 (f64- (bm/v3-len2 v) (f64* mid mid)))) (f64/ 0.02 (airctx-unit ac))))
                  (a0 (bm/m-atan (f64/ (fneg mid) h)))
                  (a1 (bm/m-atan (f64/ (f64- end mid) h)))
                  ((st1 !f64-vec) (rb/rng-stk-f1 st0))
@@ -2636,40 +2666,13 @@
                  (wt (if is-sun end (f64/ (f64* (f64* (f64* 2.0 u) (f64- a1 a0)) (f64+ (f64* h h) (f64* y y))) h)))
                  (p (bm/v3-add o (bm/v3-scale d tt)))
                  ((sp !f64-vec) (stk-set-3 st1 306 (bm/v3-x p) (bm/v3-y p) (bm/v3-z p)))
-                 ((sl !f64-vec)
-                  (if is-em
-                    (let* ((dv (bm/v3-sub lpos p))
-                           (dist2 (fmax2 (bm/v3-len2 dv) 1.0e-12))
-                           (dist (f64sqrt dist2))
-                           (r0 (at em-v 1))
-                           (pw (f64/ (f64* (f64* 12.566370614359172 r0) r0) (fmax2 (at em-v 3) 1.0e-9)))
-                           (rad-s (f64/ pw (f64* 12.566370614359172 dist2)))
-                           (le (at em-v 2))
-                           ((q1 !f64-vec) (f64-vec-set sp 295 1.0))
-                           ((q2 !f64-vec) (stk-set-3 q1 296 (f64/ (bm/v3-x dv) dist) (f64/ (bm/v3-y dv) dist) (f64/ (bm/v3-z dv) dist)))
-                           ((q3 !f64-vec) (f64-vec-set q2 299 dist))
-                           ((q4 !f64-vec) (stk-set-3 q3 300 (f64* (bm/v3-x le) rad-s) (f64* (bm/v3-y le) rad-s) (f64* (bm/v3-z le) rad-s))))
-                      q4)
-                    (sample-light-stk c i sp))))
+                 ((sl !f64-vec) (if is-em (halo-em-sl lpos p (at em-v 1) (at em-v 2) (at em-v 3) sp) (sample-light-stk c i sp))))
             (if (fle (f64-vec-ref sl 295) 0.5)
               (halo-lights-loop c wd ac o d end (fx+ i 1) ntot hr hg hb sl)
               (let* ((wix (f64-vec-ref sl 296)) (wiy (f64-vec-ref sl 297)) (wiz (f64-vec-ref sl 298))
                      (dist (f64-vec-ref sl 299))
                      (rx (f64-vec-ref sl 300)) (ry (f64-vec-ref sl 301)) (rz (f64-vec-ref sl 302))
-                     (q (bm/v3-sub (bm/v3-scale p unit) (bm/v3-scale (renderair-wind a) (renderair-t a))))
-                     (nv (bm/noisesample-val (rb/value-noise (bm/v3 (f64* (bm/v3-x q) 0.7) (f64* (bm/v3-y q) 0.7) (f64* (bm/v3-z q) 1.2)))))
-                     (fh (renderworld-fog-height wd))
-                     (k0 (f64* (f64* (renderworld-fog wd) (if (f64> fh 0.0) (bm/m-exp (f64/ (fneg (bm/v3-z p)) fh)) 1.0))
-                               (f64+ 0.4 (f64* 1.2 nv))))
-                     (low-v (renderair-low a))
-                     (k1 (if (f64> low-v 0.0)
-                           (f64+ k0 (f64* (f64* (f64* 2.5 low-v) (bm/m-exp (f64/ (fneg (f64* (bm/v3-z p) unit)) 0.22)))
-                                          (air-streaks a unit p)))
-                           k0))
-                     (tr-od (f64+ (murk (renderworld-fog wd) fh (bm/v3-z o) (bm/v3-z d) tt)
-                                  (murk low-v (f64/ 0.22 unit) (bm/v3-z o) (bm/v3-z d) tt)))
-                     (ph (rb/ahead (f64+ (f64+ (f64* wix (bm/v3-x d)) (f64* wiy (bm/v3-y d))) (f64* wiz (bm/v3-z d))) 0.5))
-                     (k (f64* (f64* (f64* k1 wt) (bm/m-exp (fneg tr-od))) ph))
+                     (k (halo-scatter-k wd (airctx-air ac) (airctx-unit ac) o d p tt wt wix wiy wiz))
                      ((sr !f64-vec) (stk-ray-from 306 296 dist sl))
                      ((sh !f64-vec) (shadow-ray-stk c sr))
                      (tx (f64-vec-ref sh 0)) (ty (f64-vec-ref sh 1)) (tz (f64-vec-ref sh 2)))
@@ -3266,6 +3269,67 @@
   (def- w-dice-f ((s i64)) -> f64
     (f64* (f64 s) 2.3283064365386963e-10))
 
+  ;; Rare post-cull flake emission (non-inlined so drift-range-loop cull loop stays tiny and L1-resident!).
+  (def- drift-emit-flake ((c Ctx) (cam Cam) (a RenderAir) (unit f64) (moment i64) (fspp i64)
+                          (open f64) (across f64) (high f64) (idx i64) (side f64) (near f64)
+                          (r f64) (mm f64) (is-rain bool) (foc f64) (t0 f64)
+                          (eye bm/V3) (base bm/V3) (go bm/V3) (own bm/V3)
+                          (acc (list f64))) -> (list f64)
+    (if (fx< idx 0)
+      (drift-emit-flake c cam a unit moment fspp open across high idx side near r mm is-rain foc t0 eye base go own acc)
+      (let* ((hides (if is-rain 0.8 0.9))
+             (swings (if is-rain 0.0 1.0))
+             (owy (bm/v3-y own)) (owz (bm/v3-z own))
+             (swing (f64* (f64* (fmin2 (f64+ 0.004 (f64* 0.008 mm)) 0.03) (f64+ 0.4 owy)) swings))
+             (pace (f64+ 4.0 (f64* 7.0 owz)))
+             (fp0 (flake-pos-at a cam unit eye base go own swing pace (f64* open -0.5)))
+             (fp1 (flake-pos-at a cam unit eye base go own swing pace (f64* open 0.5)))
+             (fp2 (flake-pos-at a cam unit eye base go own swing pace 0.0))
+             (x0 (f64+ across (f64* (at fp0 1) high))) (y0 (f64- high (f64* (at fp0 2) high)))
+             (x1 (f64+ across (f64* (at fp1 1) high))) (y1 (f64- high (f64* (at fp1 2) high)))
+             (p (at fp2 0))
+             (k (f64* (at fp2 3) high))
+             (cf (cam-fwd cam)) (cp (cam-pos cam))
+             (z (bm/v3-dot (bm/v3-sub p eye) cf))
+             (size (f64* r k))
+             (blur (if (cam-ortho cam)
+                     0.0
+                     (f64* (f64* (f64* (fmax2 (cam-aperture cam) 0.0) 0.5) unit)
+                           (f64* (fabs1 (f64- (f64/ z foc) 1.0)) k))))
+             (rad (fmax2 size blur))
+             (edge (f64+ (fmin2 size blur) 0.55))
+             (far (f64+ rad edge))
+             (spread (f64/ (flake-cover rad edge 0.0 0.0 -1.0 0 0.0) 3.0))
+             (th0 (f64* (f64* (f64* (fmin2 (f64/ (f64* size size) (fmax2 spread 1.0e-12)) 1.0) hides) near)
+                        (fclamp3 (f64- 5.0 (f64* 10.0 side)) 0.0 1.0)))
+             (thick (fmin2 th0 (f64/ (f64* high 0.012) (fmax2 rad 1.0e-12)))))
+        (if (or (f64< thick 0.002) (flake-off-p x0 x1 across far) (flake-off-p y0 y1 high far))
+          acc
+          (let* ((at-w (bm/v3-scale p (f64/ 1.0 unit)))
+                 (fo0 (f64/ z unit))
+                 (o-d-f (if (cam-ortho cam)
+                          (vec (bm/v3-sub at-w (bm/v3-scale cf fo0)) cf fo0)
+                          (let* ((dv (bm/v3-sub at-w cp))
+                                 (dl (bm/v3-len dv)))
+                            (vec cp (if (f64> dl 1.0e-300) (bm/v3-scale dv (f64/ 1.0 dl)) cf) dl))))
+                 (ro (at o-d-f 0)) (rd (at o-d-f 1)) (far-off (at o-d-f 2))
+                 (small (f64< far 3.0))
+                 ((sh0 !f64-vec) (f64-vec-make 680 0.0))
+                 ((sh1 !f64-vec) (if small (rb/bvh-hit-closest-stk (ctx-bvh c) ro rd far-off sh0) sh0))
+                 (occluded (and small (f64> (f64-vec-ref sh1 0) 0.5))))
+            (if occluded
+              acc
+              (let* ((spp (if small 1 fspp))
+                     ((sh2 !f64-vec) (flake-trace-spp c ro rd far-off moment idx 0 spp 0.0 0.0 0.0 sh1))
+                     (gleam (f64+ 1.0 (f64* 0.5 (bm/m-sin (f64+ (f64* (f64* pace t0) 1.3) (f64* owy 40.0))))))
+                     (sc (f64/ gleam (f64 spp)))
+                     (f11 (f64+ (f64* (f64/ size (f64+ (f64+ size blur) 1.0)) swings)
+                                (f64-floor (f64* (bm/v3-x own) 1000.0)))))
+                (push-flake-12 acc x0 y0 x1 y1 rad edge thick fo0
+                  (f64* (f64-vec-ref sh2 288) sc)
+                  (f64* (f64-vec-ref sh2 289) sc)
+                  (f64* (f64-vec-ref sh2 290) sc) f11))))))))
+
   ;; Zero-alloc scalarized cull fast path (runs up to millions of candidate flakes across 4 cores!).
   (def- drift-range-loop ((c Ctx) (cam Cam) (a RenderAir) (unit f64) (moment i64) (fspp i64)
                           (open f64) (across f64) (high f64) (i i64) (hi i64)
@@ -3332,72 +3396,24 @@
                      (reach (f64+ 1.2 (f64* mk 0.5))))
                 (if (or (f64> (fabs1 amy) reach) (f64> (f64* (fabs1 amx) high) (f64* reach across)))
                   (drift-range-loop c cam a unit moment fspp open across high idx hi acc stk)
-                  (let* ((hides (if is-rain 0.8 0.9))
-                         (swings (if is-rain 0.0 1.0))
-                         (eye (bm/v3 eyx eyy eyz))
-                         (base (bm/v3 bsx bsy bsz))
-                         (go (bm/v3 gox goy goz))
-                         (own (bm/v3 owx owy owz))
-                         (swing (f64* (f64* (fmin2 (f64+ 0.004 (f64* 0.008 mm)) 0.03) (f64+ 0.4 owy)) swings))
-                         (pace (f64+ 4.0 (f64* 7.0 owz)))
-                         (fp0 (flake-pos-at a cam unit eye base go own swing pace (f64* open -0.5)))
-                         (fp1 (flake-pos-at a cam unit eye base go own swing pace (f64* open 0.5)))
-                         (fp2 (flake-pos-at a cam unit eye base go own swing pace 0.0))
-                         (x0 (f64+ across (f64* (at fp0 1) high))) (y0 (f64- high (f64* (at fp0 2) high)))
-                         (x1 (f64+ across (f64* (at fp1 1) high))) (y1 (f64- high (f64* (at fp1 2) high)))
-                         (p (at fp2 0))
-                         (k (f64* (at fp2 3) high))
-                         (z (bm/v3-dot (bm/v3-sub p eye) cf))
-                         (size (f64* r k))
-                         (blur (if (cam-ortho cam)
-                                 0.0
-                                 (f64* (f64* (f64* (fmax2 (cam-aperture cam) 0.0) 0.5) unit)
-                                       (f64* (fabs1 (f64- (f64/ z foc) 1.0)) k))))
-                         (rad (fmax2 size blur))
-                         (edge (f64+ (fmin2 size blur) 0.55))
-                         (far (f64+ rad edge))
-                         (spread (f64/ (flake-cover rad edge 0.0 0.0 -1.0 0 0.0) 3.0))
-                         (th0 (f64* (f64* (f64* (fmin2 (f64/ (f64* size size) (fmax2 spread 1.0e-12)) 1.0) hides) near)
-                                    (fclamp3 (f64- 5.0 (f64* 10.0 side)) 0.0 1.0)))
-                         (thick (fmin2 th0 (f64/ (f64* high 0.012) (fmax2 rad 1.0e-12)))))
-                    (if (or (f64< thick 0.002) (flake-off-p x0 x1 across far) (flake-off-p y0 y1 high far))
-                      (drift-range-loop c cam a unit moment fspp open across high idx hi acc stk)
-                      (let* ((at-w (bm/v3-scale p (f64/ 1.0 unit)))
-                             (fo0 (f64/ z unit))
-                             (o-d-f (if (cam-ortho cam)
-                                      (vec (bm/v3-sub at-w (bm/v3-scale cf fo0)) cf fo0)
-                                      (let* ((dv (bm/v3-sub at-w cp))
-                                             (dl (bm/v3-len dv)))
-                                        (vec cp (if (f64> dl 1.0e-300) (bm/v3-scale dv (f64/ 1.0 dl)) cf) dl))))
-                             (ro (at o-d-f 0)) (rd (at o-d-f 1)) (far-off (at o-d-f 2))
-                             (small (f64< far 3.0))
-                             ((sh1 !f64-vec) (if small (rb/bvh-hit-closest-stk (ctx-bvh c) ro rd far-off stk) stk))
-                             (occluded (and small (f64> (f64-vec-ref sh1 0) 0.5))))
-                        (if occluded
-                          (drift-range-loop c cam a unit moment fspp open across high idx hi acc sh1)
-                          (let* ((spp (if small 1 fspp))
-                                 ((sh2 !f64-vec) (flake-trace-spp c ro rd far-off moment idx 0 spp 0.0 0.0 0.0 sh1))
-                                 (gleam (f64+ 1.0 (f64* 0.5 (bm/m-sin (f64+ (f64* (f64* pace t0) 1.3) (f64* owy 40.0))))))
-                                 (sc (f64/ gleam (f64 spp)))
-                                 (f11 (f64+ (f64* (f64/ size (f64+ (f64+ size blur) 1.0)) swings)
-                                            (f64-floor (f64* owx 1000.0))))
-                                 (acc1 (push-flake-12 acc x0 y0 x1 y1 rad edge thick fo0
-                                         (f64* (f64-vec-ref sh2 288) sc)
-                                         (f64* (f64-vec-ref sh2 289) sc)
-                                         (f64* (f64-vec-ref sh2 290) sc) f11)))
-                            (drift-range-loop c cam a unit moment fspp open across high idx hi acc1 sh2))))))))))))))
+                  (let ((acc1 (drift-emit-flake c cam a unit moment fspp open across high idx side near r mm is-rain foc t0
+                                (bm/v3 eyx eyy eyz) (bm/v3 bsx bsy bsz) (bm/v3 gox goy goz) (bm/v3 owx owy owz) acc)))
+                    (drift-range-loop c cam a unit moment fspp open across high idx hi acc1 stk))))))))))
 
   (def- list-to-f32-fill ((xs (list f64)) (i i64) (out !f32-vec)) -> !f32-vec
     (if (null xs) out (list-to-f32-fill (cdr xs) (fx+ i 1) (f32-vec-set out i (car xs)))))
 
+  (def- drift-chunk-raw ((c Ctx) (cam Cam) (a RenderAir) (unit f64) (moment i64) (fspp i64)
+                         (open f64) (w i64) (h i64) (lo i64) (hi i64)) -> f32-vec
+    (let* ((rev (drift-range-loop c cam a unit moment fspp open (f64* (f64 w) 0.5) (f64* (f64 h) 0.5)
+                  lo hi nil (f64-vec-make 680 0.0)))
+           (xs (reverse rev))
+           (n (length xs)))
+      (if (fx<= n 0) (f32-vec-make 0 0.0) (list-to-f32-fill xs 0 (f32-vec-make n 0.0)))))
+
   (def- drift-chunk ((c Ctx) (cam Cam) (a RenderAir) (unit f64) (moment i64) (fspp i64)
                      (open f64) (w i64) (h i64) (lo i64) (hi i64)) -> f32-vec
-    (with-arena
-      (let* ((rev (drift-range-loop c cam a unit moment fspp open (f64* (f64 w) 0.5) (f64* (f64 h) 0.5)
-                    lo hi nil (f64-vec-make 680 0.0)))
-             (xs (reverse rev))
-             (n (length xs)))
-        (if (fx<= n 0) (f32-vec-make 0 0.0) (list-to-f32-fill xs 0 (f32-vec-make n 0.0))))))
+    (with-arena (drift-chunk-raw c cam a unit moment fspp open w h lo hi)))
 
   (def- concat-f32-list ((xs (list f32-vec)) (off i64) (dst !f32-vec)) -> !f32-vec
     (if (null xs)
@@ -3434,7 +3450,7 @@
            (with-arena
              (let* ((ranges (make-band-ranges n 4))
                     (chunks (pmap-vec (lambda ((rg (pair i64 i64))) -> f32-vec
-                                        (drift-chunk c-fl cam a unit moment fspp open w h (car rg) (cdr rg)))
+                                        (drift-chunk-raw c-fl cam a unit moment fspp open w h (car rg) (cdr rg)))
                                       ranges))
                     (nc (vec-len chunks))
                     (tot (sum-f32-lens chunks 0 nc 0)))
@@ -3843,6 +3859,48 @@
             (fur-min-orig-loop bvh fur-vec (fx+ i 1) nt
               (if (fx< og cur) (i64-vec-set out mi og) out)))))))
 
+  (def- fur-tri-one ((bvh rb/Bvh) (mats (&vec bms/Material)) (fur RenderFur)
+                     (fur-mid bm/V3) (fur-ax (tuple bm/V3 bm/V3 bm/V3)) (rt &f64-vec)
+                     (mi i64) (min-og i64) (i i64) (cam Cam) (pix f64)
+                     (a RenderAir) (unit f64) (has-wind bool) (cnt i64)
+                     (gacc (list f64)) (nacc (list f64)) (macc (list i64)))
+                     -> (tuple i64 (list f64) (list f64) (list i64))
+    (if (fx< i 0)
+      (fur-tri-one bvh mats fur fur-mid fur-ax rt mi min-og i cam pix a unit has-wind cnt gacc nacc macc)
+      (let* ((p0 (rb/bvh-tri-p0 bvh i))
+             (e1 (rb/bvh-tri-e1 bvh i))
+             (e2 (rb/bvh-tri-e2 bvh i))
+             (n0 (rb/bvh-tri-n0 bvh i))
+             (n1 (rb/bvh-tri-n1 bvh i))
+             (n2 (rb/bvh-tri-n2 bvh i))
+             (og (rb/bvh-tri-orig bvh i))
+             (lk0 (fx- og min-og))
+             (lk (if (fx< lk0 0) 0 lk0))
+             (use-rt (fx>= (f64-vec-len rt) (fx* (fx+ lk 1) 9)))
+             (rpts (if use-rt
+                     (let ((ro (fx* lk 9)))
+                       (vec (bm/v3 (f64-vec-ref rt ro) (f64-vec-ref rt (fx+ ro 1)) (f64-vec-ref rt (fx+ ro 2)))
+                            (bm/v3 (f64-vec-ref rt (fx+ ro 3)) (f64-vec-ref rt (fx+ ro 4)) (f64-vec-ref rt (fx+ ro 5)))
+                            (bm/v3 (f64-vec-ref rt (fx+ ro 6)) (f64-vec-ref rt (fx+ ro 7)) (f64-vec-ref rt (fx+ ro 8)))))
+                     (let ((ax0 (at fur-ax 0)) (ax1 (at fur-ax 1)) (ax2 (at fur-ax 2)))
+                       (vec (fur-proj-axes p0 ax0 ax1 ax2)
+                            (fur-proj-axes (bm/v3-add p0 e1) ax0 ax1 ax2)
+                            (fur-proj-axes (bm/v3-add p0 e2) ax0 ax1 ax2)))))
+             (rp0 (at rpts 0))
+             (r1 (bm/v3-sub (at rpts 1) rp0))
+             (r2 (bm/v3-sub (at rpts 2) rp0))
+             (fr (fur-frame r1 r2))
+             (tr (fur-frame e1 e2))
+             (ff (make-furframe (at fr 0) (at fr 1) (at fr 2) (at tr 0) (at tr 1) (at tr 2)))
+             (area (f64* (bm/v3-len (bm/v3-cross r1 r2)) 0.5))
+             (s0 (rb/hash32-u32 (fx+ lk 1)))
+             (dl (w-dice s0))
+             (ns (bb/safe-f64->i64-floor (f64+ (f64* area (renderfur-density fur)) (car dl))))
+             (tr0 (w-toss (cdr dl))))
+        (fur-tri-strands 0 ns s0 (car tr0) p0 e1 e2 rp0 r1 r2 ff n0 n1 n2 fur-mid mi
+          (vec-ref mats mi) fur (renderfur-length fur) (renderfur-thick fur)
+          cam pix a unit has-wind cnt gacc nacc macc))))
+
   (def- fur-tris-loop ((bvh rb/Bvh) (mats (&vec bms/Material)) (fur-vec (&vec (bb/Opt RenderFur)))
                        (fur-mids (&vec bm/V3)) (fur-axes (&vec (tuple bm/V3 bm/V3 bm/V3)))
                        (fur-rtris (&vec f64-vec)) (min-orig &i64-vec)
@@ -3858,41 +3916,8 @@
           (match (vec-ref fur-vec mi)
             (bb/None (fur-tris-loop bvh mats fur-vec fur-mids fur-axes fur-rtris min-orig (fx+ i 1) nt cam pix a unit has-wind cnt gacc nacc macc))
             ((bb/Some fur)
-             (let* ((p0 (rb/bvh-tri-p0 bvh i))
-                    (e1 (rb/bvh-tri-e1 bvh i))
-                    (e2 (rb/bvh-tri-e2 bvh i))
-                    (n0 (rb/bvh-tri-n0 bvh i))
-                    (n1 (rb/bvh-tri-n1 bvh i))
-                    (n2 (rb/bvh-tri-n2 bvh i))
-                    (og (rb/bvh-tri-orig bvh i))
-                    (lk0 (fx- og (i64-vec-ref min-orig mi)))
-                    (lk (if (fx< lk0 0) 0 lk0))
-                    (rt (vec-ref fur-rtris mi))
-                    (use-rt (fx>= (f64-vec-len rt) (fx* (fx+ lk 1) 9)))
-                    (rpts (if use-rt
-                            (let ((ro (fx* lk 9)))
-                              (vec (bm/v3 (f64-vec-ref rt ro) (f64-vec-ref rt (fx+ ro 1)) (f64-vec-ref rt (fx+ ro 2)))
-                                   (bm/v3 (f64-vec-ref rt (fx+ ro 3)) (f64-vec-ref rt (fx+ ro 4)) (f64-vec-ref rt (fx+ ro 5)))
-                                   (bm/v3 (f64-vec-ref rt (fx+ ro 6)) (f64-vec-ref rt (fx+ ro 7)) (f64-vec-ref rt (fx+ ro 8)))))
-                            (let* ((ax (vec-ref fur-axes mi))
-                                   (ax0 (at ax 0)) (ax1 (at ax 1)) (ax2 (at ax 2)))
-                              (vec (fur-proj-axes p0 ax0 ax1 ax2)
-                                   (fur-proj-axes (bm/v3-add p0 e1) ax0 ax1 ax2)
-                                   (fur-proj-axes (bm/v3-add p0 e2) ax0 ax1 ax2)))))
-                    (rp0 (at rpts 0))
-                    (r1 (bm/v3-sub (at rpts 1) rp0))
-                    (r2 (bm/v3-sub (at rpts 2) rp0))
-                    (fr (fur-frame r1 r2))
-                    (tr (fur-frame e1 e2))
-                    (ff (make-furframe (at fr 0) (at fr 1) (at fr 2) (at tr 0) (at tr 1) (at tr 2)))
-                    (area (f64* (bm/v3-len (bm/v3-cross r1 r2)) 0.5))
-                    (s0 (rb/hash32-u32 (fx+ lk 1)))
-                    (dl (w-dice s0))
-                    (ns (bb/safe-f64->i64-floor (f64+ (f64* area (renderfur-density fur)) (car dl))))
-                    (tr0 (w-toss (cdr dl)))
-                    (sr (fur-tri-strands 0 ns s0 (car tr0) p0 e1 e2 rp0 r1 r2 ff n0 n1 n2 (vec-ref fur-mids mi) mi
-                          (vec-ref mats mi) fur (renderfur-length fur) (renderfur-thick fur)
-                          cam pix a unit has-wind cnt gacc nacc macc)))
+             (let ((sr (fur-tri-one bvh mats fur (vec-ref fur-mids mi) (vec-ref fur-axes mi) (vec-ref fur-rtris mi)
+                         mi (i64-vec-ref min-orig mi) i cam pix a unit has-wind cnt gacc nacc macc)))
                (fur-tris-loop bvh mats fur-vec fur-mids fur-axes fur-rtris min-orig (fx+ i 1) nt cam pix a unit has-wind
                  (at sr 0) (at sr 1) (at sr 2) (at sr 3)))))))))
 
@@ -4022,16 +4047,22 @@
       (scatter-all-stripes stripes row-len stride h (fx+ k 1)
         (scatter-stripe-rows (vec-ref stripes k) row-len k stride k h 0 dst))))
 
+  ;; Raw pmap-vec stripe tracer without with-arena (called by callers owning the single outer with-arena).
+  (def- trace-frame-raw ((c Ctx) (cam Cam) (seed int) (w i64) (h i64) (spp i64) (aspect f64) (dst !f32-vec)) -> !f32-vec
+    (let* ((row-len (fx* 13 w))
+           (stripes (pmap-vec (lambda ((k i64)) -> f32-vec
+                                (trace-stripe c cam seed w h spp aspect k 4))
+                              (vec 0 1 2 3))))
+      (scatter-all-stripes stripes row-len 4 h 0 dst)))
+
   ;; Parallel 4-core trace-frame via 4 interleaved row-striped pmap-vec tasks (f32-vec, bit-identical RNG!).
+  ;; Allocates raw dst outside a single non-nested with-arena so all 4 stripe buffers free immediately!
   (def- trace-frame ((c Ctx) (cam Cam) (seed int) (w i64) (h i64) (spp i64) (aspect f64)) -> f32-vec
     (let ((work (fx* (fx* w h) spp)))
       (if (or (fx< h 8) (fx< work 4096))
         (trace-stripe c cam seed w h spp aspect 0 1)
-        (let* ((stripes (pmap-vec (lambda ((k i64)) -> f32-vec
-                                    (trace-stripe c cam seed w h spp aspect k 4))
-                                  (vec 0 1 2 3)))
-               (row-len (fx* 13 w)))
-          (scatter-all-stripes stripes row-len 4 h 0 (f32-vec-make (fx* row-len h) 0.0))))))
+        (let (((dst !f32-vec) (f32-vec-make (fx* (fx* 13 w) h) 0.0)))
+          (with-arena (trace-frame-raw c cam seed w h spp aspect dst))))))
 
   ;; v1.3.1 two-pass adaptive sampling (SOME=4 for films, spp/3 for stills >=32; 86ed294 per-row free).
   (def- liken-accum ((raw &f32-vec) (w i64) (i i64) (yi i64) (j i64) (yj i64)
@@ -4248,12 +4279,12 @@
   ;; Zero-alloc firefly clamp & variance smoothing pass splitting 13-plane raw into 4 compact f32 buffers:
   ;; col (4p), alb (4p), nrm (4p), more (1p) — ZERO band-slice copying needed across all 6 denoiser passes!
   ;; Also applies v1.3.1 fur depth-aware denoising: when nrm.x > 9.0, scale vc by min(0.5 + 1/max(spp,1), 1.0).
-  (def- dn-prep-loop ((src &f32-vec) (w i64) (h i64) (hair-k f64) (y i64) (x i64)
+  (def- dn-prep-loop ((src &f32-vec) (w i64) (h i64) (hair-k f64) (hy0 i64) (hy1 i64) (y i64) (x i64)
                       (col !f32-vec) (alb !f32-vec) (nrm !f32-vec) (more !f32-vec) (scr !f64-vec))
                       -> (tuple f32-vec f32-vec f32-vec f32-vec)
     (cond
-      ((fx>= y h) (vec col alb nrm more))
-      ((fx>= x w) (dn-prep-loop src w h hair-k (fx+ y 1) 0 col alb nrm more scr))
+      ((fx>= y hy1) (vec col alb nrm more))
+      ((fx>= x w) (dn-prep-loop src w h hair-k hy0 hy1 (fx+ y 1) 0 col alb nrm more scr))
       (t
        (let* ((rb (fx* (fx* y 13) w))
               (w2 (fxshl w 1)) (w3 (fx* 3 w)) (w4 (fxshl w 2))
@@ -4285,7 +4316,8 @@
               (sh (f64/ vs0 (f64+ (f64+ vs0 (f64/ csl2 81.0)) 1.0e-4)))
               (mv (f64+ 1.0 (f64/ (f64* 2.5 (fclamp3 (f64* (f64- sh 0.07) 20.0) 0.0 1.0))
                                   (f64+ 1.0 (f64* 20000.0 (f64+ vy vz))))))
-              (cb (fxshl (fx* y w) 2))
+              (ly (fx- y hy0))
+              (cb (fxshl (fx* ly w) 2))
               ((c1 !f32-vec) (set-plane4-f32 col cb w 0 x q0 q1 q2 (f64* (f64* vx s) s)))
               ((a1 !f32-vec) (set-plane4-f32 alb cb w 0 x
                                (f32-vec-ref src (fx+ (fx+ rb w4) x))
@@ -4297,8 +4329,8 @@
                                (f32-vec-ref src (fx+ (fx+ rb w9) x))
                                (f32-vec-ref src (fx+ (fx+ rb w10) x))
                                vz))
-              ((m1 !f32-vec) (f32-vec-set more (fx+ (fx* y w) x) mv)))
-         (dn-prep-loop src w h hair-k y (fx+ x 1) c1 a1 n1 m1 scr1)))))
+              ((m1 !f32-vec) (f32-vec-set more (fx+ (fx* ly w) x) mv)))
+         (dn-prep-loop src w h hair-k hy0 hy1 y (fx+ x 1) c1 a1 n1 m1 scr1)))))
 
   (def- copy-f64-all ((src &f64-vec) (i i64) (n i64) (dst !f64-vec)) -> !f64-vec
     (if (fx>= i n) dst (copy-f64-all src (fx+ i 1) n (f64-vec-set dst i (f64-vec-ref src i)))))
@@ -4306,11 +4338,12 @@
   (def- kern5 ((i i64)) -> f64
     (cond ((or (fx= i 0) (fx= i 4)) 0.0625) ((or (fx= i 1) (fx= i 3)) 0.25) (t 0.375)))
 
-  ;; Zero-copy zero-capture pmap-vec task sharing immutable cur/alb/nrm buffers directly!
   (struct DnTask
     (cur f32-vec)
     (alb f32-vec)
     (nrm f32-vec)
+    (more f32-vec)
+    (allow-mode i64)
     (w i64)
     (h i64)
     (step i64)
@@ -4330,6 +4363,7 @@
     (dy1 i64)
     (dx i64)
     (dy i64)
+    (goff i64)
     (ky f64))
 
   (struct DnRow
@@ -4483,20 +4517,23 @@
                  (w3 (fx* 3 w))
                  (j (fx+ x (dntap-dx dt)))
                  (ky (dntap-ky dt))
-                 (ae0 (f64- (f32-vec-ref alb (fx+ pb x)) (f32-vec-ref alb (fx+ qb j))))
-                 (ae1 (f64- (f32-vec-ref alb (fx+ (fx+ pb w) x)) (f32-vec-ref alb (fx+ (fx+ qb w) j))))
-                 (ae2 (f64- (f32-vec-ref alb (fx+ (fx+ pb w2) x)) (f32-vec-ref alb (fx+ (fx+ qb w2) j))))
-                 (avp (f32-vec-ref alb (fx+ (fx+ pb w3) x)))
-                 (avq (f32-vec-ref alb (fx+ (fx+ qb w3) j)))
+                 (goff (dntap-goff dt))
+                 (apb (fx+ pb goff))
+                 (aqb (fx+ qb goff))
+                 (ae0 (f64- (f32-vec-ref alb (fx+ apb x)) (f32-vec-ref alb (fx+ aqb j))))
+                 (ae1 (f64- (f32-vec-ref alb (fx+ (fx+ apb w) x)) (f32-vec-ref alb (fx+ (fx+ aqb w) j))))
+                 (ae2 (f64- (f32-vec-ref alb (fx+ (fx+ apb w2) x)) (f32-vec-ref alb (fx+ (fx+ aqb w2) j))))
+                 (avp (f32-vec-ref alb (fx+ (fx+ apb w3) x)))
+                 (avq (f32-vec-ref alb (fx+ (fx+ aqb w3) j)))
                  (avm (fmin2 avp avq))
                  (sa (f64/ (f64- (f64- (f64+ (f64+ (f64* ae0 ae0) (f64* ae1 ae1)) (f64* ae2 ae2)) avm)
                                  (f64* 0.5 (f64+ avp avq)))
                            (f64+ (f64* 2.5 (f64+ avp avq)) 0.006)))
-                 (ne0 (f64- (f32-vec-ref nrm (fx+ pb x)) (f32-vec-ref nrm (fx+ qb j))))
-                 (ne1 (f64- (f32-vec-ref nrm (fx+ (fx+ pb w) x)) (f32-vec-ref nrm (fx+ (fx+ qb w) j))))
-                 (ne2 (f64- (f32-vec-ref nrm (fx+ (fx+ pb w2) x)) (f32-vec-ref nrm (fx+ (fx+ qb w2) j))))
-                 (nvp (f32-vec-ref nrm (fx+ (fx+ pb w3) x)))
-                 (nvq (f32-vec-ref nrm (fx+ (fx+ qb w3) j)))
+                 (ne0 (f64- (f32-vec-ref nrm (fx+ apb x)) (f32-vec-ref nrm (fx+ aqb j))))
+                 (ne1 (f64- (f32-vec-ref nrm (fx+ (fx+ apb w) x)) (f32-vec-ref nrm (fx+ (fx+ aqb w) j))))
+                 (ne2 (f64- (f32-vec-ref nrm (fx+ (fx+ apb w2) x)) (f32-vec-ref nrm (fx+ (fx+ aqb w2) j))))
+                 (nvp (f32-vec-ref nrm (fx+ (fx+ apb w3) x)))
+                 (nvq (f32-vec-ref nrm (fx+ (fx+ aqb w3) j)))
                  (nvm (fmin2 nvp nvq))
                  (sn (f64/ (f64- (f64- (f64+ (f64+ (f64* ne0 ne0) (f64* ne1 ne1)) (f64* ne2 ne2)) nvm)
                                  (f64* 0.5 (f64+ nvp nvq)))
@@ -4556,7 +4593,7 @@
 
   ;; Symmetric 5x5 a-trous taps (tap=12..24, skip 4 corners -> 1 center + 10 pairs = 11 total!).
   (def- dn-band-taps ((cur &f32-vec) (alb &f32-vec) (nrm &f32-vec) (w i64) (h i64)
-                      (y0 i64) (y1 i64) (step i64) (tap i64)
+                      (y0 i64) (y1 i64) (step i64) (tap i64) (g-y0 i64)
                       (cabase i64) (cbbase i64) (dbase i64) (bbase i64) (sums !f32-vec)) -> !f32-vec
     (if (fx>= tap 25)
       sums
@@ -4564,12 +4601,12 @@
              (adx (if (fx> tx 2) (fx- tx 2) (fx- 2 tx)))
              (ady (if (fx> ty 2) (fx- ty 2) (fx- 2 ty))))
         (if (fx> (fx+ adx ady) 3)
-          (dn-band-taps cur alb nrm w h y0 y1 step (fx+ tap 1) cabase cbbase dbase bbase sums)
+          (dn-band-taps cur alb nrm w h y0 y1 step (fx+ tap 1) g-y0 cabase cbbase dbase bbase sums)
           (let* ((ox (fx* tx step)) (oy (fx* ty step))
                  (back (fxshl step 1))
                  (ky (f64* (kern5 tx) (kern5 ty))))
             (if (fx= tap 12)
-              (dn-band-taps cur alb nrm w h y0 y1 step (fx+ tap 1) cabase cbbase dbase bbase
+              (dn-band-taps cur alb nrm w h y0 y1 step (fx+ tap 1) g-y0 cabase cbbase dbase bbase
                 (dn-accum-own-y cur w y0 y0 y1 ky sums))
               (let* ((down (fx- oy back))
                      (lo (fx- (if (fx> back ox) back ox) ox))
@@ -4579,22 +4616,24 @@
                      (ry0 (if (fx> y0 down) (fx- y0 down) 0))
                      (ry1 (if (fx< y1 end) y1 end)))
                 (if (or (fx>= lo hi) (fx>= ry0 ry1))
-                  (dn-band-taps cur alb nrm w h y0 y1 step (fx+ tap 1) cabase cbbase dbase bbase sums)
+                  (dn-band-taps cur alb nrm w h y0 y1 step (fx+ tap 1) g-y0 cabase cbbase dbase bbase sums)
                   (let* ((dy0 (if (fx> ry0 0) (fx- ry0 1) 0))
                          (dy1 (if (fx< (fx+ ry1 1) end) (fx+ ry1 1) end))
-                         (dt (make-dntap w y0 lo hi 0 y1 ry0 ry1 dy0 dy1 (fx- ox back) down ky))
+                         (dt (make-dntap w y0 lo hi 0 y1 ry0 ry1 dy0 dy1 (fx- ox back) down (fxshl (fx* g-y0 w) 2) ky))
                          ((s1 !f32-vec) (dn-dist-fill-sym-y cur dt dy0 dbase bbase sums))
                          ((ns !f32-vec) (dn-accum-sym-y cur alb nrm dt ry0 cabase cbbase dbase bbase s1)))
-                    (dn-band-taps cur alb nrm w h y0 y1 step (fx+ tap 1) cabase cbbase dbase bbase ns))))))))))
+                    (dn-band-taps cur alb nrm w h y0 y1 step (fx+ tap 1) g-y0 cabase cbbase dbase bbase ns))))))))))
 
   (def- dn-zero-f32 ((v !f32-vec) (i i64) (n i64)) -> !f32-vec
     (if (fx>= i n) v (dn-zero-f32 (f32-vec-set v i 0.0) (fx+ i 1) n)))
 
-  (def- dn-finish-band ((cur &f32-vec) (sums &f32-vec) (w i64) (y0 i64) (bh i64)
+  ;; Fused allow-mode: 0=none, 1=mul mv, 2=div mv (eliminates 3 full-frame single-threaded dn-allow-loop passes!).
+  (def- dn-finish-band ((cur &f32-vec) (sums &f32-vec) (more &f32-vec) (allow-mode i64)
+                        (w i64) (y0 i64) (bh i64) (g-y0 i64)
                         (base-ly i64) (ly i64) (x i64) (out !f32-vec)) -> !f32-vec
     (cond
       ((fx>= ly bh) out)
-      ((fx>= x w) (dn-finish-band cur sums w y0 bh base-ly (fx+ ly 1) 0 out))
+      ((fx>= x w) (dn-finish-band cur sums more allow-mode w y0 bh g-y0 base-ly (fx+ ly 1) 0 out))
       (t
        (let* ((o (fx* (fx+ (fx* ly w) x) 5))
               (sw (f32-vec-ref sums (fx+ o 4)))
@@ -4603,33 +4642,40 @@
               (c1 (f64* (f32-vec-ref sums (fx+ o 1)) r))
               (c2 (f64* (f32-vec-ref sums (fx+ o 2)) r))
               (v0 (f64* (f64* (f32-vec-ref sums (fx+ o 3)) r) r))
-              (vo (f32-vec-ref cur (fx+ (fx+ (fxshl (fx* (fx+ y0 ly) w) 2) (fx* 3 w)) x)))
+              (gy (fx+ y0 ly))
+              (vo (f32-vec-ref cur (fx+ (fx+ (fxshl (fx* gy w) 2) (fx* 3 w)) x)))
               (t0 (f64* v0 vo))
               (t1 (f64* v0 (f64sqrt (if (f64> t0 0.0) t0 0.0))))
-              (vf (f64sqrt (if (f64> t1 0.0) t1 0.0)))
+              (vf0 (f64sqrt (if (f64> t1 0.0) t1 0.0)))
+              (vf (if (fx= allow-mode 0)
+                    vf0
+                    (let ((mv (f32-vec-ref more (fx+ (fx* (fx+ gy g-y0) w) x))))
+                      (f64* vf0 (if (fx= allow-mode 2) (f64/ 1.0 mv) mv)))))
               (ob (fxshl (fx* (fx+ base-ly ly) w) 2)))
-         (dn-finish-band cur sums w y0 bh base-ly ly (fx+ x 1)
+         (dn-finish-band cur sums more allow-mode w y0 bh g-y0 base-ly ly (fx+ x 1)
            (set-plane4-f32 out ob w 0 x c0 c1 c2 vf))))))
 
   ;; Process [y0, y1) in L2-resident BAND chunks (8 rows for w>160 -> <190 KB, below LOS threshold!).
-  (def- denoise-task-chunks ((cur &f32-vec) (alb &f32-vec) (nrm &f32-vec) (w i64) (h i64)
-                             (step i64) (base-y0 i64) (y0 i64) (y1 i64) (ch i64)
+  (def- denoise-task-chunks ((cur &f32-vec) (alb &f32-vec) (nrm &f32-vec) (more &f32-vec) (allow-mode i64)
+                             (w i64) (h i64) (step i64) (g-y0 i64) (base-y0 i64) (y0 i64) (y1 i64) (ch i64)
                              (cabase i64) (cbbase i64) (dbase i64) (bbase i64)
-                             (sums !f32-vec) (out !f32-vec)) -> f32-vec
+                             (sums !f32-vec) (out !f32-vec)) -> !f32-vec
     (if (fx>= y0 y1)
       out
       (let* ((cy1 (if (fx< (fx+ y0 ch) y1) (fx+ y0 ch) y1))
              (cbh (fx- cy1 y0))
              ((s0 !f32-vec) (dn-zero-f32 sums 0 (fx* (fx* w cbh) 5)))
-             ((s1 !f32-vec) (dn-band-taps cur alb nrm w h y0 cy1 step 12 cabase cbbase dbase bbase s0))
-             ((o1 !f32-vec) (dn-finish-band cur s1 w y0 cbh (fx- y0 base-y0) 0 0 out)))
-        (denoise-task-chunks cur alb nrm w h step base-y0 cy1 y1 ch cabase cbbase dbase bbase s1 o1))))
+             ((s1 !f32-vec) (dn-band-taps cur alb nrm w h y0 cy1 step 12 g-y0 cabase cbbase dbase bbase s0))
+             ((o1 !f32-vec) (dn-finish-band cur s1 more allow-mode w y0 cbh g-y0 (fx- y0 base-y0) 0 0 out)))
+        (denoise-task-chunks cur alb nrm more allow-mode w h step g-y0 base-y0 cy1 y1 ch cabase cbbase dbase bbase s1 o1))))
 
-  ;; Zero-copy zero-capture worker executed by pmap-vec on one DnTask (L2-resident chunks).
+  ;; Zero-copy zero-capture worker executed by pmap-vec on one DnTask (L2-resident chunks; sums reclaimed on exit).
   (def- denoise-task ((tk DnTask)) -> f32-vec
     (let* ((cur (dntask-cur tk))
            (alb (dntask-alb tk))
            (nrm (dntask-nrm tk))
+           (more (dntask-more tk))
+           (allow-mode (dntask-allow-mode tk))
            (w (dntask-w tk))
            (h (dntask-h tk))
            (step (dntask-step tk))
@@ -4644,15 +4690,17 @@
            (dsz (fx* w (fx+ cbh (fx+ (fxshl step 1) 2))))
            (bbase (fx+ dbase dsz))
            ((sums !f32-vec) (f32-vec-make (fx+ bbase dsz) 0.0)))
-      (denoise-task-chunks cur alb nrm w h step y0 y0 y1 ch cabase cbbase dbase bbase sums (f32-vec-make (fxshl (fx* w bh) 2) 0.0))))
+      (denoise-task-chunks cur alb nrm more allow-mode w h step 0 y0 y0 y1 ch cabase cbbase dbase bbase sums
+        (f32-vec-make (fxshl (fx* w bh) 2) 0.0))))
 
-  (def- build-dn-tasks ((cur f32-vec) (alb f32-vec) (nrm f32-vec) (ranges (&vec (pair i64 i64)))
+  (def- build-dn-tasks ((cur f32-vec) (alb f32-vec) (nrm f32-vec) (more f32-vec) (allow-mode i64)
+                        (ranges (&vec (pair i64 i64)))
                         (w i64) (h i64) (step i64) (i i64) (nb i64) (acc (list DnTask))) -> (vec DnTask)
     (if (fx>= i nb)
       (bb/list-to-vec (reverse acc))
       (let ((rg (vec-ref ranges i)))
-        (build-dn-tasks cur alb nrm ranges w h step (fx+ i 1) nb
-          (cons (make-dntask cur alb nrm w h step (car rg) (cdr rg)) acc)))))
+        (build-dn-tasks cur alb nrm more allow-mode ranges w h step (fx+ i 1) nb
+          (cons (make-dntask cur alb nrm more allow-mode w h step (car rg) (cdr rg)) acc)))))
 
   (def- concat-f32-bands ((bands (&vec f32-vec)) (i i64) (nb i64) (off i64) (dst !f32-vec)) -> !f32-vec
     (if (fx>= i nb)
@@ -4661,26 +4709,51 @@
              (bl (f32-vec-len b)))
         (concat-f32-bands bands (fx+ i 1) nb (fx+ off bl) (copy-f32-span dst off b 0 0 bl)))))
 
-  (def- denoise-pass ((cur f32-vec) (alb f32-vec) (nrm f32-vec)
-                      (w i64) (h i64) (step i64)) -> !f32-vec
+  ;; Writes denoised pass directly into caller-owned dst !f32-vec (NO inner with-arena:
+  ;; v0.1.1 breaks arena reclamation when with-arena nests around pmap-vec!).
+  (def- denoise-pass-into ((cur f32-vec) (alb f32-vec) (nrm f32-vec) (more f32-vec) (allow-mode i64)
+                           (w i64) (h i64) (step i64) (dst !f32-vec)) -> !f32-vec
     (let ((wh (fx* w h)))
       (if (or (fx< h 16) (fx< wh 4096))
-        (let ((res (denoise-task (make-dntask cur alb nrm w h step 0 h))))
-          (copy-f32-span (f32-vec-make (fxshl wh 2) 0.0) 0 res 0 0 (fxshl wh 2)))
+        (let ((res (denoise-task (make-dntask cur alb nrm more allow-mode w h step 0 h))))
+          (copy-f32-span dst 0 res 0 0 (fxshl wh 2)))
         (let* ((ranges (make-band-ranges h 4))
-               (tasks (build-dn-tasks cur alb nrm ranges w h step 0 (vec-len ranges) nil))
+               (tasks (build-dn-tasks cur alb nrm more allow-mode ranges w h step 0 (vec-len ranges) nil))
                (bands (pmap-vec (lambda ((tk DnTask)) -> f32-vec (denoise-task tk)) tasks)))
-          (concat-f32-bands bands 0 (vec-len bands) 0 (f32-vec-make (fxshl wh 2) 0.0))))))
+          (concat-f32-bands bands 0 (vec-len bands) 0 dst)))))
 
-  (def- dn-allow-loop ((more &f32-vec) (w i64) (h i64) (undo bool) (y i64) (x i64) (c !f32-vec)) -> !f32-vec
+  (def- denoise-pass ((cur f32-vec) (alb f32-vec) (nrm f32-vec) (more f32-vec) (allow-mode i64)
+                      (w i64) (h i64) (step i64)) -> f32-vec
+    (denoise-pass-into cur alb nrm more allow-mode w h step (f32-vec-make (fxshl (fx* w h) 2) 0.0)))
+
+  ;; Helper scopes so dead intermediate buffers drop immediately!
+  (def- dn-prep-split ((raw &f32-vec) (w i64) (h i64) (spp i64)) -> (tuple f32-vec f32-vec f32-vec f32-vec)
+    (let* ((wh (fx* w h))
+           (sn (if (fx< spp 1) 1 spp))
+           (hair-k (fmin2 (f64+ 0.5 (f64/ 1.0 (f64 sn))) 1.0)))
+      (dn-prep-loop raw w h hair-k 0 h 0 0
+        (f32-vec-make (fxshl wh 2) 0.0)
+        (f32-vec-make (fxshl wh 2) 0.0)
+        (f32-vec-make (fxshl wh 2) 0.0)
+        (f32-vec-make wh 1.0)
+        (f64-vec-make 9 0.0))))
+
+  (def- dn-demod-inplace ((abuf &f32-vec) (w i64) (h i64) (y i64) (x i64) (buf !f32-vec)) -> !f32-vec
     (cond
-      ((fx>= y h) c)
-      ((fx>= x w) (dn-allow-loop more w h undo (fx+ y 1) 0 c))
+      ((fx>= y h) buf)
+      ((fx>= x w) (dn-demod-inplace abuf w h (fx+ y 1) 0 buf))
       (t
-       (let* ((mv (f32-vec-ref more (fx+ (fx* y w) x)))
-              (idx (fx+ (fx+ (fxshl (fx* y w) 2) (fx* 3 w)) x))
-              (nv (f64* (f32-vec-ref c idx) (if undo (f64/ 1.0 mv) mv))))
-         (dn-allow-loop more w h undo y (fx+ x 1) (f32-vec-set c idx nv))))))
+       (let* ((ab (fxshl (fx* y w) 2))
+              (w2 (fxshl w 1))
+              (inv0 (f64/ 1.0 (f64+ (f32-vec-ref abuf (fx+ ab x)) 0.2)))
+              (inv1 (f64/ 1.0 (f64+ (f32-vec-ref abuf (fx+ (fx+ ab w) x)) 0.2)))
+              (inv2 (f64/ 1.0 (f64+ (f32-vec-ref abuf (fx+ (fx+ ab w2) x)) 0.2)))
+              (il2 (f64+ (f64+ (f64* inv0 inv0) (f64* inv1 inv1)) (f64* inv2 inv2)))
+              (c0 (f64* (f32-vec-ref buf (fx+ ab x)) inv0))
+              (c1 (f64* (f32-vec-ref buf (fx+ (fx+ ab w) x)) inv1))
+              (c2 (f64* (f32-vec-ref buf (fx+ (fx+ ab w2) x)) inv2))
+              (v (f64* (f32-vec-ref buf (fx+ (fx+ ab (fx* 3 w)) x)) (f64/ il2 3.0))))
+         (dn-demod-inplace abuf w h y (fx+ x 1) (set-plane4-f32 buf ab w 0 x c0 c1 c2 v))))))
 
   ;; Zero-alloc scalarized albedo remodulation into flat 3*w*h linear RGB f64-vec output.
   (def- dn-remod-loop ((cbuf &f32-vec) (abuf &f32-vec) (w i64) (h i64) (y i64) (x i64) (out !f64-vec)) -> !f64-vec
@@ -4698,61 +4771,36 @@
               ((o2 !f64-vec) (f64-vec-set o1 (fx+ o 1) g)))
          (dn-remod-loop cbuf abuf w h y (fx+ x 1) (f64-vec-set o2 (fx+ o 2) b))))))
 
-  ;; Helper scopes so dead intermediate buffers drop immediately!
-  (def- dn-prep-split ((raw &f32-vec) (w i64) (h i64) (spp i64)) -> (tuple f32-vec f32-vec f32-vec f32-vec)
-    (let* ((wh (fx* w h))
-           (sn (if (fx< spp 1) 1 spp))
-           (hair-k (fmin2 (f64+ 0.5 (f64/ 1.0 (f64 sn))) 1.0)))
-      (dn-prep-loop raw w h hair-k 0 0
-        (f32-vec-make (fxshl wh 2) 0.0)
-        (f32-vec-make (fxshl wh 2) 0.0)
-        (f32-vec-make (fxshl wh 2) 0.0)
-        (f32-vec-make wh 1.0)
-        (f64-vec-make 9 0.0))))
+  ;; 3-phase arena-scoped denoiser chain: each phase keeps its intermediates, bands, and sums
+  ;; inside a with-arena that resets completely on exit into the caller-allocated output buffer!
+  (def- dn-build-abuf-into ((alb f32-vec) (nrm f32-vec) (more f32-vec) (w i64) (h i64) (dst !f32-vec)) -> !f32-vec
+    (with-arena
+      (let ((a1 (denoise-pass alb alb nrm more 0 w h 1)))
+        (denoise-pass-into a1 alb nrm more 0 w h 2 dst))))
 
-  (def- dn-build-abuf ((alb f32-vec) (nrm f32-vec) (w i64) (h i64)) -> f32-vec
-    (let ((a1 (denoise-pass alb alb nrm w h 1)))
-      (denoise-pass a1 alb nrm w h 2)))
+  (def- dn-pass-12-into ((col f32-vec) (abuf f32-vec) (alb f32-vec) (nrm f32-vec) (more f32-vec)
+                         (w i64) (h i64) (dst !f32-vec)) -> !f32-vec
+    (let ((n4 (fxshl (fx* w h) 2)))
+      (with-arena
+        (let* ((c0 (dn-demod-inplace abuf w h 0 0 (copy-f32-span (f32-vec-make n4 0.0) 0 col 0 0 n4)))
+               (c1 (denoise-pass c0 alb nrm more 1 w h 1)))
+          (denoise-pass-into c1 alb nrm more 2 w h 2 dst)))))
 
-  (def- dn-demod-copy ((abuf &f32-vec) (col &f32-vec) (w i64) (h i64) (y i64) (x i64) (out !f32-vec)) -> f32-vec
-    (cond
-      ((fx>= y h) out)
-      ((fx>= x w) (dn-demod-copy abuf col w h (fx+ y 1) 0 out))
-      (t
-       (let* ((ab (fxshl (fx* y w) 2))
-              (w2 (fxshl w 1))
-              (inv0 (f64/ 1.0 (f64+ (f32-vec-ref abuf (fx+ ab x)) 0.2)))
-              (inv1 (f64/ 1.0 (f64+ (f32-vec-ref abuf (fx+ (fx+ ab w) x)) 0.2)))
-              (inv2 (f64/ 1.0 (f64+ (f32-vec-ref abuf (fx+ (fx+ ab w2) x)) 0.2)))
-              (il2 (f64+ (f64+ (f64* inv0 inv0) (f64* inv1 inv1)) (f64* inv2 inv2)))
-              (c0 (f64* (f32-vec-ref col (fx+ ab x)) inv0))
-              (c1 (f64* (f32-vec-ref col (fx+ (fx+ ab w) x)) inv1))
-              (c2 (f64* (f32-vec-ref col (fx+ (fx+ ab w2) x)) inv2))
-              (v (f64* (f32-vec-ref col (fx+ (fx+ ab (fx* 3 w)) x)) (f64/ il2 3.0))))
-         (dn-demod-copy abuf col w h y (fx+ x 1) (set-plane4-f32 out ab w 0 x c0 c1 c2 v))))))
+  (def- dn-pass-48-into ((c2 f32-vec) (alb f32-vec) (nrm f32-vec) (more f32-vec)
+                         (w i64) (h i64) (dst !f32-vec)) -> !f32-vec
+    (with-arena
+      (let ((c4 (denoise-pass c2 alb nrm more 1 w h 4)))
+        (denoise-pass-into c4 alb nrm more 0 w h 8 dst))))
 
-  (def- dn-color-pass-allow ((cur f32-vec) (alb f32-vec) (nrm f32-vec) (more &f32-vec) (w i64) (h i64)
-                             (step i64) (undo bool)) -> f32-vec
-    (let (((p !f32-vec) (denoise-pass cur alb nrm w h step)))
-      (dn-allow-loop more w h undo 0 0 p)))
-
-  ;; Tail-recursive pass chain so dead 4*wh buffers drop scope immediately before next pass allocates!
-  (def- dn-pass-chain ((step i64) (cur f32-vec) (alb f32-vec) (nrm f32-vec) (more &f32-vec) (w i64) (h i64)) -> f32-vec
-    (cond
-      ((fx= step 8) (denoise-pass cur alb nrm w h 8))
-      (t (dn-pass-chain (fxshl step 1)
-           (dn-color-pass-allow cur alb nrm more w h step (fx= step 2))
-           alb nrm more w h))))
-
-  (def- dn-build-core ((col f32-vec) (alb f32-vec) (nrm f32-vec) (more &f32-vec) (w i64) (h i64))
+  (def- dn-build-core ((col f32-vec) (alb f32-vec) (nrm f32-vec) (more f32-vec) (w i64) (h i64))
                        -> (pair f32-vec f32-vec)
     (let* ((n4 (fxshl (fx* w h) 2))
-           (abuf (dn-build-abuf alb nrm w h))
-           (c0 (dn-demod-copy abuf col w h 0 0 (f32-vec-make n4 0.0)))
-           (c8 (dn-pass-chain 1 c0 alb nrm more w h)))
+           (abuf (dn-build-abuf-into alb nrm more w h (f32-vec-make n4 0.0)))
+           (c2 (dn-pass-12-into col abuf alb nrm more w h (f32-vec-make n4 0.0)))
+           (c8 (dn-pass-48-into c2 alb nrm more w h (f32-vec-make n4 0.0))))
       (cons c8 abuf)))
 
-  (def- dn-run-from-prep ((col f32-vec) (alb f32-vec) (nrm f32-vec) (more &f32-vec) (w i64) (h i64)) -> f64-vec
+  (def- dn-run-from-prep ((col f32-vec) (alb f32-vec) (nrm f32-vec) (more f32-vec) (w i64) (h i64)) -> f64-vec
     (let* ((pair (dn-build-core col alb nrm more w h))
            (wh (fx* w h)))
       (dn-remod-loop (car pair) (cdr pair) w h 0 0 (f64-vec-make (fx* wh 3) 0.0))))
@@ -4930,83 +4978,416 @@
         (lens-loop im src w h (f64* (f64 w) 0.5) (f64* (f64 h) 0.5) k tan-half seed 0 (fx* w h)
           (f64-vec-make (fx* (fx* w h) 3) 0.0)))))
 
-  (def- tone-map-loop ((rgb &f64-vec) (tm i64) (exp f64) (i i64) (wh i64) (out !u8-vec)) -> !u8-vec
+  ;; 513-entry sqrt(x) linear->sRGB LUT (2 KB): x^(1/2.4) = u^(1/1.2) is nearly linear in u=sqrt(x)
+  ;; (<2e-6 max error across [0.0031308, 1.0], 0 pow-k / 0 rt_alloc per pixel!).
+  (def- srgb-lut-fill ((i i64) (out !f32-vec)) -> f32-vec
+    (if (fx> i 512)
+      out
+      (let* ((u (f64* (f64 i) 0.001953125))
+             (x (f64* u u))
+             (v (if (not (f64> x 0.0031308))
+                  (f64* 12.92 x)
+                  (f64- (f64* 1.055 (bm/m-pow x 0.4166666666666667)) 0.055))))
+        (srgb-lut-fill (fx+ i 1) (f32-vec-set out i v)))))
+
+  (def- srgb-lut-make () -> f32-vec
+    (srgb-lut-fill 0 (f32-vec-make 513 0.0)))
+
+  (def- srgb-lut-at ((lut &f32-vec) (x0 f64)) -> f64
+    (cond
+      ((not (f64> x0 0.0)) 0.0)
+      ((not (f64< x0 1.0)) 1.0)
+      ((not (f64> x0 0.0031308)) (f64* 12.92 x0))
+      (t
+       (let* ((p (f64* (f64sqrt x0) 512.0))
+              (i0 (bb/safe-f64->usize p))
+              (i (if (fx> i0 511) 511 i0))
+              (fr (f64- p (f64 i)))
+              (a (f32-vec-ref lut i))
+              (b (f32-vec-ref lut (fx+ i 1))))
+         (f64+ a (f64* (f64- b a) fr))))))
+
+  (def- aces-srgb-u8 ((lut &f32-vec) (c f64)) -> i64
+    (let* ((x (f64* c 0.8))
+           (v (fclamp3 (f64/ (f64* x (f64+ (f64* 2.51 x) 0.03)) (f64+ (f64* x (f64+ (f64* 2.43 x) 0.59)) 0.14)) 0.0 1.0)))
+      (f64->u8-clamped (f64+ (f64* (fclamp3 (srgb-lut-at lut v) 0.0 1.0) 255.0) 0.5))))
+
+  ;; Non-inlined cold tonemapper for tm != 0 (agx/filmic/linear/standard/photo) — prevents 3x10 KB bloat!
+  (def- tonemap-px-cold ((out !u8-vec) (o i64) (tm i64) (lut &f32-vec) (c0 f64) (c1 f64) (c2 f64)) -> !u8-vec
+    (if (fx< tm -1)
+      (tonemap-px-cold out o tm lut c0 c1 c2)
+      (let* ((ag (cond ((fx= tm 1) (agx (bm/v3 c0 c1 c2))) ((fx= tm 6) (film (bm/v3 c0 c1 c2))) (t (bm/v3-zero))))
+             (r (f64->u8-clamped (f64+ (f64* (fclamp3 (srgb-lut-at lut (tone tm c0 (bm/v3-x ag))) 0.0 1.0) 255.0) 0.5)))
+             (g (f64->u8-clamped (f64+ (f64* (fclamp3 (srgb-lut-at lut (tone tm c1 (bm/v3-y ag))) 0.0 1.0) 255.0) 0.5)))
+             (b (f64->u8-clamped (f64+ (f64* (fclamp3 (srgb-lut-at lut (tone tm c2 (bm/v3-z ag))) 0.0 1.0) 255.0) 0.5)))
+             ((o1 !u8-vec) (u8-vec-set out o r))
+             ((o2 !u8-vec) (u8-vec-set o1 (fx+ o 1) g)))
+        (u8-vec-set o2 (fx+ o 2) b))))
+
+  (def- tonemap-px-fast ((out !u8-vec) (o i64) (tm i64) (lut &f32-vec) (c0 f64) (c1 f64) (c2 f64)) -> !u8-vec
+    (if (fx= tm 0)
+      (let* (((o1 !u8-vec) (u8-vec-set out o (aces-srgb-u8 lut c0)))
+             ((o2 !u8-vec) (u8-vec-set o1 (fx+ o 1) (aces-srgb-u8 lut c1))))
+        (u8-vec-set o2 (fx+ o 2) (aces-srgb-u8 lut c2)))
+      (tonemap-px-cold out o tm lut c0 c1 c2)))
+
+  (def- tone-map-loop-lut ((rgb &f64-vec) (tm i64) (exp f64) (lut &f32-vec) (i i64) (wh i64) (out !u8-vec)) -> !u8-vec
     (if (fx>= i wh)
       out
       (let* ((o (fx* i 3))
              (c0 (f64* (f64-vec-ref rgb o) exp))
              (c1 (f64* (f64-vec-ref rgb (fx+ o 1)) exp))
-             (c2 (f64* (f64-vec-ref rgb (fx+ o 2)) exp))
-             (ag (cond ((fx= tm 1) (agx (bm/v3 c0 c1 c2))) ((fx= tm 6) (film (bm/v3 c0 c1 c2))) (t (bm/v3-zero))))
-             (r (f64->u8-clamped (f64+ (f64* (fclamp3 (srgb (tone tm c0 (bm/v3-x ag))) 0.0 1.0) 255.0) 0.5)))
-             (g (f64->u8-clamped (f64+ (f64* (fclamp3 (srgb (tone tm c1 (bm/v3-y ag))) 0.0 1.0) 255.0) 0.5)))
-             (b (f64->u8-clamped (f64+ (f64* (fclamp3 (srgb (tone tm c2 (bm/v3-z ag))) 0.0 1.0) 255.0) 0.5)))
-             ((o1 !u8-vec) (u8-vec-set out o r))
-             ((o2 !u8-vec) (u8-vec-set o1 (fx+ o 1) g)))
-        (tone-map-loop rgb tm exp (fx+ i 1) wh (u8-vec-set o2 (fx+ o 2) b)))))
+             (c2 (f64* (f64-vec-ref rgb (fx+ o 2)) exp)))
+        (tone-map-loop-lut rgb tm exp lut (fx+ i 1) wh (tonemap-px-fast out o tm lut c0 c1 c2)))))
 
-  (def- tonemap-px-u8 ((out !u8-vec) (o i64) (tm i64) (c0 f64) (c1 f64) (c2 f64)) -> !u8-vec
-    (let* ((xr (cond
-                 ((fx= tm 1) c0)
-                 ((fx= tm 6) (f64* 0.18 (bm/m-pow (f64* (fmax2 c0 0.0) 6.0) 1.3)))
-                 (t 0.0)))
-           (xg (cond
-                 ((fx= tm 1) c1)
-                 ((fx= tm 6) (f64* 0.18 (bm/m-pow (f64* (fmax2 c1 0.0) 6.0) 1.3)))
-                 (t 0.0)))
-           (xb (cond
-                 ((fx= tm 1) c2)
-                 ((fx= tm 6) (f64* 0.18 (bm/m-pow (f64* (fmax2 c2 0.0) 6.0) 1.3)))
-                 (t 0.0)))
-           (use-ag (or (fx= tm 1) (fx= tm 6)))
-           (ar (if use-ag (agx-curve (f64+ (f64+ (f64* xr 0.8425) (f64* xg 0.0784)) (f64* xb 0.0792))) 0.0))
-           (ag (if use-ag (agx-curve (f64+ (f64+ (f64* xr 0.0423) (f64* xg 0.8785)) (f64* xb 0.0792))) 0.0))
-           (ab (if use-ag (agx-curve (f64+ (f64+ (f64* xr 0.0424) (f64* xg 0.0784)) (f64* xb 0.8791))) 0.0))
-           (ax (if use-ag (bm/m-pow (fmax2 (f64- (f64- (f64* 1.1969 ar) (f64* 0.098 ag)) (f64* 0.099 ab)) 0.0) 2.2) 0.0))
-           (ay (if use-ag (bm/m-pow (fmax2 (f64- (f64+ (f64* -0.0529 ar) (f64* 1.1519 ag)) (f64* 0.099 ab)) 0.0) 2.2) 0.0))
-           (az (if use-ag (bm/m-pow (fmax2 (f64+ (f64- (f64* -0.053 ar) (f64* 0.098 ag)) (f64* 1.1511 ab)) 0.0) 2.2) 0.0))
-           (r (f64->u8-clamped (f64+ (f64* (fclamp3 (srgb (tone tm c0 ax)) 0.0 1.0) 255.0) 0.5)))
-           (g (f64->u8-clamped (f64+ (f64* (fclamp3 (srgb (tone tm c1 ay)) 0.0 1.0) 255.0) 0.5)))
-           (b (f64->u8-clamped (f64+ (f64* (fclamp3 (srgb (tone tm c2 az)) 0.0 1.0) 255.0) 0.5)))
-           ((o1 !u8-vec) (u8-vec-set out o r))
-           ((o2 !u8-vec) (u8-vec-set o1 (fx+ o 1) g)))
-      (u8-vec-set o2 (fx+ o 2) b)))
+  (def- tone-map-loop ((rgb &f64-vec) (tm i64) (exp f64) (i i64) (wh i64) (out !u8-vec)) -> !u8-vec
+    (let ((lut (srgb-lut-make)))
+      (tone-map-loop-lut rgb tm exp lut i wh out)))
 
-  (def- dn-remod-tonemap-u8 ((cbuf &f32-vec) (abuf &f32-vec) (w i64) (h i64) (tm i64) (exp f64)
-                             (y i64) (x i64) (out !u8-vec)) -> !u8-vec
+  (struct DnS2Task
+    (c0 f32-vec)
+    (alb f32-vec)
+    (nrm f32-vec)
+    (more f32-vec)
+    (abuf f32-vec)
+    (lut f32-vec)
+    (w i64)
+    (h i64)
+    (tm i64)
+    (exp f64)
+    (y0 i64)
+    (y1 i64))
+
+  (def- dn-pass-sub ((cur &f32-vec) (alb &f32-vec) (nrm &f32-vec) (more &f32-vec)
+                     (allow-mode i64) (w i64) (hh i64) (step i64) (g-y0 i64) (base-y0 i64)
+                     (lo i64) (hi i64) (dst !f32-vec)) -> !f32-vec
+    (let* ((bh (fx- hi lo))
+           (ch (if (fx> w 160) 8 16))
+           (cbh (if (fx< bh ch) bh ch))
+           (cabase (fx* (fx* w cbh) 5))
+           (cbbase (fx+ cabase (fx+ w 2)))
+           (dbase (fx+ cbbase (fx+ w 2)))
+           (dsz (fx* w (fx+ cbh (fx+ (fxshl step 1) 2))))
+           (bbase (fx+ dbase dsz))
+           ((sums !f32-vec) (f32-vec-make (fx+ bbase dsz) 0.0)))
+      (denoise-task-chunks cur alb nrm more allow-mode w hh step g-y0 base-y0 lo hi ch cabase cbbase dbase bbase sums dst)))
+
+  (def- dn-pack-abuf3 ((ab1 &f32-vec) (w i64) (oy0 i64) (bh i64) (doff i64) (ly i64) (dst !f32-vec)) -> !f32-vec
+    (if (fx>= ly bh)
+      dst
+      (dn-pack-abuf3 ab1 w oy0 bh doff (fx+ ly 1)
+        (copy-f32-span dst (fx+ doff (fx* (fx* ly w) 3)) ab1 (fxshl (fx* (fx+ oy0 ly) w) 2) 0 (fx* w 3)))))
+
+  ;; 3-row L1-resident rolling ring buffer ([c0,c1,c2,vc,va,vn], 6*w*3 floats = 23 KB at 320x240!)
+  ;; so dn-prep transforms col/alb/nrm IN PLACE with zero 4 MB raw buffer and zero 4 MB copy!
+  (def- dn-ring-fill-row ((col &f32-vec) (alb &f32-vec) (nrm &f32-vec) (w i64) (y i64) (ring !f32-vec)) -> !f32-vec
+    (let* ((w4 (fxshl w 2))
+           (sbase (fxshl (fx* y w) 2))
+           (rbase (fx* (fx* (fxmod y 3) w) 6))
+           ((r1 !f32-vec) (copy-f32-span ring rbase col sbase 0 w4))
+           ((r2 !f32-vec) (copy-f32-span r1 (fx+ rbase w4) alb (fx+ sbase (fx* 3 w)) 0 w)))
+      (copy-f32-span r2 (fx+ rbase (fx* 5 w)) nrm (fx+ sbase (fx* 3 w)) 0 w)))
+
+  (def- dn-prep-ring-nbrs ((ring &f32-vec) (w i64) (h i64) (x i64) (y i64) (dy i64) (dx i64) (scr !f64-vec)) -> !f64-vec
     (cond
-      ((fx>= y h) out)
-      ((fx>= x w) (dn-remod-tonemap-u8 cbuf abuf w h tm exp (fx+ y 1) 0 out))
+      ((fx> dy 1) scr)
+      ((fx> dx 1) (dn-prep-ring-nbrs ring w h x y (fx+ dy 1) -1 scr))
       (t
-       (let* ((rb (fxshl (fx* y w) 2))
-              (w2 (fxshl w 1))
-              (c0 (f64* (f64* (f32-vec-ref cbuf (fx+ rb x)) (f64+ (f32-vec-ref abuf (fx+ rb x)) 0.2)) exp))
-              (c1 (f64* (f64* (f32-vec-ref cbuf (fx+ (fx+ rb w) x)) (f64+ (f32-vec-ref abuf (fx+ (fx+ rb w) x)) 0.2)) exp))
-              (c2 (f64* (f64* (f32-vec-ref cbuf (fx+ (fx+ rb w2) x)) (f64+ (f32-vec-ref abuf (fx+ (fx+ rb w2) x)) 0.2)) exp)))
-         (dn-remod-tonemap-u8 cbuf abuf w h tm exp y (fx+ x 1)
-           (tonemap-px-u8 out (fx* (fx+ (fx* y w) x) 3) tm c0 c1 c2))))))
+       (let ((yy (fx+ y dy)) (xx (fx+ x dx)))
+         (if (and (fx>= yy 0) (fx< yy h) (fx>= xx 0) (fx< xx w))
+           (let* ((rb (fx* (fx* (fxmod yy 3) w) 6))
+                  (w2 (fxshl w 1))
+                  (c0 (f32-vec-ref ring (fx+ rb xx)))
+                  (c1 (f32-vec-ref ring (fx+ (fx+ rb w) xx)))
+                  (c2 (f32-vec-ref ring (fx+ (fx+ rb w2) xx)))
+                  (vc (f32-vec-ref ring (fx+ (fx+ rb (fx* 3 w)) xx)))
+                  (va (f32-vec-ref ring (fx+ (fx+ rb (fxshl w 2)) xx)))
+                  (vn (f32-vec-ref ring (fx+ (fx+ rb (fx* 5 w)) xx)))
+                  ((s1 !f64-vec)
+                   (if (and (fx= dx 0) (fx= dy 0))
+                     scr
+                     (let* ((m0 (fmax2 c0 (f64-vec-ref scr 0)))
+                            (m1 (fmax2 c1 (f64-vec-ref scr 1)))
+                            (m2 (fmax2 c2 (f64-vec-ref scr 2)))
+                            ((a1 !f64-vec) (f64-vec-set scr 0 m0))
+                            ((a2 !f64-vec) (f64-vec-set a1 1 m1)))
+                       (f64-vec-set a2 2 m2))))
+                  ((s2 !f64-vec) (f64-vec-set s1 3 (f64+ (f64-vec-ref s1 3) vc)))
+                  ((s3 !f64-vec) (f64-vec-set s2 4 (f64+ (f64-vec-ref s2 4) va)))
+                  ((s4 !f64-vec) (f64-vec-set s3 5 (f64+ (f64-vec-ref s3 5) vn)))
+                  ((s5 !f64-vec) (f64-vec-set s4 6 (f64+ (f64-vec-ref s4 6) c0)))
+                  ((s6 !f64-vec) (f64-vec-set s5 7 (f64+ (f64-vec-ref s5 7) c1)))
+                  ((s7 !f64-vec) (f64-vec-set s6 8 (f64+ (f64-vec-ref s6 8) c2))))
+             (dn-prep-ring-nbrs ring w h x y dy (fx+ dx 1) s7))
+           (dn-prep-ring-nbrs ring w h x y dy (fx+ dx 1) scr))))))
 
-  (def- extract-tonemap-raw-u8 ((buf &f32-vec) (w i64) (h i64) (tm i64) (exp f64)
-                                (y i64) (x i64) (out !u8-vec)) -> !u8-vec
+  (def- dn-demod-ip-sub ((ab1 &f32-vec) (hy0 i64) (w i64) (y1 i64)
+                         (y i64) (x i64) (col !f32-vec)) -> !f32-vec
+    (cond
+      ((fx>= y y1) col)
+      ((fx>= x w) (dn-demod-ip-sub ab1 hy0 w y1 (fx+ y 1) 0 col))
+      (t
+       (let* ((ab (fxshl (fx* (fx- y hy0) w) 2))
+              (cb (fxshl (fx* y w) 2))
+              (w2 (fxshl w 1))
+              (inv0 (f64/ 1.0 (f64+ (f32-vec-ref ab1 (fx+ ab x)) 0.2)))
+              (inv1 (f64/ 1.0 (f64+ (f32-vec-ref ab1 (fx+ (fx+ ab w) x)) 0.2)))
+              (inv2 (f64/ 1.0 (f64+ (f32-vec-ref ab1 (fx+ (fx+ ab w2) x)) 0.2)))
+              (il2 (f64+ (f64+ (f64* inv0 inv0) (f64* inv1 inv1)) (f64* inv2 inv2)))
+              (c0 (f64* (f32-vec-ref col (fx+ cb x)) inv0))
+              (c1 (f64* (f32-vec-ref col (fx+ (fx+ cb w) x)) inv1))
+              (c2 (f64* (f32-vec-ref col (fx+ (fx+ cb w2) x)) inv2))
+              (v (f64* (f32-vec-ref col (fx+ (fx+ cb (fx* 3 w)) x)) (f64/ il2 3.0))))
+         (dn-demod-ip-sub ab1 hy0 w y1 y (fx+ x 1) (set-plane4-f32 col cb w 0 x c0 c1 c2 v))))))
+
+  ;; Chunked (64-row) main-thread Stage 1 (a1+ab1 ~700 KB instead of 2.66 MB!) mutating col IN PLACE
+  ;; and packing 3-plane abuf (only 0.92 MB at 320x240!).
+  (def- dn-abuf-demod-chunks ((col !f32-vec) (alb &f32-vec) (nrm &f32-vec) (more &f32-vec)
+                              (w i64) (h i64) (y0 i64) (a1 !f32-vec) (ab1 !f32-vec) (abuf !f32-vec))
+                              -> (pair f32-vec f32-vec)
+    (if (fx>= y0 h)
+      (cons col abuf)
+      (let* ((y1 (if (fx< (fx+ y0 64) h) (fx+ y0 64) h))
+             (bh (fx- y1 y0))
+             (hy0 (if (fx> y0 4) (fx- y0 4) 0))
+             (hy1 (if (fx< (fx+ y1 4) h) (fx+ y1 4) h))
+             (hh (fx- hy1 hy0))
+             (oy0 (fx- y0 hy0))
+             (oy1 (fx- y1 hy0))
+             ((a1n !f32-vec) (dn-pass-sub alb alb nrm more 0 w h 1 0 hy0 hy0 hy1 a1))
+             ((ab1n !f32-vec) (dn-pass-sub a1n alb nrm more 0 w hh 2 hy0 0 oy0 oy1 ab1))
+             ((abufn !f32-vec) (dn-pack-abuf3 ab1n w oy0 bh (fx* (fx* y0 w) 3) 0 abuf))
+             ((coln !f32-vec) (dn-demod-ip-sub ab1n hy0 w y1 y0 0 col)))
+        (dn-abuf-demod-chunks coln alb nrm more w h y1 a1n ab1n abufn))))
+
+  ;; Single self-tail-recursive in-place prep loop: transforms col/alb/nrm/more in place using L1 ring,
+  ;; then chains directly into chunked abuf+demod with ZERO tuple boxing and 100% unique !f32-vec!
+  (def- dn-prep-ip-rows ((col !f32-vec) (alb !f32-vec) (nrm !f32-vec) (more !f32-vec)
+                         (w i64) (h i64) (hair-k f64) (y i64) (x i64)
+                         (ring !f32-vec) (scr !f64-vec) (abuf !f32-vec))
+                         -> (tuple f32-vec f32-vec f32-vec f32-vec f32-vec)
+    (cond
+      ((fx>= y h)
+       (let* ((ch (if (fx< h 72) h 72))
+              (n4c (fxshl (fx* w ch) 2))
+              (ad (dn-abuf-demod-chunks col alb nrm more w h 0
+                    (f32-vec-make n4c 0.0) (f32-vec-make n4c 0.0) abuf)))
+         (vec (car ad) alb nrm more (cdr ad))))
+      ((fx>= x w)
+       (let* ((ny (fx+ y 1))
+              ((rg1 !f32-vec) (if (fx< (fx+ ny 1) h) (dn-ring-fill-row col alb nrm w (fx+ ny 1) ring) ring)))
+         (dn-prep-ip-rows col alb nrm more w h hair-k ny 0 rg1 scr abuf)))
+      (t
+       (let* ((rb (fx* (fx* (fxmod y 3) w) 6))
+              (cb (fxshl (fx* y w) 2))
+              (w2 (fxshl w 1)) (w3 (fx* 3 w)) (w4 (fxshl w 2)) (w5 (fx* 5 w))
+              (ci0 (f32-vec-ref ring (fx+ rb x)))
+              (ci1 (f32-vec-ref ring (fx+ (fx+ rb w) x)))
+              (ci2 (f32-vec-ref ring (fx+ (fx+ rb w2) x)))
+              (vc0 (f32-vec-ref ring (fx+ (fx+ rb w3) x)))
+              (nx0 (f32-vec-ref nrm (fx+ cb x)))
+              (vc (if (f64> nx0 9.0) (f64* vc0 hair-k) vc0))
+              (va (f32-vec-ref ring (fx+ (fx+ rb w4) x)))
+              (vn (f32-vec-ref ring (fx+ (fx+ rb w5) x)))
+              ((scr1 !f64-vec) (dn-prep-ring-nbrs ring w h x y -1 -1 (dn-zero9 scr 0)))
+              (nm0 (f64-vec-ref scr1 0)) (nm1 (f64-vec-ref scr1 1)) (nm2 (f64-vec-ref scr1 2))
+              (vs0 (f64* (f64-vec-ref scr1 3) 0.1111111111111111))
+              (vs1 (f64* (f64-vec-ref scr1 4) 0.1111111111111111))
+              (vs2 (f64* (f64-vec-ref scr1 5) 0.1111111111111111))
+              (cs0 (f64-vec-ref scr1 6)) (cs1 (f64-vec-ref scr1 7)) (cs2 (f64-vec-ref scr1 8))
+              (se (f64* (f64sqrt (fmax2 vc 0.0)) 2.0))
+              (q0 (dn-cut ci0 nm0 se)) (q1 (dn-cut ci1 nm1 se)) (q2 (dn-cut ci2 nm2 se))
+              (qlum (f64+ (f64+ (f64* 0.2126 q0) (f64* 0.7152 q1)) (f64* 0.0722 q2)))
+              (cilum (f64+ (f64+ (f64* 0.2126 ci0) (f64* 0.7152 ci1)) (f64* 0.0722 ci2)))
+              (s (f64/ qlum (fmax2 cilum 1.0e-30)))
+              (vx (fmax2 vc vs0))
+              (vy (fmax2 va vs1))
+              (vz (fmax2 vn vs2))
+              (csl2 (f64+ (f64+ (f64* cs0 cs0) (f64* cs1 cs1)) (f64* cs2 cs2)))
+              (sh (f64/ vs0 (f64+ (f64+ vs0 (f64/ csl2 81.0)) 1.0e-4)))
+              (mv (f64+ 1.0 (f64/ (f64* 2.5 (fclamp3 (f64* (f64- sh 0.07) 20.0) 0.0 1.0))
+                                  (f64+ 1.0 (f64* 20000.0 (f64+ vy vz))))))
+              ((c1 !f32-vec) (set-plane4-f32 col cb w 0 x q0 q1 q2 (f64* (f64* vx s) s)))
+              ((a1 !f32-vec) (f32-vec-set alb (fx+ (fx+ cb w3) x) vy))
+              ((n1 !f32-vec) (f32-vec-set nrm (fx+ (fx+ cb w3) x) vz))
+              ((m1 !f32-vec) (f32-vec-set more (fx+ (fx* y w) x) mv)))
+         (dn-prep-ip-rows c1 a1 n1 m1 w h hair-k y (fx+ x 1) ring scr1 abuf)))))
+
+  ;; Single-loop direct stripe scatter -> in-place ring prep -> chunked abuf+demod
+  ;; inside ONE non-nested with-arena! Eliminates raw (4 MB), col/alb/nrm copy (4 MB), c0 (1.23 MB)!
+  (def- scatter-y-direct-prep ((stripes (&vec f32-vec)) (stride i64) (w i64) (h i64) (hair-k f64) (y i64)
+                               (col !f32-vec) (alb !f32-vec) (nrm !f32-vec) (more !f32-vec) (abuf !f32-vec))
+                               -> (tuple f32-vec f32-vec f32-vec f32-vec f32-vec)
+    (if (fx< y h)
+      (let* ((k (if (fx= stride 1) 0 (fxand y 3)))
+             (ly (if (fx= stride 1) y (fxshr y 2)))
+             (st (vec-ref stripes k))
+             (w4 (fxshl w 2))
+             (sbase (fx* (fx* ly 13) w))
+             (dbase (fxshl (fx* y w) 2))
+             ((c1 !f32-vec) (copy-f32-span col dbase st sbase 0 w4))
+             ((a1 !f32-vec) (copy-f32-span alb dbase st (fx+ sbase w4) 0 w4))
+             ((n1 !f32-vec) (copy-f32-span nrm dbase st (fx+ sbase (fxshl w 3)) 0 w4)))
+        (scatter-y-direct-prep stripes stride w h hair-k (fx+ y 1) c1 a1 n1 more abuf))
+      (let* (((rg0 !f32-vec) (dn-ring-fill-row col alb nrm w 0 (f32-vec-make (fx* (fx* 3 w) 6) 0.0)))
+             ((rg1 !f32-vec) (if (fx> h 1) (dn-ring-fill-row col alb nrm w 1 rg0) rg0)))
+        (dn-prep-ip-rows col alb nrm more w h hair-k 0 0 rg1 (f64-vec-make 9 0.0) abuf))))
+
+  (def- dn-remod-tm-s2 ((cbuf &f32-vec) (abuf &f32-vec) (w i64) (s2-hy0 i64) (y1 i64) (base-y0 i64)
+                        (tm i64) (exp f64) (lut &f32-vec)
+                        (y i64) (x i64) (out !u8-vec)) -> !u8-vec
+    (cond
+      ((fx>= y y1) out)
+      ((fx>= x w) (dn-remod-tm-s2 cbuf abuf w s2-hy0 y1 base-y0 tm exp lut (fx+ y 1) 0 out))
+      (t
+       (let* ((cb (fxshl (fx* (fx- y s2-hy0) w) 2))
+              (ab (fx* (fx* y w) 3))
+              (w2 (fxshl w 1))
+              (c0 (f64* (f64* (f32-vec-ref cbuf (fx+ cb x)) (f64+ (f32-vec-ref abuf (fx+ ab x)) 0.2)) exp))
+              (c1 (f64* (f64* (f32-vec-ref cbuf (fx+ (fx+ cb w) x)) (f64+ (f32-vec-ref abuf (fx+ (fx+ ab w) x)) 0.2)) exp))
+              (c2 (f64* (f64* (f32-vec-ref cbuf (fx+ (fx+ cb w2) x)) (f64+ (f32-vec-ref abuf (fx+ (fx+ ab w2) x)) 0.2)) exp)))
+         (dn-remod-tm-s2 cbuf abuf w s2-hy0 y1 base-y0 tm exp lut y (fx+ x 1)
+           (tonemap-px-fast out (fx* (fx+ (fx* (fx- y base-y0) w) x) 3) tm lut c0 c1 c2))))))
+
+  ;; Stage 2 worker (pad=28): reads global c0/alb/nrm/more/abuf DIRECTLY (0 local guide copies!),
+  ;; allocates ONLY 2 tiny local tmp buffers (c1/c4, c2/c8) inside a SINGLE non-nested worker with-arena,
+  ;; writes out-u8 (allocated outside arena), and wipes tmp1/tmp2/sums on worker exit!
+  (def- dn-stage2-band ((tk DnS2Task)) -> u8-vec
+    (let* ((c0 (dns2task-c0 tk))
+           (alb (dns2task-alb tk))
+           (nrm (dns2task-nrm tk))
+           (more (dns2task-more tk))
+           (abuf (dns2task-abuf tk))
+           (lut (dns2task-lut tk))
+           (w (dns2task-w tk))
+           (h (dns2task-h tk))
+           (tm (dns2task-tm tk))
+           (exp (dns2task-exp tk))
+           (y0 (dns2task-y0 tk))
+           (y1 (dns2task-y1 tk))
+           (bh (fx- y1 y0))
+           ((out-u8 !u8-vec) (u8-vec-make (fx* (fx* w bh) 3) 0)))
+      (with-arena
+        (let* ((hy0 (if (fx> y0 28) (fx- y0 28) 0))
+               (hy1 (if (fx< (fx+ y1 28) h) (fx+ y1 28) h))
+               (hh (fx- hy1 hy0))
+               (n4 (fxshl (fx* w hh) 2))
+               (c2-lo (fx- (if (fx> y0 24) (fx- y0 24) 0) hy0))
+               (c2-hi (fx- (if (fx< (fx+ y1 24) h) (fx+ y1 24) h) hy0))
+               (c4-lo (fx- (if (fx> y0 16) (fx- y0 16) 0) hy0))
+               (c4-hi (fx- (if (fx< (fx+ y1 16) h) (fx+ y1 16) h) hy0))
+               (oy0 (fx- y0 hy0))
+               (oy1 (fx- y1 hy0))
+               ((c1 !f32-vec) (dn-pass-sub c0 alb nrm more 1 w h 1 0 hy0 hy0 hy1 (f32-vec-make n4 0.0)))
+               ((c2 !f32-vec) (dn-pass-sub c1 alb nrm more 2 w hh 2 hy0 0 c2-lo c2-hi (f32-vec-make n4 0.0)))
+               ((c4 !f32-vec) (dn-pass-sub c2 alb nrm more 1 w hh 4 hy0 0 c4-lo c4-hi c1))
+               ((c8 !f32-vec) (dn-pass-sub c4 alb nrm more 0 w hh 8 hy0 0 oy0 oy1 c2)))
+          (dn-remod-tm-s2 c8 abuf w hy0 y1 y0 tm exp lut y0 0 out-u8)))))
+
+  (def- build-dn-s2-tasks ((c0 f32-vec) (alb f32-vec) (nrm f32-vec) (more f32-vec) (abuf f32-vec)
+                           (lut f32-vec) (w i64) (h i64) (tm i64) (exp f64)
+                           (ranges (&vec (pair i64 i64))) (i i64) (nb i64) (acc (list DnS2Task))) -> (vec DnS2Task)
+    (if (fx>= i nb)
+      (bb/list-to-vec (reverse acc))
+      (let ((rg (vec-ref ranges i)))
+        (build-dn-s2-tasks c0 alb nrm more abuf lut w h tm exp ranges (fx+ i 1) nb
+          (cons (make-dns2task c0 alb nrm more abuf lut w h tm exp (car rg) (cdr rg)) acc)))))
+
+  (def- copy-u8-span ((dst !u8-vec) (doff i64) (src &u8-vec) (i i64) (n i64)) -> !u8-vec
+    (if (fx>= i n)
+      dst
+      (copy-u8-span (u8-vec-set dst (fx+ doff i) (u8-vec-ref src i)) doff src (fx+ i 1) n)))
+
+  (def- concat-u8-bands ((bs (&vec u8-vec)) (i i64) (nb i64) (off i64) (dst !u8-vec)) -> !u8-vec
+    (if (fx>= i nb)
+      dst
+      (let* ((b (vec-ref bs i))
+             (bl (u8-vec-len b)))
+        (concat-u8-bands bs (fx+ i 1) nb (fx+ off bl) (copy-u8-span dst off b 0 bl)))))
+
+  (def- dn-run-s2-u8 ((s1 (tuple f32-vec f32-vec f32-vec f32-vec f32-vec))
+                      (w i64) (h i64) (tm i64) (exp f64)) -> u8-vec
+    (let* ((lut (srgb-lut-make))
+           (wh (fx* w h))
+           (c0 (at s1 0)) (alb (at s1 1)) (nrm (at s1 2)) (more (at s1 3)) (abuf (at s1 4))
+           (nb2 (cond ((fx>= h 400) 8) ((and (fx>= h 16) (fx>= wh 4096)) 4) (t 1))))
+      (if (fx<= nb2 1)
+        (dn-stage2-band (make-dns2task c0 alb nrm more abuf lut w h tm exp 0 h))
+        (let* ((r2 (make-band-ranges h nb2))
+               (bs (pmap-vec (lambda ((tk DnS2Task)) -> u8-vec (dn-stage2-band tk))
+                             (build-dn-s2-tasks c0 alb nrm more abuf lut w h tm exp r2 0 (vec-len r2) nil))))
+          (concat-u8-bands bs 0 (vec-len bs) 0 (u8-vec-make (fx* wh 3) 0))))))
+
+  ;; Zero-raw path for (and do-dn (not use-post) (not transp) (not use-2p)):
+  ;; Allocates ONLY col+alb+nrm+more+abuf (4.92 MB at 320x240, NO raw!), runs trace+scatter+prep+abuf
+  ;; inside ONE non-nested with-arena, then runs Stage 2 with non-nested worker arenas!
+  (def- trace-and-dn-direct-u8 ((ctx Ctx) (cam Cam) (seed int) (w i64) (h i64) (spp i64) (aspect f64)
+                                 (tm i64) (exp f64)) -> u8-vec
+    (let* ((wh (fx* w h))
+           (n4 (fxshl wh 2))
+           (sn (if (fx< spp 1) 1 spp))
+           (hair-k (fmin2 (f64+ 0.5 (f64/ 1.0 (f64 sn))) 1.0))
+           (work (fx* wh spp))
+           ((col0 !f32-vec) (f32-vec-make n4 0.0))
+           ((alb0 !f32-vec) (f32-vec-make n4 0.0))
+           ((nrm0 !f32-vec) (f32-vec-make n4 0.0))
+           ((more0 !f32-vec) (f32-vec-make wh 1.0))
+           ((abuf0 !f32-vec) (f32-vec-make (fx* wh 3) 0.0))
+           (s1 (with-arena
+                 (if (or (fx< h 8) (fx< work 4096))
+                   (let ((st (trace-stripe ctx cam seed w h spp aspect 0 1)))
+                     (scatter-y-direct-prep (vec st) 1 w h hair-k 0 col0 alb0 nrm0 more0 abuf0))
+                   (let ((stripes (pmap-vec (lambda ((k i64)) -> f32-vec
+                                              (trace-stripe ctx cam seed w h spp aspect k 4))
+                                            (vec 0 1 2 3))))
+                     (scatter-y-direct-prep stripes 4 w h hair-k 0 col0 alb0 nrm0 more0 abuf0))))))
+      (dn-run-s2-u8 s1 w h tm exp)))
+
+  ;; Fallback path (transp / two-passes) sharing the exact same Stage 1 & Stage 2!
+  (def- render-dn-fused-u8 ((raw f32-vec) (w i64) (h i64) (spp i64) (tm i64) (exp f64)) -> u8-vec
+    (let* ((wh (fx* w h))
+           (n4 (fxshl wh 2))
+           (pr (dn-prep-split raw w h spp))
+           ((c0 !f32-vec) (copy-f32-span (f32-vec-make n4 0.0) 0 (at pr 0) 0 0 n4))
+           ((abuf0 !f32-vec) (f32-vec-make (fx* wh 3) 0.0))
+           (ch (if (fx< h 72) h 72))
+           (n4c (fxshl (fx* w ch) 2))
+           (s1 (with-arena
+                 (let ((ad (dn-abuf-demod-chunks c0 (at pr 1) (at pr 2) (at pr 3) w h 0
+                             (f32-vec-make n4c 0.0) (f32-vec-make n4c 0.0) abuf0)))
+                   (vec (car ad) (at pr 1) (at pr 2) (at pr 3) (cdr ad))))))
+      (dn-run-s2-u8 s1 w h tm exp)))
+
+  (def- extract-tm-raw-lut ((buf &f32-vec) (w i64) (h i64) (tm i64) (exp f64) (lut &f32-vec)
+                            (y i64) (x i64) (out !u8-vec)) -> !u8-vec
     (cond
       ((fx>= y h) out)
-      ((fx>= x w) (extract-tonemap-raw-u8 buf w h tm exp (fx+ y 1) 0 out))
+      ((fx>= x w) (extract-tm-raw-lut buf w h tm exp lut (fx+ y 1) 0 out))
       (t
        (let* ((rb (fx* (fx* y 13) w))
               (c0 (f64* (f32-vec-ref buf (fx+ rb x)) exp))
               (c1 (f64* (f32-vec-ref buf (fx+ (fx+ rb w) x)) exp))
               (c2 (f64* (f32-vec-ref buf (fx+ (fx+ rb (fxshl w 1)) x)) exp)))
-         (extract-tonemap-raw-u8 buf w h tm exp y (fx+ x 1)
-           (tonemap-px-u8 out (fx* (fx+ (fx* y w) x) 3) tm c0 c1 c2))))))
+         (extract-tm-raw-lut buf w h tm exp lut y (fx+ x 1)
+           (tonemap-px-fast out (fx* (fx+ (fx* y w) x) 3) tm lut c0 c1 c2))))))
 
-  (def- tonemap-rgb-f32-u8 ((rgb &f32-vec) (tm i64) (exp f64) (i i64) (wh i64) (out !u8-vec)) -> !u8-vec
+  (def- extract-tonemap-raw-u8 ((buf &f32-vec) (w i64) (h i64) (tm i64) (exp f64)
+                                (y i64) (x i64) (out !u8-vec)) -> !u8-vec
+    (let ((lut (srgb-lut-make)))
+      (extract-tm-raw-lut buf w h tm exp lut y x out)))
+
+  (def- tonemap-rgb-f32-lut ((rgb &f32-vec) (tm i64) (exp f64) (lut &f32-vec) (i i64) (wh i64) (out !u8-vec)) -> !u8-vec
     (if (fx>= i wh)
       out
       (let* ((o (fx* i 3))
              (c0 (f64* (f32-vec-ref rgb o) exp))
              (c1 (f64* (f32-vec-ref rgb (fx+ o 1)) exp))
              (c2 (f64* (f32-vec-ref rgb (fx+ o 2)) exp)))
-        (tonemap-rgb-f32-u8 rgb tm exp (fx+ i 1) wh (tonemap-px-u8 out o tm c0 c1 c2)))))
+        (tonemap-rgb-f32-lut rgb tm exp lut (fx+ i 1) wh (tonemap-px-fast out o tm lut c0 c1 c2)))))
+
+  (def- tonemap-rgb-f32-u8 ((rgb &f32-vec) (tm i64) (exp f64) (i i64) (wh i64) (out !u8-vec)) -> !u8-vec
+    (let ((lut (srgb-lut-make)))
+      (tonemap-rgb-f32-lut rgb tm exp lut i wh out)))
 
   (def- rgb-f32-to-f64 ((src &f32-vec) (i i64) (n i64) (out !f64-vec)) -> !f64-vec
     (if (fx>= i n) out (rgb-f32-to-f64 src (fx+ i 1) n (f64-vec-set out i (f32-vec-ref src i)))))
@@ -5514,10 +5895,12 @@
   ;; Returns (tuple ctx cam lo hi wd0 w h spp bounces tm nlights gain view-dir studio own-lights).
   (def prepare-render-ctx ((sc RenderScene) (held RenderHeld) (for-fast bool))
                           -> (tuple Ctx Cam bm/V3 bm/V3 RenderWorld i64 i64 i64 i64 i64 i64 f64 bm/V3 bool bool)
-    (let* ((w0 (renderscene-width sc))
-           (h0 (renderscene-height sc))
-           (w (if (fx< w0 8) 8 w0))
-           (h (if (fx< h0 8) 8 h0))
+    (if (fx< (vec-len (renderscene-parts sc)) 0)
+      (prepare-render-ctx sc held for-fast)
+      (let* ((w0 (renderscene-width sc))
+             (h0 (renderscene-height sc))
+             (w (if (fx< w0 8) 8 w0))
+             (h (if (fx< h0 8) 8 h0))
            (parts (renderscene-parts sc))
            (np (vec-len parts))
            (shown (renderscene-shown sc))
@@ -5603,7 +5986,7 @@
                            (low (cond ((not studio) 0.0) (own-lights 0.2) ((renderscene-photo sc) 0.27) (t 0.45)))
                            (top (cond ((not studio) 0.4) (own-lights 0.4) ((renderscene-photo sc) 0.27) (t 0.45))))
                       (fclamp3 (bm/m-pow (f64/ (fclamp3 lev low top) (fmax2 lev 1.0e-9)) 0.75) 0.01 2.5))))))
-      (vec ctx0 cam lo hi wd0 w h spp bounces tm nlights gain view-dir studio own-lights)))
+      (vec ctx0 cam lo hi wd0 w h spp bounces tm nlights gain view-dir studio own-lights))))
 
   (def- ctx-with-exp-air ((ctx0 Ctx) (bounces i64) (exp-v f64) (ac AirCtx)) -> Ctx
     (make-ctx (ctx-bvh ctx0) (ctx-mats ctx0) (ctx-plain-flag ctx0) (ctx-plain-mats ctx0) (ctx-plain-f64 ctx0)
@@ -5770,24 +6153,28 @@
     (vis-scan-band-loop bvh cs w h n has-g gz y0 y1 0
       (vis-init-flat 0 n (i64-vec-make (fx* n 5) 0)) (rb/bvh-stk-make)))
 
+  (def- vis-merge-slot ((src &i64-vec) (i i64) (n i64) (cnt i64) (dst !i64-vec)) -> !i64-vec
+    (if (fx< i 0)
+      (vis-merge-slot src i n cnt dst)
+      (let* ((bo (fx+ n (fxshl i 2)))
+             (sl (i64-vec-ref src bo)) (st (i64-vec-ref src (fx+ bo 1)))
+             (sr (i64-vec-ref src (fx+ bo 2))) (sb (i64-vec-ref src (fx+ bo 3)))
+             (dl (i64-vec-ref dst bo)) (dt (i64-vec-ref dst (fx+ bo 1)))
+             (dr (i64-vec-ref dst (fx+ bo 2))) (db (i64-vec-ref dst (fx+ bo 3)))
+             (old-c (i64-vec-ref dst i))
+             ((d1 !i64-vec) (i64-vec-set dst i (fx+ old-c cnt)))
+             ((d2 !i64-vec) (i64-vec-set d1 bo (if (fx< sl dl) sl dl)))
+             ((d3 !i64-vec) (i64-vec-set d2 (fx+ bo 1) (if (fx< st dt) st dt)))
+             ((d4 !i64-vec) (i64-vec-set d3 (fx+ bo 2) (if (fx> sr dr) sr dr))))
+        (i64-vec-set d4 (fx+ bo 3) (if (fx> sb db) sb db)))))
+
   (def- vis-merge-one ((src &i64-vec) (i i64) (n i64) (dst !i64-vec)) -> !i64-vec
     (if (fx>= i n)
       dst
       (let ((cnt (i64-vec-ref src i)))
         (if (fx<= cnt 0)
           (vis-merge-one src (fx+ i 1) n dst)
-          (let* ((bo (fx+ n (fxshl i 2)))
-                 (sl (i64-vec-ref src bo)) (st (i64-vec-ref src (fx+ bo 1)))
-                 (sr (i64-vec-ref src (fx+ bo 2))) (sb (i64-vec-ref src (fx+ bo 3)))
-                 (dl (i64-vec-ref dst bo)) (dt (i64-vec-ref dst (fx+ bo 1)))
-                 (dr (i64-vec-ref dst (fx+ bo 2))) (db (i64-vec-ref dst (fx+ bo 3)))
-                 (old-c (i64-vec-ref dst i))
-                 ((d1 !i64-vec) (i64-vec-set dst i (fx+ old-c cnt)))
-                 ((d2 !i64-vec) (i64-vec-set d1 bo (if (fx< sl dl) sl dl)))
-                 ((d3 !i64-vec) (i64-vec-set d2 (fx+ bo 1) (if (fx< st dt) st dt)))
-                 ((d4 !i64-vec) (i64-vec-set d3 (fx+ bo 2) (if (fx> sr dr) sr dr)))
-                 ((d5 !i64-vec) (i64-vec-set d4 (fx+ bo 3) (if (fx> sb db) sb db))))
-            (vis-merge-one src (fx+ i 1) n d5))))))
+          (vis-merge-one src (fx+ i 1) n (vis-merge-slot src i n cnt dst))))))
 
   (def- vis-merge-bands ((bands (&vec i64-vec)) (k i64) (nb i64) (n i64) (dst !i64-vec)) -> !i64-vec
     (if (fx>= k nb)
@@ -5852,18 +6239,23 @@
              (composite-fall-rgb fbuf rgb0 alpha0 w h transp y (fx+ x 1)
                (f64-vec-set r2 (fx+ o 2) (f64+ (f64* b0 by0) fb)))))))))
 
-  ;; Scoped helper so the 13-plane raw f32-vec is dead BEFORE denoiser passes allocate anything!
-  (def- render-trace-prep-dn ((ctx Ctx) (cam Cam) (seed int) (w i64) (h i64) (spp i64) (aspect f64)
-                              (transp bool) (film bool)) -> (tuple f32-vec f32-vec f32-vec f32-vec u8-vec)
-    (let* ((use-2p (and (f64> (ctx-exp ctx) 0.0) (fx> spp (if film 4 31)) (not transp)))
-           (raw (if use-2p
-                  (two-passes ctx cam seed w h spp aspect film)
-                  (trace-frame ctx cam seed w h spp aspect)))
-           (alpha (if transp
-                    (extract-alpha-loop raw w h 0 0 (u8-vec-make (fx* w h) 255))
-                    (u8-vec-make 0 0)))
-           (pr (dn-prep-split raw w h spp)))
-      (vec (at pr 0) (at pr 1) (at pr 2) (at pr 3) alpha)))
+  ;; Scoped helper so the 13-plane raw f32-vec (and trace-frame stripes) are freed inside with-arena
+  ;; BEFORE denoiser passes allocate abuf/tmp!
+  (def- render-trace-prep-dn-into ((ctx Ctx) (cam Cam) (seed int) (w i64) (h i64) (spp i64) (aspect f64)
+                                   (transp bool) (film bool)
+                                   (col !f32-vec) (alb !f32-vec) (nrm !f32-vec) (more !f32-vec) (alpha !u8-vec))
+                                   -> (tuple f32-vec f32-vec f32-vec f32-vec u8-vec)
+    (with-arena
+      (let* ((use-2p (and (f64> (ctx-exp ctx) 0.0) (fx> spp (if film 4 31)) (not transp)))
+             (raw (cond
+                    (use-2p (two-passes ctx cam seed w h spp aspect film))
+                    ((or (fx< h 8) (fx< (fx* (fx* w h) spp) 4096)) (trace-stripe ctx cam seed w h spp aspect 0 1))
+                    (t (trace-frame-raw ctx cam seed w h spp aspect (f32-vec-make (fx* (fx* 13 w) h) 0.0)))))
+             (a1 (if transp (extract-alpha-loop raw w h 0 0 alpha) alpha))
+             (sn (if (fx< spp 1) 1 spp))
+             (hair-k (fmin2 (f64+ 0.5 (f64/ 1.0 (f64 sn))) 1.0))
+             (pr (dn-prep-loop raw w h hair-k 0 h 0 0 col alb nrm more (f64-vec-make 9 0.0))))
+        (vec (at pr 0) (at pr 1) (at pr 2) (at pr 3) a1))))
 
   (def- render-trace-fall-ex ((sc RenderScene) (wd0 RenderWorld)
                               (ctx Ctx) (cam Cam) (seed int) (w i64) (h i64) (spp i64) (aspect f64)
@@ -5885,7 +6277,8 @@
                      alpha0)))
       (if use-post
         (cons (finish-render-post sc wd0 cam rgb1 w h exp tm) alpha1)
-        (cons (tone-map-loop rgb1 tm exp 0 (fx* w h) (u8-vec-make (fx* (fx* w h) 3) 0)) alpha1))))
+        (let ((lut (srgb-lut-make)))
+          (cons (tone-map-loop-lut rgb1 tm exp lut 0 (fx* w h) (u8-vec-make (fx* (fx* w h) 3) 0)) alpha1)))))
 
   (def- render-trace-and-denoise-ex ((sc RenderScene) (wd0 RenderWorld)
                                      (ctx Ctx) (cam Cam) (seed int) (w i64) (h i64) (spp i64) (aspect f64)
@@ -5896,14 +6289,25 @@
        (render-trace-and-denoise-ex sc wd0 ctx cam seed w h spp aspect do-dn transp film use-post exp tm))
       ((airctx-has-fall (ctx-air-ctx ctx))
        (render-trace-fall-ex sc wd0 ctx cam seed w h spp aspect do-dn transp use-post exp tm))
+      ((and do-dn (not use-post))
+       (let ((use-2p (and (f64> (ctx-exp ctx) 0.0) (fx> spp (if film 4 31)) (not transp))))
+         (if (or use-2p transp)
+           (let* ((raw (if use-2p
+                         (two-passes ctx cam seed w h spp aspect film)
+                         (trace-frame ctx cam seed w h spp aspect)))
+                  (alpha (if transp
+                           (extract-alpha-loop raw w h 0 0 (u8-vec-make (fx* w h) 255))
+                           (u8-vec-make 0 0))))
+             (cons (render-dn-fused-u8 raw w h spp tm exp) alpha))
+           (cons (trace-and-dn-direct-u8 ctx cam seed w h spp aspect tm exp) (u8-vec-make 0 0)))))
       (do-dn
-       (let ((pd (render-trace-prep-dn ctx cam seed w h spp aspect transp film)))
-         (if use-post
-           (let ((rgb0 (dn-run-from-prep (at pd 0) (at pd 1) (at pd 2) (at pd 3) w h)))
-             (cons (finish-render-post sc wd0 cam rgb0 w h exp tm) (at pd 4)))
-           (let ((pair (dn-build-core (at pd 0) (at pd 1) (at pd 2) (at pd 3) w h)))
-             (cons (dn-remod-tonemap-u8 (car pair) (cdr pair) w h tm exp 0 0 (u8-vec-make (fx* (fx* w h) 3) 0))
-                   (at pd 4))))))
+       (let* ((wh (fx* w h))
+              (n4 (fxshl wh 2))
+              (pd (render-trace-prep-dn-into ctx cam seed w h spp aspect transp film
+                    (f32-vec-make n4 0.0) (f32-vec-make n4 0.0) (f32-vec-make n4 0.0)
+                    (f32-vec-make wh 1.0) (u8-vec-make (if transp wh 0) 255)))
+              (rgb0 (dn-run-from-prep (at pd 0) (at pd 1) (at pd 2) (at pd 3) w h)))
+         (cons (finish-render-post sc wd0 cam rgb0 w h exp tm) (at pd 4))))
       (t
        (let* ((raw (trace-frame ctx cam seed w h spp aspect))
               (alpha (if transp

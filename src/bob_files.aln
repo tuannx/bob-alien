@@ -287,11 +287,15 @@
     (if (fx= (fxmod s 3) 2) (fx- s 2) (fx+ s 1)))
 
   (def- tri-way ((pos (&vec bm/V3)) (idx &i64-vec) (s i64)) -> bm/V3
-    (bm/v3-sub (vec-ref pos (i64-vec-ref idx (tri-after s)))
-               (vec-ref pos (i64-vec-ref idx s))))
+    (if (fx< s 0)
+      (tri-way pos idx 0)
+      (bm/v3-sub (vec-ref pos (i64-vec-ref idx (tri-after s)))
+                 (vec-ref pos (i64-vec-ref idx s)))))
 
   (def- tri-across ((pos (&vec bm/V3)) (idx &i64-vec) (s i64)) -> bm/V3
-    (bm/v3-cross (tri-way pos idx s) (tri-way pos idx (tri-after s))))
+    (if (fx< s 0)
+      (tri-across pos idx 0)
+      (bm/v3-cross (tri-way pos idx s) (tri-way pos idx (tri-after s)))))
 
   (def- flats-edge-keys ((idx &i64-vec) (s i64) (m i64) (ks !i64-vec)) -> !i64-vec
     (if (fx>= s m)
@@ -336,6 +340,9 @@
          (and (bm/f64<= dist tol)
               (not (and wide (bm/f64<= (bm/v3-dot a along) 0.0))))))))
 
+  (def- i64-set-ni! ((arr !i64-vec) (i i64) (v i64)) -> !i64-vec
+    (if (fx< i 0) (i64-set-ni! arr 0 v) (i64-vec-set arr i v)))
+
   ;; Flood-fill stack for one planar group, marking all 3 sides of each coplanar triangle.
   (def- flats-flood ((pos (&vec bm/V3)) (idx &i64-vec) (twin &i64-vec)
                      (at-pt bm/V3) (along bm/V3) (tol f64) (g i64)
@@ -348,10 +355,10 @@
           (flats-flood pos idx twin at-pt along tol g rest flat used-slot)
           (let* ((s1 (tri-after s))
                  (s2 (tri-after s1))
-                 ((f1 !i64-vec) (i64-vec-set flat s g))
-                 ((f2 !i64-vec) (i64-vec-set f1 s1 g))
-                 ((f3 !i64-vec) (i64-vec-set f2 s2 g))
-                 ((f4 !i64-vec) (i64-vec-set f3 used-slot 1))
+                 ((f1 !i64-vec) (i64-set-ni! flat s g))
+                 ((f2 !i64-vec) (i64-set-ni! f1 s1 g))
+                 ((f3 !i64-vec) (i64-set-ni! f2 s2 g))
+                 ((f4 !i64-vec) (i64-set-ni! f3 used-slot 1))
                  (b0 (i64-vec-ref twin s))
                  (b1 (i64-vec-ref twin s1))
                  (b2 (i64-vec-ref twin s2))
@@ -435,10 +442,9 @@
   (def- step-push-id-list! ((sb !strbuf) (xs (list i64)) (first bool)) -> !strbuf
     (if (null xs)
       sb
-      (step-push-id-list!
-        (strbuf-push-i64! (strbuf-push-str! sb (if first "#" ",#")) (car xs))
-        (cdr xs)
-        nil)))
+      (let* (((s0 !strbuf) (if first sb (strbuf-push-byte! sb 44)))
+             ((s1 !strbuf) (strbuf-push-byte! s0 35)))
+        (step-push-id-list! (strbuf-push-i64! s1 (car xs)) (cdr xs) nil))))
 
   (def- step-on-loop ((fl Flats) (s i64)) -> i64
     (if (flat-rim-p fl s) s (step-on-loop fl (tri-after (i64-vec-ref (flats-twin fl) s)))))
@@ -598,22 +604,22 @@
                (va (if (fx> va0 0) va0 (fx+ base 2)))
                (c1 (if (fx> va0 0) chunks (cons (step-fmt-vertex (vec-ref pos va-idx) (fx+ base 1) va) chunks)))
                (b1 (if (fx> va0 0) base va))
-               ((t2 !i64-vec) (if (fx> va0 0) t1 (i64-vec-set t1 va-idx va)))
+               ((t2 !i64-vec) (if (fx> va0 0) t1 (i64-set-ni! t1 va-idx va)))
                (vb0 (i64-vec-ref t2 vb-idx))
                (vb (if (fx> vb0 0) vb0 (fx+ b1 2)))
                (c2 (if (fx> vb0 0) c1 (cons (step-fmt-vertex (vec-ref pos vb-idx) (fx+ b1 1) vb) c1)))
                (b2 (if (fx> vb0 0) b1 vb))
-               ((t3 !i64-vec) (if (fx> vb0 0) t2 (i64-vec-set t2 vb-idx vb)))
+               ((t3 !i64-vec) (if (fx> vb0 0) t2 (i64-set-ni! t2 vb-idx vb)))
                (dir (bm/v3-norm (bm/v3-sub (vec-ref pos vb-idx) (vec-ref pos va-idx))))
                (eid (fx+ b2 4))
                (c3 (cons (step-fmt-edge dir (fx- va 1) va vb (fx+ b2 1)) c2))
                (tw-last (i64-vec-ref (flats-twin fl) last))
-               ((t4 !i64-vec) (if (fx>= tw-last 0) (i64-vec-set t3 (fx+ edges-off tw-last) eid) t3))
+               ((t4 !i64-vec) (if (fx>= tw-last 0) (i64-set-ni! t3 (fx+ edges-off tw-last) eid) t3))
                (oe-id (fx+ eid 1))
                (c4 (cons (step-fmt-oriented-edge oe-id eid t) c3))
                (nsides (cons oe-id sides-rev)))
           (if (fx= nxt from)
-            (let* (((t5 !i64-vec) (i64-vec-set t4 (fx+ first-off g) from))
+            (let* (((t5 !i64-vec) (i64-set-ni! t4 (fx+ first-off g) from))
                    (outer (f64> (bm/v3-dot nsum (vec-ref (flats-nrms fl) g)) 0.0))
                    (bound-id (fx+ oe-id 2))
                    (c5 (cons (step-fmt-loop-bound (fx+ oe-id 1) (reverse nsides) outer) c4))
@@ -625,7 +631,7 @@
                (c1 (cons (step-fmt-oriented-edge oe-id e0 nil) chunks))
                (nsides (cons oe-id sides-rev)))
           (if (fx= nxt from)
-            (let* (((t2 !i64-vec) (i64-vec-set t1 (fx+ first-off g) from))
+            (let* (((t2 !i64-vec) (i64-set-ni! t1 (fx+ first-off g) from))
                    (outer (f64> (bm/v3-dot nsum (vec-ref (flats-nrms fl) g)) 0.0))
                    (bound-id (fx+ oe-id 2))
                    (c2 (cons (step-fmt-loop-bound (fx+ oe-id 1) (reverse nsides) outer) c1))
@@ -775,10 +781,9 @@
                  (styled-id (fx+ base 2))
                  (c1 (cons (step-fmt-solid solid-id name (i64-vec-ref shell-ids r) (reverse (vec-ref voids r))) chunks))
                  (c2 (cons (step-fmt-styled styled-id style-id solid-id) c1))
-                 ((la1 !strbuf) (strbuf-push-i64! (strbuf-push-str! la ",#") solid-id))
-                 ((lb1 !strbuf) (strbuf-push-i64!
-                                  (strbuf-push-str! lb (if (fx= (strbuf-len lb) 0) "#" ",#"))
-                                  styled-id)))
+                 ((la1 !strbuf) (strbuf-push-i64! (strbuf-push-byte! (strbuf-push-byte! la 44) 35) solid-id))
+                 ((lb0 !strbuf) (if (fx= (strbuf-len lb) 0) lb (strbuf-push-byte! lb 44)))
+                 ((lb1 !strbuf) (strbuf-push-i64! (strbuf-push-byte! lb0 35) styled-id)))
             (step-emit-solids roots vol shell-ids voids name style-id (fx+ i 1) nr styled-id c2 la1 lb1))))))
 
   (def- step-scale-pos ((vs (&vec bm/V3)) (s f64) (i i64) (n i64) (out (!vec bm/V3))) -> (!vec bm/V3)
@@ -1198,7 +1203,7 @@
   (def- ply-tris-loop ((ts &i64-vec) (base i64) (j i64) (ni i64) (sb !strbuf)) -> !strbuf
     (if (fx>= j ni)
       sb
-      (let* (((s1 !strbuf) (strbuf-push-i64! (strbuf-push-str! sb "3 ") (fx+ (i64-vec-ref ts j) base)))
+      (let* (((s1 !strbuf) (strbuf-push-i64! (strbuf-push-byte! (strbuf-push-byte! sb 51) 32) (fx+ (i64-vec-ref ts j) base)))
              ((s2 !strbuf) (strbuf-push-i64! (strbuf-push-byte! s1 32) (fx+ (i64-vec-ref ts (fx+ j 1)) base)))
              ((s3 !strbuf) (strbuf-push-i64! (strbuf-push-byte! s2 32) (fx+ (i64-vec-ref ts (fx+ j 2)) base))))
         (ply-tris-loop ts base (fx+ j 3) ni (strbuf-push-byte! s3 10)))))
@@ -1500,21 +1505,24 @@
   (def- push-usda-pts! ((pos (&vec bm/V3)) (mid bm/V3) (sz f64) (j i64) (n i64) (sb !strbuf)) -> !strbuf
     (if (fx>= j n)
       sb
-      (let* (((s1 !strbuf) (strbuf-push-str! sb (if (fx= j 0) "(" ",(")))
+      (let* (((s0 !strbuf) (if (fx= j 0) sb (strbuf-push-byte! sb 44)))
+             ((s1 !strbuf) (strbuf-push-byte! s0 40))
              ((s2 !strbuf) (sb-push-v3-sep! s1 (place-yup-m (vec-ref pos j) mid sz) 1.0e9 nil 44)))
         (push-usda-pts! pos mid sz (fx+ j 1) n (strbuf-push-byte! s2 41)))))
 
   (def- push-usda-nrms! ((nrm (&vec bm/V3)) (j i64) (n i64) (sb !strbuf)) -> !strbuf
     (if (fx>= j n)
       sb
-      (let* (((s1 !strbuf) (strbuf-push-str! sb (if (fx= j 0) "(" ",(")))
+      (let* (((s0 !strbuf) (if (fx= j 0) sb (strbuf-push-byte! sb 44)))
+             ((s1 !strbuf) (strbuf-push-byte! s0 40))
              ((s2 !strbuf) (sb-push-v3-sep! s1 (bex/yup (vec-ref nrm j)) 1.0e4 nil 44)))
         (push-usda-nrms! nrm (fx+ j 1) n (strbuf-push-byte! s2 41)))))
 
   (def- push-usda-counts! ((j i64) (nt i64) (sb !strbuf)) -> !strbuf
     (if (fx>= j nt)
       sb
-      (push-usda-counts! (fx+ j 1) nt (strbuf-push-str! sb (if (fx= j 0) "3" ",3")))))
+      (let (((s0 !strbuf) (if (fx= j 0) sb (strbuf-push-byte! sb 44))))
+        (push-usda-counts! (fx+ j 1) nt (strbuf-push-byte! s0 51)))))
 
   (def- push-usda-idx! ((idx (&vec i64)) (j i64) (n i64) (sb !strbuf)) -> !strbuf
     (if (fx>= j n)
@@ -1588,26 +1596,22 @@
   ;; Section 7: Format Index & Unified Dispatcher (files.rt:906, cli.rt:83)
   ;; --------------------------------------------------------------------------
 
+  (def- find-ext-loop ((e str) (el i64) (tbl str) (i i64) (n i64) (idx i64)) -> i64
+    (if (fx>= i n)
+      -1
+      (let* ((sp (bb/str-find-from tbl " " i))
+             (end (if (fx>= sp 0) sp n)))
+        (cond
+          ((and (fx= (fx- end i) el) (string-eq-at tbl i e)) idx)
+          ((fx>= sp 0) (find-ext-loop e el tbl (fx+ sp 1) n (fx+ idx 1)))
+          (t -1)))))
+
   ;; Matches cli.rt::WRITES: "stl obj glb 3mf step stp ply off amf dae x3d wrl usda usdz svg" (0..14).
   (def format-index-of ((ext str)) -> i64
-    (let ((e (bb/str-lower (bb/str-trim ext))))
-      (cond
-        ((equal e "stl") 0)
-        ((equal e "obj") 1)
-        ((equal e "glb") 2)
-        ((equal e "3mf") 3)
-        ((equal e "step") 4)
-        ((equal e "stp") 5)
-        ((equal e "ply") 6)
-        ((equal e "off") 7)
-        ((equal e "amf") 8)
-        ((equal e "dae") 9)
-        ((equal e "x3d") 10)
-        ((equal e "wrl") 11)
-        ((equal e "usda") 12)
-        ((equal e "usdz") 13)
-        ((equal e "svg") 14)
-        (t -1))))
+    (let* ((e (bb/str-lower (bb/str-trim ext)))
+           (el (len e))
+           (tbl "stl obj glb 3mf step stp ply off amf dae x3d wrl usda usdz svg"))
+      (if (fx= el 0) -1 (find-ext-loop e el tbl 0 (len tbl) 0))))
 
   (def write-format ((to i64) (parts (vec (pair str bms/Mesh))) (unit str)) -> (bb/Res str str)
     (cond

@@ -1,0 +1,1029 @@
+;;; src/bob_geom_verified.aln -- Formally verified CAD, B-Rep, math, buffer, path & denoiser invariants
+;;;
+;;; Pure (--caps none --strict-types) zero-import Alien module verified by alien-verify
+;;; (native certifying verifier, 0 failed VCs). Complements src/bob_kernel.aln (untouched) with:
+;;;   1. Topological Euler characteristic & genus invariants for closed orientable 2-manifolds
+;;;   2. Watertight half-edge pairing (twin involution), 3-cycle face loops & boundary counts
+;;;   3. Triangle index distinctness/bounds, 2D signed area/winding & 3D signed volume*6
+;;;   4. Analytic B-Rep surface validity (sphere, cylinder, cone, ring torus R > r > 0)
+;;;      and STEP AP214 torus solid 65-ID non-overlapping layout (matches bob_step_brep.aln)
+;;;   5. Exact rational arithmetic & fixed-point (up to Q14) orthonormal right-handed frame checks
+;;;   6. Overflow-free arena/buffer slice bounds, alignment, strided 2D offsets & GLB buffer sizes
+;;;   7. Segment-boundary path-depth trace & byte-level prefix confinement (matches bob_mcp.aln)
+;;;   8. Bounded 5x5 a-trous denoiser layout, tap clamping & balanced row-band partitions
+;;;      (matches bob_render.aln)
+
+(module bob_geom_verified
+  (export
+    ;; 1. Euler characteristic & genus
+    euler-characteristic genus-from-euler is-closed-euler-genus?
+    closed-tri-edge-count-ok? closed-tri-euler-genus? euler-genus-for-closed-tri
+    quad-torus-counts-ok?
+    ;; 2. Watertight half-edge topology
+    halfedge-tri-count-ok? halfedge-pairing-valid? halfedge-next-cycle-ok?
+    halfedge-boundary-count halfedge-watertight?
+    ;; 3. Triangle bounds, non-degeneracy, winding & signed volume*6
+    tri-indices-distinct? tri-indices-valid? tris-all-nondegenerate?
+    edge-cross2-i64 edge-cross2-nonzero? edge-cross2-ccw?
+    tri-signed-area2-2d tri-nondegenerate-2d? tri-ccw-2d?
+    mul-bounded-i64 tri-volume6-i64
+    ;; 4. Analytic B-Rep validity & STEP torus 65-ID layout
+    brep-sphere-valid? brep-cylinder-valid? brep-cone-valid? brep-cone-semi-angle-ok?
+    brep-torus-valid? brep-torus-inner-num brep-torus-outer-num
+    brep-torus-step-end-id brep-torus-step-layout-ok?
+    ;; 5. Exact rational & fixed-point orthonormal frame checks
+    rat-valid? rat-lt? rat-le? rat-eq? rat-in-unit-interval? rat-add-num rat-add-den
+    dot3-i64 det2-i64 det3-i64
+    frame-col-norm-ok? frame-ortho-pair-ok? frame-right-handed-ok? frame-orthonormal-rh-ok?
+    ;; 6. Arena, buffer, slice & GLB layout safety
+    slice-in-bounds? slice-disjoint? arena-align-up arena-align-up-16 arena-align-up-64 arena-bump-alloc
+    elem-byte-offset stride2d-offset vec3-f32-buf-bytes vec2-f32-buf-bytes tri-idx-buf-bytes
+    ;; 7. Segment-boundary path depth & confinement
+    path-depth-step path-depth-trace path-depth-confined? path-prefix-boundary-ok?
+    u8-path-has-nul? u8-path-has-dotdot? u8-path-within-root? u8-path-confined-under?
+    ;; 8. Denoiser layout, a-trous taps & balanced row bands
+    atrous-step-valid? dn-chunk-height dn-halo-rows dn-sums-total-elems dn-sums-layout-ok?
+    dn-color-buf-elems atrous-tap-clamp tile-band-start tile-band-end image-tile-mem-ok?)
+
+  ;; ==========================================================================
+  ;; 1. Topological Euler Characteristic & Genus (Closed Orientable 2-Manifolds)
+  ;; ==========================================================================
+
+  ;; Compute exact Euler characteristic chi = V - E + F without overflow.
+  (def euler-characteristic ((v i64) (e i64) (f i64)) -> i64
+    (requires (and (>= v 0) (<= v 100000000)
+                   (>= e 0) (<= e 100000000)
+                   (>= f 0) (<= f 100000000)))
+    (ensures (and (= result (- (+ v f) e))
+                  (>= result -100000000)
+                  (<= result 200000000)))
+    (- (+ v f) e))
+
+  ;; Compute genus g >= 0 iff chi = V - E + F is even and <= 2; otherwise -1.
+  ;; Guarantees roundtrip: result >= 0 => V - E + F == 2 * (1 - result).
+  (def genus-from-euler ((v i64) (e i64) (f i64)) -> i64
+    (requires (and (>= v 0) (<= v 100000000)
+                   (>= e 0) (<= e 100000000)
+                   (>= f 0) (<= f 100000000)))
+    (ensures (or (= result -1)
+                 (and (>= result 0)
+                      (<= result 50000001)
+                      (= (- (+ v f) e) (* 2 (- 1 result))))))
+    (let ((chi (euler-characteristic v e f)))
+      (cond
+        ((> chi 2) -1)
+        ((not (= (mod (- 2 chi) 2) 0)) -1)
+        (t (/ (- 2 chi) 2)))))
+
+  ;; True iff V - E + F == 2 * (1 - g) (e.g., g=0 sphere/box, g=1 torus).
+  (def is-closed-euler-genus? ((v i64) (e i64) (f i64) (g i64)) -> bool
+    (requires (and (>= v 0) (<= v 100000000)
+                   (>= e 0) (<= e 100000000)
+                   (>= f 0) (<= f 100000000)
+                   (>= g 0) (<= g 50000000)))
+    (ensures (or (and result (= (- (+ v f) e) (* 2 (- 1 g))))
+                 (and (not result) (not (= (- (+ v f) e) (* 2 (- 1 g)))))))
+    (= (euler-characteristic v e f) (* 2 (- 1 g))))
+
+  ;; Double-counting edge/face invariant for closed triangulated manifolds: 2*E == 3*F, F even, F >= 4.
+  (def closed-tri-edge-count-ok? ((e i64) (f i64)) -> bool
+    (requires (and (>= e 0) (<= e 100000000)
+                   (>= f 0) (<= f 100000000)))
+    (ensures (or (and result (and (>= f 4) (= (mod f 2) 0) (= (* 2 e) (* 3 f))))
+                 (and (not result) (or (< f 4) (not (= (mod f 2) 0)) (not (= (* 2 e) (* 3 f)))))))
+    (and (>= f 4) (= (mod f 2) 0) (= (* 2 e) (* 3 f))))
+
+  ;; Closed triangulated manifold genus check using 2*E = 3*F => 2*V - F == 4*(1 - g).
+  (def closed-tri-euler-genus? ((v i64) (f i64) (g i64)) -> bool
+    (requires (and (>= v 0) (<= v 100000000)
+                   (>= f 0) (<= f 100000000)
+                   (>= g 0) (<= g 50000000)))
+    (ensures (or (and result (and (>= f 4) (= (mod f 2) 0) (= (- (* 2 v) f) (* 4 (- 1 g)))))
+                 (and (not result) (or (< f 4) (not (= (mod f 2) 0)) (not (= (- (* 2 v) f) (* 4 (- 1 g))))))))
+    (and (>= f 4) (= (mod f 2) 0) (= (- (* 2 v) f) (* 4 (- 1 g)))))
+
+  ;; Return exact genus g >= 0 for valid closed triangulated manifold counts (V, F), else -1.
+  (def euler-genus-for-closed-tri ((v i64) (f i64)) -> i64
+    (requires (and (>= v 0) (<= v 100000000)
+                   (>= f 0) (<= f 100000000)))
+    (ensures (or (= result -1)
+                 (and (>= result 0)
+                      (<= result 25000001)
+                      (>= f 4)
+                      (= (mod f 2) 0)
+                      (= (- (* 2 v) f) (* 4 (- 1 result))))))
+    (let ((d (- 4 (- (* 2 v) f))))
+      (cond
+        ((or (< f 4) (not (= (mod f 2) 0))) -1)
+        ((or (< d 0) (not (= (mod d 4) 0))) -1)
+        (t (/ d 4)))))
+
+  ;; Verify exact counts for a regular nu x nv closed triangulated torus mesh (g = 1, chi = 0).
+  (def quad-torus-counts-ok? ((nu i64) (nv i64) (v i64) (e i64) (f i64)) -> bool
+    (requires (and (>= nu 3) (<= nu 10000)
+                   (>= nv 3) (<= nv 10000)
+                   (>= v 0) (<= v 100000000)
+                   (>= e 0) (<= e 100000000)
+                   (>= f 0) (<= f 100000000)))
+    (ensures (or (and result (and (= v (* nu nv)) (= e (* 3 (* nu nv))) (= f (* 2 (* nu nv))) (= (- (+ v f) e) 0)))
+                 (and (not result) (or (not (= v (* nu nv))) (not (= e (* 3 (* nu nv)))) (not (= f (* 2 (* nu nv))))))))
+    (let ((mn (* nu nv)))
+      (and (= v mn) (= e (* 3 mn)) (= f (* 2 mn)))))
+
+  ;; ==========================================================================
+  ;; 2. Watertight Half-Edge Pairing, Next 3-Cycles & Boundary Count
+  ;; ==========================================================================
+
+  ;; Closed triangulated half-edge table must have >= 12 half-edges (min: tetrahedron) divisible by 6.
+  (def halfedge-tri-count-ok? ((he-count i64)) -> bool
+    (requires (and (>= he-count 0) (<= he-count 33554432)))
+    (ensures (or (and result (and (>= he-count 12) (= (mod he-count 6) 0)))
+                 (and (not result) (or (< he-count 12) (not (= (mod he-count 6) 0))))))
+    (and (>= he-count 12) (= (mod he-count 6) 0)))
+
+  ;; Tail loop checking twin[h] is in [0, n), twin[h] != h, and twin[twin[h]] == h.
+  (def- halfedge-pairing-loop ((twin i64-vec) (i i64) (n i64)) -> bool
+    (requires (and (>= i 0) (<= i n) (<= n (i64-vec-len twin)) (<= n 33554432)))
+    (decreases (- n i))
+    (if (>= i n)
+      t
+      (let ((tw (i64-vec-ref twin i)))
+        (cond
+          ((or (< tw 0) (>= tw n) (= tw i)) nil)
+          ((not (= (i64-vec-ref twin tw) i)) nil)
+          (t (halfedge-pairing-loop twin (+ i 1) n))))))
+
+  ;; True iff every half-edge has an in-bounds, non-self, involutive twin (0 boundary edges).
+  (def halfedge-pairing-valid? ((twin i64-vec)) -> bool
+    (ensures (or (not result)
+                 (and (>= (i64-vec-len twin) 2)
+                      (<= (i64-vec-len twin) 33554432)
+                      (= (mod (i64-vec-len twin) 2) 0))))
+    (let ((n (i64-vec-len twin)))
+      (cond
+        ((or (< n 2) (> n 33554432) (not (= (mod n 2) 0))) nil)
+        (t (halfedge-pairing-loop twin 0 n)))))
+
+  ;; Tail loop checking every triangle face cycle satisfies next^3(h) == h with distinct vertices.
+  (def- halfedge-next3-loop ((next i64-vec) (i i64) (n i64)) -> bool
+    (requires (and (>= i 0) (<= i n) (<= n (i64-vec-len next)) (<= n 33554432)))
+    (decreases (- n i))
+    (if (>= i n)
+      t
+      (let ((n1 (i64-vec-ref next i)))
+        (if (or (< n1 0) (>= n1 n) (= n1 i))
+          nil
+          (let ((n2 (i64-vec-ref next n1)))
+            (cond
+              ((or (< n2 0) (>= n2 n) (= n2 i) (= n2 n1)) nil)
+              ((not (= (i64-vec-ref next n2) i)) nil)
+              (t (halfedge-next3-loop next (+ i 1) n))))))))
+
+  ;; True iff next defines disjoint 3-cycles across all half-edges (every face is a triangle).
+  (def halfedge-next-cycle-ok? ((next i64-vec)) -> bool
+    (ensures (or (not result)
+                 (and (>= (i64-vec-len next) 3)
+                      (<= (i64-vec-len next) 33554432)
+                      (= (mod (i64-vec-len next) 3) 0))))
+    (let ((n (i64-vec-len next)))
+      (cond
+        ((or (< n 3) (> n 33554432) (not (= (mod n 3) 0))) nil)
+        (t (halfedge-next3-loop next 0 n)))))
+
+  ;; Tail loop counting unpaired boundary half-edges marked twin[h] == -1.
+  (def- halfedge-boundary-loop ((twin i64-vec) (i i64) (n i64) (acc i64)) -> i64
+    (requires (and (>= i 0) (<= i n) (<= n (i64-vec-len twin)) (<= n 33554432)
+                   (>= acc 0) (<= acc i)))
+    (ensures (and (>= result acc) (<= result n)))
+    (decreases (- n i))
+    (if (>= i n)
+      acc
+      (let ((nxt (if (= (i64-vec-ref twin i) -1) (+ acc 1) acc)))
+        (halfedge-boundary-loop twin (+ i 1) n nxt))))
+
+  ;; Count unpaired boundary half-edges (twin[h] == -1), bounded in [0, len(twin)].
+  (def halfedge-boundary-count ((twin i64-vec)) -> i64
+    (ensures (and (>= result 0) (<= result (i64-vec-len twin))))
+    (let ((n (i64-vec-len twin)))
+      (if (or (< n 0) (> n 33554432))
+        0
+        (halfedge-boundary-loop twin 0 n 0))))
+
+  ;; True iff twin & next form a closed watertight triangulated half-edge manifold.
+  (def halfedge-watertight? ((twin i64-vec) (next i64-vec)) -> bool
+    (ensures (or (not result)
+                 (and (= (i64-vec-len twin) (i64-vec-len next))
+                      (>= (i64-vec-len twin) 12)
+                      (<= (i64-vec-len twin) 33554432)
+                      (= (mod (i64-vec-len twin) 6) 0))))
+    (let ((n (i64-vec-len twin)))
+      (cond
+        ((not (= n (i64-vec-len next))) nil)
+        ((or (< n 12) (> n 33554432) (not (= (mod n 6) 0))) nil)
+        ((not (halfedge-pairing-loop twin 0 n)) nil)
+        (t (halfedge-next3-loop next 0 n)))))
+
+  ;; ==========================================================================
+  ;; 3. Triangle Index Bounds, Non-Degeneracy, Winding & Signed Volume*6
+  ;; ==========================================================================
+
+  ;; True iff the three corner indices of a triangle are pairwise distinct.
+  (def tri-indices-distinct? ((a i64) (b i64) (c i64)) -> bool
+    (ensures (or (and result (and (not (= a b)) (not (= b c)) (not (= a c))))
+                 (and (not result) (or (= a b) (= b c) (= a c)))))
+    (and (not (= a b)) (not (= b c)) (not (= a c))))
+
+  ;; True iff a triangle's corners are all in [0, vc) and pairwise distinct.
+  (def tri-indices-valid? ((a i64) (b i64) (c i64) (vc i64)) -> bool
+    (requires (and (>= vc 0) (<= vc 33554432)))
+    (ensures (or (and result (and (>= a 0) (< a vc) (>= b 0) (< b vc) (>= c 0) (< c vc)
+                                  (not (= a b)) (not (= b c)) (not (= a c))))
+                 (and (not result) (or (< a 0) (>= a vc) (< b 0) (>= b vc) (< c 0) (>= c vc)
+                                       (= a b) (= b c) (= a c)))))
+    (and (>= a 0) (< a vc) (>= b 0) (< b vc) (>= c 0) (< c vc)
+         (tri-indices-distinct? a b c)))
+
+  ;; Tail loop checking all triangles have in-range, pairwise distinct corner indices.
+  (def- tris-nondeg-loop ((tris i32-vec) (ti i64) (nt i64) (vc i64)) -> bool
+    (requires (and (>= ti 0) (<= ti nt) (<= nt 11184810)
+                   (<= (* nt 3) (i32-vec-len tris))
+                   (>= vc 0) (<= vc 33554432)))
+    (decreases (- nt ti))
+    (if (>= ti nt)
+      t
+      (let* ((base (* ti 3))
+             (a (i32-vec-ref tris base))
+             (b (i32-vec-ref tris (+ base 1)))
+             (c (i32-vec-ref tris (+ base 2))))
+        (if (not (tri-indices-valid? a b c vc))
+          nil
+          (tris-nondeg-loop tris (+ ti 1) nt vc)))))
+
+  ;; True iff tris has length 3*T, every index is in [0, vc), and no triangle repeats a vertex.
+  (def tris-all-nondegenerate? ((tris i32-vec) (vc i64)) -> bool
+    (ensures (or (not result)
+                 (and (>= vc 0) (<= vc 33554432)
+                      (>= (i32-vec-len tris) 0)
+                      (<= (i32-vec-len tris) 33554432)
+                      (= (mod (i32-vec-len tris) 3) 0))))
+    (let ((n (i32-vec-len tris)))
+      (cond
+        ((or (< vc 0) (> vc 33554432)) nil)
+        ((or (< n 0) (> n 33554432) (not (= (mod n 3) 0))) nil)
+        (t (tris-nondeg-loop tris 0 (/ n 3) vc)))))
+
+  ;; Overflow-checked integer product helper for modular polynomial bounds proofs.
+  (def mul-bounded-i64 ((x i64) (y i64)) -> i64
+    (requires (and (>= x -16384) (<= x 16384) (>= y -16384) (<= y 16384)))
+    (ensures (and (= result (* x y)) (>= result -268435456) (<= result 268435456)))
+    (* x y))
+
+  ;; Exact 2D cross product dx1*dy2 - dy1*dx2 for edge vectors in [-16384, 16384].
+  (def edge-cross2-i64 ((dx1 i64) (dy1 i64) (dx2 i64) (dy2 i64)) -> i64
+    (requires (and (>= dx1 -16384) (<= dx1 16384) (>= dy1 -16384) (<= dy1 16384)
+                   (>= dx2 -16384) (<= dx2 16384) (>= dy2 -16384) (<= dy2 16384)))
+    (ensures (and (= result (- (* dx1 dy2) (* dy1 dx2)))
+                  (>= result -536870912) (<= result 536870912)))
+    (- (* dx1 dy2) (* dy1 dx2)))
+
+  ;; True iff 2D edge vectors (dx1, dy1) and (dx2, dy2) are non-collinear (cross2 != 0).
+  (def edge-cross2-nonzero? ((dx1 i64) (dy1 i64) (dx2 i64) (dy2 i64)) -> bool
+    (requires (and (>= dx1 -16384) (<= dx1 16384) (>= dy1 -16384) (<= dy1 16384)
+                   (>= dx2 -16384) (<= dx2 16384) (>= dy2 -16384) (<= dy2 16384)))
+    (ensures (or (and result (not (= (- (* dx1 dy2) (* dy1 dx2)) 0)))
+                 (and (not result) (= (- (* dx1 dy2) (* dy1 dx2)) 0))))
+    (not (= (edge-cross2-i64 dx1 dy1 dx2 dy2) 0)))
+
+  ;; True iff 2D edge vectors (dx1, dy1) -> (dx2, dy2) turn strictly counter-clockwise (cross2 > 0).
+  (def edge-cross2-ccw? ((dx1 i64) (dy1 i64) (dx2 i64) (dy2 i64)) -> bool
+    (requires (and (>= dx1 -16384) (<= dx1 16384) (>= dy1 -16384) (<= dy1 16384)
+                   (>= dx2 -16384) (<= dx2 16384) (>= dy2 -16384) (<= dy2 16384)))
+    (ensures (or (and result (> (- (* dx1 dy2) (* dy1 dx2)) 0))
+                 (and (not result) (<= (- (* dx1 dy2) (* dy1 dx2)) 0))))
+    (> (edge-cross2-i64 dx1 dy1 dx2 dy2) 0))
+
+  ;; Exact integer 2x signed area of 2D triangle (a, b, c) with coordinates in [-8192, 8192].
+  (def tri-signed-area2-2d ((ax i64) (ay i64) (bx i64) (by i64) (cx i64) (cy i64)) -> i64
+    (requires (and (>= ax -8192) (<= ax 8192) (>= ay -8192) (<= ay 8192)
+                   (>= bx -8192) (<= bx 8192) (>= by -8192) (<= by 8192)
+                   (>= cx -8192) (<= cx 8192) (>= cy -8192) (<= cy 8192)))
+    (ensures (and (>= result -536870912) (<= result 536870912)))
+    (let* ((p1 (mul-bounded-i64 (- bx ax) (- cy ay)))
+           (p2 (mul-bounded-i64 (- by ay) (- cx ax))))
+      (- p1 p2)))
+
+  ;; True iff 2D triangle (a, b, c) has nonzero signed area (implies all 3 vertices are distinct).
+  (def tri-nondegenerate-2d? ((ax i64) (ay i64) (bx i64) (by i64) (cx i64) (cy i64)) -> bool
+    (requires (and (>= ax -8192) (<= ax 8192) (>= ay -8192) (<= ay 8192)
+                   (>= bx -8192) (<= bx 8192) (>= by -8192) (<= by 8192)
+                   (>= cx -8192) (<= cx 8192) (>= cy -8192) (<= cy 8192)))
+    (ensures (or (not result)
+                 (and (or (not (= ax bx)) (not (= ay by)))
+                      (or (not (= ax cx)) (not (= ay cy)))
+                      (or (not (= bx cx)) (not (= by cy))))))
+    (let* ((dx1 (- bx ax))
+           (dy1 (- by ay))
+           (dx2 (- cx ax))
+           (dy2 (- cy ay)))
+      (if (or (and (= dx1 0) (= dy1 0))
+              (and (= dx2 0) (= dy2 0))
+              (and (= bx cx) (= by cy)))
+        nil
+        (edge-cross2-nonzero? dx1 dy1 dx2 dy2))))
+
+  ;; True iff 2D triangle (a, b, c) is strictly counter-clockwise (implies all 3 vertices are distinct).
+  (def tri-ccw-2d? ((ax i64) (ay i64) (bx i64) (by i64) (cx i64) (cy i64)) -> bool
+    (requires (and (>= ax -8192) (<= ax 8192) (>= ay -8192) (<= ay 8192)
+                   (>= bx -8192) (<= bx 8192) (>= by -8192) (<= by 8192)
+                   (>= cx -8192) (<= cx 8192) (>= cy -8192) (<= cy 8192)))
+    (ensures (or (not result)
+                 (and (or (not (= ax bx)) (not (= ay by)))
+                      (or (not (= ax cx)) (not (= ay cy)))
+                      (or (not (= bx cx)) (not (= by cy))))))
+    (let* ((dx1 (- bx ax))
+           (dy1 (- by ay))
+           (dx2 (- cx ax))
+           (dy2 (- cy ay)))
+      (if (or (and (= dx1 0) (= dy1 0))
+              (and (= dx2 0) (= dy2 0))
+              (and (= bx cx) (= by cy)))
+        nil
+        (edge-cross2-ccw? dx1 dy1 dx2 dy2))))
+
+  ;; Exact 3x3 determinant (also 6x signed volume of tetrahedron (0, a, b, c)) for Q14 coordinates.
+  (def det3-i64 ((a0 i64) (a1 i64) (a2 i64)
+                 (b0 i64) (b1 i64) (b2 i64)
+                 (c0 i64) (c1 i64) (c2 i64)) -> i64
+    (requires (and (>= a0 -16384) (<= a0 16384) (>= a1 -16384) (<= a1 16384) (>= a2 -16384) (<= a2 16384)
+                   (>= b0 -16384) (<= b0 16384) (>= b1 -16384) (<= b1 16384) (>= b2 -16384) (<= b2 16384)
+                   (>= c0 -16384) (<= c0 16384) (>= c1 -16384) (<= c1 16384) (>= c2 -16384) (<= c2 16384)))
+    (ensures (and (>= result -26388279066624) (<= result 26388279066624)))
+    (let* ((m0 (- (mul-bounded-i64 b1 c2) (mul-bounded-i64 b2 c1)))
+           (m1 (- (mul-bounded-i64 b2 c0) (mul-bounded-i64 b0 c2)))
+           (m2 (- (mul-bounded-i64 b0 c1) (mul-bounded-i64 b1 c0))))
+      (if (and (>= m0 -536870912) (<= m0 536870912)
+               (>= m1 -536870912) (<= m1 536870912)
+               (>= m2 -536870912) (<= m2 536870912))
+        (+ (* a0 m0) (+ (* a1 m1) (* a2 m2)))
+        0)))
+
+  ;; Exact 6x signed volume of tetrahedron (0, a, b, c) for integer-scaled triangle vertices.
+  (def tri-volume6-i64 ((a0 i64) (a1 i64) (a2 i64)
+                        (b0 i64) (b1 i64) (b2 i64)
+                        (c0 i64) (c1 i64) (c2 i64)) -> i64
+    (requires (and (>= a0 -16384) (<= a0 16384) (>= a1 -16384) (<= a1 16384) (>= a2 -16384) (<= a2 16384)
+                   (>= b0 -16384) (<= b0 16384) (>= b1 -16384) (<= b1 16384) (>= b2 -16384) (<= b2 16384)
+                   (>= c0 -16384) (<= c0 16384) (>= c1 -16384) (<= c1 16384) (>= c2 -16384) (<= c2 16384)))
+    (ensures (and (>= result -26388279066624) (<= result 26388279066624)))
+    (det3-i64 a0 a1 a2 b0 b1 b2 c0 c1 c2))
+
+  ;; ==========================================================================
+  ;; 4. Analytic B-Rep Surface Validity & STEP AP214 Torus 65-ID Layout
+  ;; ==========================================================================
+
+  ;; True iff rational radius r = r-num / r-den is strictly positive.
+  (def brep-sphere-valid? ((r-num i64) (r-den i64)) -> bool
+    (requires (and (>= r-num -1000000000) (<= r-num 1000000000)
+                   (>= r-den 1) (<= r-den 1000000000)))
+    (ensures (or (and result (> r-num 0))
+                 (and (not result) (<= r-num 0))))
+    (> r-num 0))
+
+  ;; True iff rational cylinder radius r > 0 and height h > 0.
+  (def brep-cylinder-valid? ((r-num i64) (r-den i64) (h-num i64) (h-den i64)) -> bool
+    (requires (and (>= r-num -1000000000) (<= r-num 1000000000)
+                   (>= r-den 1) (<= r-den 1000000000)
+                   (>= h-num -1000000000) (<= h-num 1000000000)
+                   (>= h-den 1) (<= h-den 1000000000)))
+    (ensures (or (and result (and (> r-num 0) (> h-num 0)))
+                 (and (not result) (or (<= r-num 0) (<= h-num 0)))))
+    (and (> r-num 0) (> h-num 0)))
+
+  ;; True iff rational cone/frustum has h > 0, r1 >= 0, r2 >= 0, and at least one radius > 0.
+  (def brep-cone-valid? ((r1-num i64) (r1-den i64) (r2-num i64) (r2-den i64)
+                         (h-num i64) (h-den i64)) -> bool
+    (requires (and (>= r1-num -1000000000) (<= r1-num 1000000000) (>= r1-den 1) (<= r1-den 1000000000)
+                   (>= r2-num -1000000000) (<= r2-num 1000000000) (>= r2-den 1) (<= r2-den 1000000000)
+                   (>= h-num -1000000000) (<= h-num 1000000000) (>= h-den 1) (<= h-den 1000000000)))
+    (ensures (or (and result (and (> h-num 0) (>= r1-num 0) (>= r2-num 0) (or (> r1-num 0) (> r2-num 0))))
+                 (and (not result) (or (<= h-num 0) (< r1-num 0) (< r2-num 0) (and (<= r1-num 0) (<= r2-num 0))))))
+    (and (> h-num 0) (>= r1-num 0) (>= r2-num 0) (or (> r1-num 0) (> r2-num 0))))
+
+  ;; Check cone slope |r1 - r2| / h <= tan-num / tan-den in integer units without division.
+  (def brep-cone-semi-angle-ok? ((r1 i64) (r2 i64) (h i64) (tan-num i64) (tan-den i64)) -> bool
+    (requires (and (>= r1 0) (<= r1 100000000)
+                   (>= r2 0) (<= r2 100000000)
+                   (>= h 1) (<= h 100000000)
+                   (>= tan-num 1) (<= tan-num 100000000)
+                   (>= tan-den 1) (<= tan-den 100000000)))
+    (ensures (or (and result
+                      (and (<= (* r1 tan-den) (+ (* r2 tan-den) (* h tan-num)))
+                           (<= (* r2 tan-den) (+ (* r1 tan-den) (* h tan-num)))))
+                 (and (not result)
+                      (or (> (* r1 tan-den) (+ (* r2 tan-den) (* h tan-num)))
+                          (> (* r2 tan-den) (+ (* r1 tan-den) (* h tan-num)))))))
+    (and (<= (* r1 tan-den) (+ (* r2 tan-den) (* h tan-num)))
+         (<= (* r2 tan-den) (+ (* r1 tan-den) (* h tan-num)))))
+
+  ;; True iff exact rational ring torus satisfies R > r > 0 (smooth non-self-intersecting manifold).
+  (def brep-torus-valid? ((maj-num i64) (maj-den i64) (min-num i64) (min-den i64)) -> bool
+    (requires (and (>= maj-num -100000000) (<= maj-num 100000000)
+                   (>= maj-den 1) (<= maj-den 100000000)
+                   (>= min-num -100000000) (<= min-num 100000000)
+                   (>= min-den 1) (<= min-den 100000000)))
+    (ensures (or (and result (and (> min-num 0) (> maj-num 0) (> (* maj-num min-den) (* min-num maj-den))))
+                 (and (not result) (or (<= min-num 0) (<= maj-num 0) (<= (* maj-num min-den) (* min-num maj-den))))))
+    (and (> min-num 0) (> maj-num 0) (> (* maj-num min-den) (* min-num maj-den))))
+
+  ;; Cross-multiplied numerator of inner hole radius (R - r), strictly positive for valid ring tori.
+  (def brep-torus-inner-num ((maj-num i64) (maj-den i64) (min-num i64) (min-den i64)) -> i64
+    (requires (and (>= maj-num 1) (<= maj-num 100000000)
+                   (>= maj-den 1) (<= maj-den 100000000)
+                   (>= min-num 1) (<= min-num 100000000)
+                   (>= min-den 1) (<= min-den 100000000)
+                   (> (* maj-num min-den) (* min-num maj-den))))
+    (ensures (and (= result (- (* maj-num min-den) (* min-num maj-den))) (> result 0)))
+    (- (* maj-num min-den) (* min-num maj-den)))
+
+  ;; Cross-multiplied numerator of outer equator radius (R + r), strictly greater than R's numerator.
+  (def brep-torus-outer-num ((maj-num i64) (maj-den i64) (min-num i64) (min-den i64)) -> i64
+    (requires (and (>= maj-num 1) (<= maj-num 100000000)
+                   (>= maj-den 1) (<= maj-den 100000000)
+                   (>= min-num 1) (<= min-num 100000000)
+                   (>= min-den 1) (<= min-den 100000000)
+                   (> (* maj-num min-den) (* min-num maj-den))))
+    (ensures (and (= result (+ (* maj-num min-den) (* min-num maj-den)))
+                  (> result (* maj-num min-den))))
+    (+ (* maj-num min-den) (* min-num maj-den)))
+
+  ;; End entity ID of sbp-fmt-torus-solid (matches src/bob_step_brep.aln: consumes exactly 65 IDs).
+  (def brep-torus-step-end-id ((base i64)) -> i64
+    (requires (and (>= base 0) (<= base 1000000000)))
+    (ensures (= result (+ base 65)))
+    (+ base 65))
+
+  ;; Verify all 10 sub-blocks of sbp-fmt-torus-solid are strictly ordered and disjoint in [base+1..base+65].
+  (def brep-torus-step-layout-ok? ((base i64)) -> bool
+    (requires (and (>= base 0) (<= base 1000000000)))
+    (ensures result)
+    (let* ((c0 (+ base 1))
+           (c1 (+ base 9))
+           (c2 (+ base 17))
+           (c3 (+ base 25))
+           (ax (+ base 33))
+           (sf (+ base 37))
+           (f0 (+ base 38))
+           (f1 (+ base 45))
+           (f2 (+ base 52))
+           (f3 (+ base 59))
+           (end (+ f3 6)))
+      (and (= (+ c0 8) c1) (= (+ c1 8) c2) (= (+ c2 8) c3)
+           (= (+ c3 8) ax) (= (+ ax 4) sf) (= (+ sf 1) f0)
+           (= (+ f0 7) f1) (= (+ f1 7) f2) (= (+ f2 7) f3)
+           (= end (brep-torus-step-end-id base)))))
+
+  ;; ==========================================================================
+  ;; 5. Exact Rational Arithmetic & Fixed-Point Orthonormal Frame Checks
+  ;; ==========================================================================
+
+  ;; True iff (num, den) is a valid bounded rational with strictly positive denominator.
+  (def rat-valid? ((num i64) (den i64)) -> bool
+    (requires (and (>= num -1000000000000) (<= num 1000000000000)))
+    (ensures (or (and result (and (>= den 1) (<= den 100000000)))
+                 (and (not result) (or (< den 1) (> den 100000000)))))
+    (and (>= den 1) (<= den 100000000)))
+
+  ;; Exact cross-multiplied strict rational comparison n1/d1 < n2/d2.
+  (def rat-lt? ((n1 i64) (d1 i64) (n2 i64) (d2 i64)) -> bool
+    (requires (and (>= n1 -1000000000) (<= n1 1000000000) (>= d1 1) (<= d1 100000000)
+                   (>= n2 -1000000000) (<= n2 1000000000) (>= d2 1) (<= d2 100000000)))
+    (ensures (or (and result (< (* n1 d2) (* n2 d1)))
+                 (and (not result) (>= (* n1 d2) (* n2 d1)))))
+    (< (* n1 d2) (* n2 d1)))
+
+  ;; Exact cross-multiplied non-strict rational comparison n1/d1 <= n2/d2.
+  (def rat-le? ((n1 i64) (d1 i64) (n2 i64) (d2 i64)) -> bool
+    (requires (and (>= n1 -1000000000) (<= n1 1000000000) (>= d1 1) (<= d1 100000000)
+                   (>= n2 -1000000000) (<= n2 1000000000) (>= d2 1) (<= d2 100000000)))
+    (ensures (or (and result (<= (* n1 d2) (* n2 d1)))
+                 (and (not result) (> (* n1 d2) (* n2 d1)))))
+    (<= (* n1 d2) (* n2 d1)))
+
+  ;; Exact cross-multiplied rational equality n1/d1 == n2/d2.
+  (def rat-eq? ((n1 i64) (d1 i64) (n2 i64) (d2 i64)) -> bool
+    (requires (and (>= n1 -1000000000) (<= n1 1000000000) (>= d1 1) (<= d1 100000000)
+                   (>= n2 -1000000000) (<= n2 1000000000) (>= d2 1) (<= d2 100000000)))
+    (ensures (or (and result (= (* n1 d2) (* n2 d1)))
+                 (and (not result) (not (= (* n1 d2) (* n2 d1))))))
+    (= (* n1 d2) (* n2 d1)))
+
+  ;; True iff rational n/d lies in the closed unit interval [0, 1].
+  (def rat-in-unit-interval? ((n i64) (d i64)) -> bool
+    (requires (and (>= n -1000000000) (<= n 1000000000) (>= d 1) (<= d 100000000)))
+    (ensures (or (and result (and (>= n 0) (<= n d)))
+                 (and (not result) (or (< n 0) (> n d)))))
+    (and (>= n 0) (<= n d)))
+
+  ;; Numerator of unreduced rational sum n1/d1 + n2/d2 = (n1*d2 + n2*d1) / (d1*d2).
+  (def rat-add-num ((n1 i64) (d1 i64) (n2 i64) (d2 i64)) -> i64
+    (requires (and (>= n1 -1000000000) (<= n1 1000000000) (>= d1 1) (<= d1 100000000)
+                   (>= n2 -1000000000) (<= n2 1000000000) (>= d2 1) (<= d2 100000000)))
+    (ensures (= result (+ (* n1 d2) (* n2 d1))))
+    (+ (* n1 d2) (* n2 d1)))
+
+  ;; Denominator of unreduced rational sum n1/d1 + n2/d2 = d1 * d2 > 0.
+  (def rat-add-den ((d1 i64) (d2 i64)) -> i64
+    (requires (and (>= d1 1) (<= d1 100000000) (>= d2 1) (<= d2 100000000)))
+    (ensures (and (= result (* d1 d2)) (>= result 1)))
+    (* d1 d2))
+
+  ;; Exact integer 3D dot product for Q14-bounded components in [-16384, 16384].
+  (def dot3-i64 ((x0 i64) (x1 i64) (x2 i64) (y0 i64) (y1 i64) (y2 i64)) -> i64
+    (requires (and (>= x0 -16384) (<= x0 16384) (>= x1 -16384) (<= x1 16384) (>= x2 -16384) (<= x2 16384)
+                   (>= y0 -16384) (<= y0 16384) (>= y1 -16384) (<= y1 16384) (>= y2 -16384) (<= y2 16384)))
+    (ensures (and (= result (+ (* x0 y0) (+ (* x1 y1) (* x2 y2))))
+                  (>= result -805306368) (<= result 805306368)))
+    (+ (* x0 y0) (+ (* x1 y1) (* x2 y2))))
+
+  ;; Exact integer 2x2 determinant for Q14-bounded entries in [-16384, 16384].
+  (def det2-i64 ((a i64) (b i64) (c i64) (d i64)) -> i64
+    (requires (and (>= a -16384) (<= a 16384) (>= b -16384) (<= b 16384)
+                   (>= c -16384) (<= c 16384) (>= d -16384) (<= d 16384)))
+    (ensures (and (= result (- (* a d) (* b c)))
+                  (>= result -536870912) (<= result 536870912)))
+    (- (* a d) (* b c)))
+
+  ;; True iff |x^2 + y^2 + z^2 - target-sq| <= tol (fixed-point unit-length column check).
+  (def frame-col-norm-ok? ((x i64) (y i64) (z i64) (target-sq i64) (tol i64)) -> bool
+    (requires (and (>= x -16384) (<= x 16384) (>= y -16384) (<= y 16384) (>= z -16384) (<= z 16384)
+                   (>= target-sq 0) (<= target-sq 805306368)
+                   (>= tol 0) (<= tol 805306368)))
+    (ensures (or (and result (and (>= (- (+ (* x x) (+ (* y y) (* z z))) target-sq) (- 0 tol))
+                                  (<= (- (+ (* x x) (+ (* y y) (* z z))) target-sq) tol)))
+                 (and (not result) (or (< (- (+ (* x x) (+ (* y y) (* z z))) target-sq) (- 0 tol))
+                                       (> (- (+ (* x x) (+ (* y y) (* z z))) target-sq) tol)))))
+    (let* ((n2 (dot3-i64 x y z x y z))
+           (diff (- n2 target-sq)))
+      (and (>= diff (- 0 tol)) (<= diff tol))))
+
+  ;; True iff |dot(u, v)| <= tol (fixed-point pairwise orthogonality check).
+  (def frame-ortho-pair-ok? ((u0 i64) (u1 i64) (u2 i64)
+                             (v0 i64) (v1 i64) (v2 i64) (tol i64)) -> bool
+    (requires (and (>= u0 -16384) (<= u0 16384) (>= u1 -16384) (<= u1 16384) (>= u2 -16384) (<= u2 16384)
+                   (>= v0 -16384) (<= v0 16384) (>= v1 -16384) (<= v1 16384) (>= v2 -16384) (<= v2 16384)
+                   (>= tol 0) (<= tol 805306368)))
+    (ensures (or (and result (and (>= (+ (* u0 v0) (+ (* u1 v1) (* u2 v2))) (- 0 tol))
+                                  (<= (+ (* u0 v0) (+ (* u1 v1) (* u2 v2))) tol)))
+                 (and (not result) (or (< (+ (* u0 v0) (+ (* u1 v1) (* u2 v2))) (- 0 tol))
+                                       (> (+ (* u0 v0) (+ (* u1 v1) (* u2 v2))) tol)))))
+    (let ((dp (dot3-i64 u0 u1 u2 v0 v1 v2)))
+      (and (>= dp (- 0 tol)) (<= dp tol))))
+
+  ;; True iff 3x3 fixed-point frame determinant lies in positive band [det-lo, det-hi] (right-handed).
+  ;; Rejects degenerate inverted bands (det-lo < 1 or det-hi < det-lo); det >= 1 implies non-zero columns.
+  (def frame-right-handed-ok? ((a0 i64) (a1 i64) (a2 i64)
+                               (b0 i64) (b1 i64) (b2 i64)
+                               (c0 i64) (c1 i64) (c2 i64)
+                               (det-lo i64) (det-hi i64)) -> bool
+    (requires (and (>= a0 -16384) (<= a0 16384) (>= a1 -16384) (<= a1 16384) (>= a2 -16384) (<= a2 16384)
+                   (>= b0 -16384) (<= b0 16384) (>= b1 -16384) (<= b1 16384) (>= b2 -16384) (<= b2 16384)
+                   (>= c0 -16384) (<= c0 16384) (>= c1 -16384) (<= c1 16384) (>= c2 -16384) (<= c2 16384)
+                   (>= det-lo -26388279066624) (<= det-lo 26388279066624)
+                   (>= det-hi -26388279066624) (<= det-hi 26388279066624)))
+    (ensures (or (not result) (and (>= det-lo 1) (<= det-lo det-hi))))
+    (if (or (< det-lo 1) (< det-hi det-lo))
+      nil
+      (let ((d (det3-i64 a0 a1 a2 b0 b1 b2 c0 c1 c2)))
+        (and (>= d det-lo) (<= d det-hi)))))
+
+  ;; True iff all three columns of a fixed-point frame satisfy |col|^2 in target-sq +/- norm-tol
+  ;; with strictly positive lower bound (norm-tol < target-sq).
+  (def- frame-norms-ok? ((a0 i64) (a1 i64) (a2 i64)
+                         (b0 i64) (b1 i64) (b2 i64)
+                         (c0 i64) (c1 i64) (c2 i64)
+                         (target-sq i64) (norm-tol i64)) -> bool
+    (requires (and (>= a0 -16384) (<= a0 16384) (>= a1 -16384) (<= a1 16384) (>= a2 -16384) (<= a2 16384)
+                   (>= b0 -16384) (<= b0 16384) (>= b1 -16384) (<= b1 16384) (>= b2 -16384) (<= b2 16384)
+                   (>= c0 -16384) (<= c0 16384) (>= c1 -16384) (<= c1 16384) (>= c2 -16384) (<= c2 16384)
+                   (>= target-sq 0) (<= target-sq 805306368)
+                   (>= norm-tol -805306368) (<= norm-tol 805306368)))
+    (ensures (or (not result) (and (>= target-sq 1) (>= norm-tol 0) (< norm-tol target-sq))))
+    (cond
+      ((or (< target-sq 1) (< norm-tol 0) (>= norm-tol target-sq)) nil)
+      ((not (frame-col-norm-ok? a0 a1 a2 target-sq norm-tol)) nil)
+      ((not (frame-col-norm-ok? b0 b1 b2 target-sq norm-tol)) nil)
+      (t (frame-col-norm-ok? c0 c1 c2 target-sq norm-tol))))
+
+  ;; True iff all three column pairs satisfy |dot(u, v)| <= ortho-tol (non-negative tol).
+  (def- frame-orthos-ok? ((a0 i64) (a1 i64) (a2 i64)
+                          (b0 i64) (b1 i64) (b2 i64)
+                          (c0 i64) (c1 i64) (c2 i64)
+                          (ortho-tol i64)) -> bool
+    (requires (and (>= a0 -16384) (<= a0 16384) (>= a1 -16384) (<= a1 16384) (>= a2 -16384) (<= a2 16384)
+                   (>= b0 -16384) (<= b0 16384) (>= b1 -16384) (<= b1 16384) (>= b2 -16384) (<= b2 16384)
+                   (>= c0 -16384) (<= c0 16384) (>= c1 -16384) (<= c1 16384) (>= c2 -16384) (<= c2 16384)
+                   (>= ortho-tol -805306368) (<= ortho-tol 805306368)))
+    (ensures (or (not result) (>= ortho-tol 0)))
+    (cond
+      ((< ortho-tol 0) nil)
+      ((not (frame-ortho-pair-ok? a0 a1 a2 b0 b1 b2 ortho-tol)) nil)
+      ((not (frame-ortho-pair-ok? b0 b1 b2 c0 c1 c2 ortho-tol)) nil)
+      (t (frame-ortho-pair-ok? c0 c1 c2 a0 a1 a2 ortho-tol))))
+
+  ;; True iff fixed-point columns (a, b, c) form a right-handed orthonormal basis within tolerances.
+  ;; Rejects degenerate norm/ortho/det parameters (norm-tol >= target-sq, ortho-tol < 0, det-lo < 1).
+  (def frame-orthonormal-rh-ok? ((a0 i64) (a1 i64) (a2 i64)
+                                 (b0 i64) (b1 i64) (b2 i64)
+                                 (c0 i64) (c1 i64) (c2 i64)
+                                 (target-sq i64) (norm-tol i64) (ortho-tol i64)
+                                 (det-lo i64) (det-hi i64)) -> bool
+    (requires (and (>= a0 -16384) (<= a0 16384) (>= a1 -16384) (<= a1 16384) (>= a2 -16384) (<= a2 16384)
+                   (>= b0 -16384) (<= b0 16384) (>= b1 -16384) (<= b1 16384) (>= b2 -16384) (<= b2 16384)
+                   (>= c0 -16384) (<= c0 16384) (>= c1 -16384) (<= c1 16384) (>= c2 -16384) (<= c2 16384)
+                   (>= target-sq 0) (<= target-sq 805306368)
+                   (>= norm-tol -805306368) (<= norm-tol 805306368)
+                   (>= ortho-tol -805306368) (<= ortho-tol 805306368)
+                   (>= det-lo -26388279066624) (<= det-lo 26388279066624)
+                   (>= det-hi -26388279066624) (<= det-hi 26388279066624)))
+    (ensures (or (not result)
+                 (and (>= target-sq 1) (>= norm-tol 0) (< norm-tol target-sq)
+                      (>= ortho-tol 0) (>= det-lo 1) (<= det-lo det-hi))))
+    (cond
+      ((not (frame-norms-ok? a0 a1 a2 b0 b1 b2 c0 c1 c2 target-sq norm-tol)) nil)
+      ((not (frame-orthos-ok? a0 a1 a2 b0 b1 b2 c0 c1 c2 ortho-tol)) nil)
+      (t (frame-right-handed-ok? a0 a1 a2 b0 b1 b2 c0 c1 c2 det-lo det-hi))))
+
+  ;; ==========================================================================
+  ;; 6. Overflow-Free Arena / Buffer Index, Slice & GLB Buffer Layout Safety
+  ;; ==========================================================================
+
+  ;; Overflow-free slice bounds check: [off, off + len) inside [0, buf-len).
+  (def slice-in-bounds? ((buf-len i64) (off i64) (len i64)) -> bool
+    (requires (and (>= buf-len 0) (<= buf-len 1000000000000)))
+    (ensures (or (and result (and (>= off 0) (>= len 0) (<= off buf-len) (<= (+ off len) buf-len)))
+                 (and (not result) (or (< off 0) (< len 0) (> off buf-len) (> len (- buf-len off))))))
+    (and (>= off 0) (>= len 0) (<= off buf-len) (<= len (- buf-len off))))
+
+  ;; Overflow-free disjointness check for valid slices [a-off, a-off+a-len) and [b-off, b-off+b-len).
+  (def slice-disjoint? ((a-off i64) (a-len i64) (b-off i64) (b-len i64)) -> bool
+    (requires (and (>= a-off 0) (<= a-off 1000000000000) (>= a-len 0) (<= a-len 1000000000000)
+                   (>= b-off 0) (<= b-off 1000000000000) (>= b-len 0) (<= b-len 1000000000000)))
+    (ensures (or (and result (or (= a-len 0) (= b-len 0) (<= (+ a-off a-len) b-off) (<= (+ b-off b-len) a-off)))
+                 (and (not result) (and (> a-len 0) (> b-len 0) (> (+ a-off a-len) b-off) (> (+ b-off b-len) a-off)))))
+    (or (= a-len 0) (= b-len 0)
+        (<= a-off (- b-off a-len))
+        (<= b-off (- a-off b-len))))
+
+  ;; Round offset off up to the next multiple of positive align (align <= 4096).
+  (def arena-align-up ((off i64) (align i64)) -> i64
+    (requires (and (>= off 0) (<= off 1000000000000)
+                   (>= align 1) (<= align 4096)))
+    (ensures (and (>= result off)
+                  (< result (+ off align))
+                  (or (not (= (mod off align) 0)) (= result off))))
+    (let ((r (mod off align)))
+      (if (= r 0) off (+ off (- align r)))))
+
+  ;; Round offset off up to a 16-byte SIMD boundary with machine-checked (mod result 16) == 0.
+  (def arena-align-up-16 ((off i64)) -> i64
+    (requires (and (>= off 0) (<= off 1000000000000)))
+    (ensures (and (>= result off) (< result (+ off 16)) (= (mod result 16) 0)))
+    (let ((r (mod off 16)))
+      (if (= r 0) off (+ off (- 16 r)))))
+
+  ;; Round offset off up to a 64-byte cache-line boundary with machine-checked (mod result 64) == 0.
+  (def arena-align-up-64 ((off i64)) -> i64
+    (requires (and (>= off 0) (<= off 1000000000000)))
+    (ensures (and (>= result off) (< result (+ off 64)) (= (mod result 64) 0)))
+    (let ((r (mod off 64)))
+      (if (= r 0) off (+ off (- 64 r)))))
+
+  ;; Bump-allocate size bytes aligned to align within [0, cap]; returns new cursor or -1 on OOM.
+  (def arena-bump-alloc ((cursor i64) (align i64) (size i64) (cap i64)) -> i64
+    (requires (and (>= cursor 0) (<= cursor 1000000000000)
+                   (>= align 1) (<= align 4096)
+                   (>= size 0) (<= size 1000000000000)
+                   (>= cap 0) (<= cap 1000000000000)))
+    (ensures (or (= result -1)
+                 (and (>= result (+ cursor size)) (<= result cap))))
+    (let ((aligned (arena-align-up cursor align)))
+      (cond
+        ((> aligned cap) -1)
+        ((> size (- cap aligned)) -1)
+        (t (+ aligned size)))))
+
+  ;; Checked byte offset base + idx * elem-size inside [0, max-len]; returns -1 if out of bounds.
+  (def elem-byte-offset ((base i64) (idx i64) (elem-size i64) (max-len i64)) -> i64
+    (requires (and (>= base 0) (<= base 1000000000000)
+                   (>= idx 0) (<= idx 100000000)
+                   (>= elem-size 1) (<= elem-size 4096)
+                   (>= max-len 0) (<= max-len 1000000000000)))
+    (ensures (or (= result -1)
+                 (and (>= result base) (<= (+ result elem-size) max-len))))
+    (if (or (> base max-len) (> elem-size (- max-len base)))
+      -1
+      (let ((avail (- (- max-len base) elem-size)))
+        (if (> (* idx elem-size) avail)
+          -1
+          (+ base (* idx elem-size))))))
+
+  ;; Checked row-major 2D byte offset (y * stride + x) * elem-size inside [0, buf-len], or -1.
+  (def stride2d-offset ((x i64) (y i64) (w i64) (h i64) (stride i64) (elem-size i64) (buf-len i64)) -> i64
+    (requires (and (>= w 1) (<= w 32768)
+                   (>= h 1) (<= h 32768)
+                   (>= stride w) (<= stride 65536)
+                   (>= elem-size 1) (<= elem-size 64)
+                   (>= buf-len 0) (<= buf-len 1000000000000)))
+    (ensures (or (= result -1)
+                 (and (>= result 0) (<= (+ result elem-size) buf-len))))
+    (if (or (< x 0) (>= x w) (< y 0) (>= y h) (< buf-len elem-size))
+      -1
+      (let ((total-bytes (* (* h stride) elem-size))
+            (off (* (+ (* y stride) x) elem-size)))
+        (if (or (> total-bytes buf-len) (< off 0) (> off (- buf-len elem-size)))
+          -1
+          off))))
+
+  ;; Byte size of a packed vec3<f32> attribute buffer (12 bytes/vert), 4-byte aligned, or -1 if > 32 MiB cap.
+  (def vec3-f32-buf-bytes ((vert-count i64)) -> i64
+    (requires (and (>= vert-count 0) (<= vert-count 100000000)))
+    (ensures (or (= result -1)
+                 (and (>= result 0) (<= result 33554424) (= result (* vert-count 12)) (= (mod result 4) 0))))
+    (if (> vert-count 2796202) -1 (* vert-count 12)))
+
+  ;; Byte size of a packed vec2<f32> UV buffer (8 bytes/vert), 4-byte aligned, or -1 if > 32 MiB cap.
+  (def vec2-f32-buf-bytes ((vert-count i64)) -> i64
+    (requires (and (>= vert-count 0) (<= vert-count 100000000)))
+    (ensures (or (= result -1)
+                 (and (>= result 0) (<= result 33554432) (= result (* vert-count 8)) (= (mod result 4) 0))))
+    (if (> vert-count 4194304) -1 (* vert-count 8)))
+
+  ;; Byte size of a packed triangle u32 index buffer (12 bytes/tri), 4-byte aligned, or -1 if > 32 MiB cap.
+  (def tri-idx-buf-bytes ((tri-count i64)) -> i64
+    (requires (and (>= tri-count 0) (<= tri-count 100000000)))
+    (ensures (or (= result -1)
+                 (and (>= result 0) (<= result 33554424) (= result (* tri-count 12)) (= (mod result 4) 0))))
+    (if (> tri-count 2796202) -1 (* tri-count 12)))
+
+  ;; ==========================================================================
+  ;; 7. Segment-Boundary Path-Depth & Prefix-Free Confinement Arithmetic
+  ;; ==========================================================================
+
+  ;; Single canonical path-stack step: kind 0='.', 1=segment, -1='..'. Returns -1 on escape or bad kind.
+  (def path-depth-step ((depth i64) (kind i64)) -> i64
+    (requires (and (>= depth 0) (<= depth 2000000)))
+    (ensures (and (>= result -1) (<= result (+ depth 1))))
+    (cond
+      ((= kind 0) depth)
+      ((= kind 1) (+ depth 1))
+      ((= kind -1) (if (<= depth 0) -1 (- depth 1)))
+      (t -1)))
+
+  ;; Tail loop tracing segment operations from cur-depth, refusing to dip below min-depth.
+  (def- path-depth-loop ((steps i64-vec) (i i64) (n i64) (cur i64) (min-d i64)) -> i64
+    (requires (and (>= i 0) (<= i n) (<= n (i64-vec-len steps)) (<= n 1000000)
+                   (>= cur min-d) (>= min-d 0) (<= min-d 1000000) (<= cur (+ min-d i))))
+    (ensures (or (= result -1) (and (>= result min-d) (<= result (+ min-d n)))))
+    (decreases (- n i))
+    (if (>= i n)
+      cur
+      (let ((st (i64-vec-ref steps i)))
+        (if (or (< st -1) (> st 1))
+          -1
+          (let ((nxt (path-depth-step cur st)))
+            (if (< nxt min-d)
+              -1
+              (path-depth-loop steps (+ i 1) n nxt min-d)))))))
+
+  ;; Verify a segment-op trace starting at root-depth never escapes below root-depth; returns final depth or -1.
+  (def path-depth-trace ((steps i64-vec) (root-depth i64)) -> i64
+    (requires (and (>= root-depth 0) (<= root-depth 1000000)))
+    (ensures (or (= result -1) (and (>= result root-depth) (<= result (+ root-depth (i64-vec-len steps))))))
+    (let ((n (i64-vec-len steps)))
+      (if (> n 1000000)
+        -1
+        (path-depth-loop steps 0 n root-depth root-depth))))
+
+  ;; True iff a relative path segment sequence (0='.', 1=name, -1='..') never ascends above depth 0.
+  (def path-depth-confined? ((steps i64-vec)) -> bool
+    (ensures (or (not result) (<= (i64-vec-len steps) 1000000)))
+    (>= (path-depth-trace steps 0) 0))
+
+  ;; Scalar model of bob_mcp/within-root-p segment-boundary check (rejects /tmp/dir_evil vs /tmp/dir).
+  (def path-prefix-boundary-ok? ((root-len i64) (target-len i64) (has-prefix bool) (next-byte i64)) -> bool
+    (requires (and (>= root-len 1) (<= root-len 1000000)
+                   (>= target-len 1) (<= target-len 1000000)
+                   (>= next-byte 0) (<= next-byte 255)))
+    (ensures (or (and result (and has-prefix (>= target-len root-len)
+                                  (or (= root-len 1) (= target-len root-len) (= next-byte 47))))
+                 (and (not result) (or (not has-prefix) (< target-len root-len)
+                                       (and (> root-len 1) (> target-len root-len) (not (= next-byte 47)))))))
+    (cond
+      ((not has-prefix) nil)
+      ((< target-len root-len) nil)
+      ((= root-len 1) t)
+      ((= target-len root-len) t)
+      (t (= next-byte 47))))
+
+  ;; Tail loop scanning for NUL (0x00) byte in u8-vec path.
+  (def- u8-has-nul-loop ((p u8-vec) (i i64) (n i64)) -> bool
+    (requires (and (>= i 0) (<= i n) (<= n (u8-vec-len p)) (<= n 1000000)))
+    (decreases (- n i))
+    (cond
+      ((>= i n) nil)
+      ((= (u8-vec-ref p i) 0) t)
+      (t (u8-has-nul-loop p (+ i 1) n))))
+
+  ;; True iff byte path contains a NUL byte (0) or exceeds 1 MB.
+  (def u8-path-has-nul? ((p u8-vec)) -> bool
+    (ensures (or result (and (>= (u8-vec-len p) 0) (<= (u8-vec-len p) 1000000))))
+    (let ((n (u8-vec-len p)))
+      (if (or (< n 0) (> n 1000000)) t (u8-has-nul-loop p 0 n))))
+
+  ;; Tail loop scanning for any '..' path segment bounded by start/end or '/' (47).
+  (def- u8-has-dotdot-loop ((p u8-vec) (i i64) (n i64)) -> bool
+    (requires (and (>= i 0) (<= i n) (<= n (u8-vec-len p)) (<= n 1000000)))
+    (decreases (- n i))
+    (if (>= i n)
+      nil
+      (let* ((seg-start (or (= i 0) (= (u8-vec-ref p (- i 1)) 47)))
+             (is-dd (and seg-start
+                         (<= (+ i 2) n)
+                         (= (u8-vec-ref p i) 46)
+                         (= (u8-vec-ref p (+ i 1)) 46)
+                         (or (= (+ i 2) n) (= (u8-vec-ref p (+ i 2)) 47)))))
+        (if is-dd t (u8-has-dotdot-loop p (+ i 1) n)))))
+
+  ;; True iff byte path contains any '..' segment or exceeds 1 MB.
+  (def u8-path-has-dotdot? ((p u8-vec)) -> bool
+    (ensures (or result (and (>= (u8-vec-len p) 0) (<= (u8-vec-len p) 1000000))))
+    (let ((n (u8-vec-len p)))
+      (if (or (< n 0) (> n 1000000)) t (u8-has-dotdot-loop p 0 n))))
+
+  ;; Tail loop comparing bytes [0..n) of target and root.
+  (def- u8-prefix-eq-loop ((target u8-vec) (root u8-vec) (i i64) (n i64)) -> bool
+    (requires (and (>= i 0) (<= i n) (<= n (u8-vec-len target)) (<= n (u8-vec-len root)) (<= n 1000000)))
+    (decreases (- n i))
+    (cond
+      ((>= i n) t)
+      ((not (= (u8-vec-ref target i) (u8-vec-ref root i))) nil)
+      (t (u8-prefix-eq-loop target root (+ i 1) n))))
+
+  ;; Byte-level segment-boundary confinement check (requires absolute '/' paths, no NUL).
+  ;; Trailing slash on root (other than "/") is rejected so segment boundaries stay unambiguous.
+  (def u8-path-within-root? ((target u8-vec) (root u8-vec)) -> bool
+    (ensures (or (not result)
+                 (and (>= (u8-vec-len root) 1)
+                      (<= (u8-vec-len root) 1000000)
+                      (>= (u8-vec-len target) (u8-vec-len root))
+                      (<= (u8-vec-len target) 1000000)
+                      (= (u8-vec-ref target 0) 47)
+                      (= (u8-vec-ref root 0) 47))))
+    (let ((nt (u8-vec-len target))
+          (nr (u8-vec-len root)))
+      (cond
+        ((or (< nt 1) (> nt 1000000) (< nr 1) (> nr 1000000)) nil)
+        ((or (not (= (u8-vec-ref target 0) 47)) (not (= (u8-vec-ref root 0) 47))) nil)
+        ((or (u8-has-nul-loop target 0 nt) (u8-has-nul-loop root 0 nr)) nil)
+        ((and (> nr 1) (= (u8-vec-ref root (- nr 1)) 47)) nil)
+        ((< nt nr) nil)
+        ((not (u8-prefix-eq-loop target root 0 nr)) nil)
+        ((= nr 1) t)
+        ((= nt nr) t)
+        (t (= (u8-vec-ref target nr) 47)))))
+
+  ;; Strict byte-level confinement check: within root AND free of any '..' segment traversal.
+  (def u8-path-confined-under? ((target u8-vec) (root u8-vec)) -> bool
+    (ensures (or (not result)
+                 (and (>= (u8-vec-len root) 1)
+                      (<= (u8-vec-len root) 1000000)
+                      (>= (u8-vec-len target) (u8-vec-len root))
+                      (<= (u8-vec-len target) 1000000)
+                      (= (u8-vec-ref target 0) 47)
+                      (= (u8-vec-ref root 0) 47))))
+    (let ((nt (u8-vec-len target))
+          (nr (u8-vec-len root)))
+      (cond
+        ((not (u8-path-within-root? target root)) nil)
+        ((or (< nt 1) (> nt 1000000) (< nr 1) (> nr 1000000)) nil)
+        ((u8-has-dotdot-loop target 0 nt) nil)
+        (t (not (u8-has-dotdot-loop root 0 nr))))))
+
+  ;; ==========================================================================
+  ;; 8. Bounded 5x5 A-Trous Denoiser Layout, Tap Clamping & Balanced Row Bands
+  ;; ==========================================================================
+
+  ;; True iff wavelet step is one of bob_render.aln's a-trous scales {1, 2, 4, 8}.
+  (def atrous-step-valid? ((step i64)) -> bool
+    (ensures (or (and result (and (>= step 1) (<= step 8)))
+                 (and (not result) (and (not (= step 1)) (not (= step 2)) (not (= step 4)) (not (= step 8))))))
+    (or (= step 1) (= step 2) (= step 4) (= step 8)))
+
+  ;; Denoiser L2-resident chunk height (matches bob_render.aln: 8 if w > 160 else 16, clamped to bh).
+  (def dn-chunk-height ((w i64) (bh i64)) -> i64
+    (requires (and (>= w 1) (<= w 16384) (>= bh 1) (<= bh 16384)))
+    (ensures (and (>= result 1) (<= result bh) (<= result 16)))
+    (let ((ch (if (> w 160) 8 16)))
+      (if (< bh ch) bh ch)))
+
+  ;; Number of halo-padded rows for a-trous 5x5 filter (matches bob_render.aln: cbh + 2*step + 2).
+  (def dn-halo-rows ((cbh i64) (step i64)) -> i64
+    (requires (and (>= cbh 1) (<= cbh 16) (>= step 1) (<= step 8)))
+    (ensures (and (= result (+ cbh (+ (* step 2) 2))) (>= result (+ cbh 4)) (<= result 34)))
+    (+ cbh (+ (* step 2) 2)))
+
+  ;; Exact f32 element count for denoise-task scratch sums buffer (matches bob_render.aln:4664-4670).
+  (def dn-sums-total-elems ((w i64) (bh i64) (step i64)) -> i64
+    (requires (and (>= w 1) (<= w 16384)
+                   (>= bh 1) (<= bh 16384)
+                   (>= step 1) (<= step 8)))
+    (ensures (and (>= result 1) (<= result 2457604)))
+    (let* ((cbh (dn-chunk-height w bh))
+           (cabase (* (* w cbh) 5))
+           (cbbase (+ cabase (+ w 2)))
+           (dbase (+ cbbase (+ w 2)))
+           (dsz (* w (dn-halo-rows cbh step)))
+           (bbase (+ dbase dsz)))
+      (+ bbase dsz)))
+
+  ;; Verify the 4 denoiser scratch sub-buffers are contiguous, non-overlapping, and match total.
+  (def dn-sums-layout-ok? ((w i64) (bh i64) (step i64)
+                           (cabase i64) (cbbase i64) (dbase i64) (bbase i64) (total i64)) -> bool
+    (requires (and (>= w 1) (<= w 16384)
+                   (>= bh 1) (<= bh 16384)
+                   (>= step 1) (<= step 8)))
+    (ensures (or (not result)
+                 (and (> cabase 0) (< cabase cbbase) (< cbbase dbase) (< dbase bbase) (< bbase total))))
+    (let* ((cbh (dn-chunk-height w bh))
+           (ca (* (* w cbh) 5))
+           (cb (+ ca (+ w 2)))
+           (db (+ cb (+ w 2)))
+           (dsz (* w (dn-halo-rows cbh step)))
+           (bb (+ db dsz))
+           (tot (+ bb dsz)))
+      (and (= cabase ca) (= cbbase cb) (= dbase db) (= bbase bb) (= total tot)
+           (< cabase cbbase) (< cbbase dbase) (< dbase bbase) (< bbase total))))
+
+  ;; Exact f32 element count for col/alb/nrm (4 ch) or more (1 ch) denoiser planes, or -1 on bad args.
+  (def dn-color-buf-elems ((w i64) (h i64) (channels i64)) -> i64
+    (requires (and (>= w 1) (<= w 16384)
+                   (>= h 1) (<= h 16384)
+                   (>= channels 1) (<= channels 4)))
+    (ensures (or (and (= channels 1) (= result (* w h)))
+                 (and (= channels 3) (= result (* (* w h) 3)) (= (mod result 3) 0))
+                 (and (= channels 4) (= result (* (* w h) 4)) (= (mod result 4) 0))
+                 (and (= channels 2) (= result -1))))
+    (cond
+      ((= channels 1) (* w h))
+      ((= channels 3) (* (* w h) 3))
+      ((= channels 4) (* (* w h) 4))
+      (t -1)))
+
+  ;; Clamp a 5x5 a-trous tap coord + delta * step (delta in [-2, 2]) strictly into [0, limit - 1].
+  (def atrous-tap-clamp ((coord i64) (step i64) (delta i64) (limit i64)) -> i64
+    (requires (and (>= coord 0) (< coord limit) (<= limit 32768)
+                   (>= step 1) (<= step 8)
+                   (>= delta -2) (<= delta 2)))
+    (ensures (and (>= result 0) (< result limit)))
+    (let ((p (+ coord (* delta step))))
+      (cond
+        ((< p 0) 0)
+        ((>= p limit) (- limit 1))
+        (t p))))
+
+  ;; Inclusive start row of band idx in [0, bands) partitioning [0, h) (matches make-band-ranges).
+  (def tile-band-start ((h i64) (bands i64) (idx i64)) -> i64
+    (requires (and (>= h 1) (<= h 32768)
+                   (>= bands 1) (<= bands 126) (<= bands h)
+                   (>= idx 0) (<= idx bands)))
+    (ensures (and (>= result 0) (<= result h)))
+    (let* ((q (/ h bands))
+           (rem (mod h bands))
+           (add (if (< idx rem) idx rem))
+           (res (+ (* idx q) add)))
+      (cond
+        ((< res 0) 0)
+        ((> res h) h)
+        (t res))))
+
+  ;; Exclusive end row of band idx in [0, bands); mathematically in [q, q+1] width and > start.
+  ;; Machine-checked ensures discharges result in [1, h].
+  (def tile-band-end ((h i64) (bands i64) (idx i64)) -> i64
+    (requires (and (>= h 1) (<= h 32768)
+                   (>= bands 1) (<= bands 126) (<= bands h)
+                   (>= idx 0) (< idx bands)))
+    (ensures (and (>= result 1) (<= result h)))
+    (let ((e (tile-band-start h bands (+ idx 1))))
+      (if (< e 1) 1 e)))
+
+  ;; True iff image tile tw x th at bpp in {1, 2, 3, 4, 8, 12, 16} fits within max-bytes without overflow.
+  (def image-tile-mem-ok? ((tw i64) (th i64) (bpp i64) (max-bytes i64)) -> bool
+    (requires (and (>= tw 1) (<= tw 32768)
+                   (>= th 1) (<= th 32768)
+                   (>= bpp 1) (<= bpp 16)
+                   (>= max-bytes 0) (<= max-bytes 1000000000000)))
+    (ensures (or (not result)
+                 (and (<= (* (* tw th) bpp) max-bytes)
+                      (or (= bpp 1) (= bpp 2) (= bpp 3) (= bpp 4) (= bpp 8) (= bpp 12) (= bpp 16)))))
+    (and (or (= bpp 1) (= bpp 2) (= bpp 3) (= bpp 4) (= bpp 8) (= bpp 12) (= bpp 16))
+         (<= (* (* tw th) bpp) max-bytes))))

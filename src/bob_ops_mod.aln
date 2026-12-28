@@ -2886,7 +2886,7 @@
             ((bb/Some o) (bms/mesh-look-of o m))
             (bb/None
              (let* ((es (chain-edges es0 tol))
-                    (sharp (chain-edges (select-edges m "sharp") tol))
+                    (sharp (if (equal sel "sharp") es (chain-edges (select-edges m "sharp") tol)))
                     (convex (and (fx> (vec-len es) 0) (is-convex-solid m)))
                     (sa (if (and convex (or (equal sel "all") (equal sel "convex")))
                           (bevel-pick-axis m es sel tol)

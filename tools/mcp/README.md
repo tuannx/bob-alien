@@ -115,7 +115,7 @@ Expected `id:2` verdict: `VERIFIED_WATERTIGHT` (`parts: 1, faces: 6, verts: 8, w
    - Verdict precedence: `SYNTAX_ERROR > RUNTIME_ERROR > EMPTY_SCENE > NON_MANIFOLD > INTERFERENCE > FRAGILE_TOLERANCE > VERIFIED_WATERTIGHT`.
 5. **Audit drift:** Call `diff` with `from_checkpoint=true` to catch unintended `WATERTIGHT_REGRESSION`, `PART_REMOVED`, `SHELL_COUNT_CHANGED`, or `EMPTY_AFTER`.
 6. **Export & preview safely:**
-   - Guard outputs with `strict_rollback=true` so existing files stay untouched if validation fails.
+   - Guard outputs with `strict_rollback: true` so existing outputs stay untouched and `.pipe` writes (plus parent-dir creation) are deferred until validation/export succeeds across `check`, `eval` (single and batch, `good == n`), `export_step_analytic` (incl. dangling `#id` audit), and `render` (`check` also skips `auto_rollback` overwrite when `strict_rollback: true`).
    - Use `export_step_analytic` for CAD/CNC STEP AP214 (`0` dangling `#id` refs; `torus` falls back to `PLANE`).
    - Use `render` with `fast=true, preview=true` for sub-second iteration before full path tracing, or `live_preview` for interactive WebGL2 orbit.
 7. **Recover cleanly:** If an edit degrades geometry, call `rollback` with the saved `label` instead of guessing fixes blindly.
@@ -126,4 +126,4 @@ Expected `id:2` verdict: `VERIFIED_WATERTIGHT` (`parts: 1, faces: 6, verts: 8, w
 - **Piped shell test drops `id:2`:** Add `; sleep 1` before closing stdin so child `bob-alien` calls finish replying before EOF.
 - **`shapes requires the FBX build and BOB_FBX=1`:** Build `make build-fbx`, point `BOB` to `build/bob-alien-fbx`, and set `BOB_FBX=1`.
 - **Render timeout:** Increase `BOB_MCP_TIMEOUT`, lower `size`/`spp`/`frames`, or pass `fast=true` for iteration.
-- **Relative paths:** Always resolved relative to `cwd` argument (if passed) or `BOB_MCP_DIR`.
+- **Root confinement & paths:** Relative paths resolve against `cwd` (if passed) or the server root (`BOB_MCP_DIR`, else the server's writable cwd or `~/bob-mcp`). All path arguments — including `~/`, `$HOME`, and symlink targets — are canonicalized and must stay strictly inside that root (escapes, prefix collisions, `..`, symlink loops, and NUL bytes are rejected).

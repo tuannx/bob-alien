@@ -781,16 +781,16 @@
     (let ((c (bm/v3-scale (bm/v3-cross qv p) 2.0)))
       (bm/v3-add (bm/v3-add p (bm/v3-scale c qw)) (bm/v3-cross qv c))))
 
+  (def- gltf-mat-num ((j JsonDoc) (ml &i64-vec) (i i64)) -> f64
+    (if (fx< i 0) (gltf-mat-num j ml 0) (json-num j (i64-vec-ref ml i) 0.0)))
+
   (def- gltf-place ((j JsonDoc) (o i64)) -> bm/Mat
     (let ((ml (json-list j o "matrix")))
       (if (fx= (i64-vec-len ml) 16)
         (bm/make-mat
-          (json-num j (i64-vec-ref ml 0) 0.0) (json-num j (i64-vec-ref ml 4) 0.0)
-          (json-num j (i64-vec-ref ml 8) 0.0) (json-num j (i64-vec-ref ml 12) 0.0)
-          (json-num j (i64-vec-ref ml 1) 0.0) (json-num j (i64-vec-ref ml 5) 0.0)
-          (json-num j (i64-vec-ref ml 9) 0.0) (json-num j (i64-vec-ref ml 13) 0.0)
-          (json-num j (i64-vec-ref ml 2) 0.0) (json-num j (i64-vec-ref ml 6) 0.0)
-          (json-num j (i64-vec-ref ml 10) 0.0) (json-num j (i64-vec-ref ml 14) 0.0))
+          (gltf-mat-num j ml 0) (gltf-mat-num j ml 4) (gltf-mat-num j ml 8) (gltf-mat-num j ml 12)
+          (gltf-mat-num j ml 1) (gltf-mat-num j ml 5) (gltf-mat-num j ml 9) (gltf-mat-num j ml 13)
+          (gltf-mat-num j ml 2) (gltf-mat-num j ml 6) (gltf-mat-num j ml 10) (gltf-mat-num j ml 14))
         (let* ((tr (at (json-nums j o "translation" 0.0) 0))
                (rot (json-nums j o "rotation" 0.0))
                (qv (at rot 0))
@@ -951,14 +951,9 @@
           (cond
             ((and (fx= tl 6) (fx= b0 118) (string-eq-at s ns "vertex")) 0)
             ((and (fx= tl 8) (fx= b0 116) (string-eq-at s ns "triangle")) 1)
-            ((and (fx= tl 4) (fx= b0 105) (string-eq-at s ns "item")) 2)
-            ((and (fx= tl 9) (fx= b0 99) (string-eq-at s ns "component")) 3)
-            ((and (fx= tl 6) (fx= b0 111) (string-eq-at s ns "object")) 4)
-            ((and (fx= tl 13) (fx= b0 98) (string-eq-at s ns "basematerials")) 5)
-            ((and (fx= tl 4) (fx= b0 98) (string-eq-at s ns "base")) 6)
-            ((and (fx= tl 5) (fx= b0 109) (string-eq-at s ns "model")) 7)
-            ((and (fx= tl 4) (fx= b0 102) (string-eq-at s ns "file")) 8)
-            (t -1))))))
+            (t
+             (let ((w (which-word (sub s ns raw1) "item component object basematerials base model file")))
+               (if (fx< w 7) (fx+ w 2) -1))))))))
 
   ;; Find value start index right after opening quote for attribute `key` in s[a0..a1), or -1.
   (def- xml-attr-find-loop ((s str) (i i64) (lim i64) (a1 i64) (key str) (kl i64) (k0 i64)) -> i64
@@ -1440,6 +1435,9 @@
         (obj-uv-fan-loop f g vs vt ok (fx+ t0 1) nt
           (cons u2 (cons u1 (cons u0 (cons p2 (cons p1 (cons p0 acc))))))))))
 
+  (def- obj-stl-cmd ((line str)) -> i64
+    (which-word (nth-word line 0) "v f vt vertex endloop"))
+
   (def- ascii-stl-loop ((text str) (i i64) (n i64) (vcnt i64)
                         (vs (list bm/V3)) (cur-f (list i64)) (fs (list (vec i64)))) -> bms/Mesh
     (if (fx>= i n)
@@ -1447,7 +1445,7 @@
       (let* ((nl (bb/str-find-from text "\n" i))
              (end (if (fx>= nl 0) nl n))
              (line (sub text i end))
-             (w (which-word (nth-word line 0) "v f vt vertex endloop"))
+             (w (obj-stl-cmd line))
              (ni (fx+ end 1)))
         (cond
           ((fx= w 3)
@@ -1485,7 +1483,7 @@
       (let* ((nl (bb/str-find-from text "\n" i))
              (end (if (fx>= nl 0) nl n))
              (line (sub text i end))
-             (w (which-word (nth-word line 0) "v f vt vertex endloop"))
+             (w (obj-stl-cmd line))
              (ni (fx+ end 1)))
         (cond
           ((fx= w 0)
@@ -1635,42 +1633,20 @@
            (vec i1 kind bad (bb/list-to-vec (reverse elems)) (bb/list-to-vec (reverse props))))
           (t (ply-header-loop b i1 blen kind (or bad (fx>= i1 blen)) elems ne props np))))))
 
-  (def- ply-row-props ((b &u8-vec) (i i64) (blen i64) (kind i64) (bad bool)
-                       (props (&vec PlyProp)) (pi i64) (np i64) (e i64) (ek i64)
-                       (vals !f64-vec) (fs (list (vec i64)))) -> (tuple i64 bool bm/V3 bm/V3 (list (vec i64)))
-    (if (fx>= pi np)
-      (vec i bad (bm/v3 (f64-vec-ref vals 0) (f64-vec-ref vals 1) (f64-vec-ref vals 2))
-           (bm/v3 (f64-vec-ref vals 3) (f64-vec-ref vals 4) (f64-vec-ref vals 5)) fs)
-      (let ((pr (vec-ref props pi)))
-        (if (not (fx= (plyprop-elem pr) e))
-          (ply-row-props b i blen kind bad props (fx+ pi 1) np e ek vals fs)
-          (let ((nm (plyprop-name pr))
-                (ty (plyprop-ty pr))
-                (lty (plyprop-lty pr)))
-            (if (fx< lty 0)
-              (let* ((nr (ply-next-num b i blen kind ty bad))
-                     (x0 (at nr 0))
-                     (x (if (fx= (fxand ty 7) 1) (f64/ x0 255.0) x0)))
-                (ply-row-props b (at nr 1) blen kind (at nr 2) props (fx+ pi 1) np e ek
-                  (f64-vec-set vals nm x) fs))
-              (let* ((lr (ply-next-num b i blen kind lty bad))
-                     (cnt (f64->nonneg (at lr 0)))
-                     (fr (ply-read-list b (at lr 1) blen kind ty cnt (at lr 2) nil))
-                     (f (at fr 0))
-                     (nfs (if (and (fx= ek 1) (fx> (vec-len f) 2) (fx> nm 5) (fx< nm 8)) (cons f fs) fs)))
-                (ply-row-props b (at fr 1) blen kind (at fr 2) props (fx+ pi 1) np e ek vals nfs))))))))
+  (def- f64-set-ni! ((arr !f64-vec) (i i64) (v f64)) -> !f64-vec
+    (if (fx< i 0) (f64-set-ni! arr 0 v) (f64-vec-set arr i v)))
 
-  (def- ply-elem-rows ((b &u8-vec) (i i64) (blen i64) (kind i64) (bad bool) (is-off bool)
-                       (props (&vec PlyProp)) (np i64) (e i64) (ek i64) (k i64) (cnt i64)
-                       (vs (list bm/V3)) (fs (list (vec i64))) (look bm/V3) (same bool)) -> (tuple i64 bool (list bm/V3) (list (vec i64)) bm/V3 bool)
-    (if (or (fx>= k cnt) bad)
-      (vec i bad vs fs look same)
-      (let* ((rr (ply-row-props b i blen kind bad props 0 np e ek (f64-vec-make 16 0.0) fs))
-             (i1 (at rr 0))
-             (b1 (at rr 1))
-             (v (at rr 2))
-             (c (at rr 3))
-             (fs1 (at rr 4))
+  (def- ply-reset-vals ((vals !f64-vec) (i i64)) -> !f64-vec
+    (if (fx>= i 6) vals (ply-reset-vals (f64-set-ni! vals i 0.0) (fx+ i 1))))
+
+  (def- ply-row-props ((b &u8-vec) (i i64) (blen i64) (kind i64) (bad bool) (is-off bool)
+                       (elems (&vec PlyElem)) (props (&vec PlyProp)) (e i64) (ne i64) (pi i64) (np i64)
+                       (ek i64) (k i64) (cnt i64)
+                       (vs (list bm/V3)) (fs (list (vec i64))) (look bm/V3) (same bool)
+                       (vals !f64-vec)) -> (tuple bool (vec bm/V3) (vec (vec i64)) bm/V3 bool)
+    (if (fx>= pi np)
+      (let* ((v (bm/v3 (f64-vec-ref vals 0) (f64-vec-ref vals 1) (f64-vec-ref vals 2)))
+             (c (bm/v3 (f64-vec-ref vals 3) (f64-vec-ref vals 4) (f64-vec-ref vals 5)))
              (vs1 (if (fx= ek 0) (cons v vs) vs))
              (nsame (if (fx= ek 0)
                       (and same (or (fx= k 0)
@@ -1679,20 +1655,47 @@
                                          (f64= (bm/v3-z c) (bm/v3-z look)))))
                       same))
              (nlook (if (fx= ek 0) c look))
-             (i2 (if is-off (ply-skip-line b i1 blen) i1)))
-        (ply-elem-rows b i2 blen kind b1 is-off props np e ek (fx+ k 1) cnt vs1 fs1 nlook nsame))))
+             (i2 (if is-off (ply-skip-line b i blen) i)))
+        (ply-elem-rows b i2 blen kind bad is-off elems props e ne np ek (fx+ k 1) cnt vs1 fs nlook nsame vals))
+      (let ((pr (vec-ref props pi)))
+        (if (not (fx= (plyprop-elem pr) e))
+          (ply-row-props b i blen kind bad is-off elems props e ne (fx+ pi 1) np ek k cnt vs fs look same vals)
+          (let ((nm (plyprop-name pr))
+                (ty (plyprop-ty pr))
+                (lty (plyprop-lty pr)))
+            (if (fx< lty 0)
+              (let* ((nr (ply-next-num b i blen kind ty bad))
+                     (x0 (at nr 0))
+                     (x (if (fx= (fxand ty 7) 1) (f64/ x0 255.0) x0)))
+                (ply-row-props b (at nr 1) blen kind (at nr 2) is-off elems props e ne (fx+ pi 1) np ek k cnt
+                  vs fs look same (f64-set-ni! vals nm x)))
+              (let* ((lr (ply-next-num b i blen kind lty bad))
+                     (lcnt (f64->nonneg (at lr 0)))
+                     (fr (ply-read-list b (at lr 1) blen kind ty lcnt (at lr 2) nil))
+                     (f (at fr 0))
+                     (nfs (if (and (fx= ek 1) (fx> (vec-len f) 2) (fx> nm 5) (fx< nm 8)) (cons f fs) fs)))
+                (ply-row-props b (at fr 1) blen kind (at fr 2) is-off elems props e ne (fx+ pi 1) np ek k cnt
+                  vs nfs look same vals))))))))
+
+  (def- ply-elem-rows ((b &u8-vec) (i i64) (blen i64) (kind i64) (bad bool) (is-off bool)
+                       (elems (&vec PlyElem)) (props (&vec PlyProp)) (e i64) (ne i64) (np i64)
+                       (ek i64) (k i64) (cnt i64)
+                       (vs (list bm/V3)) (fs (list (vec i64))) (look bm/V3) (same bool)
+                       (vals !f64-vec)) -> (tuple bool (vec bm/V3) (vec (vec i64)) bm/V3 bool)
+    (if (or (fx>= k cnt) bad)
+      (ply-all-elems b i blen kind bad is-off elems props (fx+ e 1) ne np vs fs look same vals)
+      (ply-row-props b i blen kind bad is-off elems props e ne 0 np ek k cnt vs fs look same (ply-reset-vals vals 0))))
 
   (def- ply-all-elems ((b &u8-vec) (i i64) (blen i64) (kind i64) (bad bool) (is-off bool)
                        (elems (&vec PlyElem)) (props (&vec PlyProp)) (e i64) (ne i64) (np i64)
-                       (vs (list bm/V3)) (fs (list (vec i64))) (look bm/V3) (same bool)) -> (tuple bool (vec bm/V3) (vec (vec i64)) bm/V3 bool)
+                       (vs (list bm/V3)) (fs (list (vec i64))) (look bm/V3) (same bool)
+                       (vals !f64-vec)) -> (tuple bool (vec bm/V3) (vec (vec i64)) bm/V3 bool)
     (if (fx>= e ne)
       (vec bad (bb/list-to-vec (reverse vs)) (bb/list-to-vec (reverse fs)) look same)
       (let ((el (vec-ref elems e)))
         (if (not (plyelem-some el))
-          (ply-all-elems b i blen kind bad is-off elems props (fx+ e 1) ne np vs fs look same)
-          (let ((er (ply-elem-rows b i blen kind bad is-off props np e (plyelem-kind el) 0 (plyelem-count el) vs fs look same)))
-            (ply-all-elems b (at er 0) blen kind (at er 1) is-off elems props (fx+ e 1) ne np
-              (at er 2) (at er 3) (at er 4) (at er 5)))))))
+          (ply-all-elems b i blen kind bad is-off elems props (fx+ e 1) ne np vs fs look same vals)
+          (ply-elem-rows b i blen kind bad is-off elems props e ne np (plyelem-kind el) 0 (plyelem-count el) vs fs look same vals)))))
 
   (def- ply-has-red ((props (&vec PlyProp)) (i i64) (np i64)) -> bool
     (cond
@@ -1700,22 +1703,26 @@
       ((fx= (plyprop-name (vec-ref props i)) 3) t)
       (t (ply-has-red props (fx+ i 1) np))))
 
+  (def- ply-off-header ((b &u8-vec) (pos i64) (blen i64)) -> (tuple i64 i64 bool (vec PlyElem) (vec PlyProp))
+    (if (fx< pos 0)
+      (ply-off-header b 0 blen)
+      (let* ((nvr (ply-next-num b pos blen 0 0 nil))
+             (nfr (ply-next-num b (at nvr 1) blen 0 0 (at nvr 2)))
+             (ner (ply-next-num b (at nfr 1) blen 0 0 (at nfr 2)))
+             (es (vec (make-plyelem 0 (f64->nonneg (at nvr 0)) t)
+                      (make-plyelem 1 (f64->nonneg (at nfr 0)) t)))
+             (ps (vec (make-plyprop 7 -1 0 0) (make-plyprop 7 -1 0 1)
+                      (make-plyprop 7 -1 0 2) (make-plyprop 5 5 1 6))))
+        (vec (at ner 1) 0 (at ner 2) es ps))))
+
   (def read-ply ((b u8-vec) (got Loaded)) -> (tuple Loaded bms/Mesh)
     (with-arena
       (let* ((blen (u8-vec-len b))
              (w0 (ply-word b 0 blen))
              (is-off (bb/str-ends-with (at w0 0) "OFF"))
-             (hdr
-               (if is-off
-                 (let* ((nvr (ply-next-num b (at w0 1) blen 0 0 nil))
-                        (nfr (ply-next-num b (at nvr 1) blen 0 0 (at nvr 2)))
-                        (ner (ply-next-num b (at nfr 1) blen 0 0 (at nfr 2)))
-                        (es (vec (make-plyelem 0 (f64->nonneg (at nvr 0)) t)
-                                 (make-plyelem 1 (f64->nonneg (at nfr 0)) t)))
-                        (ps (vec (make-plyprop 7 -1 0 0) (make-plyprop 7 -1 0 1)
-                                 (make-plyprop 7 -1 0 2) (make-plyprop 5 5 1 6))))
-                   (vec (at ner 1) 0 (at ner 2) es ps))
-                 (ply-header-loop b (at w0 1) blen 0 nil nil 0 nil 0)))
+             (hdr (if is-off
+                    (ply-off-header b (at w0 1) blen)
+                    (ply-header-loop b (at w0 1) blen 0 nil nil 0 nil 0)))
              (i0 (at hdr 0))
              (kind (at hdr 1))
              (bad0 (or (at hdr 2) (fx> kind 2)))
@@ -1723,7 +1730,7 @@
              (props (at hdr 4))
              (i-data (if is-off i0 (fx+ (ply-skip-line b i0 blen) 1)))
              (has-r (ply-has-red props 0 (vec-len props)))
-             (ar (ply-all-elems b i-data blen kind bad0 is-off elems props 0 (vec-len elems) (vec-len props) nil nil (bm/v3-zero) has-r))
+             (ar (ply-all-elems b i-data blen kind bad0 is-off elems props 0 (vec-len elems) (vec-len props) nil nil (bm/v3-zero) has-r (f64-vec-make 16 0.0)))
              (bad1 (at ar 0))
              (m0 (bms/mesh-build (at ar 1) (at ar 2)))
              (m1 (if (at ar 4)
@@ -1758,6 +1765,34 @@
           ((bb/Err e) (bb/Err e))
           ((bb/Ok m1) (finish-loaded-parts ps (fx+ i 1) n (vec-set out i (cons (car entry) m1))))))))
 
+  (def- read-mesh-ply-off ((path str) (stem str) (data u8-vec) (ld0 Loaded)) -> (bb/Res Loaded str)
+    (if (fx< (len path) 0)
+      (read-mesh-ply-off path stem data ld0)
+      (let* ((pr (read-ply data ld0))
+             (ld1 (at pr 0))
+             (m (at pr 1)))
+        (if (or (loaded-bad ld1) (fx= (vec-len (bms/mesh-faces m)) 0))
+          (bb/Err (cat path ": the file is empty, broken or cut short"))
+          (match (finish-mesh m 0.0)
+            ((bb/Err e) (bb/Err (cat path e)))
+            ((bb/Ok m1) (bb/Ok (loaded-with-parts ld1 (vec (cons stem m1))))))))))
+
+  (def- read-mesh-container ((k i64) (path str) (data u8-vec) (ld0 Loaded)) -> (bb/Res Loaded str)
+    (if (fx< k 0)
+      (read-mesh-container 0 path data ld0)
+      (let ((ld1 (if (fx= k 4) (read-3mf data ld0) (read-glb data ld0))))
+        (cond
+          ((fx> (len (loaded-why ld1)) 0) (bb/Err (cat path (loaded-why ld1))))
+          ((or (loaded-bad ld1) (fx= (vec-len (loaded-parts ld1)) 0))
+           (bb/Err (cat path ": the file is empty, broken or cut short")))
+          (t
+           (let* ((ps (loaded-parts ld1))
+                  (np (vec-len ps))
+                  ((dst (!vec (pair str bms/Mesh))) (vec-make np (cons "" (bms/mesh-empty)))))
+             (match (finish-loaded-parts ps 0 np dst)
+               ((bb/Err e) (bb/Err (cat path e)))
+               ((bb/Ok fps) (bb/Ok (loaded-with-parts ld1 fps))))))))))
+
   (def read-mesh-bytes ((path str) (data u8-vec)) -> (bb/Res Loaded str)
     (let* ((ext (bb/str-ext-lower path))
            (k (which-word ext "stl obj ply off 3mf glb gltf"))
@@ -1766,33 +1801,15 @@
         (bb/Err (cat "unsupported mesh format: " path))
         (let ((ld0 (loaded-new path (u8-vec-len data))))
           (cond
-            ((fx= k 0) ;; stl
+            ((fx= k 0)
              (match (read-stl data)
                ((bb/Err e) (bb/Err (cat path e)))
                ((bb/Ok m) (bb/Ok (loaded-with-parts ld0 (vec (cons stem m)))))))
-            ((fx= k 1) ;; obj
+            ((fx= k 1)
              (match (read-obj-mesh data)
                ((bb/Err e) (bb/Err (cat path e)))
                ((bb/Ok m) (bb/Ok (loaded-with-parts ld0 (vec (cons stem m)))))))
-            ((or (fx= k 2) (fx= k 3)) ;; ply / off
-             (let* ((pr (read-ply data ld0))
-                    (ld1 (at pr 0))
-                    (m (at pr 1)))
-               (if (or (loaded-bad ld1) (fx= (vec-len (bms/mesh-faces m)) 0))
-                 (bb/Err (cat path ": the file is empty, broken or cut short"))
-                 (match (finish-mesh m 0.0)
-                   ((bb/Err e) (bb/Err (cat path e)))
-                   ((bb/Ok m1) (bb/Ok (loaded-with-parts ld1 (vec (cons stem m1)))))))))
-            (t ;; 3mf / glb / gltf
-             (let ((ld1 (if (fx= k 4) (read-3mf data ld0) (read-glb data ld0))))
-               (cond
-                 ((fx> (len (loaded-why ld1)) 0) (bb/Err (cat path (loaded-why ld1))))
-                 ((or (loaded-bad ld1) (fx= (vec-len (loaded-parts ld1)) 0))
-                  (bb/Err (cat path ": the file is empty, broken or cut short")))
-                 (t
-                  (let* ((ps (loaded-parts ld1))
-                         (np (vec-len ps))
-                         ((dst (!vec (pair str bms/Mesh))) (vec-make np (cons "" (bms/mesh-empty)))))
-                    (match (finish-loaded-parts ps 0 np dst)
-                      ((bb/Err e) (bb/Err (cat path e)))
-                      ((bb/Ok fps) (bb/Ok (loaded-with-parts ld1 fps)))))))))))))))
+            ((or (fx= k 2) (fx= k 3))
+             (read-mesh-ply-off path stem data ld0))
+            (t
+             (read-mesh-container k path data ld0))))))))

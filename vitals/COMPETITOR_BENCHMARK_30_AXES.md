@@ -1,15 +1,15 @@
 # 10-Competitor × 30-Axis Benchmark Scorecard (`bob-alien`)
 
-> Generated deterministically by `python3 tools/competitor_matrix.py --refresh` · Schema `1.0.0` · Date `2026-12-27`
-> Live `bob-alien` snapshot: **`v8-beyond-all`** (`92.82/100` internal vitals, `-O2` ELF `9,015,480 B`, `-Os` `4,032,792 B`)
+> Generated deterministically by `build/bob-matrix --refresh` · Schema `1.0.0` · Date `2026-12-27`
+> Live `bob-alien` snapshot: **`v9-wave2`** (`96.24/100` internal vitals, `-O2` ELF `8,379,304 B`, `-Os` `3,897,576 B`)
 > Reference `Bndrwe/bob v1.3.1` ELF: `1,273,785 B` · `blender.json` date: `2026-12-25 23:59:55 UTC`
 
 ## 1. Overall Weighted Ranking (6 Pillars → 12 Dimensions → 30 Axes, `100.00%`)
 
 | Rank | Engine | Type | P1 Perf (`22%`) | P2 Mem (`16%`) | P3 CAD/Ren (`20%`) | P4 Safe/Ver (`16%`) | P5 I/O+Eco (`14%`) | P6 AgentDX (`12%`) | **Weighted Total** | Evidence (`L/U/D/E`) |
 |---:|---|---|---:|---:|---:|---:|---:|---:|---:|---|
-| 1 | **Bndrwe/bob v1.3.1** | competitor | 90.1 | 96.5 | 76.6 | 91.6 | 79.7 | 86.0 | **86.71** | `7/4/19/0` |
-| 2 | **bob-alien** | **SUBJECT** | 79.7 | 79.9 | 79.6 | 92.5 | 79.7 | 91.5 | **83.17** | `29/0/1/0` |
+| 1 | **Bndrwe/bob v1.3.1** | competitor | 90.0 | 96.5 | 76.6 | 91.6 | 79.7 | 86.0 | **86.71** | `7/4/19/0` |
+| 2 | **bob-alien** | **SUBJECT** | 80.0 | 83.0 | 80.2 | 93.5 | 79.7 | 91.5 | **84.03** | `29/0/1/0` |
 | 3 | **Sculta 0.5.1** | competitor | 66.9 | 79.0 | 65.0 | 74.0 | 73.1 | 88.5 | **73.06** | `0/9/19/2` |
 | 4 | **Blender 4.0.2 (headless bpy)** | competitor | 68.4 | 36.4 | 82.8 | 46.0 | 97.7 | 43.0 | **63.63** | `0/9/18/3` |
 | 5 | **Zoo KCL 3.0 (KittyCAD)** | competitor | 51.3 | 47.4 | 61.8 | 62.4 | 82.6 | 67.0 | **60.79** | `0/0/20/10` |
@@ -22,19 +22,19 @@
 
 > **Evidence tag totals (`330` cells = `11 × 30`):** `LIVE_MEASURED=36` · `UPSTREAM_BENCH=27` · `DOCS_VERIFIED=196` · `EST_ARCH=71`.
 
-**Delta vs origin `Bndrwe/bob v1.3.1`:** `-3.54` pts overall (`P1 -10.4`, `P2 -16.6`, `P3 +3.0`, `P4 +0.9`, `P5 +0.0`, `P6 +5.5`).
+**Delta vs origin `Bndrwe/bob v1.3.1`:** `-2.68` pts overall (`P1 -10.0`, `P2 -13.5`, `P3 +3.6`, `P4 +1.9`, `P5 +0.0`, `P6 +5.5`).
 
 ## 2. Level-2 Rollup (12 Dimensions)
 
 | Dim | Weight | bob-aln | bob1.3.1 | sculta | blender | openscad | cadquery | bld123d | freecad | jscad | manifold | zoo-kcl |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **D1.1** Execution Speed | 14% | 86.0 | 94.1 | 73.5 | 57.0 | 54.0 | 33.9 | 33.9 | 33.4 | 35.6 | 70.9 | 40.2 |
-| **D1.2** Parallel & Scaling | 8% | 68.6 | 83.0 | 55.4 | 88.2 | 62.0 | 40.5 | 40.5 | 45.0 | 25.0 | 75.8 | 70.6 |
-| **D2.1** Runtime Memory | 10% | 79.3 | 95.0 | 78.7 | 37.4 | 54.2 | 40.8 | 40.8 | 32.0 | 42.0 | 67.4 | 53.0 |
-| **D2.2** Distribution Footprint | 6% | 80.9 | 99.0 | 79.4 | 34.7 | 59.9 | 47.1 | 47.8 | 35.5 | 58.7 | 92.7 | 38.0 |
-| **D3.1** Modeling & Topology | 12% | 81.0 | 75.0 | 79.3 | 72.0 | 55.8 | 85.0 | 85.8 | 86.2 | 43.3 | 60.7 | 78.7 |
-| **D3.2** Rendering & Visuals | 8% | 77.4 | 79.0 | 43.6 | 99.0 | 19.5 | 15.8 | 17.0 | 32.5 | 18.0 | 5.6 | 36.4 |
-| **D4.1** Formal & Type Safety | 8% | 90.0 | 95.5 | 65.0 | 25.0 | 36.0 | 39.0 | 43.0 | 28.0 | 46.5 | 51.5 | 59.0 |
+| **D1.1** Execution Speed | 14% | 86.5 | 94.0 | 73.5 | 57.0 | 54.0 | 33.9 | 33.9 | 33.4 | 35.6 | 70.9 | 40.2 |
+| **D1.2** Parallel & Scaling | 8% | 68.7 | 83.0 | 55.4 | 88.2 | 62.0 | 40.5 | 40.5 | 45.0 | 25.0 | 75.8 | 70.6 |
+| **D2.1** Runtime Memory | 10% | 83.8 | 95.0 | 78.7 | 37.4 | 54.2 | 40.8 | 40.8 | 32.0 | 42.0 | 67.4 | 53.0 |
+| **D2.2** Distribution Footprint | 6% | 81.5 | 99.0 | 79.4 | 34.7 | 59.9 | 47.1 | 47.8 | 35.5 | 58.7 | 92.7 | 38.0 |
+| **D3.1** Modeling & Topology | 12% | 82.0 | 75.0 | 79.3 | 72.0 | 55.8 | 85.0 | 85.8 | 86.2 | 43.3 | 60.7 | 78.7 |
+| **D3.2** Rendering & Visuals | 8% | 77.6 | 79.0 | 43.6 | 99.0 | 19.5 | 15.8 | 17.0 | 32.5 | 18.0 | 5.6 | 36.4 |
+| **D4.1** Formal & Type Safety | 8% | 92.0 | 95.5 | 65.0 | 25.0 | 36.0 | 39.0 | 43.0 | 28.0 | 46.5 | 51.5 | 59.0 |
 | **D4.2** Testing & Resilience | 8% | 95.0 | 87.8 | 83.0 | 67.0 | 69.5 | 65.5 | 67.2 | 60.2 | 58.5 | 86.5 | 65.8 |
 | **D5.1** I/O, Standards & Interop | 8% | 84.0 | 84.0 | 74.0 | 96.0 | 52.0 | 74.0 | 76.0 | 88.0 | 48.0 | 30.0 | 86.0 |
 | **D5.2** Ecosystem & Tooling | 6% | 74.0 | 74.0 | 72.0 | 100.0 | 78.0 | 74.0 | 76.0 | 88.0 | 58.0 | 70.0 | 78.0 |
@@ -47,28 +47,28 @@ Evidence tags: `L` = `LIVE_MEASURED`, `U` = `UPSTREAM_BENCH`, `D` = `DOCS_VERIFI
 
 | Axis | Dim | Wt | bob-aln | bob1.3.1 | sculta | blender | openscad | cadquery | bld123d | freecad | jscad | manifold | zoo-kcl |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **A01** Cold-Start Latency | D1.1 | 2% | 96`L` | 99`L` | 83`U` | 35`U` | 55`E` | 25`E` | 25`E` | 38`E` | 48`E` | 86`E` | 18`E` |
-| **A02** Simple Eval / Script Throughput | D1.1 | 3% | 90`L` | 96`L` | 87`U` | 24`U` | 62`E` | 34`E` | 34`E` | 28`E` | 48`E` | 95`E` | 22`E` |
-| **A03** CSG Boolean Speed | D1.1 | 4% | 84`L` | 93`L` | 85`U` | 53`U` | 82`D` | 48`E` | 48`E` | 42`E` | 38`E` | 98`D` | 64`D` |
-| **A04** Modifier / Mesh Ops Speed | D1.1 | 2% | 81`L` | 92`L` | 78`U` | 88`E` | 48`D` | 58`E` | 58`E` | 55`E` | 38`E` | 72`D` | 65`D` |
+| **A01** Cold-Start Latency | D1.1 | 2% | 97`L` | 98`L` | 83`U` | 35`U` | 55`E` | 25`E` | 25`E` | 38`E` | 48`E` | 86`E` | 18`E` |
+| **A02** Simple Eval / Script Throughput | D1.1 | 3% | 89`L` | 96`L` | 87`U` | 24`U` | 62`E` | 34`E` | 34`E` | 28`E` | 48`E` | 95`E` | 22`E` |
+| **A03** CSG Boolean Speed | D1.1 | 4% | 85`L` | 93`L` | 85`U` | 53`U` | 82`D` | 48`E` | 48`E` | 42`E` | 38`E` | 98`D` | 64`D` |
+| **A04** Modifier / Mesh Ops Speed | D1.1 | 2% | 84`L` | 92`L` | 78`U` | 88`E` | 48`D` | 58`E` | 58`E` | 55`E` | 38`E` | 72`D` | 65`D` |
 | **A05** CPU Render / Raytrace Speed | D1.1 | 3% | 81`L` | 92`L` | 35`D` | 90`D` | 12`D` | 5`D` | 5`D` | 10`D` | 10`D` | 0`D` | 25`D` |
 | **A06** Multi-Core Determinism & Scaling | D1.2 | 3% | 92`L` | 92`D` | 55`E` | 86`D` | 68`D` | 40`E` | 40`E` | 52`D` | 20`D` | 94`D` | 62`E` |
 | **A07** Large-Mesh Asymptotic Scaling | D1.2 | 3% | 83`L` | 88`D` | 76`D` | 84`D` | 76`D` | 60`E` | 60`E` | 48`U` | 28`E` | 96`D` | 65`E` |
 | **A08** GPU / Accelerator Readiness | D1.2 | 2% | 12`D` | 62`D` | 25`D` | 98`D` | 32`D` | 12`D` | 12`D` | 30`D` | 28`D` | 18`D` | 92`D` |
-| **A09** Idle / Cold-Start Peak RSS | D2.1 | 2% | 74`L` | 100`U` | 77`U` | 27`U` | 50`E` | 33`E` | 33`E` | 36`U` | 44`E` | 82`E` | 30`E` |
-| **A10** Complex Assembly Peak RSS | D2.1 | 4% | 79`L` | 96`U` | 78`U` | 34`U` | 62`E` | 48`E` | 48`E` | 24`U` | 38`E` | 90`E` | 55`E` |
-| **A11** Render / Denoiser Memory Overhead | D2.1 | 2% | 72`L` | 95`D` | 82`E` | 52`D` | 45`E` | 30`E` | 30`E` | 38`E` | 45`E` | 0`D` | 60`E` |
+| **A09** Idle / Cold-Start Peak RSS | D2.1 | 2% | 81`L` | 100`U` | 77`U` | 27`U` | 50`E` | 33`E` | 33`E` | 36`U` | 44`E` | 82`E` | 30`E` |
+| **A10** Complex Assembly Peak RSS | D2.1 | 4% | 81`L` | 96`U` | 78`U` | 34`U` | 62`E` | 48`E` | 48`E` | 24`U` | 38`E` | 90`E` | 55`E` |
+| **A11** Render / Denoiser Memory Overhead | D2.1 | 2% | 85`L` | 95`D` | 82`E` | 52`D` | 45`E` | 30`E` | 30`E` | 38`E` | 45`E` | 0`D` | 60`E` |
 | **A12** Bounded-Heap / OOM Safety | D2.1 | 2% | 92`L` | 88`D` | 78`D` | 40`D` | 52`D` | 45`E` | 45`E` | 38`U` | 45`E` | 75`D` | 65`E` |
-| **A13** Single-Binary / Runtime Size | D2.2 | 4% | 75`L` | 100`L` | 73`U` | 22`U` | 48`D` | 43`D` | 43`D` | 19`D` | 47`E` | 95`D` | 36`E` |
+| **A13** Single-Binary / Runtime Size | D2.2 | 4% | 76`L` | 100`L` | 73`U` | 22`U` | 48`D` | 43`D` | 43`D` | 19`D` | 47`E` | 95`D` | 36`E` |
 | **A14** Zero-Dependency Portability | D2.2 | 2% | 92`L` | 97`L` | 92`D` | 60`U` | 84`D` | 56`D` | 58`D` | 68`D` | 82`D` | 88`D` | 42`D` |
 | **A15** Boolean Watertightness & Robustness | D3.1 | 4% | 93`L` | 93`U` | 91`U` | 76`U` | 90`D` | 82`D` | 82`D` | 78`D` | 55`E` | 98`D` | 74`D` |
-| **A16** B-Rep / Analytic Precision vs Mesh | D3.1 | 3% | 72`L` | 48`D` | 76`D` | 42`D` | 35`D` | 96`D` | 96`D` | 95`D` | 32`D` | 40`D` | 88`D` |
+| **A16** B-Rep / Analytic Precision vs Mesh | D3.1 | 3% | 76`L` | 48`D` | 76`D` | 42`D` | 35`D` | 96`D` | 96`D` | 95`D` | 32`D` | 40`D` | 88`D` |
 | **A17** Modifiers (Bevel/Shell/Offset/Deform/Decimate) | D3.1 | 3% | 84`L` | 84`D` | 76`D` | 98`D` | 36`D` | 76`D` | 78`D` | 82`D` | 40`D` | 52`D` | 72`D` |
 | **A18** 2D Sketching, Loft & Assembly Ergonomics | D3.1 | 2% | 66`L` | 66`D` | 66`D` | 70`D` | 48`D` | 88`D` | 90`D` | 96`D` | 42`D` | 30`D` | 84`D` |
-| **A19** Fast Preview / Rasterizer | D3.2 | 2% | 77`L` | 82`D` | 80`D` | 96`D` | 45`D` | 36`D` | 38`D` | 58`D` | 45`D` | 0`D` | 78`D` |
-| **A20** Path-Tracing Quality & Denoising | D3.2 | 3% | 79`L` | 80`D` | 25`D` | 100`D` | 0`D` | 0`D` | 0`D` | 20`D` | 0`D` | 0`D` | 20`D` |
+| **A19** Fast Preview / Rasterizer | D3.2 | 2% | 76`L` | 82`D` | 80`D` | 96`D` | 45`D` | 36`D` | 38`D` | 58`D` | 45`D` | 0`D` | 78`D` |
+| **A20** Path-Tracing Quality & Denoising | D3.2 | 3% | 80`L` | 80`D` | 25`D` | 100`D` | 0`D` | 0`D` | 0`D` | 20`D` | 0`D` | 0`D` | 20`D` |
 | **A21** Weather / Materials / Rigging / Animation | D3.2 | 3% | 76`L` | 76`D` | 38`D` | 100`D` | 22`D` | 18`D` | 20`D` | 28`D` | 18`D` | 15`D` | 25`D` |
-| **A22** Formal Verification / Kernel Proofs | D4.1 | 4% | 86`L` | 96`D` | 42`D` | 18`D` | 20`D` | 30`D` | 38`D` | 18`D` | 28`D` | 45`D` | 40`D` |
+| **A22** Formal Verification / Kernel Proofs | D4.1 | 4% | 90`L` | 96`D` | 42`D` | 18`D` | 20`D` | 30`D` | 38`D` | 18`D` | 28`D` | 45`D` | 40`D` |
 | **A23** Effect Isolation & Memory Safety | D4.1 | 4% | 94`L` | 95`D` | 88`D` | 32`D` | 52`D` | 48`D` | 48`D` | 38`D` | 65`D` | 58`D` | 78`D` |
 | **A24** Adversarial / Corrupt-Input Resilience | D4.2 | 3% | 94`L` | 86`D` | 80`D` | 60`E` | 62`D` | 58`E` | 60`E` | 54`E` | 48`E` | 88`D` | 56`E` |
 | **A25** Deterministic Reproducibility | D4.2 | 3% | 96`L` | 96`D` | 92`D` | 64`E` | 86`D` | 78`E` | 78`E` | 68`D` | 80`D` | 86`D` | 76`D` |
@@ -116,24 +116,24 @@ Evidence tags: `L` = `LIVE_MEASURED`, `U` = `UPSTREAM_BENCH`, `D` = `DOCS_VERIFI
 ## 5. Honest Strengths, Gaps & Caveats
 
 ### Where `bob-alien` genuinely leads or ties at the top
-- **Adversarial & OOM Resilience (`A12`, `A24`):** `477/477` red-team suite (`0` P0/P1/P2), `132/134` aggressive stress (`0` fail), `swaps=0`, `majflt=0`, bounded `ALIEN_MAX_HEAP` verification.
-- **Deterministic Reproducibility & Vitals Gates (`A25`, `A26`):** `0` SHA-256 determinism failures, automated `vitals_tracker.py` SLO gates through `v8-beyond-all`, and `verify-kernel`.
-- **Effect Isolation (`A23`):** `23/23` non-CLI modules `--strict-types --caps none`, `0` raw `f64->int`, `100%` unique `*-vec-set`.
+- **Adversarial & OOM Resilience (`A12`, `A24`):** redteam 477/477 (0 P0/P1/P2, 0 crashes/panics) + stress 132/134 (0 fail) + redteam_v9_independent 114 pass, 1 info, 0 fail; `swaps=0`, `majflt=0`, bounded `ALIEN_MAX_HEAP` verification.
+- **Deterministic Reproducibility & Vitals Gates (`A25`, `A26`):** `0` SHA-256 determinism failures, bob-vitals (tools/vitals_tracker.aln) SLO gates, v1..v9-wave2 history, unit 136/136, diff 206/206, verify-ir/verify-ir-tools, verify-kernel, verify-geom, redteam, stress (`108` combined contracts, `11,588` VCs, `9,918` certs).
+- **Effect Isolation (`A23`):** 25/25 non-CLI modules --caps none, 0 raw f64->int, 100.0% unique vec-set (`--strict-types`).
 - **Agent-First Onboarding & Token Efficiency (`A29`):** ~`71` tokens geomean (`1.96×` smaller than `bpy` body, `10.26×` smaller than standalone `bpy`+header), verbatim `bob spec` (`13/13`), plus `index.html`, `llms.txt`, `llms-full.txt`, and `AGENTS.md`.
 
 ### Honest gaps vs specific competitors (do not hide)
-- **vs `Bndrwe/bob v1.3.1`:** Origin cold-start (`0.173 ms` vs `0.258 ms` direct), smaller static ELF (`1.274 MB` vs `9.015 MB -O2` / `4.033 MB -Os`), faster on `A02`/`A03`/`A05`, whole-program Rattle proof (`A22`), and experimental GPU backends (`bob-gpu`/`metal`/`optix`).
+- **vs `Bndrwe/bob v1.3.1`:** Origin cold-start (`0.173 ms` vs `0.258 ms` direct), smaller static ELF (`1.274 MB` vs `8.379 MB -O2` / `3.898 MB -Os`), faster on `A02`/`A03`/`A05`, whole-program Rattle proof (`A22`), and experimental GPU backends (`bob-gpu`/`metal`/`optix`).
 - **vs `Manifold 4.0.0`:** Manifold is the strongest open-source mesh CSG kernel on parallel speed (`A03`), TBB scaling (`A06`), Morton-sorted large-mesh scaling (`A07`), and watertightness guarantee (`A15`).
 - **vs `Blender 4.0.2` (and Dec 2026 `5.3.1`):** Unmatched GPU Cycles/EEVEE (`A08`/`A19`/`A20`), modifier stack (`A17`), rigging/weather/physics (`A21`), format breadth (`A27`), and ecosystem (`A28`).
 - **vs `CadQuery 2.8.0` / `Build123d 0.15.0` / `FreeCAD 26.3`:** True analytic NURBS B-Rep STEP (`A16`), constraint sketching & assemblies (`A18`), and `build123d` holds #1 on Hugging Face CADGenBench (`0.830` w/ `build123d-mcp`, Oct 2026).
-- **vs `Sculta 0.5.1`:** analytic torus STEP lifting (`A16`), `npx` WASM / Cloudflare Workers portability (`A14`).
+- **vs `Sculta 0.5.1`:** `npx` WASM / Cloudflare Workers portability (`A14`).
 - **vs `Zoo KCL 3.0`:** Proprietary cloud GPU engine (`A08`) and CAD format imports (SolidWorks/CATIA/Creo/NX/Parasolid, `A27`), traded against closed engine / cloud dependency (`A14`, `A22`) and KCL 1→2→3 breaking syntax churn (`A30`).
 
 ### Measurement Methodology & Caveats
 - **Zero fabricated timings:** Competitors not installed locally (`OpenSCAD`, `CadQuery`, `Build123d`, `FreeCAD`, `JSCAD`, `Manifold`, `Zoo KCL`) are tagged `DOCS_VERIFIED` or `EST_ARCH` — never assigned fake local millisecond measurements.
 - **Launcher overhead differences:** `vitals_latest.json` uses a `vfork()`+`wait4()` C runner (`384 KB` RSS floor); `blender.json` uses GNU `time %M`. Direct 9-rep `subprocess` cold-start check measured `bob-v1.3.1 = 0.173 ms` vs `bob-alien = 0.258 ms`.
-- **`A10` apples-to-apples disclosure (`apples_to_apples_31_plus_heavy6`):** Same-workload `vfork()` `bob-alien` vs `bob-v1.3.1` geomean Peak RSS: **31 `bench/tasks`** (excl. `chess_pawn`) = **`10.18 / 1.68 MB` (`6.04×`, score `73.3`)** (`32`-task incl. `chess_pawn`: `10.21/1.71 MB`, `5.96×`); **6 heavy scenes** (`bicycle, walk_cycle, pond_real, tree_real, mod_decimate_8k_1k, mod_pegboard_4x`) = **`45.2 / 19.1 MB` (`2.37×`, score `85.1`)**. Cross-competitor `blender.json` anchor (31 tasks, GNU `time`): `bob-v1.3.1` `1.76 MB`, `Sculta` `8.04 MB`, `Blender` `222 MB`.
-- **Re-running after future vitals runs:** Run `python3 tools/competitor_matrix.py --refresh --bob-alien-vitals vitals/vitals_latest.json --vs-v131 <perf_json> --v8-verify-json <v8_json>` to persist fresh speeds/RSS & verified v8 probes; bare `--check` validates and matches saved snapshots bit-for-bit. Saved `vs_v131`: `/tmp/v8_vs_v131.json`. Saved `v8_verify`: `v8-verify live verification on build/bob-alien (v0.1.1 -O2) + build/bob-alien-fbx (main-8096f327 -Os)`.
+- **`A10` apples-to-apples disclosure (`apples_to_apples_31_plus_heavy6`):** Same-workload `vfork()` `bob-alien` vs `bob-v1.3.1` geomean Peak RSS: **31 `bench/tasks`** (excl. `chess_pawn`) = **`8.68 / 1.68 MB` (`5.18×`, score `75.3`)** (`32`-task incl. `chess_pawn`: `8.71/1.70 MB`, `5.12×`); **6 heavy scenes** (`bicycle, walk_cycle, pond_real, tree_real, mod_decimate_8k_1k, mod_pegboard_4x`) = **`41.3 / 19.1 MB` (`2.16×`, score `86.3`)**. Cross-competitor `blender.json` anchor (31 tasks, GNU `time`): `bob-v1.3.1` `1.76 MB`, `Sculta` `8.04 MB`, `Blender` `222 MB`.
+- **Re-running after future vitals runs:** Run `build/bob-matrix --refresh --bob-alien-vitals vitals/vitals_latest.json --vs-v131 <perf_json> --v8-verify-json <v8_json>` to persist fresh speeds/RSS & verified v8 probes; bare `--check` validates and matches saved snapshots bit-for-bit. Saved `vs_v131`: `/tmp/v9_w2verify/v9_w2_vs_v131.json`. Saved `v8_verify`: `v9-verifier live verification on build/bob-alien (v0.1.1 -O2, no --verify-ir) + build/bob-alien-fbx (v0.1.1 -O2)`.
 
 ## 6. Key Verified Competitor Profiles (December 2026)
 

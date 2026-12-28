@@ -20,6 +20,7 @@
   (out str)
   (out-set bool)
   (check-only bool)
+  (verify-ir bool)
   (keep-stage bool)
   (show-help bool))
 
@@ -107,7 +108,7 @@
 
 (def usage-text () -> str
   (cat "usage: bob-fbx-build [-h] [--alien-home ALIEN_HOME] [--opt {-O2,-Os}]\n"
-       "                     [--out OUT] [--check-only] [--keep-stage]\n"
+       "                     [--out OUT] [--check-only] [--verify-ir] [--keep-stage]\n"
        "\n"
        "Build a separate bob-alien binary with FBX 7.4 support (build/bob-alien-fbx).\n"
        "\n"
@@ -117,6 +118,7 @@
        "  --opt {-O2,-Os}       Optimization flag (default: -O2)\n"
        "  --out PATH            Output ELF binary path (default: <repo>/build/bob-alien-fbx)\n"
        "  --check-only          Run --check-only --strict-types --warn=all on staged overlay\n"
+       "  --verify-ir           Pass --verify-ir when compiling (embeds extra RW metadata on v0.1.1)\n"
        "  --keep-stage          Keep /tmp/bob_fbx_build after finishing\n"))
 
 (def str-find-loop ((hay str) (needle str) (first-b i64) (i i64) (limit i64)) -> i64
@@ -402,17 +404,27 @@
        "                               (fbx-warns (at po 4))\n"))
 
 (def old-warns-logs () -> str
-  (cat "                                    (warns (if (and (fx> (vec-len outs) 0) (chosen-has-fur sc chosen 0 (vec-len chosen)))\n"
-       "                                             (append-str warns2 \"fur() shows in renders only: the file has the part without its strands\")\n"
-       "                                             warns2))\n"
-       "                                    (logs (ev/scene-log sc))"))
+  (cat "                                            (warns (eval-one-warns sc ro o ps chosen outs nr (ev/scene-warnings sc))))\n"
+       "                                       (eval-one-report o tag sc ps warns total t-eval written rstats step-js)"))
 
 (def new-warns-logs () -> str
-  (cat "                                    (warns3 (if (and (fx> (vec-len outs) 0) (chosen-has-fur sc chosen 0 (vec-len chosen)))\n"
-       "                                              (append-str warns2 \"fur() shows in renders only: the file has the part without its strands\")\n"
-       "                                              warns2))\n"
-       "                                    (warns (bb/list-to-vec (append (bb/vec-to-list warns3) (bb/vec-to-list fbx-warns))))\n"
-       "                                    (logs (bb/list-to-vec (append (bb/vec-to-list (ev/scene-log sc)) (bb/vec-to-list fbx-logs))))"))
+  (cat "                                            (warns0 (eval-one-warns sc ro o ps chosen outs nr (ev/scene-warnings sc)))\n"
+       "                                            (warns (bb/list-to-vec (append (bb/vec-to-list warns0) (bb/vec-to-list fbx-warns))))\n"
+       "                                            (logs (bb/list-to-vec (append (bb/vec-to-list (ev/scene-log sc)) (bb/vec-to-list fbx-logs)))))\n"
+       "                                       (eval-one-report o tag sc ps warns logs total t-eval written rstats step-js)"))
+
+(def old-report-sig () -> str
+  (cat "  (def- eval-one-report ((o Opts) (tag str) (sc ev/Scene) (ps (&vec (pair str bms/Mesh)))\n"
+       "                         (warns (vec str)) (total f64) (t-eval f64) (written (vec str))\n"
+       "                         (rstats str) (step-js str)) -> i64 !io\n"
+       "    (let ((logs (ev/scene-log sc))\n"
+       "          (nlights (vec-len (ev/scene-lights sc))))"))
+
+(def new-report-sig () -> str
+  (cat "  (def- eval-one-report ((o Opts) (tag str) (sc ev/Scene) (ps (&vec (pair str bms/Mesh)))\n"
+       "                         (warns (vec str)) (logs (vec str)) (total f64) (t-eval f64) (written (vec str))\n"
+       "                         (rstats str) (step-js str)) -> i64 !io\n"
+       "    (let ((nlights (vec-len (ev/scene-lights sc))))"))
 
 (def old-run-cli-hdr () -> str
   (cat "  (def run-cli () -> i64 (!io !fs !fs-ro !try)\n"
@@ -466,13 +478,16 @@
                 (match (replace-once-file cli-path (old-warns-logs) (new-warns-logs))
                   ((Err e) (Err e))
                   ((Ok _)
-                   (match (replace-once-file cli-path (old-run-cli-hdr) (new-run-cli-hdr))
+                   (match (replace-once-file cli-path (old-report-sig) (new-report-sig))
                      ((Err e) (Err e))
                      ((Ok _)
-                      (match (try-read-text (sh/path-join here "bob_fbx_cli.aln"))
+                      (match (replace-once-file cli-path (old-run-cli-hdr) (new-run-cli-hdr))
                         ((Err e) (Err e))
-                        ((Ok fbx-cli-code)
-                         (append-before-last-paren cli-path (cat "))\n\n" fbx-cli-code) ")\n")))))))))))))))))
+                        ((Ok _)
+                         (match (try-read-text (sh/path-join here "bob_fbx_cli.aln"))
+                           ((Err e) (Err e))
+                           ((Ok fbx-cli-code)
+                            (append-before-last-paren cli-path (cat "))\n\n" fbx-cli-code) ")\n")))))))))))))))))))
 
 (def patch-conditional-parity ((cli-path str) (ev-path str)) -> (Res bool str) (!fs !fs-ro !try)
   ;; Conditional #306 parity patches in staged overlay only (safe if stock src/ already has them).
@@ -551,18 +566,18 @@
 (def make-default-opts () -> Opts !exec
   (let* ((env-home (sh/getenv "ALIEN_HOME"))
          (home (if (and (stringp env-home) (fx> (len env-home) 0)) env-home (default-alien-home))))
-    (make-opts home "-O2" "" nil nil nil nil)))
+    (make-opts home "-O2" "" nil nil nil nil nil)))
 
 (def set-opt-val ((o Opts) (flag str) (val str)) -> (Res Opts str)
   (cond
     ((equal flag "--alien-home")
-     (Ok (make-opts val (opts-opt o) (opts-out o) (opts-out-set o) (opts-check-only o) (opts-keep-stage o) (opts-show-help o))))
+     (Ok (make-opts val (opts-opt o) (opts-out o) (opts-out-set o) (opts-check-only o) (opts-verify-ir o) (opts-keep-stage o) (opts-show-help o))))
     ((equal flag "--opt")
      (if (or (equal val "-O2") (equal val "-Os"))
-       (Ok (make-opts (opts-alien-home o) val (opts-out o) (opts-out-set o) (opts-check-only o) (opts-keep-stage o) (opts-show-help o)))
+       (Ok (make-opts (opts-alien-home o) val (opts-out o) (opts-out-set o) (opts-check-only o) (opts-verify-ir o) (opts-keep-stage o) (opts-show-help o)))
        (Err (cat "invalid --opt value (expected -O2 or -Os): " val))))
     ((equal flag "--out")
-     (Ok (make-opts (opts-alien-home o) (opts-opt o) val t (opts-check-only o) (opts-keep-stage o) (opts-show-help o))))
+     (Ok (make-opts (opts-alien-home o) (opts-opt o) val t (opts-check-only o) (opts-verify-ir o) (opts-keep-stage o) (opts-show-help o))))
     (t (Err (cat "unrecognized option: " flag)))))
 
 (def parse-args-loop ((args (list str)) (o Opts)) -> (Res Opts str)
@@ -572,11 +587,13 @@
           (rest (cdr args)))
       (cond
         ((or (equal a "-h") (equal a "--help"))
-         (Ok (make-opts (opts-alien-home o) (opts-opt o) (opts-out o) (opts-out-set o) (opts-check-only o) (opts-keep-stage o) t)))
+         (Ok (make-opts (opts-alien-home o) (opts-opt o) (opts-out o) (opts-out-set o) (opts-check-only o) (opts-verify-ir o) (opts-keep-stage o) t)))
         ((equal a "--check-only")
-         (parse-args-loop rest (make-opts (opts-alien-home o) (opts-opt o) (opts-out o) (opts-out-set o) t (opts-keep-stage o) (opts-show-help o))))
+         (parse-args-loop rest (make-opts (opts-alien-home o) (opts-opt o) (opts-out o) (opts-out-set o) t (opts-verify-ir o) (opts-keep-stage o) (opts-show-help o))))
+        ((equal a "--verify-ir")
+         (parse-args-loop rest (make-opts (opts-alien-home o) (opts-opt o) (opts-out o) (opts-out-set o) (opts-check-only o) t (opts-keep-stage o) (opts-show-help o))))
         ((equal a "--keep-stage")
-         (parse-args-loop rest (make-opts (opts-alien-home o) (opts-opt o) (opts-out o) (opts-out-set o) (opts-check-only o) t (opts-show-help o))))
+         (parse-args-loop rest (make-opts (opts-alien-home o) (opts-opt o) (opts-out o) (opts-out-set o) (opts-check-only o) (opts-verify-ir o) t (opts-show-help o))))
         ((or (equal a "--alien-home") (equal a "--opt") (equal a "--out"))
          (if (null rest)
            (Err (cat "option " a " requires a value"))
@@ -597,13 +614,14 @@
            ((Ok o2) (parse-args-loop rest o2))))
         (t (Err (cat "unrecognized argument: " a)))))))
 
-(def build-alien-argv ((alien str) (alien-lib str) (stage str) (out str) (opt str) (check-only bool)) -> (list (? str))
+(def build-alien-argv ((alien str) (alien-lib str) (stage str) (out str) (opt str) (check-only bool) (verify-ir bool)) -> (list (? str))
   (let* ((stage-src (sh/path-join stage "src"))
          (main-file (sh/path-join stage-src "bob_main.aln"))
          (common (list "--lib-dir" stage-src "--lib-dir" alien-lib "--file" main-file)))
     (if check-only
       (cons alien (append (list "--check-only" "--strict-types" "--warn=all") common))
-      (cons alien (append (list opt "--strict-types" "--verify-ir") (append common (list "--out-elf" out)))))))
+      (let ((flags (if verify-ir (list opt "--strict-types" "--verify-ir") (list opt "--strict-types"))))
+        (cons alien (append flags (append common (list "--out-elf" out))))))))
 
 (def run-build-inner ((o Opts) (root str) (here str) (stage str)) -> (Res i64 str) (!io !fs !fs-ro !exec !try)
   (let* ((alien-home (p/strip-trailing-slash (opts-alien-home o)))
@@ -613,6 +631,8 @@
          (out (if (fx> (len raw-out) 0) (p/normalize-lexical raw-out) ""))
          (out-dir (sh/dirname out)))
     (cond
+      ((and (opts-check-only o) (opts-verify-ir o))
+       (Err "--verify-ir cannot be combined with --check-only"))
       ((or (fx= (len alien-home) 0) (p/has-nul-p alien-home))
        (Err (cat "invalid --alien-home: " alien-home)))
       ((not (sh/file-p alien))
@@ -627,7 +647,7 @@
        (match (prepare-stage root here stage)
          ((Err e) (Err e))
          ((Ok _)
-           (let* ((argv (build-alien-argv alien alien-lib stage out (opts-opt o) (opts-check-only o)))
+           (let* ((argv (build-alien-argv alien alien-lib stage out (opts-opt o) (opts-check-only o) (opts-verify-ir o)))
                   (ex (sh/exec-cmd argv ""))
                   (rc (at ex 0))
                   (out-s (at ex 1))

@@ -826,32 +826,56 @@
                (and (resp-is-error wb) (not (bb/str-has (resp-body wb) "internal error")) (bb/str-has (resp-body wb) bad))))
          (hm (sh/path-join d "home"))
          (wk (sh/path-join d "home_work"))
+         (in-hm (sh/path-join wk "subhome"))
          (_m1 (sh/mkdir-p hm))
          (_m2 (sh/mkdir-p wk))
+         (_m3 (sh/mkdir-p in-hm))
          (wq (json/quote-str wk))
          (chm (mcp-start mcp-bin d "home" wk (list (cons "BOB" bob) (cons "HOME" hm) (cons "USERPROFILE" hm))))
          (rh1 (mcp-call chm "eval" (cat "{\"script\":\"x = box(1, 1, 1)\\n\",\"out\":[\"~/a.stl\"],\"cwd\":" wq "}")))
-         (ch1 (car rh1)) (p2 (check-case p1 "home: eval out writes in ~"
-                               (and (sh/file-p (sh/path-join hm "a.stl"))
-                                    (bb/str-has (resp-body (at (cdr rh1) 1)) (cat "wrote: " (sh/path-join hm "a.stl"))))))
+         (ch1 (car rh1)) (p2 (check-case p1 "home: eval out ~/ outside cwd is refused"
+                               (and (resp-is-error (at (cdr rh1) 1))
+                                    (not (sh/exists-p (sh/path-join hm "a.stl"))))))
          (rh2 (mcp-call ch1 "eval" (cat "{\"script\":\"x = box(1, 1, 1)\\n\",\"out\":[" (json/quote-str (sh/path-join hm "b.stl")) "],\"cwd\":" wq "}")))
-         (ch2 (car rh2))
+         (ch2 (car rh2)) (p2b (check-case p2 "home: eval out $HOME outside cwd is refused"
+                                (and (resp-is-error (at (cdr rh2) 1))
+                                     (not (sh/exists-p (sh/path-join hm "b.stl"))))))
          (rh3 (mcp-call ch2 "inspect" (cat "{\"path\":\"~/b.stl\",\"cwd\":" wq "}")))
-         (ch3 (car rh3)) (p3 (check-case p2 "home: inspect path ~"
-                               (and (not (resp-is-error (at (cdr rh3) 1))) (bb/str-has (resp-body (at (cdr rh3) 1)) "WT=ok"))))
+         (ch3 (car rh3)) (p3 (check-case p2b "home: inspect path ~/ outside cwd is refused"
+                               (resp-is-error (at (cdr rh3) 1))))
          (rh4 (mcp-call ch3 "eval" (cat "{\"scripts\":{\"cup\":" (json/quote-str (joined-src)) "},\"out_dir\":\"~/many\",\"cwd\":" wq "}")))
-         (ch4 (car rh4)) (p4 (check-case p3 "home: batch out_dir writes in ~ and names it"
-                               (and (sh/file-p (sh/path-join hm "many/cup.glb"))
-                                    (bb/str-has (first-line (resp-body (at (cdr rh4) 1))) (sh/path-join hm "many/<name>.glb")))))
+         (ch4 (car rh4)) (p4 (check-case p3 "home: batch out_dir ~/ outside cwd is refused"
+                               (and (resp-is-error (at (cdr rh4) 1))
+                                    (not (sh/exists-p (sh/path-join hm "many"))))))
          (rh5 (mcp-call ch4 "render" (cat "{\"script\":" (json/quote-str (scene-src)) ",\"out\":\"~/a.png\",\"size\":\"32x32\",\"spp\":1,\"cwd\":" wq "}")))
-         (ch5 (car rh5)) (wh5 (at (cdr rh5) 1))
-         (p5 (check-case p4 "home: render out writes in ~, names it and shows it"
-               (and (sh/file-p (sh/path-join hm "a.png"))
-                    (bb/str-has (resp-body wh5) (cat "wrote: " (sh/path-join hm "a.png")))
-                    (fx= (vec-len (resp-images wh5)) 1))))
+         (ch5 (car rh5)) (p5 (check-case p4 "home: render out ~/ outside cwd is refused"
+                               (and (resp-is-error (at (cdr rh5) 1))
+                                    (not (sh/exists-p (sh/path-join hm "a.png"))))))
          (p6 (check-case p5 "home: nothing written under cwd/~/" (not (sh/exists-p (sh/path-join wk "~")))))
-         (_clh (mcp-close ch5)))
-    p6))
+         (_clh (mcp-close ch5))
+         (chin (mcp-start mcp-bin d "home_in" wk (list (cons "BOB" bob) (cons "HOME" in-hm) (cons "USERPROFILE" in-hm))))
+         (ri1 (mcp-call chin "eval" (cat "{\"script\":\"x = box(1, 1, 1)\\n\",\"out\":[\"~/in.stl\"],\"cwd\":" wq "}")))
+         (ci1 (car ri1)) (pi1 (check-case p6 "home: eval out ~/ inside cwd writes in ~"
+                                (and (not (resp-is-error (at (cdr ri1) 1)))
+                                     (sh/file-p (sh/path-join in-hm "in.stl"))
+                                     (bb/str-has (resp-body (at (cdr ri1) 1)) (cat "wrote: " (sh/path-join in-hm "in.stl"))))))
+         (ri2 (mcp-call ci1 "inspect" (cat "{\"path\":\"~/in.stl\",\"cwd\":" wq "}")))
+         (ci2 (car ri2)) (pi2 (check-case pi1 "home: inspect path ~/ inside cwd"
+                                (and (not (resp-is-error (at (cdr ri2) 1))) (bb/str-has (resp-body (at (cdr ri2) 1)) "WT=ok"))))
+         (ri3 (mcp-call ci2 "eval" (cat "{\"scripts\":{\"cup\":" (json/quote-str (joined-src)) "},\"out_dir\":\"~/many\",\"cwd\":" wq "}")))
+         (ci3 (car ri3)) (pi3 (check-case pi2 "home: batch out_dir ~/ inside cwd"
+                                (and (not (resp-is-error (at (cdr ri3) 1)))
+                                     (sh/file-p (sh/path-join in-hm "many/cup.glb"))
+                                     (bb/str-has (first-line (resp-body (at (cdr ri3) 1))) (sh/path-join in-hm "many/<name>.glb")))))
+         (ri4 (mcp-call ci3 "render" (cat "{\"script\":" (json/quote-str (scene-src)) ",\"out\":\"~/in.png\",\"size\":\"32x32\",\"spp\":1,\"cwd\":" wq "}")))
+         (ci4 (car ri4)) (wi4 (at (cdr ri4) 1))
+         (pi4 (check-case pi3 "home: render out ~/ inside cwd writes and shows it"
+                (and (not (resp-is-error wi4))
+                     (sh/file-p (sh/path-join in-hm "in.png"))
+                     (bb/str-has (resp-body wi4) (cat "wrote: " (sh/path-join in-hm "in.png")))
+                     (fx= (vec-len (resp-images wi4)) 1))))
+         (_cli (mcp-close ci4)))
+    pi4))
 
 ;; --- Section 8: v8 agentic tools via pure POSIX sh stub (zero Python!) ---
 (def- v8-stub-script () -> str

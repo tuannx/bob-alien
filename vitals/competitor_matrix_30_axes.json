@@ -1,7 +1,7 @@
 {
   "schema_version": "1.1.0",
   "generated_date": "2026-12-27",
-  "generated_at_utc": "2026-12-27T21:44:08Z",
+  "generated_at_utc": "2026-12-28T15:17:33Z",
   "pillars": [
     {
       "id": "P1",
@@ -469,13 +469,13 @@
     "UPSTREAM_BENCH": 27
   },
   "meta": {
-    "bob_alien_vitals_label": "v8-beyond-all",
-    "bob_alien_vitals_timestamp": "2026-12-27T21:38:43Z",
-    "bob_alien_vitals_score": 92.82,
-    "bob_alien_binary_bytes": 9015480,
-    "bob_alien_small_bytes": 4032792,
+    "bob_alien_vitals_label": "v9-wave2",
+    "bob_alien_vitals_timestamp": "2026-12-28T15:11:42Z",
+    "bob_alien_vitals_score": 96.24,
+    "bob_alien_binary_bytes": 8379304,
+    "bob_alien_small_bytes": 3897576,
     "bob_v131_binary_bytes": 1273785,
-    "bob_alien_assy_gm_mb": 42.6,
+    "bob_alien_assy_gm_mb": 38.9,
     "bob_alien_assy_count": 7,
     "bob_alien_assy_labels": [
       "bicycle",
@@ -490,609 +490,613 @@
     "a10_apples_to_apples": {
       "tasks_31": {
         "count": 31,
-        "alien_gm_mb": 10.176,
-        "ref_gm_mb": 1.684,
-        "ratio": 6.042,
-        "score": 73.3
+        "alien_gm_mb": 8.675,
+        "ref_gm_mb": 1.676,
+        "ratio": 5.176,
+        "score": 75.3
       },
       "tasks_32": {
         "count": 32,
-        "alien_gm_mb": 10.206,
-        "ref_gm_mb": 1.712,
-        "ratio": 5.961
+        "alien_gm_mb": 8.713,
+        "ref_gm_mb": 1.703,
+        "ratio": 5.117
       },
       "heavy_6": {
         "count": 6,
-        "alien_gm_mb": 45.25,
-        "ref_gm_mb": 19.09,
-        "ratio": 2.37,
-        "score": 85.1,
+        "alien_gm_mb": 41.26,
+        "ref_gm_mb": 19.14,
+        "ratio": 2.156,
+        "score": 86.3,
         "per_case": {
           "bicycle": {
-            "alien_mb": 31.47,
+            "alien_mb": 28.0,
             "ref_mb": 9.4,
-            "ratio": 3.348
+            "ratio": 2.98
           },
           "walk_cycle": {
-            "alien_mb": 48.18,
+            "alien_mb": 42.99,
             "ref_mb": 18.53,
-            "ratio": 2.6
+            "ratio": 2.32
           },
           "pond_real": {
-            "alien_mb": 109.64,
-            "ref_mb": 85.18,
-            "ratio": 1.287
+            "alien_mb": 108.14,
+            "ref_mb": 85.24,
+            "ratio": 1.269
           },
           "tree_real": {
-            "alien_mb": 204.14,
+            "alien_mb": 211.19,
             "ref_mb": 133.03,
-            "ratio": 1.535
+            "ratio": 1.587
           },
           "mod_decimate_8k_1k": {
-            "alien_mb": 14.76,
+            "alien_mb": 11.46,
             "ref_mb": 5.6,
-            "ratio": 2.638
+            "ratio": 2.049
           },
           "mod_pegboard_4x": {
-            "alien_mb": 17.13,
-            "ref_mb": 4.38,
-            "ratio": 3.911
+            "alien_mb": 15.66,
+            "ref_mb": 4.44,
+            "ratio": 3.523
           }
         }
       }
     },
-    "bob_alien_tree_ratio": 1.55,
+    "bob_alien_tree_ratio": 1.59,
     "bob_v131_tree_rss_mb": 133.0,
     "vs_v131_loaded": true,
     "vs_v131_snapshot": {
-      "source": "/tmp/v8_vs_v131.json",
+      "source": "/tmp/v9_w2verify/v9_w2_vs_v131.json",
       "cold_start": {
         "version": {
           "bob-alien": {
-            "real_ms": 0.407,
-            "peak_rss_kb": 4400
+            "real_ms": 0.3605,
+            "peak_rss_kb": 2404
           },
           "bob-v1.3": {
-            "real_ms": 0.2908,
+            "real_ms": 0.3036,
             "peak_rss_kb": 384
           }
         },
         "box_eval": {
           "bob-alien": {
-            "real_ms": 0.9042,
-            "peak_rss_kb": 9008
+            "real_ms": 0.6889,
+            "peak_rss_kb": 7396
           },
           "bob-v1.3": {
-            "real_ms": 0.4977,
-            "peak_rss_kb": 1116
+            "real_ms": 0.4126,
+            "peak_rss_kb": 1244
           }
         }
       },
       "modifier_stress": {
         "mod_shell_nonconvex": {
           "bob-alien": {
-            "real_ms": 7.9959,
-            "peak_rss_kb": 11184
+            "real_ms": 6.988,
+            "peak_rss_kb": 9468
           },
           "bob-v1.3": {
-            "real_ms": 5.1049,
+            "real_ms": 4.9152,
             "peak_rss_kb": 2140
           }
         },
         "mod_decimate_8k_1k": {
           "bob-alien": {
-            "real_ms": 63.8902,
-            "peak_rss_kb": 14764
+            "real_ms": 53.9168,
+            "peak_rss_kb": 11464
           },
           "bob-v1.3": {
-            "real_ms": 43.1286,
+            "real_ms": 43.1894,
             "peak_rss_kb": 5596
           }
         },
         "mod_remesh_fine": {
           "bob-alien": {
-            "real_ms": 15.0822,
-            "peak_rss_kb": 19180
+            "real_ms": 13.1106,
+            "peak_rss_kb": 15028
           },
           "bob-v1.3": {
-            "real_ms": 9.1258,
+            "real_ms": 8.7593,
             "peak_rss_kb": 4060
           }
         },
         "mod_pegboard_4x": {
           "bob-alien": {
-            "real_ms": 16.9976,
-            "peak_rss_kb": 17128
+            "real_ms": 15.1272,
+            "peak_rss_kb": 15656
           },
           "bob-v1.3": {
-            "real_ms": 8.8697,
-            "peak_rss_kb": 4380
+            "real_ms": 8.2692,
+            "peak_rss_kb": 4444
           }
         }
       },
       "examples": {
         "bicycle": {
           "bob-alien": {
-            "real_ms": 121.6465,
-            "peak_rss_kb": 31472
+            "real_ms": 111.5953,
+            "peak_rss_kb": 27996
           },
           "bob-v1.3": {
-            "real_ms": 65.644,
-            "peak_rss_kb": 9400
+            "real_ms": 67.2429,
+            "peak_rss_kb": 9396
           }
         },
         "walk_cycle": {
           "bob-alien": {
-            "real_ms": 263.8447,
-            "peak_rss_kb": 48180
+            "real_ms": 199.9447,
+            "peak_rss_kb": 42988
           },
           "bob-v1.3": {
-            "real_ms": 139.1047,
+            "real_ms": 135.6218,
             "peak_rss_kb": 18528
           }
         },
         "pond_real": {
           "bob-alien": {
-            "real_ms": 480.1397,
-            "peak_rss_kb": 109640
+            "real_ms": 446.2696,
+            "peak_rss_kb": 108136
           },
           "bob-v1.3": {
-            "real_ms": 471.6107,
-            "peak_rss_kb": 85184
+            "real_ms": 413.8496,
+            "peak_rss_kb": 85236
           }
         },
         "tree_real": {
           "bob-alien": {
-            "real_ms": 1222.6604,
-            "peak_rss_kb": 204144
+            "real_ms": 1050.2697,
+            "peak_rss_kb": 211188
           },
           "bob-v1.3": {
-            "real_ms": 582.4749,
+            "real_ms": 570.1901,
             "peak_rss_kb": 133032
           }
         },
         "gear_train": {
           "bob-alien": {
-            "real_ms": 71.0977,
-            "peak_rss_kb": 29440
+            "real_ms": 68.5888,
+            "peak_rss_kb": 27968
           },
           "bob-v1.3": {
-            "real_ms": 39.2745,
-            "peak_rss_kb": 8696
+            "real_ms": 36.1032,
+            "peak_rss_kb": 8692
           }
         }
       },
       "io_uv_rig": {
         "rig_walk_cycle_glb": {
           "bob-alien": {
-            "real_ms": 774.3689,
-            "peak_rss_kb": 105832
+            "real_ms": 616.1389,
+            "peak_rss_kb": 103256
           },
           "bob-v1.3": {
-            "real_ms": 587.6006,
-            "peak_rss_kb": 33976
+            "real_ms": 526.9939,
+            "peak_rss_kb": 33980
           }
         }
       },
       "phase4": {
         "vis_160x120": {
           "bob-alien": {
-            "real_ms": 15.5574,
-            "peak_rss_kb": 17140
+            "real_ms": 13.07,
+            "peak_rss_kb": 16744
           },
           "bob-v1.3": {
-            "real_ms": 7.842,
-            "peak_rss_kb": 4124
+            "real_ms": 5.7978,
+            "peak_rss_kb": 4188
           }
         },
         "vis_320x240": {
           "bob-alien": {
-            "real_ms": 20.2401,
-            "peak_rss_kb": 25396
+            "real_ms": 18.5075,
+            "peak_rss_kb": 25000
           },
           "bob-v1.3": {
-            "real_ms": 13.9238,
+            "real_ms": 10.5293,
             "peak_rss_kb": 4124
           }
         },
         "render_studio_160x120_spp16_dn_on": {
           "bob-alien": {
-            "real_ms": 342.87,
-            "peak_rss_kb": 35528
+            "real_ms": 292.3609,
+            "peak_rss_kb": 28856
           },
           "bob-v1.3": {
-            "real_ms": 156.6855,
-            "peak_rss_kb": 7420
+            "real_ms": 118.6774,
+            "peak_rss_kb": 7356
           }
         },
         "render_studio_160x120_spp16_dn_off": {
           "bob-alien": {
-            "real_ms": 337.469,
-            "peak_rss_kb": 29264
+            "real_ms": 270.9336,
+            "peak_rss_kb": 28708
           },
           "bob-v1.3": {
-            "real_ms": 155.4421,
-            "peak_rss_kb": 5720
+            "real_ms": 133.8908,
+            "peak_rss_kb": 5724
           }
         },
         "render_studio_320x240_spp8_dn_on": {
           "bob-alien": {
-            "real_ms": 805.9197,
-            "peak_rss_kb": 72176
+            "real_ms": 610.4798,
+            "peak_rss_kb": 47144
           },
           "bob-v1.3": {
-            "real_ms": 344.0114,
-            "peak_rss_kb": 16860
+            "real_ms": 223.8963,
+            "peak_rss_kb": 15884
           }
         }
       },
       "bench_tasks": {
         "arched_bridge": {
           "bob-alien": {
-            "real_ms": 1.574,
-            "peak_rss_kb": 9392
+            "real_ms": 1.4684,
+            "peak_rss_kb": 7932
           },
           "bob-v1.3": {
-            "real_ms": 1.0963,
-            "peak_rss_kb": 1372
+            "real_ms": 0.8196,
+            "peak_rss_kb": 1308
           }
         },
         "beveled_enclosure": {
           "bob-alien": {
-            "real_ms": 1.4674,
-            "peak_rss_kb": 9264
+            "real_ms": 1.2259,
+            "peak_rss_kb": 7804
           },
           "bob-v1.3": {
-            "real_ms": 0.8572,
+            "real_ms": 0.7841,
             "peak_rss_kb": 1372
           }
         },
         "bolt": {
           "bob-alien": {
-            "real_ms": 1.3801,
-            "peak_rss_kb": 9264
+            "real_ms": 1.2994,
+            "peak_rss_kb": 7804
           },
           "bob-v1.3": {
-            "real_ms": 1.0454,
+            "real_ms": 0.8821,
             "peak_rss_kb": 1436
           }
         },
         "chess_pawn": {
           "bob-alien": {
-            "real_ms": 4.9092,
-            "peak_rss_kb": 11184
+            "real_ms": 5.4828,
+            "peak_rss_kb": 9980
           },
           "bob-v1.3": {
-            "real_ms": 4.062,
-            "peak_rss_kb": 2844
+            "real_ms": 3.4558,
+            "peak_rss_kb": 2780
           }
         },
         "cone_funnel": {
           "bob-alien": {
-            "real_ms": 5.4438,
-            "peak_rss_kb": 10288
+            "real_ms": 6.4102,
+            "peak_rss_kb": 8956
           },
           "bob-v1.3": {
-            "real_ms": 3.2461,
+            "real_ms": 3.3204,
             "peak_rss_kb": 2012
           }
         },
         "crossed_cyls": {
           "bob-alien": {
-            "real_ms": 1.4512,
-            "peak_rss_kb": 9392
+            "real_ms": 1.6285,
+            "peak_rss_kb": 8316
           },
           "bob-v1.3": {
-            "real_ms": 0.8743,
-            "peak_rss_kb": 1372
+            "real_ms": 0.9026,
+            "peak_rss_kb": 1244
           }
         },
         "cup_holder": {
           "bob-alien": {
-            "real_ms": 3.2195,
-            "peak_rss_kb": 10160
+            "real_ms": 5.1054,
+            "peak_rss_kb": 8572
           },
           "bob-v1.3": {
-            "real_ms": 1.8946,
-            "peak_rss_kb": 1692
+            "real_ms": 2.2806,
+            "peak_rss_kb": 1628
           }
         },
         "dice": {
           "bob-alien": {
-            "real_ms": 6.5922,
-            "peak_rss_kb": 14932
+            "real_ms": 5.2648,
+            "peak_rss_kb": 13392
           },
           "bob-v1.3": {
-            "real_ms": 3.8272,
-            "peak_rss_kb": 3036
+            "real_ms": 3.2258,
+            "peak_rss_kb": 2972
           }
         },
         "flange_plate": {
           "bob-alien": {
-            "real_ms": 3.5986,
-            "peak_rss_kb": 10288
+            "real_ms": 3.3509,
+            "peak_rss_kb": 8700
           },
           "bob-v1.3": {
-            "real_ms": 2.0959,
+            "real_ms": 1.8548,
             "peak_rss_kb": 1884
           }
         },
         "gear_blank": {
           "bob-alien": {
-            "real_ms": 5.9724,
-            "peak_rss_kb": 10288
+            "real_ms": 5.2311,
+            "peak_rss_kb": 8828
           },
           "bob-v1.3": {
-            "real_ms": 3.5816,
+            "real_ms": 3.3028,
             "peak_rss_kb": 1884
           }
         },
         "hex_nut": {
           "bob-alien": {
-            "real_ms": 2.0632,
-            "peak_rss_kb": 9520
+            "real_ms": 1.9333,
+            "peak_rss_kb": 8316
           },
           "bob-v1.3": {
-            "real_ms": 1.2716,
+            "real_ms": 1.1684,
             "peak_rss_kb": 1500
           }
         },
         "hollow_cube": {
           "bob-alien": {
-            "real_ms": 1.6073,
-            "peak_rss_kb": 9392
+            "real_ms": 1.4111,
+            "peak_rss_kb": 7908
           },
           "bob-v1.3": {
-            "real_ms": 0.8058,
+            "real_ms": 0.7421,
             "peak_rss_kb": 1308
           }
         },
         "keycap": {
           "bob-alien": {
-            "real_ms": 2.3921,
-            "peak_rss_kb": 9904
+            "real_ms": 2.1572,
+            "peak_rss_kb": 8572
           },
           "bob-v1.3": {
-            "real_ms": 1.4231,
+            "real_ms": 1.2529,
             "peak_rss_kb": 1756
           }
         },
         "knob": {
           "bob-alien": {
-            "real_ms": 4.9352,
-            "peak_rss_kb": 10672
+            "real_ms": 6.9786,
+            "peak_rss_kb": 9468
           },
           "bob-v1.3": {
-            "real_ms": 2.6601,
+            "real_ms": 2.7417,
             "peak_rss_kb": 2204
           }
         },
         "l_bracket": {
           "bob-alien": {
-            "real_ms": 2.0923,
-            "peak_rss_kb": 9776
+            "real_ms": 2.438,
+            "peak_rss_kb": 8572
           },
           "bob-v1.3": {
-            "real_ms": 1.4857,
-            "peak_rss_kb": 1564
+            "real_ms": 1.3913,
+            "peak_rss_kb": 1628
           }
         },
         "lens_cap": {
           "bob-alien": {
-            "real_ms": 5.1776,
-            "peak_rss_kb": 13396
+            "real_ms": 4.1079,
+            "peak_rss_kb": 8956
           },
           "bob-v1.3": {
-            "real_ms": 2.3115,
+            "real_ms": 3.2536,
             "peak_rss_kb": 2140
           }
         },
         "mirrored_bracket": {
           "bob-alien": {
-            "real_ms": 2.9345,
-            "peak_rss_kb": 10032
+            "real_ms": 2.548,
+            "peak_rss_kb": 8572
           },
           "bob-v1.3": {
-            "real_ms": 1.2936,
-            "peak_rss_kb": 1564
+            "real_ms": 1.4945,
+            "peak_rss_kb": 1628
           }
         },
         "pedestal_bowl": {
           "bob-alien": {
-            "real_ms": 1.0259,
-            "peak_rss_kb": 9136
+            "real_ms": 0.9392,
+            "peak_rss_kb": 7548
           },
           "bob-v1.3": {
-            "real_ms": 0.6296,
-            "peak_rss_kb": 1308
+            "real_ms": 0.692,
+            "peak_rss_kb": 1372
           }
         },
         "pegboard": {
           "bob-alien": {
-            "real_ms": 4.2623,
-            "peak_rss_kb": 10160
+            "real_ms": 4.9513,
+            "peak_rss_kb": 9340
           },
           "bob-v1.3": {
-            "real_ms": 2.6393,
-            "peak_rss_kb": 2140
+            "real_ms": 2.4544,
+            "peak_rss_kb": 2076
           }
         },
         "pipe_elbow": {
           "bob-alien": {
-            "real_ms": 5.4101,
-            "peak_rss_kb": 14788
+            "real_ms": 5.5024,
+            "peak_rss_kb": 13432
           },
           "bob-v1.3": {
-            "real_ms": 3.5955,
-            "peak_rss_kb": 2844
+            "real_ms": 3.3731,
+            "peak_rss_kb": 2908
           }
         },
         "pipe_tee": {
           "bob-alien": {
-            "real_ms": 10.509,
-            "peak_rss_kb": 13692
+            "real_ms": 11.1362,
+            "peak_rss_kb": 12484
           },
           "bob-v1.3": {
-            "real_ms": 5.897,
+            "real_ms": 5.8883,
             "peak_rss_kb": 2780
           }
         },
         "shelled_box": {
           "bob-alien": {
-            "real_ms": 1.0517,
-            "peak_rss_kb": 9136
+            "real_ms": 0.813,
+            "peak_rss_kb": 7548
           },
           "bob-v1.3": {
-            "real_ms": 0.5464,
-            "peak_rss_kb": 1116
+            "real_ms": 0.4768,
+            "peak_rss_kb": 1180
           }
         },
         "slotted_block": {
           "bob-alien": {
-            "real_ms": 2.0867,
-            "peak_rss_kb": 9520
+            "real_ms": 1.7423,
+            "peak_rss_kb": 8188
           },
           "bob-v1.3": {
-            "real_ms": 1.1784,
-            "peak_rss_kb": 1436
+            "real_ms": 1.0942,
+            "peak_rss_kb": 1500
           }
         },
         "spool": {
           "bob-alien": {
-            "real_ms": 3.5432,
-            "peak_rss_kb": 10288
+            "real_ms": 3.5873,
+            "peak_rss_kb": 8700
           },
           "bob-v1.3": {
-            "real_ms": 2.4848,
-            "peak_rss_kb": 1820
+            "real_ms": 1.9606,
+            "peak_rss_kb": 1884
           }
         },
         "step_block": {
           "bob-alien": {
-            "real_ms": 1.0128,
-            "peak_rss_kb": 9136
+            "real_ms": 0.931,
+            "peak_rss_kb": 7676
           },
           "bob-v1.3": {
-            "real_ms": 0.7801,
-            "peak_rss_kb": 1372
+            "real_ms": 0.5869,
+            "peak_rss_kb": 1308
           }
         },
         "stepped_shaft": {
           "bob-alien": {
-            "real_ms": 1.0773,
-            "peak_rss_kb": 9136
+            "real_ms": 0.9024,
+            "peak_rss_kb": 7548
           },
           "bob-v1.3": {
-            "real_ms": 0.7599,
+            "real_ms": 0.7108,
             "peak_rss_kb": 1244
           }
         },
         "subdiv_blob": {
           "bob-alien": {
-            "real_ms": 1.1649,
-            "peak_rss_kb": 9136
+            "real_ms": 0.9839,
+            "peak_rss_kb": 7548
           },
           "bob-v1.3": {
-            "real_ms": 0.6539,
+            "real_ms": 0.5868,
             "peak_rss_kb": 1244
           }
         },
         "subdiv_mug": {
           "bob-alien": {
-            "real_ms": 4.3527,
-            "peak_rss_kb": 10160
+            "real_ms": 3.9722,
+            "peak_rss_kb": 8700
           },
           "bob-v1.3": {
-            "real_ms": 2.8753,
-            "peak_rss_kb": 2140
+            "real_ms": 2.5614,
+            "peak_rss_kb": 2076
           }
         },
         "table_frame": {
           "bob-alien": {
-            "real_ms": 1.1418,
-            "peak_rss_kb": 9136
+            "real_ms": 1.0743,
+            "peak_rss_kb": 7548
           },
           "bob-v1.3": {
-            "real_ms": 0.7309,
-            "peak_rss_kb": 1372
+            "real_ms": 0.5926,
+            "peak_rss_kb": 1308
           }
         },
         "torus_link": {
           "bob-alien": {
-            "real_ms": 4.3249,
-            "peak_rss_kb": 10544
+            "real_ms": 4.2432,
+            "peak_rss_kb": 9084
           },
           "bob-v1.3": {
-            "real_ms": 2.9986,
-            "peak_rss_kb": 2332
+            "real_ms": 2.6117,
+            "peak_rss_kb": 2268
           }
         },
         "vent_panel": {
           "bob-alien": {
-            "real_ms": 1.5961,
-            "peak_rss_kb": 9264
+            "real_ms": 1.3883,
+            "peak_rss_kb": 7932
           },
           "bob-v1.3": {
-            "real_ms": 1.0319,
-            "peak_rss_kb": 1372
+            "real_ms": 0.8335,
+            "peak_rss_kb": 1308
           }
         },
         "washer": {
           "bob-alien": {
-            "real_ms": 2.4922,
-            "peak_rss_kb": 9520
+            "real_ms": 2.275,
+            "peak_rss_kb": 8316
           },
           "bob-v1.3": {
-            "real_ms": 1.4354,
+            "real_ms": 1.2375,
             "peak_rss_kb": 1500
           }
         }
       }
     },
     "v8_verify_snapshot": {
-      "source": "v8-verify live verification on build/bob-alien (v0.1.1 -O2) + build/bob-alien-fbx (main-8096f327 -Os)",
+      "source": "v9-verifier live verification on build/bob-alien (v0.1.1 -O2, no --verify-ir) + build/bob-alien-fbx (v0.1.1 -O2)",
       "step_brep_verified": true,
-      "step_brep_planes": 663,
+      "step_brep_planes": 17,
       "step_brep_cylinders": 4,
       "step_brep_spheres": 1,
       "step_brep_cones": 2,
-      "step_brep_tori": 0,
+      "step_brep_tori": 1,
       "step_brep_dangling_refs": 0,
-      "step_brep_detail": "9-shape live STEP AP214 sweep, 0 dangling #id refs; torus & sphere_lo cleanly fall back to PLANE: box:5726B(P6C0S0K0T0d0), cyl:3189B(P2C1S0K0T0d0), sphere:1909B(P0C0S1K0T0d0), cone:2709B(P1C0S0K1T0d0), frustum:3197B(P2C0S0K1T0d0), box_hole:6946B(P6C1S0K0T0d0), box_2hole:8341B(P6C2S0K0T0d0), torus:418431B(P512C0S0K0T0d0), sphere_lo:97941B(P128C0S0K0T0d0)",
+      "step_brep_detail": "31/31 redteam-v9 step/torus + 10/10 analytic prims, 0 dangling #id refs; torus_std:3824B(T1, rel_err=0.000000); torus_auto:3866B(tori=1); horn/spindle/lowres fall back to PLANE",
       "test_step_passed": 6,
       "fur_passed": 8,
       "fur_total": 8,
       "fbx_verified": true,
-      "fbx_detail": "bench/test_fbx.py 19/19 OK (0.126s) on build/bob-alien-fbx (4,229,744 B, tools/fbx/ pure-Alien overlay)",
+      "fbx_detail": "bench/test_fbx.py 19/19 OK (0.093s) on build/bob-alien-fbx (9,190,680 B, v0.1.1 -O2 pure-Alien overlay)",
       "blender_addon_verified": true,
       "glb_helpers_verified": true,
-      "mcp_passed": 138,
-      "mcp_total": 138,
+      "mcp_passed": 111,
+      "mcp_total": 111,
       "mcp_v8_tools_verified": true,
       "mcp_schema_chars": 4641,
-      "mcp_detail": "11 tools (spec, grammar, eval, check, diff, checkpoint, rollback, export_step_analytic, render, live_preview, inspect), 4,641 compact / 5,005 default schema chars; test_mcp.py 138/138 PASS",
-      "live_passed": 6,
-      "live_total": 6,
+      "mcp_detail": "11 tools (spec, grammar, eval, check, diff, checkpoint, rollback, export_step_analytic, render, live_preview, inspect), 4,641 compact schema chars; test_mcp.aln 111/111 PASS; strict root confinement + deferred strict_rollback verified",
+      "live_passed": 8,
+      "live_total": 8,
       "gbnf_verified": true,
       "spec_json_verified": true,
       "check_json_verified": true,
       "diff_json_verified": true,
       "strict_rollback_verified": true,
-      "v8_suite_detail": "tests/test_v8_agentic_step.py 19/20 PASS (1 minor bug: `bob spec --json core` returns ok:false even though `core` is default/listed topic; `materials` returns ok:true)"
+      "v8_suite_detail": "test_v8_agentic_step.aln 20/20 PASS; bob_geom_verified.aln 85 contracts/9223 VCs/7893 certs + test_geom_verified 112/112 PASS"
     },
     "ecosystem_probe": {
-      "mcp_py": true,
-      "live_py": true,
+      "mcp_bin": true,
+      "live_bin": true,
       "fbx_ported": true,
+      "fbx_build": true,
       "fbx_readme_only": false,
       "blender_addon": true,
       "glb_helpers": true,
+      "srgb_convert": true,
+      "totex": true,
+      "bob_cad": true,
       "gpu_present": false,
       "onboarding_docs": true,
-      "small_bin_bytes": 4032792
+      "small_bin_bytes": 3897576
     },
     "parity_probe": {
-      "label": "v8-beyond-all",
+      "label": "v9-wave2",
       "weather_ok": true,
       "deform_more_ok": true,
       "first_try_ok": true,
@@ -1126,7 +1130,7 @@
       "role": "competitor",
       "total_score": 86.71,
       "pillars": {
-        "P1": 90.06,
+        "P1": 90.03,
         "P2": 96.5,
         "P3": 76.6,
         "P4": 91.62,
@@ -1134,7 +1138,7 @@
         "P6": 86.0
       },
       "dimensions": {
-        "D1.1": 94.1,
+        "D1.1": 94.04,
         "D1.2": 83.0,
         "D2.1": 95.0,
         "D2.2": 99.0,
@@ -1159,23 +1163,23 @@
       "id": "bob-alien",
       "name": "bob-alien",
       "role": "subject",
-      "total_score": 83.17,
+      "total_score": 84.03,
       "pillars": {
-        "P1": 79.71,
-        "P2": 79.86,
-        "P3": 79.57,
-        "P4": 92.5,
+        "P1": 80.04,
+        "P2": 82.95,
+        "P3": 80.24,
+        "P4": 93.5,
         "P5": 79.71,
         "P6": 91.5
       },
       "dimensions": {
-        "D1.1": 86.04,
-        "D1.2": 68.62,
-        "D2.1": 79.26,
-        "D2.2": 80.87,
-        "D3.1": 81.0,
-        "D3.2": 77.42,
-        "D4.1": 90.0,
+        "D1.1": 86.5,
+        "D1.2": 68.74,
+        "D2.1": 83.84,
+        "D2.2": 81.47,
+        "D3.1": 82.0,
+        "D3.2": 77.6,
+        "D4.1": 92.0,
         "D4.2": 95.0,
         "D5.1": 84.0,
         "D5.2": 74.0,
@@ -1511,23 +1515,23 @@
       "id": "bob-alien",
       "name": "bob-alien",
       "role": "subject",
-      "total_score": 83.17,
+      "total_score": 84.03,
       "pillars": {
-        "P1": 79.71,
-        "P2": 79.86,
-        "P3": 79.57,
-        "P4": 92.5,
+        "P1": 80.04,
+        "P2": 82.95,
+        "P3": 80.24,
+        "P4": 93.5,
         "P5": 79.71,
         "P6": 91.5
       },
       "dimensions": {
-        "D1.1": 86.04,
-        "D1.2": 68.62,
-        "D2.1": 79.26,
-        "D2.2": 80.87,
-        "D3.1": 81.0,
-        "D3.2": 77.42,
-        "D4.1": 90.0,
+        "D1.1": 86.5,
+        "D1.2": 68.74,
+        "D2.1": 83.84,
+        "D2.2": 81.47,
+        "D3.1": 82.0,
+        "D3.2": 77.6,
+        "D4.1": 92.0,
         "D4.2": 95.0,
         "D5.1": 84.0,
         "D5.2": 74.0,
@@ -1548,7 +1552,7 @@
       "role": "competitor",
       "total_score": 86.71,
       "pillars": {
-        "P1": 90.06,
+        "P1": 90.03,
         "P2": 96.5,
         "P3": 76.6,
         "P4": 91.62,
@@ -1556,7 +1560,7 @@
         "P6": 86.0
       },
       "dimensions": {
-        "D1.1": 94.1,
+        "D1.1": 94.04,
         "D1.2": 83.0,
         "D2.1": 95.0,
         "D2.2": 99.0,
@@ -1896,44 +1900,44 @@
   "matrix": {
     "bob-alien": {
       "A01": {
-        "score": 95.8,
+        "score": 96.8,
         "evidence": "LIVE_MEASURED",
         "sources": [
           "vitals/vitals_latest.json"
         ],
-        "rationale": "Cold start 0.407 ms (vs-v131 vfork; direct 9-rep subprocess 0.258 ms)"
+        "rationale": "Cold start 0.360 ms (vs-v131 vfork; direct 9-rep subprocess 0.258 ms)"
       },
       "A02": {
-        "score": 90.0,
+        "score": 89.4,
         "evidence": "LIVE_MEASURED",
         "sources": [
           "vitals/vitals_latest.json"
         ],
-        "rationale": "32/32 bench/tasks total 108.30 ms vs ref 66.31 ms (geomean 1.584x)"
+        "rationale": "32/32 bench/tasks total 108.14 ms vs ref 61.69 ms (geomean 1.657x)"
       },
       "A03": {
+        "score": 84.6,
+        "evidence": "LIVE_MEASURED",
+        "sources": [
+          "vitals/vitals_latest.json"
+        ],
+        "rationale": "mp_16x_eval_only 17.15 ms vs ref 8.57 ms (2.00x); pegboard_4x 15.13 vs 8.27 ms (1.83x)"
+      },
+      "A04": {
         "score": 84.2,
         "evidence": "LIVE_MEASURED",
         "sources": [
           "vitals/vitals_latest.json"
         ],
-        "rationale": "mp_16x_eval_only 18.21 ms vs ref 8.83 ms (2.06x); pegboard_4x 17.00 vs 8.87 ms (1.92x)"
-      },
-      "A04": {
-        "score": 81.3,
-        "evidence": "LIVE_MEASURED",
-        "sources": [
-          "vitals/vitals_latest.json"
-        ],
-        "rationale": "shell=8.00/5.10ms (1.57x), decimate=63.89/43.13ms (1.48x), remesh=15.08/9.13ms (1.65x), blend=27.1ms (gm=1.57x vs origin)"
+        "rationale": "shell=6.99/4.92ms (1.42x), decimate=53.92/43.19ms (1.25x), remesh=13.11/8.76ms (1.50x), blend=21.9ms (gm=1.38x vs origin)"
       },
       "A05": {
-        "score": 81.2,
+        "score": 80.8,
         "evidence": "LIVE_MEASURED",
         "sources": [
           "vitals/vitals_latest.json"
         ],
-        "rationale": "studio 160x120 dn_on 390.5ms (2.46x), 320x240 763.6ms (2.40x)"
+        "rationale": "studio 160x120 dn_on 276.3ms (2.48x), 320x240 601.7ms (2.54x)"
       },
       "A06": {
         "score": 92.0,
@@ -1944,12 +1948,12 @@
         "rationale": "4-core pmap-vec path tracer with determinism_failures=0"
       },
       "A07": {
-        "score": 83.0,
+        "score": 83.3,
         "evidence": "LIVE_MEASURED",
         "sources": [
           "vitals/vitals_latest.json"
         ],
-        "rationale": "examples total 2982ms vs ref 2123ms (geomean 1.68x); 0 vec-append-*"
+        "rationale": "examples total 2870ms vs ref 2028ms (geomean 1.64x); 0 vec-append-*"
       },
       "A08": {
         "score": 12.0,
@@ -1960,28 +1964,28 @@
         "rationale": "CPU-only pure Alien Linux binary; no CUDA/OptiX/HIP/Metal backend yet"
       },
       "A09": {
-        "score": 73.6,
+        "score": 80.9,
         "evidence": "LIVE_MEASURED",
         "sources": [
           "vitals/vitals_latest.json"
         ],
-        "rationale": "vfork()+wait4() cold start RSS 4.400 MB (ISSUE-02 target <=4.5 MB)"
+        "rationale": "vfork()+wait4() cold start RSS 2.404 MB (ISSUE-02 target <=4.5 MB)"
       },
       "A10": {
-        "score": 79.2,
+        "score": 80.8,
         "evidence": "LIVE_MEASURED",
         "sources": [
           "vitals/vitals_latest.json"
         ],
-        "rationale": "A2A 31-task gm=10.18/1.68MB (6.04x->73.3); 6-heavy gm=45.2/19.1MB (2.37x->85.1): bicycle=31.5/9.4MB(3.35x), walk_cycle=48.2/18.5MB(2.60x), pond_real=109.6/85.2MB(1.29x), tree_real=204.1/133.0MB(1.53x), mod_decimate_8k_1k=14.8/5.6MB(2.64x), mod_pegboard_4x=17.1/4.4MB(3.91x)"
+        "rationale": "A2A 31-task gm=8.68/1.68MB (5.18x->75.3); 6-heavy gm=41.3/19.1MB (2.16x->86.3): bicycle=28.0/9.4MB(2.98x), walk_cycle=43.0/18.5MB(2.32x), pond_real=108.1/85.2MB(1.27x), tree_real=211.2/133.0MB(1.59x), mod_decimate_8k_1k=11.5/5.6MB(2.05x), mod_pegboard_4x=15.7/4.4MB(3.52x)"
       },
       "A11": {
-        "score": 72.3,
+        "score": 84.7,
         "evidence": "LIVE_MEASURED",
         "sources": [
           "vitals/vitals_latest.json"
         ],
-        "rationale": "denoiser_delta_rss_kb=6220 KB; studio_320x240=72.2 MB; studio_product=46.1 MB"
+        "rationale": "denoiser_delta_rss_kb=-120 KB; studio_320x240=47.1 MB; studio_product=37.4 MB"
       },
       "A12": {
         "score": 92.0,
@@ -1992,12 +1996,12 @@
         "rationale": "stress 132/134 (0 fail), swaps=0, majflt=0, ALIEN_MAX_HEAP tested"
       },
       "A13": {
-        "score": 75.3,
+        "score": 76.2,
         "evidence": "LIVE_MEASURED",
         "sources": [
           "vitals/vitals_latest.json"
         ],
-        "rationale": "Static -O2 ELF 9,015,480 B (9.015 MB), 0 shared libs (-Os build-size: 4.033 MB -> 85.4)"
+        "rationale": "Static -O2 ELF 8,379,304 B (8.379 MB), 0 shared libs (-Os build-size: 3.898 MB -> 85.9)"
       },
       "A14": {
         "score": 92.0,
@@ -2016,12 +2020,12 @@
         "rationale": "32/32 bench/tasks diff, cases 179-181 4/4, redteam csg 62/0 fail"
       },
       "A16": {
-        "score": 72.0,
+        "score": 76.0,
         "evidence": "LIVE_MEASURED",
         "sources": [
           "vitals/vitals_latest.json"
         ],
-        "rationale": "Verified analytic STEP AP214 lifter (planes=663, cyl=4, sph=1, cone=2, tori=0, dangling=0, res<1e-4)"
+        "rationale": "Verified analytic STEP AP214 lifter (planes=17, cyl=4, sph=1, cone=2, tori=1, dangling=0, res<1e-4); TOROIDAL_SURFACE torus_auto 3,866 B"
       },
       "A17": {
         "score": 84.0,
@@ -2040,20 +2044,20 @@
         "rationale": "rect2d/circle2d/fillet2d/cut2d, extrude/sweep/loft, group() hierarchies & clearance/swing_clear"
       },
       "A19": {
-        "score": 77.2,
+        "score": 76.4,
         "evidence": "LIVE_MEASURED",
         "sources": [
           "vitals/vitals_latest.json"
         ],
-        "rationale": "--fast 8x MSAA CPU rasterizer; vis_160x120=15.56ms, max_px_diff=0px"
+        "rationale": "--fast 8x MSAA CPU rasterizer; vis_160x120=13.07ms, max_px_diff=0px"
       },
       "A20": {
-        "score": 79.0,
+        "score": 80.0,
         "evidence": "LIVE_MEASURED",
         "sources": [
           "vitals/vitals_latest.json"
         ],
-        "rationale": "CPU BVH PT + HDRI/SSS/DoF/AgX + 21-tap DN; min_psnr=39.27 dB, max_mae=1.256"
+        "rationale": "CPU BVH PT + HDRI/SSS/DoF/AgX + 21-tap DN; min_psnr=49.37 dB, max_mae=0.113"
       },
       "A21": {
         "score": 76.0,
@@ -2064,12 +2068,12 @@
         "rationale": "Full PBR/procedural shaders, rigging/IK/clips, GIF/Y4M, snow/rain/wind/fur (weather 11/11, fur 8/8)"
       },
       "A22": {
-        "score": 86.0,
+        "score": 90.0,
         "evidence": "LIVE_MEASURED",
         "sources": [
           "vitals/vitals_latest.json"
         ],
-        "rationale": "src/bob_kernel.aln formally verified (23 contracts, 2365 VCs, 2025 certs); app --strict-types"
+        "rationale": "src/bob_kernel.aln (23 contracts, 2,365 VCs, 2,025 certs; runtime-imported) + standalone src/bob_geom_verified.aln (85 contracts, 9,223 VCs, 7,893 certs; verify-geom combined 108 contracts, 11,588 VCs, 9,918 certs; test_geom_verified 112/112); runtime CSG/render not whole-program proved; app --strict-types"
       },
       "A23": {
         "score": 94.0,
@@ -2077,7 +2081,7 @@
         "sources": [
           "vitals/vitals_latest.json"
         ],
-        "rationale": "24/24 non-CLI modules --caps none, 0 raw f64->int, 100.0% unique vec-set"
+        "rationale": "25/25 non-CLI modules --caps none, 0 raw f64->int, 100.0% unique vec-set"
       },
       "A24": {
         "score": 94.0,
@@ -2085,7 +2089,7 @@
         "sources": [
           "vitals/vitals_latest.json"
         ],
-        "rationale": "redteam 477/477 (0 P0/P1/P2, 0 crashes/panics) + stress 132/134 (0 fail)"
+        "rationale": "redteam 477/477 (0 P0/P1/P2, 0 crashes/panics) + stress 132/134 (0 fail) + redteam_v9_independent 114 pass, 1 info, 0 fail"
       },
       "A25": {
         "score": 96.0,
@@ -2101,7 +2105,7 @@
         "sources": [
           "vitals/vitals_latest.json"
         ],
-        "rationale": "vitals_tracker.py SLO gates, v1..v8-beyond-all history, unit 136/136, diff 206/206, redteam, stress"
+        "rationale": "bob-vitals (tools/vitals_tracker.aln) SLO gates, v1..v9-wave2 history, unit 136/136, diff 206/206, verify-ir/verify-ir-tools, verify-kernel, verify-geom, redteam, stress"
       },
       "A27": {
         "score": 84.0,
@@ -2117,7 +2121,7 @@
         "sources": [
           "vitals/vitals_latest.json"
         ],
-        "rationale": "Itemized vs origin 74: base(34) + mcp(+15) + live(+11) + fbx(+6) + blender-addon(+3) + glb_*(+1) + mcp-v8(+4) = 74; missing: gpu/metal/optix(-4) (mcp 138/138 (4641 chars), live 6/6, bench/test_fbx.py 19/19 OK (0.126s) on build/bob-alien-fbx (4,229,744 B, tools/fbx/ pure-Alien overlay))"
+        "rationale": "Itemized vs origin 74: base(34) + mcp(+15) + live(+11) + fbx(+6) + blender-addon(+3) + glb_*(+1) + mcp-v8(+4) = 74; missing: gpu/metal/optix(-4) (mcp 111/111 (4641 chars); strict root confinement + deferred strict_rollback, live 8/8, bench/test_fbx.py 19/19 OK (0.093s) on build/bob-alien-fbx (9,190,680 B, v0.1.1 -O2 pure-Alien overlay))"
       },
       "A29": {
         "score": 97.0,
@@ -2139,13 +2143,13 @@
     },
     "bob-v1.3.1": {
       "A01": {
-        "score": 98.7,
+        "score": 98.3,
         "evidence": "LIVE_MEASURED",
         "sources": [
           "ref/bob-v131/bench/results/blender.json",
           "ref/bob-v131/README.md"
         ],
-        "rationale": "Cold start 0.291 ms (vs-v131 vfork; blender.json GNU time wrapper: 1.06 ms)"
+        "rationale": "Cold start 0.304 ms (vs-v131 vfork; blender.json GNU time wrapper: 1.06 ms)"
       },
       "A02": {
         "score": 96.0,
@@ -2154,7 +2158,7 @@
           "vitals/vitals_latest.json",
           "ref/bob-v131/bench/results/blender.json"
         ],
-        "rationale": "Reference 1.00x baseline (66.31 ms vfork; 2.44 ms geomean in blender.json)"
+        "rationale": "Reference 1.00x baseline (61.69 ms vfork; 2.44 ms geomean in blender.json)"
       },
       "A03": {
         "score": 93.0,
@@ -2163,7 +2167,7 @@
           "vitals/vitals_latest.json",
           "ref/bob-v131/bench/results/blender.json"
         ],
-        "rationale": "mp_16x ref 8.83 ms; 0.94 ms model geomean on 31 tasks in blender.json"
+        "rationale": "mp_16x ref 8.57 ms; 0.94 ms model geomean on 31 tasks in blender.json"
       },
       "A04": {
         "score": 92.0,
@@ -2181,7 +2185,7 @@
           "vitals/vitals_latest.json",
           "ref/bob-v131/README.md"
         ],
-        "rationale": "Ref CPU BVH PT+DN: 160x120=158.9ms, 320x240=317.8ms"
+        "rationale": "Ref CPU BVH PT+DN: 160x120=111.3ms, 320x240=236.6ms"
       },
       "A06": {
         "score": 92.0,
