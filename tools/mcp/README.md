@@ -1,6 +1,6 @@
 # `tools/mcp/` — Pure-Alien Agentic CAD MCP Server (`bob_mcp.aln`)
 
-> **Start from [`../../index.html`](../../index.html) or [`../../llms.txt`](../../llms.txt).** Static zero-dependency Alien JSON-RPC 2.0 MCP server (`build/bob-mcp`, `2026-07-28` + `2025-11-25`..`2024-11-05`), auto-detecting `build/bob-alien` when `BOB` is unset (`0.37 ms` `--version`).
+> **Start from [`https://tuannx.github.io/bob-alien/`](https://tuannx.github.io/bob-alien/) or [`https://tuannx.github.io/bob-alien/llms.txt`](https://tuannx.github.io/bob-alien/llms.txt)** (`https://github.com/tuannx/bob-alien`). Static zero-dependency Alien JSON-RPC 2.0 MCP server (`build/bob-mcp`, `2026-07-28` + `2025-11-25`..`2024-11-05`), auto-detecting `build/bob-alien` when `BOB` is unset (`0.37 ms` `--version`).
 
 **11 compact tools (`4,641` compact / `5,005` default JSON schema chars):**
 - `spec` (+ `json`, `gbnf`), `grammar` (GBNF for constrained LLM decoding)

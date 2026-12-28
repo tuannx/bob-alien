@@ -1,6 +1,6 @@
 # `vitals/` — Measurable Health Ledger, Issues & 30-Axis Scorecard
 
-> **Start from [`../index.html`](../index.html) or [`../llms.txt`](../llms.txt)** — ask your agent to summarize deltas or pick the highest-leverage open issue instead of scanning JSONL manually.
+> **Start from [`https://tuannx.github.io/bob-alien/`](https://tuannx.github.io/bob-alien/) or [`https://tuannx.github.io/bob-alien/llms.txt`](https://tuannx.github.io/bob-alien/llms.txt)** (`https://github.com/tuannx/bob-alien`) — ask your agent to summarize deltas or pick the highest-leverage open issue instead of scanning JSONL manually.
 
 | File | Role | Edit Policy |
 |---|---|---|

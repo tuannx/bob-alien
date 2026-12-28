@@ -1,6 +1,6 @@
 # `tests/` — Verification, Red-Team, Stress & Benchmark Suites
 
-> **Start from [`../index.html`](../index.html) or [`../llms.txt`](../llms.txt)** — ask your agent to pick only the suite matching your edit instead of running everything blindly.
+> **Start from [`https://tuannx.github.io/bob-alien/`](https://tuannx.github.io/bob-alien/) or [`https://tuannx.github.io/bob-alien/llms.txt`](https://tuannx.github.io/bob-alien/llms.txt)** (`https://github.com/tuannx/bob-alien`) — ask your agent to pick only the suite matching your edit instead of running everything blindly.
 
 | Suite | Scope | Latest (`v8-beyond-all`) | Command |
 |---|---|---|---|

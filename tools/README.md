@@ -1,6 +1,6 @@
 # `tools/` — Ecosystem, MCP, Live Viewer, FBX Overlay & Vitals
 
-> **Start from [`../index.html`](../index.html) or [`../llms.txt`](../llms.txt)** — use `bob grammar` for GBNF constrained decoding and `bob check --json` for deterministic verification.
+> **Start from [`https://tuannx.github.io/bob-alien/`](https://tuannx.github.io/bob-alien/) or [`https://tuannx.github.io/bob-alien/llms.txt`](https://tuannx.github.io/bob-alien/llms.txt)** (`https://github.com/tuannx/bob-alien`) — use `bob grammar` for GBNF constrained decoding and `bob check --json` for deterministic verification.
 
 | Path | Purpose |
 |---|---|

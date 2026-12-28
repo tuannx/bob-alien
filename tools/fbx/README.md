@@ -1,6 +1,6 @@
 # `tools/fbx/` — Pure-Alien FBX 7.4 Build Overlay
 
-> **Start from [`../../index.html`](../../index.html) or [`../../llms.txt`](../../llms.txt).** Stock `bob-alien` stays lean; this overlay stages a temporary copy of `src/` in `/tmp/bob_fbx_build/` (leaving `src/` untouched) to build `build/bob-alien-fbx`.
+> **Start from [`https://tuannx.github.io/bob-alien/`](https://tuannx.github.io/bob-alien/) or [`https://tuannx.github.io/bob-alien/llms.txt`](https://tuannx.github.io/bob-alien/llms.txt)** (`https://github.com/tuannx/bob-alien`). Stock `bob-alien` stays lean; this overlay stages a temporary copy of `src/` in `/tmp/bob_fbx_build/` (leaving `src/` untouched) to build `build/bob-alien-fbx`.
 
 | File | Role |
 |---|---|

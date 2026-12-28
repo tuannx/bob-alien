@@ -1,6 +1,6 @@
 # Bob scene importer for Blender
 
-> **Start from [`../../index.html`](../../index.html) or [`../../llms.txt`](../../llms.txt).** Auto-detects `build/bob-alien` when `bob_binary`/`BOB` is unset. Run `python3 tools/blender/test_standalone.py` to test pure-Python helpers without Blender.
+> **Start from [`https://tuannx.github.io/bob-alien/`](https://tuannx.github.io/bob-alien/) or [`https://tuannx.github.io/bob-alien/llms.txt`](https://tuannx.github.io/bob-alien/llms.txt)** (`https://github.com/tuannx/bob-alien`). Auto-detects `build/bob-alien` when `bob_binary`/`BOB` is unset. Run `python3 tools/blender/test_standalone.py` to test pure-Python helpers without Blender.
 
 `bob_import.py` opens a Bob scene in Blender with node materials that rebuild Bob's procedural
 shaders, so wood, marble, brick, windows, metals and glass look the same as in Bob's own render

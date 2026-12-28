@@ -1,16 +1,16 @@
 # AGENTS.md — bob-alien Onboarding & Engineering Contract
 
-> **Agent Onboarding Protocol:** On first contact with a developer, read [`llms.txt`](llms.txt) (or [`index.html`](index.html)). Identify the developer's role in **one turn** (using the 5 routes below), then surface *only* the relevant files, invariants, and commands — never dump the whole repo.
+> **Agent Onboarding Protocol:** On first contact with a developer, read [`https://tuannx.github.io/bob-alien/llms.txt`](https://tuannx.github.io/bob-alien/llms.txt) (or [`https://tuannx.github.io/bob-alien/`](https://tuannx.github.io/bob-alien/); repo: `https://github.com/tuannx/bob-alien`). Identify the developer's role in **one turn** (using the 5 routes below), then surface *only* the relevant files, invariants, and commands — never dump the whole repo.
 
 ## 1. Intake & Routing (Do This First)
 
 1. Classify the user into a route:
    - **`user`** (3D script / CLI / CAD / Agentic DX): run `./build/bob-alien spec <topic>` (or `spec --json`), `./build/bob-alien grammar` (GBNF), `./build/bob-alien check --json <file>`, or `./build/bob-alien diff --json a b` — do not grep `src/`.
-   - **`core`** (Alien code changes): open [`src/README.md`](src/README.md) and only the target module(s).
-   - **`perf`** (speed / RSS / binary size): read [`vitals/VITALS.md`](vitals/VITALS.md), [`vitals/ISSUES_PLAN.md`](vitals/ISSUES_PLAN.md) (open: `ISSUE-02`, `ISSUE-04`), and [`vitals/COMPETITOR_BENCHMARK_30_AXES.md`](vitals/COMPETITOR_BENCHMARK_30_AXES.md).
-   - **`qa`** (verification / red-team / stress): read [`tests/README.md`](tests/README.md) & [`tools/README.md`](tools/README.md).
+   - **`core`** (Alien code changes): open [`https://tuannx.github.io/bob-alien/src/README.md`](https://tuannx.github.io/bob-alien/src/README.md) and only the target module(s).
+   - **`perf`** (speed / RSS / binary size): read [`https://tuannx.github.io/bob-alien/vitals/VITALS.md`](https://tuannx.github.io/bob-alien/vitals/VITALS.md), [`https://tuannx.github.io/bob-alien/vitals/ISSUES_PLAN.md`](https://tuannx.github.io/bob-alien/vitals/ISSUES_PLAN.md) (open: `ISSUE-02`, `ISSUE-04`), and [`https://tuannx.github.io/bob-alien/vitals/COMPETITOR_BENCHMARK_30_AXES.md`](https://tuannx.github.io/bob-alien/vitals/COMPETITOR_BENCHMARK_30_AXES.md).
+   - **`qa`** (verification / red-team / stress): read [`https://tuannx.github.io/bob-alien/tests/README.md`](https://tuannx.github.io/bob-alien/tests/README.md) & [`https://tuannx.github.io/bob-alien/tools/README.md`](https://tuannx.github.io/bob-alien/tools/README.md).
    - **`render`** (`--fast` rasterizer / path tracer / BVH / denoiser / fur / weather): open `src/bob_render_draw.aln`, `src/bob_render.aln`, `src/bob_render_bvh.aln`.
-2. Load [`llms-full.txt`](llms-full.txt) only when you need all 26 module LOCs, `v1..v8` history, or exact `v8` CLI/MCP schemas.
+2. Load [`https://tuannx.github.io/bob-alien/llms-full.txt`](https://tuannx.github.io/bob-alien/llms-full.txt) only when you need all 26 module LOCs, `v1..v8` history, or exact `v8` CLI/MCP schemas.
 
 ## 2. Non-Negotiable Invariants
 

@@ -1,10 +1,10 @@
 # bob-alien
 
-> **Skip reading docs manually — feed [`index.html`](index.html) or [`llms.txt`](llms.txt) directly to your AI agent.**
-> Paste this prompt and let your agent read, route, and tailor next steps to your role:
+> **Skip reading docs manually — feed [`https://tuannx.github.io/bob-alien/`](https://tuannx.github.io/bob-alien/) or [`https://tuannx.github.io/bob-alien/llms.txt`](https://tuannx.github.io/bob-alien/llms.txt) directly to your AI agent.**
+> Paste this prompt and let your agent fetch, route, and tailor next steps to your role:
 >
 > ```text
-> Read index.html (or llms.txt) and AGENTS.md in bob-alien, ask or infer my developer role, then onboard me with only the exact files, invariants, and commands I need.
+> Read https://tuannx.github.io/bob-alien/ (or https://tuannx.github.io/bob-alien/llms.txt) and https://tuannx.github.io/bob-alien/AGENTS.md for the bob-alien repository (https://github.com/tuannx/bob-alien). Identify or ask what I am building (CAD/STEP part, studio render, rigged FBX/GLB game asset, procedural scene, or engine contribution), then onboard me with only the exact files, commands, recipes, invariants, and verification checks I need.
 > ```
 
 Pure, native **Alien (`.aln`)** rewrite of [`Bndrwe/bob`](https://github.com/Bndrwe/bob) **`v1.3.1`** with **v8 Agentic DX**, **analytic B-Rep STEP AP214**, **pure-Alien FBX 7.4 overlay**, and **11-tool MCP server** (`26` modules, `55,682` LOC, `24/24` non-CLI `--caps none --strict-types`, formally verified [`src/bob_kernel.aln`](src/bob_kernel.aln)).

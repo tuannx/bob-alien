@@ -1,11 +1,11 @@
 # bob-alien — Full Agent Context Manifest (`llms-full.txt`)
 
-Single-fetch machine-readable reference for AI agents onboarding developers onto `/home/antigravity/bob-alien`. Concise index: [`llms.txt`](llms.txt). Human + headless-agent home page: [`index.html`](index.html). Contract: [`AGENTS.md`](AGENTS.md).
+Single-fetch machine-readable reference for AI agents onboarding developers onto `bob-alien` (`https://github.com/tuannx/bob-alien`). Concise index: [`https://tuannx.github.io/bob-alien/llms.txt`](https://tuannx.github.io/bob-alien/llms.txt). Live showcase & agent home: [`https://tuannx.github.io/bob-alien/`](https://tuannx.github.io/bob-alien/). Contract: [`https://tuannx.github.io/bob-alien/AGENTS.md`](https://tuannx.github.io/bob-alien/AGENTS.md).
 
 ## 1. Identity, CLI & v8 Agentic DX Contract
 
 - **Project:** `bob-alien` — pure native Alien (`.aln`) rewrite of `https://github.com/Bndrwe/bob` (`v1.3.1`, commit `3cf0390`).
-- **Workspace:** `/home/antigravity/bob-alien` (local git repo; no remote attached yet).
+- **Repository:** `https://github.com/tuannx/bob-alien` (live docs: `https://tuannx.github.io/bob-alien/`).
 - **Upstream references (read-only):** `/home/antigravity/ref/bin/bob-v1.3` (`1,253,449 B`), `/home/antigravity/ref/bin/bob-v1.3.1` (`1,273,785 B`), `/home/antigravity/ref/bob`, `/home/antigravity/ref/bob-v131`.
 - **Alien toolchains:**
   - Unified release build compiler: `/home/antigravity/.alien/v0.1.1/alien` (`alien v0.1.1`, `Makefile` default `ALIEN_HOME`, builds all `14` static zero-dep `build/bob-*` binaries incl. `build/bob-alien-fbx`).

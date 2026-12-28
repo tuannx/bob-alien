@@ -1089,7 +1089,7 @@
             <span class="pill">#1 P6 Agentic DX &middot; 91.5</span>
           </div>
           <div class="code-row">
-            <pre tabindex="0" role="region" aria-label="Agent onboarding prompt"><code id="hero-prompt">Read index.html (or llms.txt) and AGENTS.md in bob-alien. Identify or ask what I am building (CAD/STEP part, studio render, rigged FBX/GLB game asset, procedural scene, or engine contribution), then onboard me with only the exact commands, recipes, invariants, and verification checks I need.</code></pre>
+            <pre tabindex="0" role="region" aria-label="Agent onboarding prompt"><code id="hero-prompt">Read https://tuannx.github.io/bob-alien/ (or https://tuannx.github.io/bob-alien/llms.txt) and https://tuannx.github.io/bob-alien/AGENTS.md for the bob-alien repository (https://github.com/tuannx/bob-alien). Identify or ask what I am building (CAD/STEP part, studio render, rigged FBX/GLB game asset, procedural scene, or engine contribution), then onboard me with only the exact commands, recipes, invariants, and verification checks I need.</code></pre>
             <span class="copy">
               <button type="button" class="copy-button" command="--copy" commandfor="hero-prompt" aria-label="Copy agent onboarding prompt">
                 <svg class="icon-copy" aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
@@ -1453,7 +1453,7 @@
           <div class="panel-inner">
             <div class="panel-full">
               <div class="code-row">
-                <pre tabindex="0" role="region" aria-label="3D CAD App Builder prompt"><code id="prompt-user">Onboard me on bob-alien as an end-user 3D/CAD/Agentic DX builder (route: user). Read llms.txt only — do not browse src/. Show me `bob grammar` (GBNF), `bob spec --json`, `bob check --json --perturb-eps 1e-4`, `bob diff --json`, `--strict-rollback`, `--step-mode analytic`, `build/bob-alien-fbx`, and `./build/bob-mcp` (11 tools).</code></pre>
+                <pre tabindex="0" role="region" aria-label="3D CAD App Builder prompt"><code id="prompt-user">Onboard me on bob-alien (https://github.com/tuannx/bob-alien) as an end-user 3D/CAD/Agentic DX builder (route: user). Read https://tuannx.github.io/bob-alien/llms.txt only — do not browse src/. Show me `bob grammar` (GBNF), `bob spec --json`, `bob check --json --perturb-eps 1e-4`, `bob diff --json`, `--strict-rollback`, `--step-mode analytic`, `build/bob-alien-fbx`, and `./build/bob-mcp` (11 tools).</code></pre>
                 <span class="copy">
                   <button type="button" class="copy-button" command="--copy" commandfor="prompt-user" aria-label="Copy app builder prompt">
                     <svg class="icon-copy" aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
@@ -1487,7 +1487,7 @@
           <div class="panel-inner">
             <div class="panel-full">
               <div class="code-row">
-                <pre tabindex="0" role="region" aria-label="Core Contributor prompt"><code id="prompt-core">Onboard me on bob-alien as a core Alien contributor (route: core). Read AGENTS.md and src/README.md (26 modules, 55,682 LOC). Confirm all hard invariants (`bob_kernel.aln` immutable, 24/24 `--caps none`, unique `*-vec-set`, INT61, `with-arena` exit reset), then ask which layer I am editing.</code></pre>
+                <pre tabindex="0" role="region" aria-label="Core Contributor prompt"><code id="prompt-core">Onboard me on bob-alien (https://github.com/tuannx/bob-alien) as a core Alien contributor (route: core). Read https://tuannx.github.io/bob-alien/AGENTS.md and https://tuannx.github.io/bob-alien/src/README.md (26 modules, 55,682 LOC). Confirm all hard invariants (`src/bob_kernel.aln` immutable, 24/24 `--caps none`, unique `*-vec-set`, INT61, `with-arena` exit reset), then ask which layer I am editing.</code></pre>
                 <span class="copy">
                   <button type="button" class="copy-button" command="--copy" commandfor="prompt-core" aria-label="Copy core contributor prompt">
                     <svg class="icon-copy" aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
@@ -1521,7 +1521,7 @@
           <div class="panel-inner">
             <div class="panel-full">
               <div class="code-row">
-                <pre tabindex="0" role="region" aria-label="Perf and Memory Engineer prompt"><code id="prompt-perf">Onboard me on bob-alien as a perf &amp; memory engineer (route: perf). Read vitals/VITALS.md, vitals/ISSUES_PLAN.md, and vitals/COMPETITOR_BENCHMARK_30_AXES.md (83.17 vs 86.71). Focus on open ISSUE-02 (-O2 binary 9.00 MB vs 5.5 MB; -Os 4.03 MB; cold RSS 4.40 MB) and ISSUE-04 (PT wall; dn_off user_ratio 1.82x).</code></pre>
+                <pre tabindex="0" role="region" aria-label="Perf and Memory Engineer prompt"><code id="prompt-perf">Onboard me on bob-alien (https://github.com/tuannx/bob-alien) as a perf &amp; memory engineer (route: perf). Read https://tuannx.github.io/bob-alien/vitals/VITALS.md, https://tuannx.github.io/bob-alien/vitals/ISSUES_PLAN.md, and https://tuannx.github.io/bob-alien/vitals/COMPETITOR_BENCHMARK_30_AXES.md (83.17 vs 86.71). Focus on open ISSUE-02 (-O2 binary 9.00 MB vs 5.5 MB; -Os 4.03 MB; cold RSS 4.40 MB) and ISSUE-04 (PT wall; dn_off user_ratio 1.82x).</code></pre>
                 <span class="copy">
                   <button type="button" class="copy-button" command="--copy" commandfor="prompt-perf" aria-label="Copy perf engineer prompt">
                     <svg class="icon-copy" aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
@@ -1555,7 +1555,7 @@
           <div class="panel-inner">
             <div class="panel-full">
               <div class="code-row">
-                <pre tabindex="0" role="region" aria-label="QA and Verification Auditor prompt"><code id="prompt-qa">Onboard me on bob-alien as a QA &amp; verification auditor (route: qa). Read tests/README.md, tools/README.md, and vitals/README.md. Verify `bob_kernel.aln` SHA-256 immutability, run pure-Alien red-team/stress/MCP/FBX/v8 suites, and report exact metrics with zero fabricated passes.</code></pre>
+                <pre tabindex="0" role="region" aria-label="QA and Verification Auditor prompt"><code id="prompt-qa">Onboard me on bob-alien (https://github.com/tuannx/bob-alien) as a QA &amp; verification auditor (route: qa). Read https://tuannx.github.io/bob-alien/tests/README.md, https://tuannx.github.io/bob-alien/tools/README.md, and https://tuannx.github.io/bob-alien/vitals/README.md. Verify `src/bob_kernel.aln` SHA-256 immutability, run pure-Alien red-team/stress/MCP/FBX/v8 suites, and report exact metrics with zero fabricated passes.</code></pre>
                 <span class="copy">
                   <button type="button" class="copy-button" command="--copy" commandfor="prompt-qa" aria-label="Copy QA auditor prompt">
                     <svg class="icon-copy" aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
@@ -1589,7 +1589,7 @@
           <div class="panel-inner">
             <div class="panel-full">
               <div class="code-row">
-                <pre tabindex="0" role="region" aria-label="Render and Graphics Integrator prompt"><code id="prompt-render">Onboard me on bob-alien as a render &amp; graphics integrator (route: render). Read src/README.md#render, then inspect src/bob_render_draw.aln (--fast 8x MSAA), src/bob_render.aln (4-core PT, flat stk[604..679], weather, fur rest/turns/bind, 21-tap DN), and src/bob_render_bvh.aln (SAH bit-bins, hair BVH). Keep determinism bit-exact across threads.</code></pre>
+                <pre tabindex="0" role="region" aria-label="Render and Graphics Integrator prompt"><code id="prompt-render">Onboard me on bob-alien (https://github.com/tuannx/bob-alien) as a render &amp; graphics integrator (route: render). Read https://tuannx.github.io/bob-alien/src/README.md#render, then inspect src/bob_render_draw.aln (--fast 8x MSAA), src/bob_render.aln (4-core PT, flat stk[604..679], weather, fur rest/turns/bind, 21-tap DN), and src/bob_render_bvh.aln (SAH bit-bins, hair BVH). Keep determinism bit-exact across threads.</code></pre>
                 <span class="copy">
                   <button type="button" class="copy-button" command="--copy" commandfor="prompt-render" aria-label="Copy render integrator prompt">
                     <svg class="icon-copy" aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
@@ -2263,8 +2263,8 @@ OPEN_ISSUES=ISSUE-02(P1 -O2 ELF 9.00MB vs 5.5MB; cold RSS 4.40MB ok), ISSUE-04(P
 
       // 6. Full EN/VI toggle
       const prompts = {
-        en: 'Read index.html (or llms.txt) and AGENTS.md in bob-alien. Identify or ask what I am building (CAD/STEP part, studio render, rigged FBX/GLB game asset, procedural scene, or engine contribution), then onboard me with only the exact commands, recipes, invariants, and verification checks I need.',
-        vi: 'Hãy đọc index.html (hoặc llms.txt) và AGENTS.md trong repo bob-alien. Xác định hoặc hỏi nhanh tôi đang làm ứng dụng gì (mô hình CAD/STEP, ảnh render studio, asset game FBX/GLB có xương, cảnh thủ tục, hay đóng góp engine), sau đó điều hướng tôi đúng lệnh, ví dụ, bất biến và bước kiểm chứng cần thiết.',
+        en: 'Read https://tuannx.github.io/bob-alien/ (or https://tuannx.github.io/bob-alien/llms.txt) and https://tuannx.github.io/bob-alien/AGENTS.md for the bob-alien repository (https://github.com/tuannx/bob-alien). Identify or ask what I am building (CAD/STEP part, studio render, rigged FBX/GLB game asset, procedural scene, or engine contribution), then onboard me with only the exact commands, recipes, invariants, and verification checks I need.',
+        vi: 'Hãy đọc https://tuannx.github.io/bob-alien/ (hoặc https://tuannx.github.io/bob-alien/llms.txt) và https://tuannx.github.io/bob-alien/AGENTS.md của repo bob-alien (https://github.com/tuannx/bob-alien). Xác định hoặc hỏi nhanh tôi đang làm ứng dụng gì (mô hình CAD/STEP, ảnh render studio, asset game FBX/GLB có xương, cảnh thủ tục, hay đóng góp engine), sau đó điều hướng tôi đúng lệnh, ví dụ, bất biến và bước kiểm chứng cần thiết.',
       };
       const heroPrompt = document.getElementById('hero-prompt');
       const btnEn = document.getElementById('lang-en');

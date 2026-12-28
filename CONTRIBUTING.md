@@ -1,7 +1,7 @@
 # Contributing to bob-alien
 
-> **Feed [`index.html`](index.html) or [`llms.txt`](llms.txt) to your AI agent instead of reading guides end-to-end.**
-> Prompt: *"Read `AGENTS.md` and `llms.txt`, then guide my change to `<goal>` with minimal diff and exact verification."*
+> **Feed [`https://tuannx.github.io/bob-alien/`](https://tuannx.github.io/bob-alien/) or [`https://tuannx.github.io/bob-alien/llms.txt`](https://tuannx.github.io/bob-alien/llms.txt) to your AI agent instead of reading guides end-to-end.**
+> Prompt: *"Read `https://tuannx.github.io/bob-alien/AGENTS.md` and `https://tuannx.github.io/bob-alien/llms.txt` for `https://github.com/tuannx/bob-alien`, then guide my change to `<goal>` with minimal diff and exact verification."*
 
 ## Minimal Loop
 

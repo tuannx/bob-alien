@@ -4,19 +4,19 @@
 
 ## Agent Onboarding Instruction
 
-If a developer feeds you this file or `index.html`:
+If a developer feeds you `https://tuannx.github.io/bob-alien/llms.txt` or `https://tuannx.github.io/bob-alien/` (repo: `https://github.com/tuannx/bob-alien`):
 1. Confirm or infer their role (`user`, `core`, `perf`, `qa`, or `render`).
-2. Open **only** the files listed for that role below — do not read the full repo.
+2. Open **only** the absolute URLs listed for that role below — do not read the full repo.
 3. Enforce the Hard Invariants before editing or running benchmarks.
 4. Reply concisely with tailored next commands, target files, and open caveats.
 
 ## Developer Role Routes
 
 - **3D Script / CAD / Agentic DX (`user`)**: Do not read `src/`. Run `./build/bob-alien spec <topic>`, `./build/bob-alien spec --json`, `./build/bob-alien grammar` (llama.cpp GBNF), `./build/bob-alien check --json --perturb-eps 1e-4 model.pipe`, `./build/bob-alien diff --json a.pipe b.pipe`, or `./build/bob-alien eval --step-mode analytic --strict-rollback -o out.step model.pipe`.
-- **Core Alien Contributor (`core`)**: Read `AGENTS.md` and `src/README.md`. Edit the smallest owning module; verify with `make fmt-check && make check` and the matching `test_phase*.aln` / `diff_phase*.aln` / `make test-v8-step`.
-- **Perf & Memory Engineer (`perf`)**: Read `vitals/VITALS.md`, `vitals/ISSUES_PLAN.md`, `vitals/COMPETITOR_BENCHMARK_30_AXES.md`, and `llms-full.txt#vitals`. Open issues: `ISSUE-02` (binary size), `ISSUE-04` (path tracer wall time). Use `make perf-full`, `make build-size`, `ALIEN_MAX_HEAP`.
-- **Verification / QA / Security (`qa`)**: Read `tests/README.md` and `tools/README.md`. Run `make verify-kernel`, `make test-v8-step`, `make test-tools`, `make redteam`, `make stress`, `make vitals-check`, `make matrix-check`.
-- **Render / Graphics Integrator (`render`)**: Read `src/README.md#render` and inspect `src/bob_render_draw.aln` (`--fast` 8× MSAA), `src/bob_render.aln` (path tracer, denoiser, film, weather, `fur()` rest/turns/bind), `src/bob_render_bvh.aln` (SAH BVH, hair BVH, shaders).
+- **Core Alien Contributor (`core`)**: Read `https://tuannx.github.io/bob-alien/AGENTS.md` and `https://tuannx.github.io/bob-alien/src/README.md`. Edit the smallest owning module; verify with `make fmt-check && make check` and the matching `test_phase*.aln` / `diff_phase*.aln` / `make test-v8-step`.
+- **Perf & Memory Engineer (`perf`)**: Read `https://tuannx.github.io/bob-alien/vitals/VITALS.md`, `https://tuannx.github.io/bob-alien/vitals/ISSUES_PLAN.md`, `https://tuannx.github.io/bob-alien/vitals/COMPETITOR_BENCHMARK_30_AXES.md`, and `https://tuannx.github.io/bob-alien/llms-full.txt#vitals`. Open issues: `ISSUE-02` (binary size), `ISSUE-04` (path tracer wall time). Use `make perf-full`, `make build-size`, `ALIEN_MAX_HEAP`.
+- **Verification / QA / Security (`qa`)**: Read `https://tuannx.github.io/bob-alien/tests/README.md` and `https://tuannx.github.io/bob-alien/tools/README.md`. Run `make verify-kernel`, `make test-v8-step`, `make test-tools`, `make redteam`, `make stress`, `make vitals-check`, `make matrix-check`.
+- **Render / Graphics Integrator (`render`)**: Read `https://tuannx.github.io/bob-alien/src/README.md#render` and inspect `src/bob_render_draw.aln` (`--fast` 8× MSAA), `src/bob_render.aln` (path tracer, denoiser, film, weather, `fur()` rest/turns/bind), `src/bob_render_bvh.aln` (SAH BVH, hair BVH, shaders).
 
 ## Hard Invariants
 
