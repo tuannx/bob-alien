@@ -35,8 +35,9 @@ If a developer feeds you `https://tuannx.github.io/bob-alien/llms.txt` or `https
 - [Contributing](CONTRIBUTING.md): Minimal edit-verify-report loop
 - [Source Map](src/README.md): 26 `.aln` modules grouped by layer (`55,682` LOC)
 - [Test Suites](tests/README.md): Pure-Alien unit, diff, `test_v8_agentic_step.aln`, red-team (`477`), stress (`134`), `audit_bench.aln` + external `18/18` upstream
-- [Tools & MCP](tools/README.md): Pure-Alien `build/bob-mcp`, `build/bob-live`, `build/bob-fbx-build`, `build/bob-cad`, `build/bob-glb-*`, `build/bob-vitals`, `build/bob-matrix` (+ `tools/blender/*.py` for `bpy`)
-- [Vitals & Scorecard](vitals/README.md): `VITALS.md`, `ISSUES_PLAN.md`, `COMPETITOR_BENCHMARK_30_AXES.md`, `competitor_matrix_30_axes.json`
+- [Tools & MCP](https://tuannx.github.io/bob-alien/tools/README.md): Pure-Alien `build/bob-mcp`, `build/bob-live`, `build/bob-fbx-build`, `build/bob-cad`, `build/bob-glb-*`, `build/bob-vitals`, `build/bob-matrix` (+ `tools/blender/*.py` for `bpy`)
+- [MCP Connection Guide & Playbook](https://tuannx.github.io/bob-alien/tools/mcp/README.md): `mcpServers` JSON configs, `BOB_FBX=1`, verified stdio smoke tests, 11-tool parameter table, zero-trust agent loop
+- [Vitals & Scorecard](https://tuannx.github.io/bob-alien/vitals/README.md): `VITALS.md`, `ISSUES_PLAN.md`, `COMPETITOR_BENCHMARK_30_AXES.md`, `competitor_matrix_30_axes.json`
 
 ## Latest Verified Snapshot (`v8-beyond-all` + pure-Alien `v0.1.1` toolchain)
 
@@ -49,5 +50,5 @@ If a developer feeds you `https://tuannx.github.io/bob-alien/llms.txt` or `https
 
 - `./build/bob-alien grammar` | `spec [--json|--gbnf] [topic]` | `check [--json] [--perturb-eps F] [--min-clearance MM] [--assert-watertight] [--strict-rollback] <file>` | `diff [--json] <a> <b>`
 - `./build/bob-alien eval [--step-mode auto|analytic|faceted] [--strict-rollback] [--fast] [-o out.TYPE] <file>`
-- `./build/bob-mcp` (`11` tools, `4,641` compact schema chars, `0.37 ms` `--version`) | `make build-fbx` (`build/bob-alien-fbx`) | `./build/bob-live <file>`
+- `./build/bob-mcp` (`11` tools, `4,641` compact schema chars, `0.37 ms` `--version`; guide: `https://tuannx.github.io/bob-alien/tools/mcp/README.md`) | `make build-fbx` (`build/bob-alien-fbx`) | `./build/bob-live <file>`
 - `make build build-tools` | `make build-size` | `make check` | `make fmt-check` | `make verify-kernel` | `make test test-tools test-v8-step` | `make redteam` | `make stress` | `make perf-full` | `make vitals` | `make matrix-check`

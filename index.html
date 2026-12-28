@@ -1061,6 +1061,7 @@
             <li><a href="#viewport" data-en="3D Viewport" data-vi="Xoay 3D">3D Viewport</a></li>
             <li><a href="#gallery" data-en="Gallery" data-vi="Thư viện">Gallery</a></li>
             <li><a href="#labs" data-en="Proof Labs" data-vi="Thí nghiệm">Proof Labs</a></li>
+            <li><a href="#mcp">MCP</a></li>
             <li><a href="#onboard" data-en="Agent Onboard" data-vi="Onboard Agent">Agent Onboard</a></li>
             <li><a href="llms.txt">llms.txt</a></li>
           </ul>
@@ -1425,6 +1426,72 @@
           </div>
           <p class="app-desc" id="ci-note" data-en="Perturbation-stable (1e-4), 1 watertight shell, 0 near misses, exit_code=0." data-vi="Ổn định qua nhiễu 1e-4, 1 vỏ kín nước, 0 va chạm hở, exit_code=0.">Perturbation-stable (1e-4), 1 watertight shell, 0 near misses, exit_code=0.</p>
           <pre class="json-pre" tabindex="0" role="region" aria-label="Real JSON output from bob-alien"><code id="ci-json">{&quot;ok&quot;:true,&quot;verdict&quot;:&quot;VERIFIED_WATERTIGHT&quot;,&quot;exit_code&quot;:0,&quot;errors&quot;:[],&quot;warnings&quot;:[],&quot;scene&quot;:{&quot;parts&quot;:1,&quot;faces&quot;:136,&quot;verts&quot;:136,&quot;watertight&quot;:true,&quot;bbox&quot;:[[-25,-17,-5],[25,17,11]],&quot;volume&quot;:18274,&quot;near_misses&quot;:0,&quot;empty&quot;:false}}</code></pre>
+        </article>
+      </div>
+    </section>
+
+    <!-- MCP Quick Connect Section -->
+    <section id="mcp" aria-labelledby="mcp-heading">
+      <div class="section-head">
+        <div>
+          <h2 id="mcp-heading" data-en="Connect Your Agent via MCP (11 Tools · 0.37 ms Startup)" data-vi="Kết nối AI Agent qua MCP (11 Tool · 0.37 ms khởi động)">Connect Your Agent via MCP (11 Tools &middot; 0.37 ms Startup)</h2>
+          <p class="section-intro" data-en="Pure-Alien stdio JSON-RPC 2.0 server supporting MCP 2026-07-28 and 2025-11-25..2024-11-05. Full tool table, FBX config, and zero-trust loop live in tools/mcp/README.md." data-vi="Server MCP stdio JSON-RPC 2.0 thuần Alien, hỗ trợ MCP 2026-07-28 và 2025-11-25..2024-11-05. Xem đủ bảng 11 tool, cấu hình FBX và playbook trong tools/mcp/README.md.">
+            Pure-Alien stdio JSON-RPC 2.0 server supporting MCP <code>2026-07-28</code> and <code>2025-11-25</code>..<code>2024-11-05</code>. Full tool table, FBX config, and zero-trust loop live in <a href="https://tuannx.github.io/bob-alien/tools/mcp/README.md" style="color:var(--accent-ink);font-weight:600;">tools/mcp/README.md</a>.
+          </p>
+        </div>
+        <a class="mini-btn" href="https://tuannx.github.io/bob-alien/tools/mcp/README.md" style="text-decoration:none;" data-en="Full MCP Guide" data-vi="Xem guide MCP đầy đủ">Full MCP Guide</a>
+      </div>
+
+      <div class="labs-grid">
+        <article class="lab-card" aria-labelledby="mcp-cfg-title">
+          <div class="app-card-top">
+            <span class="app-tag" data-en="1 · mcpServers Config" data-vi="1 · Cấu hình mcpServers">1 &middot; mcpServers Config</span>
+            <span class="pill">stdio &middot; 4.6k schema</span>
+          </div>
+          <h3 id="mcp-cfg-title" data-en="Claude Desktop, Cursor, Antigravity or any stdio client" data-vi="Claude Desktop, Cursor, Antigravity hoặc client stdio bất kỳ">Claude Desktop, Cursor, Antigravity or any stdio client</h3>
+          <div class="code-row nowrap">
+            <pre tabindex="0" role="region" aria-label="MCP client JSON config"><code id="mcp-json-cfg">{
+  "mcpServers": {
+    "bob-alien": {
+      "command": "/ABS/PATH/TO/bob-alien/build/bob-mcp",
+      "env": {
+        "BOB": "/ABS/PATH/TO/bob-alien/build/bob-alien",
+        "BOB_MCP_DIR": "/ABS/PATH/TO/your-cad-workspace",
+        "BOB_MCP_TIMEOUT": "120"
+      }
+    }
+  }
+}</code></pre>
+            <span class="copy">
+              <button type="button" class="copy-button" command="--copy" commandfor="mcp-json-cfg" aria-label="Copy MCP JSON config">
+                <svg class="icon-copy" aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                <svg class="icon-check" aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M20 6 9 17l-5-5"/></svg>
+                <span>Copy</span>
+              </button>
+              <span class="tip" role="status"></span>
+            </span>
+          </div>
+          <p class="app-desc" data-en="Set BOB_FBX=1 and point BOB to build/bob-alien-fbx to enable .fbx export and shapes." data-vi="Đặt BOB_FBX=1 và trỏ BOB sang build/bob-alien-fbx để mở xuất .fbx và shapes.">Set <code>BOB_FBX=1</code> and point <code>BOB</code> to <code>build/bob-alien-fbx</code> to enable <code>.fbx</code> export and <code>shapes</code>.</p>
+        </article>
+
+        <article class="lab-card" aria-labelledby="mcp-prompt-title">
+          <div class="app-card-top">
+            <span class="app-tag" data-en="2 · Agent Setup Prompt" data-vi="2 · Prompt cài đặt cho Agent">2 &middot; Agent Setup Prompt</span>
+            <span class="pill">Absolute URLs</span>
+          </div>
+          <h3 id="mcp-prompt-title" data-en="Copy straight into your AI coding agent" data-vi="Copy dán thẳng vào AI agent của bạn">Copy straight into your AI coding agent</h3>
+          <div class="code-row">
+            <pre tabindex="0" role="region" aria-label="MCP agent setup prompt"><code id="mcp-agent-prompt">Read https://tuannx.github.io/bob-alien/tools/mcp/README.md and https://tuannx.github.io/bob-alien/llms.txt for https://github.com/tuannx/bob-alien. Connect build/bob-mcp to my MCP client (Claude Desktop, Cursor, Claude Code, or Antigravity), run the verified check smoke test (expect VERIFIED_WATERTIGHT), then follow the zero-trust loop: grammar/spec -> checkpoint -> check -> diff -> export_step_analytic / render -> rollback on failure.</code></pre>
+            <span class="copy">
+              <button type="button" class="copy-button" command="--copy" commandfor="mcp-agent-prompt" aria-label="Copy MCP setup prompt">
+                <svg class="icon-copy" aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                <svg class="icon-check" aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M20 6 9 17l-5-5"/></svg>
+                <span>Copy</span>
+              </button>
+              <span class="tip" role="status"></span>
+            </span>
+          </div>
+          <p class="app-desc" data-en="Zero-trust loop: grammar/spec → checkpoint → check → diff → export_step_analytic / render → rollback." data-vi="Vòng lặp chuẩn: grammar/spec → checkpoint → check → diff → export_step_analytic / render → rollback.">Zero-trust loop: <code>grammar</code>/<code>spec</code> &rarr; <code>checkpoint</code> &rarr; <code>check</code> &rarr; <code>diff</code> &rarr; <code>export_step_analytic</code> / <code>render</code> &rarr; <code>rollback</code>.</p>
         </article>
       </div>
     </section>

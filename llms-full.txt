@@ -20,8 +20,9 @@ Single-fetch machine-readable reference for AI agents onboarding developers onto
   - `--step-mode auto|analytic|faceted` (default `faceted` for `test_step.py 6/6` compat): `analytic` lifts `PLANE`, `CYLINDRICAL_SURFACE`, `SPHERICAL_SURFACE`, `CONICAL_SURFACE` (`rel_err < 1e-4`, `0` dangling `#id` refs; torus & low-res curved meshes fall back to `PLANE`). Attaches `"step_brep":{planes,cylinders,spheres,cones,faceted_fallback,lifted_face_ratio,step_bytes}` under `--json`.
   - `bob render --out f.png|.gif|.y4m [options] script` · `bob inspect [--json] FILE` · `bob convert IN OUT... [--from U] [--to U]` · `bob version` (`bob 1.3.1`).
   - Formats: `glb|stl|obj|3mf|step|usdz|usda|ply|off|amf|dae|x3d|wrl|svg|png|gif|y4m` (+ `fbx` via `build/bob-alien-fbx`, `units() != "m"` wraps GLB roots in `"units"` metre scale node).
-- **MCP Server (`tools/mcp/bob_mcp.aln` → `build/bob-mcp`, static zero-dep Alien, `11` tools, `4,641` compact / `5,005` default schema chars, `0.37 ms` `--version`):**
-  - `spec` (+`json`/`gbnf`), `grammar`, `eval` (+`strict_rollback`/`assert_watertight`/`min_clearance`/`step_mode`), `check` (+`perturb_eps`/`auto_rollback`), `diff` (+`from_checkpoint`), `checkpoint`, `rollback`, `export_step_analytic`, `render` (+`strict_rollback`), `live_preview` (spawns `build/bob-live`), `inspect`.
+- **MCP Server (`tools/mcp/bob_mcp.aln` → `build/bob-mcp`, static zero-dep Alien, `11` tools, `4,641` compact / `5,005` default schema chars, `0.37 ms` `--version`; guide: `https://tuannx.github.io/bob-alien/tools/mcp/README.md`):**
+  - Protocols: `2026-07-28` (`server/discover`), `2025-11-25`..`2024-11-05` (`initialize`). Env: `BOB`, `BOB_MCP_DIR`, `BOB_MCP_TIMEOUT` (`120`/`900`), `BOB_FBX=1` (adds `shapes` to `eval` + `.fbx`).
+  - Tools: `spec` (+`json`/`gbnf`), `grammar`, `eval` (+`strict_rollback`/`assert_watertight`/`min_clearance`/`step_mode`), `check` (+`perturb_eps`/`auto_rollback`), `diff` (+`from_checkpoint`), `checkpoint`, `rollback`, `export_step_analytic`, `render` (+`strict_rollback`), `live_preview` (spawns `build/bob-live`), `inspect`.
 
 ## 2. All 26 Source Modules (`55,682` LOC)
 
