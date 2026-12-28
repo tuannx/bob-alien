@@ -1,0 +1,5 @@
+# ISS 3D-Printed Ratchet Wrench — NASA 3D Resources (JSC) (Public Domain)
+# Source: https://raw.githubusercontent.com/nasa/NASA-3D-Resources/master/3D%20Printing/International%20Space%20Station%20Tools/wrench.stl
+# In-repo GLB: nasa_iss_wrench.glb | Full-res (0.31 MB): https://github.com/tuannx/bob-alien/releases/download/datasets-v1/nasa_iss_wrench.glb
+model = load("nasa_iss_wrench.glb") | mat("steel")
+render(size=(400, 300), spp=12, view="iso")

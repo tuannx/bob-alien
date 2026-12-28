@@ -1,0 +1,995 @@
+{
+  "generator": "bob-alien v9-wave2 (pure Alien v0.1.1)",
+  "count": 15,
+  "datasets": [
+    {
+      "id": "nasa_pillars_of_creation",
+      "title": "Pillars of Creation (Full)",
+      "category": "Space/Astrophysics",
+      "source": "NASA 3D Resources",
+      "license": "Public Domain",
+      "source_url": "https://raw.githubusercontent.com/nasa/NASA-3D-Resources/master/3D%20Printing/Pillars%20of%20Creation/Pillars%20of%20Creation%20(full).stl",
+      "raw": {
+        "filename": "nasa_pillars_of_creation.stl",
+        "format": "stl",
+        "bytes": 52041984,
+        "sha256": "d6c9f77a9b5f9a9c7c60a1f8ed7d2dc875d70ba205ae4896bad4f98da594f522",
+        "faces": 1040834,
+        "verts": 520365,
+        "watertight": true,
+        "components": 3,
+        "genus": 29,
+        "volume": 146014.00329493187,
+        "bbox_min": [
+          -56.651405334472656,
+          -91.54601287841797,
+          -3.3208673000335693
+        ],
+        "bbox_max": [
+          53.505775451660156,
+          92.81515502929688,
+          103.16708374023438
+        ]
+      },
+      "full_glb": {
+        "file": "nasa_pillars_of_creation.glb",
+        "bytes": 25337472,
+        "sha256": "c91348c11233537e4a6584cbc5b68628e91aa088640c669d92ccb32a48ef3202",
+        "ratio_vs_raw": 2.05,
+        "convert_wall_ms": 3363.2,
+        "convert_rss_mb": 990.7,
+        "swaps": 0,
+        "majflt": 0,
+        "winding_repaired": false,
+        "repaired_volume": null,
+        "repaired_watertight": null,
+        "release_url": "https://github.com/tuannx/bob-alien/releases/download/datasets-v1/nasa_pillars_of_creation.glb"
+      },
+      "repo_lod": {
+        "status": "skipped",
+        "reason": "timeout>75s",
+        "wall_ms": 75005.3
+      },
+      "export_3mf": null,
+      "render": {
+        "file": "nasa_pillars_of_creation.png",
+        "bytes": 31967,
+        "wall_ms": 5601.2
+      },
+      "material_preset": "clay",
+      "repo_glb_path": null
+    },
+    {
+      "id": "nasa_moon_tycho",
+      "title": "Moon \u2014 Tycho Crater",
+      "category": "Planetary Terrain",
+      "source": "NASA 3D Resources",
+      "license": "Public Domain",
+      "source_url": "https://raw.githubusercontent.com/nasa/NASA-3D-Resources/master/3D%20Printing/Moon%20-%20Tycho/Moon%20-%20Tycho.stl",
+      "raw": {
+        "filename": "nasa_moon_tycho.stl",
+        "format": "stl",
+        "bytes": 47500084,
+        "sha256": "2d8b69f5d0ddc6b4c020da465744a4c1b91d177953ea419c68ae46408accbdf0",
+        "faces": 950000,
+        "verts": 475002,
+        "watertight": true,
+        "components": 1,
+        "genus": 0,
+        "volume": 1852254.724597391,
+        "bbox_min": [
+          -152,
+          -152,
+          -13.162647247314453
+        ],
+        "bbox_max": [
+          152,
+          152,
+          13.181564331054688
+        ]
+      },
+      "full_glb": {
+        "file": "nasa_moon_tycho.glb",
+        "bytes": 22959452,
+        "sha256": "ba443fb79243819dc91a02338fa08607f1b899c02ce92f4f63dc5f4d2a5de3fb",
+        "ratio_vs_raw": 2.07,
+        "convert_wall_ms": 3935.7,
+        "convert_rss_mb": 1180.2,
+        "swaps": 0,
+        "majflt": 0,
+        "winding_repaired": false,
+        "repaired_volume": null,
+        "repaired_watertight": null,
+        "release_url": "https://github.com/tuannx/bob-alien/releases/download/datasets-v1/nasa_moon_tycho.glb"
+      },
+      "repo_lod": {
+        "file": "nasa_moon_tycho_lod.glb",
+        "bytes": 550508,
+        "sha256": "f618926dd89920606240cfd56c1c0322e118f7118990cfbc6cdaa272b068e873",
+        "faces": 30000,
+        "watertight": true,
+        "volume": 1852274,
+        "vol_rel_err": 1e-05,
+        "wall_ms": 24061.0,
+        "rss_mb": 717.2,
+        "swaps": 0,
+        "ratio_vs_raw": 86.28
+      },
+      "export_3mf": null,
+      "render": {
+        "file": "nasa_moon_tycho.png",
+        "bytes": 35349,
+        "wall_ms": 721.1
+      },
+      "material_preset": "marble",
+      "repo_glb_path": "datasets/nasa_moon_tycho/nasa_moon_tycho_lod.glb"
+    },
+    {
+      "id": "nasa_asteroid_vesta",
+      "title": "Asteroid 4 Vesta (A)",
+      "category": "Small Body",
+      "source": "NASA 3D Resources (Dawn)",
+      "license": "Public Domain",
+      "source_url": "https://raw.githubusercontent.com/nasa/NASA-3D-Resources/master/3D%20Printing/Asteroid%204%20Vesta%20(A)/Asteroid%204%20Vesta%20(A).stl",
+      "raw": {
+        "filename": "nasa_asteroid_vesta.stl",
+        "format": "stl",
+        "bytes": 40000084,
+        "sha256": "a20fbfc9378398fd157ad0421ceead4dff277f5d545aa7c86d7e14eaa160fe46",
+        "faces": 800000,
+        "verts": 400002,
+        "watertight": true,
+        "components": 1,
+        "genus": 0,
+        "volume": 20843490.442656267,
+        "bbox_min": [
+          -177.496337890625,
+          -178.17236328125,
+          -161.2431640625
+        ],
+        "bbox_max": [
+          177.4990234375,
+          178.1728515625,
+          161.251953125
+        ]
+      },
+      "full_glb": {
+        "file": "nasa_asteroid_vesta.glb",
+        "bytes": 19215592,
+        "sha256": "587bf66a141664b9e710f554dbec11934ae48c25322cfe567b1d522ea5d9ac19",
+        "ratio_vs_raw": 2.08,
+        "convert_wall_ms": 3020.5,
+        "convert_rss_mb": 791.5,
+        "swaps": 0,
+        "majflt": 0,
+        "winding_repaired": false,
+        "repaired_volume": null,
+        "repaired_watertight": null,
+        "release_url": "https://github.com/tuannx/bob-alien/releases/download/datasets-v1/nasa_asteroid_vesta.glb"
+      },
+      "repo_lod": {
+        "file": "nasa_asteroid_vesta_lod.glb",
+        "bytes": 463800,
+        "sha256": "970211fe9448b64bd8c0d30011071cb5e1457a0a3ad088521da9f4c3ba149adf",
+        "faces": 25000,
+        "watertight": true,
+        "volume": 20843093,
+        "vol_rel_err": 1.9e-05,
+        "wall_ms": 16079.6,
+        "rss_mb": 569.4,
+        "swaps": 0,
+        "ratio_vs_raw": 86.24
+      },
+      "export_3mf": null,
+      "render": {
+        "file": "nasa_asteroid_vesta.png",
+        "bytes": 40990,
+        "wall_ms": 803.9
+      },
+      "material_preset": "clay",
+      "repo_glb_path": "datasets/nasa_asteroid_vesta/nasa_asteroid_vesta_lod.glb"
+    },
+    {
+      "id": "nasa_roman_telescope",
+      "title": "Nancy Grace Roman Space Telescope",
+      "category": "Spacecraft",
+      "source": "NASA 3D Resources (GSFC)",
+      "license": "Public Domain",
+      "source_url": "https://raw.githubusercontent.com/nasa/NASA-3D-Resources/master/3D%20Printing/Nancy%20Grace%20Roman%20Space%20Telescope/Nancy%20Grace%20Roman%20Space%20Telescope.stl",
+      "raw": {
+        "filename": "nasa_roman_telescope.stl",
+        "format": "stl",
+        "bytes": 27238784,
+        "sha256": "cda908cfddfacc719a6c0e08720f125009b85b52d138147d2db59a8dbc3b2580",
+        "faces": 544774,
+        "verts": 272179,
+        "watertight": true,
+        "components": 1,
+        "genus": 105,
+        "volume": 361416.464673843,
+        "bbox_min": [
+          -127.8320083618164,
+          -65.75200653076172,
+          -77.26399993896484
+        ],
+        "bbox_max": [
+          120.37600708007812,
+          65.31999969482422,
+          36.00800323486328
+        ]
+      },
+      "full_glb": {
+        "file": "nasa_roman_telescope.glb",
+        "bytes": 14096700,
+        "sha256": "9c96303d895cf0c76ea4ce692ea9c224fb963077cc9a7878de6c381db28ec1a0",
+        "ratio_vs_raw": 1.93,
+        "convert_wall_ms": 1867.2,
+        "convert_rss_mb": 555.6,
+        "swaps": 0,
+        "majflt": 0,
+        "winding_repaired": false,
+        "repaired_volume": null,
+        "repaired_watertight": null,
+        "release_url": "https://github.com/tuannx/bob-alien/releases/download/datasets-v1/nasa_roman_telescope.glb"
+      },
+      "repo_lod": {
+        "file": "nasa_roman_telescope_lod.glb",
+        "bytes": 920404,
+        "sha256": "44d8ec3f2ba329d8f276273ff9e7f02a427bc41916e2104c24db1eca18715f26",
+        "faces": 30000,
+        "watertight": false,
+        "volume": 361387,
+        "vol_rel_err": 8.2e-05,
+        "wall_ms": 28200.8,
+        "rss_mb": 434.5,
+        "swaps": 0,
+        "ratio_vs_raw": 29.59
+      },
+      "export_3mf": null,
+      "render": {
+        "file": "nasa_roman_telescope.png",
+        "bytes": 38325,
+        "wall_ms": 657.0
+      },
+      "material_preset": "aluminum",
+      "repo_glb_path": "datasets/nasa_roman_telescope/nasa_roman_telescope_lod.glb"
+    },
+    {
+      "id": "nasa_dart_spacecraft",
+      "title": "DART Spacecraft",
+      "category": "Spacecraft",
+      "source": "NASA 3D Resources (APL/GSFC)",
+      "license": "Public Domain",
+      "source_url": "https://raw.githubusercontent.com/nasa/NASA-3D-Resources/master/3D%20Printing/Double%20Asteroid%20Redirection%20Test%20(DART)/Double%20Asteroid%20Redirection%20Test%20(DART).stl",
+      "raw": {
+        "filename": "nasa_dart_spacecraft.stl",
+        "format": "stl",
+        "bytes": 22319934,
+        "sha256": "324725ab0595f0d69b4921e2d9521c42cceb0655b157a77b53813b9830d3eaf3",
+        "faces": 446184,
+        "verts": 241380,
+        "watertight": false,
+        "components": 374,
+        "genus": 1087,
+        "volume": 34.786824293945806,
+        "bbox_min": [
+          -20.175785064697266,
+          -0.4649208188056946,
+          -2.928877830505371
+        ],
+        "bbox_max": [
+          20.163448333740234,
+          3.999509334564209,
+          2.5158698558807373
+        ]
+      },
+      "full_glb": {
+        "file": "nasa_dart_spacecraft.glb",
+        "bytes": 12364096,
+        "sha256": "4ebff97a3d48c8f505bcf39405e65d42a3f1206107de6d648bf14de6c0543c3d",
+        "ratio_vs_raw": 1.81,
+        "convert_wall_ms": 1094.7,
+        "convert_rss_mb": 455.4,
+        "swaps": 0,
+        "majflt": 0,
+        "winding_repaired": false,
+        "repaired_volume": null,
+        "repaired_watertight": null,
+        "release_url": "https://github.com/tuannx/bob-alien/releases/download/datasets-v1/nasa_dart_spacecraft.glb"
+      },
+      "repo_lod": {
+        "status": "skipped",
+        "reason": "timeout>75s",
+        "wall_ms": 75076.5
+      },
+      "export_3mf": null,
+      "render": {
+        "file": "nasa_dart_spacecraft.png",
+        "bytes": 16043,
+        "wall_ms": 3098.2
+      },
+      "material_preset": "brushed_steel",
+      "repo_glb_path": null
+    },
+    {
+      "id": "nasa_mars_gale_crater",
+      "title": "Mars \u2014 Gale Crater",
+      "category": "Planetary Terrain",
+      "source": "NASA 3D Resources (JPL)",
+      "license": "Public Domain",
+      "source_url": "https://raw.githubusercontent.com/nasa/NASA-3D-Resources/master/3D%20Printing/Mars%20-%20Gale%20Crater/Mars%20-%20Gale%20Crater.stl",
+      "raw": {
+        "filename": "nasa_mars_gale_crater.stl",
+        "format": "stl",
+        "bytes": 19999984,
+        "sha256": "dfe02253951312bf719a8baab255026aa1221c36bac2ca5773a4aa37b299ba01",
+        "faces": 399998,
+        "verts": 200001,
+        "watertight": true,
+        "components": 1,
+        "genus": 0,
+        "volume": 2209467.5042777457,
+        "bbox_min": [
+          -152,
+          -152,
+          -26.569351196289062
+        ],
+        "bbox_max": [
+          152,
+          152,
+          26.56958770751953
+        ]
+      },
+      "full_glb": {
+        "file": "nasa_mars_gale_crater.glb",
+        "bytes": 9773764,
+        "sha256": "20f80772545e0b814a40d3880cca83c2b4d6bc7fd45b078334fbbadc5d327e09",
+        "ratio_vs_raw": 2.05,
+        "convert_wall_ms": 793.1,
+        "convert_rss_mb": 448.5,
+        "swaps": 0,
+        "majflt": 0,
+        "winding_repaired": false,
+        "repaired_volume": null,
+        "repaired_watertight": null,
+        "release_url": "https://github.com/tuannx/bob-alien/releases/download/datasets-v1/nasa_mars_gale_crater.glb"
+      },
+      "repo_lod": {
+        "file": "nasa_mars_gale_crater_lod.glb",
+        "bytes": 466960,
+        "sha256": "0afb2922db6269645264dc5323299332acd5bbfbae9cda8f415f5bf8e5b46583",
+        "faces": 25000,
+        "watertight": false,
+        "volume": 2209552,
+        "vol_rel_err": 3.8e-05,
+        "wall_ms": 9857.0,
+        "rss_mb": 332.1,
+        "swaps": 0,
+        "ratio_vs_raw": 42.83
+      },
+      "export_3mf": null,
+      "render": {
+        "file": "nasa_mars_gale_crater.png",
+        "bytes": 33718,
+        "wall_ms": 671.4
+      },
+      "material_preset": "brick",
+      "repo_glb_path": "datasets/nasa_mars_gale_crater/nasa_mars_gale_crater_lod.glb"
+    },
+    {
+      "id": "nasa_curiosity_rover",
+      "title": "Mars Curiosity Rover (200uM)",
+      "category": "Rover",
+      "source": "NASA 3D Resources (JPL)",
+      "license": "Public Domain",
+      "source_url": "https://raw.githubusercontent.com/nasa/NASA-3D-Resources/master/3D%20Printing/Curiosity%20Rover%20(Simplified)/Curiosity%20(200uM).stl",
+      "raw": {
+        "filename": "nasa_curiosity_rover.stl",
+        "format": "stl",
+        "bytes": 19247184,
+        "sha256": "baf0e822a46bea22b23a7c0bee968f82d4f309b49c53f7e33fa642a0e176fe8a",
+        "faces": 384538,
+        "verts": 192091,
+        "watertight": true,
+        "components": 25,
+        "genus": 114,
+        "volume": 54088.82631971299,
+        "bbox_min": [
+          -102.01927185058594,
+          -67.13784790039062,
+          0
+        ],
+        "bbox_max": [
+          94.2574462890625,
+          29.55097198486328,
+          32.5
+        ]
+      },
+      "full_glb": {
+        "file": "nasa_curiosity_rover.glb",
+        "bytes": 10710796,
+        "sha256": "b5a59ee5aa0faffdeba0ae3f8e7f0d24206be04b4107bc7c0dbb664c5e48985c",
+        "ratio_vs_raw": 1.8,
+        "convert_wall_ms": 1520.6,
+        "convert_rss_mb": 439.1,
+        "swaps": 0,
+        "majflt": 0,
+        "winding_repaired": false,
+        "repaired_volume": null,
+        "repaired_watertight": null,
+        "release_url": "https://github.com/tuannx/bob-alien/releases/download/datasets-v1/nasa_curiosity_rover.glb"
+      },
+      "repo_lod": {
+        "file": "nasa_curiosity_rover_lod.glb",
+        "bytes": 1170608,
+        "sha256": "625314197c986789180493440b4140c9b3ab3feda6afa53c4e437c87961a6320",
+        "faces": 30000,
+        "watertight": true,
+        "volume": 54066,
+        "vol_rel_err": 0.000422,
+        "wall_ms": 5788.7,
+        "rss_mb": 335.2,
+        "swaps": 0,
+        "ratio_vs_raw": 16.44
+      },
+      "export_3mf": null,
+      "render": {
+        "file": "nasa_curiosity_rover.png",
+        "bytes": 38219,
+        "wall_ms": 638.6
+      },
+      "material_preset": "aluminum",
+      "repo_glb_path": "datasets/nasa_curiosity_rover/nasa_curiosity_rover_lod.glb"
+    },
+    {
+      "id": "nasa_apollo11_landing",
+      "title": "Apollo 11 Landing Site",
+      "category": "Planetary Terrain",
+      "source": "NASA 3D Resources",
+      "license": "Public Domain",
+      "source_url": "https://raw.githubusercontent.com/nasa/NASA-3D-Resources/master/3D%20Printing/Apollo%2011%20-%20Landing%20Site/Apollo%2011%20-%20Landing%20Site.stl",
+      "raw": {
+        "filename": "nasa_apollo11_landing.stl",
+        "format": "stl",
+        "bytes": 7138484,
+        "sha256": "72eae5e493d3966dae392ce7563d66676e5a0b72d9753609d39723c8e84b1c72",
+        "faces": 142540,
+        "verts": 71272,
+        "watertight": true,
+        "components": 1,
+        "genus": 0,
+        "volume": -666251.4664121971,
+        "bbox_min": [
+          -127.75,
+          -127.7500228881836,
+          1.1200833320617676
+        ],
+        "bbox_max": [
+          127.75,
+          127.75,
+          19.842519760131836
+        ]
+      },
+      "full_glb": {
+        "file": "nasa_apollo11_landing.glb",
+        "bytes": 3531768,
+        "sha256": "0a96d295229709e3bc702969e2ab6a0c74c7ee1efd58c5c30b308de341620bb6",
+        "ratio_vs_raw": 2.02,
+        "convert_wall_ms": 872.0,
+        "convert_rss_mb": 352.2,
+        "swaps": 0,
+        "majflt": 0,
+        "winding_repaired": true,
+        "repaired_volume": 666251.4661325074,
+        "repaired_watertight": false,
+        "release_url": "https://github.com/tuannx/bob-alien/releases/download/datasets-v1/nasa_apollo11_landing.glb"
+      },
+      "repo_lod": {
+        "file": "nasa_apollo11_landing_lod.glb",
+        "bytes": 479392,
+        "sha256": "e9cb63cf7fe809cb3ad2e17980f5ea5169d8bae93d28a39a120245dcb82d47d1",
+        "faces": 25000,
+        "watertight": false,
+        "volume": 666247,
+        "vol_rel_err": 7e-06,
+        "wall_ms": 15975.6,
+        "rss_mb": 145.0,
+        "swaps": 0,
+        "ratio_vs_raw": 14.89
+      },
+      "export_3mf": null,
+      "render": {
+        "file": "nasa_apollo11_landing.png",
+        "bytes": 30347,
+        "wall_ms": 596.9
+      },
+      "material_preset": "marble",
+      "repo_glb_path": "datasets/nasa_apollo11_landing/nasa_apollo11_landing_lod.glb"
+    },
+    {
+      "id": "khronos_toy_car",
+      "title": "Khronos Toy Car",
+      "category": "PBR Showcase",
+      "source": "Khronos glTF-Sample-Assets",
+      "license": "CC0 1.0",
+      "source_url": "https://raw.githubusercontent.com/KhronosGroup/glTF-Sample-Assets/main/Models/ToyCar/glTF-Binary/ToyCar.glb",
+      "raw": {
+        "filename": "khronos_toy_car.glb",
+        "format": "glb",
+        "bytes": 5422412,
+        "sha256": "01a60862de55cd4b9f3acfab0b0def86451800f9c42467fcd61052c16cb9838c",
+        "faces": 88837,
+        "verts": 46198,
+        "watertight": false,
+        "components": 47,
+        "genus": 47,
+        "volume": 5.334030199794515e-06,
+        "bbox_min": [
+          -0.00935376434326172,
+          -0.018974473674275533,
+          0.0009924232129170803
+        ],
+        "bbox_max": [
+          0.009353763580322265,
+          0.01940494961373507,
+          0.012616623116645066
+        ]
+      },
+      "full_glb": {
+        "file": "khronos_toy_car.glb",
+        "bytes": 2169204,
+        "sha256": "5052327bfcdd688115035fa5947f50009569ea3cc169c458e5767fddb8e3c3a5",
+        "ratio_vs_raw": 2.5,
+        "convert_wall_ms": 274.3,
+        "convert_rss_mb": 126.7,
+        "swaps": 0,
+        "majflt": 0,
+        "winding_repaired": false,
+        "repaired_volume": null,
+        "repaired_watertight": null,
+        "release_url": "https://github.com/tuannx/bob-alien/releases/download/datasets-v1/khronos_toy_car.glb"
+      },
+      "repo_lod": {
+        "file": "khronos_toy_car.glb",
+        "bytes": 2169204,
+        "sha256": "5052327bfcdd688115035fa5947f50009569ea3cc169c458e5767fddb8e3c3a5",
+        "faces": 88837,
+        "watertight": false,
+        "volume": 5.334030199794515e-06,
+        "vol_rel_err": 0.0,
+        "wall_ms": 0.0,
+        "rss_mb": 0.0,
+        "swaps": 0,
+        "ratio_vs_raw": 2.5,
+        "note": "full geometry GLB included (decimate timed out at 75s on 47-component mesh)"
+      },
+      "export_3mf": null,
+      "render": {
+        "file": "khronos_toy_car.png",
+        "bytes": 36690,
+        "wall_ms": 1764.2
+      },
+      "material_preset": "plastic",
+      "repo_glb_path": "datasets/khronos_toy_car/khronos_toy_car.glb"
+    },
+    {
+      "id": "nasa_orion_capsule",
+      "title": "Orion Spacecraft Capsule",
+      "category": "Spacecraft",
+      "source": "NASA 3D Resources (JSC)",
+      "license": "Public Domain",
+      "source_url": "https://raw.githubusercontent.com/nasa/NASA-3D-Resources/master/3D%20Printing/Orion%20Capsule/Orion%20Capsule%20(no%20fbc).stl",
+      "raw": {
+        "filename": "nasa_orion_capsule.stl",
+        "format": "stl",
+        "bytes": 2586884,
+        "sha256": "abc4c69c27afa55c4a06bc9972b8872979f1473fb26e15224fb0f77f1cd81dc7",
+        "faces": 51736,
+        "verts": 25860,
+        "watertight": true,
+        "components": 3,
+        "genus": 7,
+        "volume": 286.0977223499686,
+        "bbox_min": [
+          -8.15468692779541,
+          -2.5999999046325684,
+          -8.15230655670166
+        ],
+        "bbox_max": [
+          8.154716491699219,
+          8.0341796875,
+          8.15230655670166
+        ]
+      },
+      "full_glb": {
+        "file": "nasa_orion_capsule.glb",
+        "bytes": 1135624,
+        "sha256": "22d8572ead6a8756c941a3020196c15dd856f0a83da903c1af08826a7b934e00",
+        "ratio_vs_raw": 2.28,
+        "convert_wall_ms": 116.4,
+        "convert_rss_mb": 68.0,
+        "swaps": 0,
+        "majflt": 0,
+        "winding_repaired": false,
+        "repaired_volume": null,
+        "repaired_watertight": null,
+        "release_url": "https://github.com/tuannx/bob-alien/releases/download/datasets-v1/nasa_orion_capsule.glb"
+      },
+      "repo_lod": {
+        "file": "nasa_orion_capsule_lod.glb",
+        "bytes": 444852,
+        "sha256": "52c0e82446072cc31ebe99be5efcdf5093741297d7b04faf220b12125e1f9851",
+        "faces": 20000,
+        "watertight": true,
+        "volume": 286.1,
+        "vol_rel_err": 8e-06,
+        "wall_ms": 718.5,
+        "rss_mb": 52.1,
+        "swaps": 0,
+        "ratio_vs_raw": 5.82
+      },
+      "export_3mf": {
+        "file": "nasa_orion_capsule.3mf",
+        "bytes": 892512,
+        "sha256": "898bf88c34837550692b27526c9c22fc18efc26ea0915f9a03a311254ee1b5c1",
+        "wall_ms": 250.5,
+        "release_url": "https://github.com/tuannx/bob-alien/releases/download/datasets-v1/nasa_orion_capsule.3mf"
+      },
+      "render": {
+        "file": "nasa_orion_capsule.png",
+        "bytes": 33263,
+        "wall_ms": 645.2
+      },
+      "material_preset": "chrome",
+      "repo_glb_path": "datasets/nasa_orion_capsule/nasa_orion_capsule_lod.glb"
+    },
+    {
+      "id": "nasa_asteroid_bennu",
+      "title": "Asteroid 101955 Bennu",
+      "category": "Small Body",
+      "source": "NASA 3D Resources (OSIRIS-REx)",
+      "license": "Public Domain",
+      "source_url": "https://raw.githubusercontent.com/nasa/NASA-3D-Resources/master/3D%20Printing/Asteroid%20101955%20Bennu/Asteroid%20101955%20Bennu.stl",
+      "raw": {
+        "filename": "nasa_asteroid_bennu.stl",
+        "format": "stl",
+        "bytes": 2457684,
+        "sha256": "b73419a201cc41cf855197c4b1ffd263b961fa2535b0bf138705c6ec22acc187",
+        "faces": 49152,
+        "verts": 24578,
+        "watertight": true,
+        "components": 1,
+        "genus": 0,
+        "volume": 0.07088824041344971,
+        "bbox_min": [
+          -0.2728999853134155,
+          -0.2817400097846985,
+          -0.26693999767303467
+        ],
+        "bbox_max": [
+          0.27636000514030457,
+          0.2839199900627136,
+          0.2864300012588501
+        ]
+      },
+      "full_glb": {
+        "file": "nasa_asteroid_bennu.glb",
+        "bytes": 886880,
+        "sha256": "9784c3d4bba1896bc9e0a48e144bcc579987998ab74de4a31cc1ff336da2472e",
+        "ratio_vs_raw": 2.77,
+        "convert_wall_ms": 211.3,
+        "convert_rss_mb": 61.8,
+        "swaps": 0,
+        "majflt": 0,
+        "winding_repaired": false,
+        "repaired_volume": null,
+        "repaired_watertight": null,
+        "release_url": "https://github.com/tuannx/bob-alien/releases/download/datasets-v1/nasa_asteroid_bennu.glb"
+      },
+      "repo_lod": {
+        "file": "nasa_asteroid_bennu.glb",
+        "bytes": 886880,
+        "sha256": "9784c3d4bba1896bc9e0a48e144bcc579987998ab74de4a31cc1ff336da2472e",
+        "faces": 49152,
+        "watertight": true,
+        "volume": 0.07088824041344971,
+        "vol_rel_err": 0.0,
+        "wall_ms": 0.0,
+        "rss_mb": 0.0,
+        "swaps": 0,
+        "ratio_vs_raw": 2.77
+      },
+      "export_3mf": {
+        "file": "nasa_asteroid_bennu.3mf",
+        "bytes": 785113,
+        "sha256": "a3d939319330d2c18e8c91542ae2b62a5fe4768bbae7fa70fb1faab02d1f1e83",
+        "wall_ms": 207.7,
+        "release_url": "https://github.com/tuannx/bob-alien/releases/download/datasets-v1/nasa_asteroid_bennu.3mf"
+      },
+      "render": {
+        "file": "nasa_asteroid_bennu.png",
+        "bytes": 39611,
+        "wall_ms": 841.2
+      },
+      "material_preset": "clay",
+      "repo_glb_path": "datasets/nasa_asteroid_bennu/nasa_asteroid_bennu.glb"
+    },
+    {
+      "id": "nasa_jwst_printable",
+      "title": "James Webb Space Telescope (Parts)",
+      "category": "Spacecraft",
+      "source": "NASA 3D Resources (GSFC)",
+      "license": "Public Domain",
+      "source_url": "https://raw.githubusercontent.com/nasa/NASA-3D-Resources/master/3D%20Printing/James%20Webb%20Space%20Telescope/All%20pieces%20(without%20supports).stl",
+      "raw": {
+        "filename": "nasa_jwst_printable.stl",
+        "format": "stl",
+        "bytes": 1404884,
+        "sha256": "6326c7db217d750f3a33395797fa9c16b6e090f589e56cf3928b32852859e1c4",
+        "faces": 26629,
+        "verts": 13121,
+        "watertight": false,
+        "components": 5,
+        "genus": 97,
+        "volume": 259818.1907746061,
+        "bbox_min": [
+          -86.54900360107422,
+          -54.904998779296875,
+          -0.0010000000474974513
+        ],
+        "bbox_max": [
+          103.30500030517578,
+          60.53900146484375,
+          108.5260009765625
+        ]
+      },
+      "full_glb": {
+        "file": "nasa_jwst_printable.glb",
+        "bytes": 988644,
+        "sha256": "31e80f118c39fce4bc8b69ef2f155a49d138c9e79aad392437773bc09c99f04a",
+        "ratio_vs_raw": 1.42,
+        "convert_wall_ms": 103.3,
+        "convert_rss_mb": 39.7,
+        "swaps": 0,
+        "majflt": 0,
+        "winding_repaired": false,
+        "repaired_volume": null,
+        "repaired_watertight": null,
+        "release_url": "https://github.com/tuannx/bob-alien/releases/download/datasets-v1/nasa_jwst_printable.glb"
+      },
+      "repo_lod": {
+        "file": "nasa_jwst_printable.glb",
+        "bytes": 988644,
+        "sha256": "31e80f118c39fce4bc8b69ef2f155a49d138c9e79aad392437773bc09c99f04a",
+        "faces": 26629,
+        "watertight": false,
+        "volume": 259818.1907746061,
+        "vol_rel_err": 0.0,
+        "wall_ms": 0.0,
+        "rss_mb": 0.0,
+        "swaps": 0,
+        "ratio_vs_raw": 1.42
+      },
+      "export_3mf": null,
+      "render": {
+        "file": "nasa_jwst_printable.png",
+        "bytes": 65014,
+        "wall_ms": 1275.2
+      },
+      "material_preset": "gold",
+      "repo_glb_path": "datasets/nasa_jwst_printable/nasa_jwst_printable.glb"
+    },
+    {
+      "id": "nasa_iss_wrench",
+      "title": "ISS 3D-Printed Ratchet Wrench",
+      "category": "Space Tool / CAD",
+      "source": "NASA 3D Resources (JSC)",
+      "license": "Public Domain",
+      "source_url": "https://raw.githubusercontent.com/nasa/NASA-3D-Resources/master/3D%20Printing/International%20Space%20Station%20Tools/wrench.stl",
+      "raw": {
+        "filename": "nasa_iss_wrench.stl",
+        "format": "stl",
+        "bytes": 728284,
+        "sha256": "2791ee75ee191ade5dfe8f7f498f0b6c150062da05b1c56f99944f97d2a32537",
+        "faces": 14564,
+        "verts": 7281,
+        "watertight": true,
+        "components": 3,
+        "genus": 3,
+        "volume": 34814.18039689397,
+        "bbox_min": [
+          -5.252688879409106e-07,
+          -2.1739276689913822e-06,
+          1.1888885431687868e-08
+        ],
+        "bbox_max": [
+          33.125999450683594,
+          114.2280044555664,
+          26.000001907348633
+        ]
+      },
+      "full_glb": {
+        "file": "nasa_iss_wrench.glb",
+        "bytes": 314328,
+        "sha256": "42d5c5e59981263849fc45eb2146720dacd2b3e12fe810fccf7353b6c369147c",
+        "ratio_vs_raw": 2.32,
+        "convert_wall_ms": 50.0,
+        "convert_rss_mb": 23.9,
+        "swaps": 0,
+        "majflt": 0,
+        "winding_repaired": false,
+        "repaired_volume": null,
+        "repaired_watertight": null,
+        "release_url": "https://github.com/tuannx/bob-alien/releases/download/datasets-v1/nasa_iss_wrench.glb"
+      },
+      "repo_lod": {
+        "file": "nasa_iss_wrench.glb",
+        "bytes": 314328,
+        "sha256": "42d5c5e59981263849fc45eb2146720dacd2b3e12fe810fccf7353b6c369147c",
+        "faces": 14564,
+        "watertight": true,
+        "volume": 34814.18039689397,
+        "vol_rel_err": 0.0,
+        "wall_ms": 0.0,
+        "rss_mb": 0.0,
+        "swaps": 0,
+        "ratio_vs_raw": 2.32
+      },
+      "export_3mf": {
+        "file": "nasa_iss_wrench.3mf",
+        "bytes": 245416,
+        "sha256": "c432a4e8e63cc4faa08af7795f0664b097ac2d6592bad12ce09c225147a21855",
+        "wall_ms": 96.7,
+        "release_url": "https://github.com/tuannx/bob-alien/releases/download/datasets-v1/nasa_iss_wrench.3mf"
+      },
+      "render": {
+        "file": "nasa_iss_wrench.png",
+        "bytes": 35601,
+        "wall_ms": 566.8
+      },
+      "material_preset": "steel",
+      "repo_glb_path": "datasets/nasa_iss_wrench/nasa_iss_wrench.glb"
+    },
+    {
+      "id": "khronos_antique_camera",
+      "title": "Khronos Antique Camera",
+      "category": "PBR Showcase",
+      "source": "Khronos glTF-Sample-Assets (UX3D)",
+      "license": "CC0 1.0",
+      "source_url": "https://raw.githubusercontent.com/KhronosGroup/glTF-Sample-Assets/main/Models/AntiqueCamera/glTF-Binary/AntiqueCamera.glb",
+      "raw": {
+        "filename": "khronos_antique_camera.glb",
+        "format": "glb",
+        "bytes": 17540348,
+        "sha256": "ae89695479ad997f09ebea8060a5ad01312ad8fe7ffb92f73b4e895109feecd2",
+        "faces": 13946,
+        "verts": 7056,
+        "watertight": false,
+        "components": 52,
+        "genus": 13,
+        "volume": 2.8992025664679666,
+        "bbox_min": [
+          -0.684233027591673,
+          -1.0783058437260937,
+          5.355572432386282
+        ],
+        "bbox_max": [
+          0.6842331721405653,
+          1.0783058540960018,
+          7.208050669390502
+        ]
+      },
+      "full_glb": {
+        "file": "khronos_antique_camera.glb",
+        "bytes": 595852,
+        "sha256": "6b47a57a32b44cd09dbc5a806ec739d372e69b1f1100ccd5c3c39e9b5c8ad078",
+        "ratio_vs_raw": 29.44,
+        "convert_wall_ms": 82.7,
+        "convert_rss_mb": 57.5,
+        "swaps": 0,
+        "majflt": 0,
+        "winding_repaired": false,
+        "repaired_volume": null,
+        "repaired_watertight": null,
+        "release_url": "https://github.com/tuannx/bob-alien/releases/download/datasets-v1/khronos_antique_camera.glb"
+      },
+      "repo_lod": {
+        "file": "khronos_antique_camera.glb",
+        "bytes": 595852,
+        "sha256": "6b47a57a32b44cd09dbc5a806ec739d372e69b1f1100ccd5c3c39e9b5c8ad078",
+        "faces": 13946,
+        "watertight": false,
+        "volume": 2.8992025664679666,
+        "vol_rel_err": 0.0,
+        "wall_ms": 0.0,
+        "rss_mb": 0.0,
+        "swaps": 0,
+        "ratio_vs_raw": 29.44
+      },
+      "export_3mf": null,
+      "render": {
+        "file": "khronos_antique_camera.png",
+        "bytes": 21021,
+        "wall_ms": 465.6
+      },
+      "material_preset": "leather",
+      "repo_glb_path": "datasets/khronos_antique_camera/khronos_antique_camera.glb"
+    },
+    {
+      "id": "khronos_lantern",
+      "title": "Khronos Lantern",
+      "category": "PBR Showcase",
+      "source": "Khronos glTF-Sample-Assets (Microsoft)",
+      "license": "CC0 1.0",
+      "source_url": "https://raw.githubusercontent.com/KhronosGroup/glTF-Sample-Assets/main/Models/Lantern/glTF-Binary/Lantern.glb",
+      "raw": {
+        "filename": "khronos_lantern.glb",
+        "format": "glb",
+        "bytes": 9564264,
+        "sha256": "a79458c4b02d695187a952f23a63b8bf278e7bc3d316a3c2a314f2d6974181f1",
+        "faces": 872,
+        "verts": 456,
+        "watertight": false,
+        "components": 7,
+        "genus": 1,
+        "volume": 155.3974197171521,
+        "bbox_min": [
+          -3.922445059866943,
+          -2.3157098293304443,
+          0.18392054870605534
+        ],
+        "bbox_max": [
+          11.568753479866944,
+          2.3157098293304443,
+          25.848139451293946
+        ]
+      },
+      "full_glb": {
+        "file": "khronos_lantern.glb",
+        "bytes": 145312,
+        "sha256": "91005088ba51b71660244c62beaf1650f4c1e8bdef48bcb4d5184b61dd6ab815",
+        "ratio_vs_raw": 65.82,
+        "convert_wall_ms": 54.9,
+        "convert_rss_mb": 38.2,
+        "swaps": 0,
+        "majflt": 0,
+        "winding_repaired": false,
+        "repaired_volume": null,
+        "repaired_watertight": null,
+        "release_url": "https://github.com/tuannx/bob-alien/releases/download/datasets-v1/khronos_lantern.glb"
+      },
+      "repo_lod": {
+        "file": "khronos_lantern.glb",
+        "bytes": 145312,
+        "sha256": "91005088ba51b71660244c62beaf1650f4c1e8bdef48bcb4d5184b61dd6ab815",
+        "faces": 872,
+        "watertight": false,
+        "volume": 155.3974197171521,
+        "vol_rel_err": 0.0,
+        "wall_ms": 0.0,
+        "rss_mb": 0.0,
+        "swaps": 0,
+        "ratio_vs_raw": 65.82
+      },
+      "export_3mf": null,
+      "render": {
+        "file": "khronos_lantern.png",
+        "bytes": 14337,
+        "wall_ms": 388.6
+      },
+      "material_preset": "brass",
+      "repo_glb_path": "datasets/khronos_lantern/khronos_lantern.glb"
+    }
+  ],
+  "release_tag": "datasets-v1",
+  "release_url": "https://github.com/tuannx/bob-alien/releases/tag/datasets-v1",
+  "totals": {
+    "datasets": 15,
+    "raw_bytes": 275191282,
+    "raw_triangles": 4954604,
+    "full_glb_bytes": 124225484,
+    "repo_glb_bytes": 9596744,
+    "repo_glb_count": 13,
+    "all_swaps_zero": true
+  }
+}

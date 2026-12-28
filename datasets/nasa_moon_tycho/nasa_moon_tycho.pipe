@@ -1,0 +1,5 @@
+# Moon — Tycho Crater — NASA 3D Resources (Public Domain)
+# Source: https://raw.githubusercontent.com/nasa/NASA-3D-Resources/master/3D%20Printing/Moon%20-%20Tycho/Moon%20-%20Tycho.stl
+# In-repo GLB: nasa_moon_tycho_lod.glb | Full-res (22.96 MB): https://github.com/tuannx/bob-alien/releases/download/datasets-v1/nasa_moon_tycho.glb
+model = load("nasa_moon_tycho_lod.glb") | mat("marble")
+render(size=(400, 300), spp=12, view="iso")

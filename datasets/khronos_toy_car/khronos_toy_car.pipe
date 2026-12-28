@@ -1,0 +1,5 @@
+# Khronos Toy Car — Khronos glTF-Sample-Assets (CC0 1.0)
+# Source: https://raw.githubusercontent.com/KhronosGroup/glTF-Sample-Assets/main/Models/ToyCar/glTF-Binary/ToyCar.glb
+# In-repo GLB: khronos_toy_car.glb | Full-res (2.17 MB): https://github.com/tuannx/bob-alien/releases/download/datasets-v1/khronos_toy_car.glb
+model = load("khronos_toy_car.glb") | mat("plastic")
+render(size=(400, 300), spp=12, view="iso")

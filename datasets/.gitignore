@@ -1,0 +1,6 @@
+# Track converted compact datasets and preview renders inside datasets/
+!*.glb
+!*.png
+_raw/
+*.stl
+*.3mf

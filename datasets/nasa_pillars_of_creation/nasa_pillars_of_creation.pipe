@@ -1,0 +1,6 @@
+# Pillars of Creation (Full) — NASA 3D Resources (Public Domain)
+# Source: https://raw.githubusercontent.com/nasa/NASA-3D-Resources/master/3D%20Printing/Pillars%20of%20Creation/Pillars%20of%20Creation%20(full).stl
+# Full-res GLB (25.34 MB) — download from Release:
+#   curl -fLO https://github.com/tuannx/bob-alien/releases/download/datasets-v1/nasa_pillars_of_creation.glb
+model = load("nasa_pillars_of_creation.glb") | mat("clay")
+render(size=(400, 300), spp=12, view="iso")

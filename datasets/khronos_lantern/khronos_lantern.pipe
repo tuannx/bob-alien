@@ -1,0 +1,5 @@
+# Khronos Lantern — Khronos glTF-Sample-Assets (Microsoft) (CC0 1.0)
+# Source: https://raw.githubusercontent.com/KhronosGroup/glTF-Sample-Assets/main/Models/Lantern/glTF-Binary/Lantern.glb
+# In-repo GLB: khronos_lantern.glb | Full-res (0.15 MB): https://github.com/tuannx/bob-alien/releases/download/datasets-v1/khronos_lantern.glb
+model = load("khronos_lantern.glb") | mat("brass")
+render(size=(400, 300), spp=12, view="iso")

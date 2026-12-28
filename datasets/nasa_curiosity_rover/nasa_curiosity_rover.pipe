@@ -1,0 +1,5 @@
+# Mars Curiosity Rover (200uM) — NASA 3D Resources (JPL) (Public Domain)
+# Source: https://raw.githubusercontent.com/nasa/NASA-3D-Resources/master/3D%20Printing/Curiosity%20Rover%20(Simplified)/Curiosity%20(200uM).stl
+# In-repo GLB: nasa_curiosity_rover_lod.glb | Full-res (10.71 MB): https://github.com/tuannx/bob-alien/releases/download/datasets-v1/nasa_curiosity_rover.glb
+model = load("nasa_curiosity_rover_lod.glb") | mat("aluminum")
+render(size=(400, 300), spp=12, view="iso")

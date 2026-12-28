@@ -1,0 +1,5 @@
+# Apollo 11 Landing Site — NASA 3D Resources (Public Domain)
+# Source: https://raw.githubusercontent.com/nasa/NASA-3D-Resources/master/3D%20Printing/Apollo%2011%20-%20Landing%20Site/Apollo%2011%20-%20Landing%20Site.stl
+# In-repo GLB: nasa_apollo11_landing_lod.glb | Full-res (3.53 MB): https://github.com/tuannx/bob-alien/releases/download/datasets-v1/nasa_apollo11_landing.glb
+model = load("nasa_apollo11_landing_lod.glb") | mat("marble")
+render(size=(400, 300), spp=12, view="iso")

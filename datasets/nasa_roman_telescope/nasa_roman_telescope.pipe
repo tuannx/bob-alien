@@ -1,0 +1,5 @@
+# Nancy Grace Roman Space Telescope — NASA 3D Resources (GSFC) (Public Domain)
+# Source: https://raw.githubusercontent.com/nasa/NASA-3D-Resources/master/3D%20Printing/Nancy%20Grace%20Roman%20Space%20Telescope/Nancy%20Grace%20Roman%20Space%20Telescope.stl
+# In-repo GLB: nasa_roman_telescope_lod.glb | Full-res (14.10 MB): https://github.com/tuannx/bob-alien/releases/download/datasets-v1/nasa_roman_telescope.glb
+model = load("nasa_roman_telescope_lod.glb") | mat("aluminum")
+render(size=(400, 300), spp=12, view="iso")

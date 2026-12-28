@@ -1,0 +1,5 @@
+# Orion Spacecraft Capsule — NASA 3D Resources (JSC) (Public Domain)
+# Source: https://raw.githubusercontent.com/nasa/NASA-3D-Resources/master/3D%20Printing/Orion%20Capsule/Orion%20Capsule%20(no%20fbc).stl
+# In-repo GLB: nasa_orion_capsule_lod.glb | Full-res (1.14 MB): https://github.com/tuannx/bob-alien/releases/download/datasets-v1/nasa_orion_capsule.glb
+model = load("nasa_orion_capsule_lod.glb") | mat("chrome")
+render(size=(400, 300), spp=12, view="iso")
