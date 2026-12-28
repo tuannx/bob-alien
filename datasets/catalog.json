@@ -43,7 +43,7 @@
         "winding_repaired": false,
         "repaired_volume": null,
         "repaired_watertight": null,
-        "release_url": "https://github.com/tuannx/bob-alien/releases/download/datasets-v1/nasa_pillars_of_creation.glb"
+        "release_url": "https://raw.githubusercontent.com/tuannx/bob-alien/datasets-full/nasa_pillars_of_creation.glb"
       },
       "repo_lod": {
         "status": "skipped",
@@ -100,7 +100,7 @@
         "winding_repaired": false,
         "repaired_volume": null,
         "repaired_watertight": null,
-        "release_url": "https://github.com/tuannx/bob-alien/releases/download/datasets-v1/nasa_moon_tycho.glb"
+        "release_url": "https://raw.githubusercontent.com/tuannx/bob-alien/datasets-full/nasa_moon_tycho.glb"
       },
       "repo_lod": {
         "file": "nasa_moon_tycho_lod.glb",
@@ -165,7 +165,7 @@
         "winding_repaired": false,
         "repaired_volume": null,
         "repaired_watertight": null,
-        "release_url": "https://github.com/tuannx/bob-alien/releases/download/datasets-v1/nasa_asteroid_vesta.glb"
+        "release_url": "https://raw.githubusercontent.com/tuannx/bob-alien/datasets-full/nasa_asteroid_vesta.glb"
       },
       "repo_lod": {
         "file": "nasa_asteroid_vesta_lod.glb",
@@ -230,7 +230,7 @@
         "winding_repaired": false,
         "repaired_volume": null,
         "repaired_watertight": null,
-        "release_url": "https://github.com/tuannx/bob-alien/releases/download/datasets-v1/nasa_roman_telescope.glb"
+        "release_url": "https://raw.githubusercontent.com/tuannx/bob-alien/datasets-full/nasa_roman_telescope.glb"
       },
       "repo_lod": {
         "file": "nasa_roman_telescope_lod.glb",
@@ -295,7 +295,7 @@
         "winding_repaired": false,
         "repaired_volume": null,
         "repaired_watertight": null,
-        "release_url": "https://github.com/tuannx/bob-alien/releases/download/datasets-v1/nasa_dart_spacecraft.glb"
+        "release_url": "https://raw.githubusercontent.com/tuannx/bob-alien/datasets-full/nasa_dart_spacecraft.glb"
       },
       "repo_lod": {
         "status": "skipped",
@@ -352,7 +352,7 @@
         "winding_repaired": false,
         "repaired_volume": null,
         "repaired_watertight": null,
-        "release_url": "https://github.com/tuannx/bob-alien/releases/download/datasets-v1/nasa_mars_gale_crater.glb"
+        "release_url": "https://raw.githubusercontent.com/tuannx/bob-alien/datasets-full/nasa_mars_gale_crater.glb"
       },
       "repo_lod": {
         "file": "nasa_mars_gale_crater_lod.glb",
@@ -417,7 +417,7 @@
         "winding_repaired": false,
         "repaired_volume": null,
         "repaired_watertight": null,
-        "release_url": "https://github.com/tuannx/bob-alien/releases/download/datasets-v1/nasa_curiosity_rover.glb"
+        "release_url": "https://raw.githubusercontent.com/tuannx/bob-alien/datasets-full/nasa_curiosity_rover.glb"
       },
       "repo_lod": {
         "file": "nasa_curiosity_rover_lod.glb",
@@ -482,7 +482,7 @@
         "winding_repaired": true,
         "repaired_volume": 666251.4661325074,
         "repaired_watertight": false,
-        "release_url": "https://github.com/tuannx/bob-alien/releases/download/datasets-v1/nasa_apollo11_landing.glb"
+        "release_url": "https://raw.githubusercontent.com/tuannx/bob-alien/datasets-full/nasa_apollo11_landing.glb"
       },
       "repo_lod": {
         "file": "nasa_apollo11_landing_lod.glb",
@@ -547,7 +547,7 @@
         "winding_repaired": false,
         "repaired_volume": null,
         "repaired_watertight": null,
-        "release_url": "https://github.com/tuannx/bob-alien/releases/download/datasets-v1/khronos_toy_car.glb"
+        "release_url": "https://raw.githubusercontent.com/tuannx/bob-alien/datasets-full/khronos_toy_car.glb"
       },
       "repo_lod": {
         "file": "khronos_toy_car.glb",
@@ -613,7 +613,7 @@
         "winding_repaired": false,
         "repaired_volume": null,
         "repaired_watertight": null,
-        "release_url": "https://github.com/tuannx/bob-alien/releases/download/datasets-v1/nasa_orion_capsule.glb"
+        "release_url": "https://raw.githubusercontent.com/tuannx/bob-alien/datasets-full/nasa_orion_capsule.glb"
       },
       "repo_lod": {
         "file": "nasa_orion_capsule_lod.glb",
@@ -633,7 +633,7 @@
         "bytes": 892512,
         "sha256": "898bf88c34837550692b27526c9c22fc18efc26ea0915f9a03a311254ee1b5c1",
         "wall_ms": 250.5,
-        "release_url": "https://github.com/tuannx/bob-alien/releases/download/datasets-v1/nasa_orion_capsule.3mf"
+        "release_url": "https://raw.githubusercontent.com/tuannx/bob-alien/datasets-full/nasa_orion_capsule.3mf"
       },
       "render": {
         "file": "nasa_orion_capsule.png",
@@ -684,7 +684,7 @@
         "winding_repaired": false,
         "repaired_volume": null,
         "repaired_watertight": null,
-        "release_url": "https://github.com/tuannx/bob-alien/releases/download/datasets-v1/nasa_asteroid_bennu.glb"
+        "release_url": "https://raw.githubusercontent.com/tuannx/bob-alien/datasets-full/nasa_asteroid_bennu.glb"
       },
       "repo_lod": {
         "file": "nasa_asteroid_bennu.glb",
@@ -704,7 +704,7 @@
         "bytes": 785113,
         "sha256": "a3d939319330d2c18e8c91542ae2b62a5fe4768bbae7fa70fb1faab02d1f1e83",
         "wall_ms": 207.7,
-        "release_url": "https://github.com/tuannx/bob-alien/releases/download/datasets-v1/nasa_asteroid_bennu.3mf"
+        "release_url": "https://raw.githubusercontent.com/tuannx/bob-alien/datasets-full/nasa_asteroid_bennu.3mf"
       },
       "render": {
         "file": "nasa_asteroid_bennu.png",
@@ -755,7 +755,7 @@
         "winding_repaired": false,
         "repaired_volume": null,
         "repaired_watertight": null,
-        "release_url": "https://github.com/tuannx/bob-alien/releases/download/datasets-v1/nasa_jwst_printable.glb"
+        "release_url": "https://raw.githubusercontent.com/tuannx/bob-alien/datasets-full/nasa_jwst_printable.glb"
       },
       "repo_lod": {
         "file": "nasa_jwst_printable.glb",
@@ -820,7 +820,7 @@
         "winding_repaired": false,
         "repaired_volume": null,
         "repaired_watertight": null,
-        "release_url": "https://github.com/tuannx/bob-alien/releases/download/datasets-v1/nasa_iss_wrench.glb"
+        "release_url": "https://raw.githubusercontent.com/tuannx/bob-alien/datasets-full/nasa_iss_wrench.glb"
       },
       "repo_lod": {
         "file": "nasa_iss_wrench.glb",
@@ -840,7 +840,7 @@
         "bytes": 245416,
         "sha256": "c432a4e8e63cc4faa08af7795f0664b097ac2d6592bad12ce09c225147a21855",
         "wall_ms": 96.7,
-        "release_url": "https://github.com/tuannx/bob-alien/releases/download/datasets-v1/nasa_iss_wrench.3mf"
+        "release_url": "https://raw.githubusercontent.com/tuannx/bob-alien/datasets-full/nasa_iss_wrench.3mf"
       },
       "render": {
         "file": "nasa_iss_wrench.png",
@@ -891,7 +891,7 @@
         "winding_repaired": false,
         "repaired_volume": null,
         "repaired_watertight": null,
-        "release_url": "https://github.com/tuannx/bob-alien/releases/download/datasets-v1/khronos_antique_camera.glb"
+        "release_url": "https://raw.githubusercontent.com/tuannx/bob-alien/datasets-full/khronos_antique_camera.glb"
       },
       "repo_lod": {
         "file": "khronos_antique_camera.glb",
@@ -956,7 +956,7 @@
         "winding_repaired": false,
         "repaired_volume": null,
         "repaired_watertight": null,
-        "release_url": "https://github.com/tuannx/bob-alien/releases/download/datasets-v1/khronos_lantern.glb"
+        "release_url": "https://raw.githubusercontent.com/tuannx/bob-alien/datasets-full/khronos_lantern.glb"
       },
       "repo_lod": {
         "file": "khronos_lantern.glb",
@@ -981,8 +981,8 @@
       "repo_glb_path": "datasets/khronos_lantern/khronos_lantern.glb"
     }
   ],
-  "release_tag": "datasets-v1",
-  "release_url": "https://github.com/tuannx/bob-alien/releases/tag/datasets-v1",
+  "full_branch": "datasets-full",
+  "release_url": "https://github.com/tuannx/bob-alien/tree/datasets-full",
   "totals": {
     "datasets": 15,
     "raw_bytes": 275191282,

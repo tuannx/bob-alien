@@ -1,5 +1,5 @@
 # Asteroid 4 Vesta (A) — NASA 3D Resources (Dawn) (Public Domain)
 # Source: https://raw.githubusercontent.com/nasa/NASA-3D-Resources/master/3D%20Printing/Asteroid%204%20Vesta%20(A)/Asteroid%204%20Vesta%20(A).stl
-# In-repo GLB: nasa_asteroid_vesta_lod.glb | Full-res (19.22 MB): https://github.com/tuannx/bob-alien/releases/download/datasets-v1/nasa_asteroid_vesta.glb
+# In-repo GLB: nasa_asteroid_vesta_lod.glb | Full-res (19.22 MB): https://raw.githubusercontent.com/tuannx/bob-alien/datasets-full/nasa_asteroid_vesta.glb
 model = load("nasa_asteroid_vesta_lod.glb") | mat("clay")
 render(size=(400, 300), spp=12, view="iso")

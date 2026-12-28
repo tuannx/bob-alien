@@ -1,5 +1,5 @@
 # James Webb Space Telescope (Parts) — NASA 3D Resources (GSFC) (Public Domain)
 # Source: https://raw.githubusercontent.com/nasa/NASA-3D-Resources/master/3D%20Printing/James%20Webb%20Space%20Telescope/All%20pieces%20(without%20supports).stl
-# In-repo GLB: nasa_jwst_printable.glb | Full-res (0.99 MB): https://github.com/tuannx/bob-alien/releases/download/datasets-v1/nasa_jwst_printable.glb
+# In-repo GLB: nasa_jwst_printable.glb | Full-res (0.99 MB): https://raw.githubusercontent.com/tuannx/bob-alien/datasets-full/nasa_jwst_printable.glb
 model = load("nasa_jwst_printable.glb") | mat("gold")
 render(size=(400, 300), spp=12, view="iso")

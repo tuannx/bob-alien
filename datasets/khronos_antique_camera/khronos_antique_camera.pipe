@@ -1,5 +1,5 @@
 # Khronos Antique Camera — Khronos glTF-Sample-Assets (UX3D) (CC0 1.0)
 # Source: https://raw.githubusercontent.com/KhronosGroup/glTF-Sample-Assets/main/Models/AntiqueCamera/glTF-Binary/AntiqueCamera.glb
-# In-repo GLB: khronos_antique_camera.glb | Full-res (0.60 MB): https://github.com/tuannx/bob-alien/releases/download/datasets-v1/khronos_antique_camera.glb
+# In-repo GLB: khronos_antique_camera.glb | Full-res (0.60 MB): https://raw.githubusercontent.com/tuannx/bob-alien/datasets-full/khronos_antique_camera.glb
 model = load("khronos_antique_camera.glb") | mat("leather")
 render(size=(400, 300), spp=12, view="iso")

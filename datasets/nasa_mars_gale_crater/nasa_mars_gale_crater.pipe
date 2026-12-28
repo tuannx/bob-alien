@@ -1,5 +1,5 @@
 # Mars — Gale Crater — NASA 3D Resources (JPL) (Public Domain)
 # Source: https://raw.githubusercontent.com/nasa/NASA-3D-Resources/master/3D%20Printing/Mars%20-%20Gale%20Crater/Mars%20-%20Gale%20Crater.stl
-# In-repo GLB: nasa_mars_gale_crater_lod.glb | Full-res (9.77 MB): https://github.com/tuannx/bob-alien/releases/download/datasets-v1/nasa_mars_gale_crater.glb
+# In-repo GLB: nasa_mars_gale_crater_lod.glb | Full-res (9.77 MB): https://raw.githubusercontent.com/tuannx/bob-alien/datasets-full/nasa_mars_gale_crater.glb
 model = load("nasa_mars_gale_crater_lod.glb") | mat("brick")
 render(size=(400, 300), spp=12, view="iso")

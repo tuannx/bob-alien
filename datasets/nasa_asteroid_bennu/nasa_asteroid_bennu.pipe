@@ -1,5 +1,5 @@
 # Asteroid 101955 Bennu — NASA 3D Resources (OSIRIS-REx) (Public Domain)
 # Source: https://raw.githubusercontent.com/nasa/NASA-3D-Resources/master/3D%20Printing/Asteroid%20101955%20Bennu/Asteroid%20101955%20Bennu.stl
-# In-repo GLB: nasa_asteroid_bennu.glb | Full-res (0.89 MB): https://github.com/tuannx/bob-alien/releases/download/datasets-v1/nasa_asteroid_bennu.glb
+# In-repo GLB: nasa_asteroid_bennu.glb | Full-res (0.89 MB): https://raw.githubusercontent.com/tuannx/bob-alien/datasets-full/nasa_asteroid_bennu.glb
 model = load("nasa_asteroid_bennu.glb") | mat("clay")
 render(size=(400, 300), spp=12, view="iso")

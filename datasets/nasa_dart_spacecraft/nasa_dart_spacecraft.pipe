@@ -1,6 +1,6 @@
 # DART Spacecraft — NASA 3D Resources (APL/GSFC) (Public Domain)
 # Source: https://raw.githubusercontent.com/nasa/NASA-3D-Resources/master/3D%20Printing/Double%20Asteroid%20Redirection%20Test%20(DART)/Double%20Asteroid%20Redirection%20Test%20(DART).stl
 # Full-res GLB (12.36 MB) — download from Release:
-#   curl -fLO https://github.com/tuannx/bob-alien/releases/download/datasets-v1/nasa_dart_spacecraft.glb
+#   curl -fLO https://raw.githubusercontent.com/tuannx/bob-alien/datasets-full/nasa_dart_spacecraft.glb
 model = load("nasa_dart_spacecraft.glb") | mat("brushed_steel")
 render(size=(400, 300), spp=12, view="iso")
