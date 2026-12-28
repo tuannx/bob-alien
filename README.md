@@ -1,5 +1,7 @@
 # bob-alien
 
+[![Change Atlas](https://github-atlas.com/badge/tuannx/bob-alien.svg)](https://github-atlas.com/tuannx/bob-alien?utm_source=github) [Rankings](https://github-atlas.com/rankings.html?utm_source=github) · [Benchmarks](https://github-atlas.com/benchmarks.html?utm_source=github)
+
 > **Skip reading docs manually — feed [`https://tuannx.github.io/bob-alien/`](https://tuannx.github.io/bob-alien/) or [`https://tuannx.github.io/bob-alien/llms.txt`](https://tuannx.github.io/bob-alien/llms.txt) directly to your AI agent.**
 > Paste this prompt and let your agent fetch, route, and tailor next steps to your role:
 >
