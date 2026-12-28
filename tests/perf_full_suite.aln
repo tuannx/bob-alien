@@ -1,0 +1,2322 @@
+;;; perf_full_suite.aln -- Full-stack isolated performance, scaling, memory & binary-size
+;;; benchmark suite for bob-alien vs bob-v1.3 covering all 4 phases.
+;;; Pure native Alien port of tests/perf_full_suite.py (zero Python calls).
+;;;
+;;; Note on Peak RSS & timing precision:
+;;;   Alien stdlib `sh/exec-timed-rss` delegates to GNU `/usr/bin/time`, which is not
+;;;   installed on this host (`sh/find-gnu-time` returns nil). Just like perf_full_suite.py,
+;;;   this suite compiles a tiny temporary C launcher (`vfork()` + `execv()` + `wait4()` +
+;;;   `CLOCK_MONOTONIC`) via gcc/clang/cc inside its private temp dir (deleted on exit)
+;;;   so every benchmark process runs 100% isolated with true standalone Peak RSS
+;;;   (< 2 MB floor) plus exact real/user/sys ms, minflt, majflt, and nswap.
+
+(import bob_base :as bb)
+(import bob_codec :as bcd)
+(import bob_math :as bm)
+(import json :as json)
+(import sh :as sh)
+
+(type JV dyn)
+
+(def- (jv-cast a b) ((x a)) -> b
+  (let ((k__ 1)) (vec-ref (vec 0 x) k__)))
+
+;; --------------------------------------------------------------------------
+;; Data structures
+;; --------------------------------------------------------------------------
+
+(struct VforkMeta
+  (rc i64)
+  (real-ms f64)
+  (user-ms f64)
+  (sys-ms f64)
+  (peak-rss-kb i64)
+  (minflt i64)
+  (majflt i64)
+  (nswap i64))
+
+(struct RunMetrics
+  (real-ms f64)
+  (real-min-ms f64)
+  (real-max-ms f64)
+  (user-ms f64)
+  (sys-ms f64)
+  (peak-rss-kb i64)
+  (median-rss-kb i64)
+  (minflt i64)
+  (majflt i64)
+  (nswap i64)
+  (runs i64)
+  (has-out bool)
+  (out-bytes i64)
+  (has-rss-over-out bool)
+  (rss-over-out f64)
+  (has-fixture bool)
+  (fixture-bytes i64))
+
+(struct PairCase
+  (name str)
+  (ref-m RunMetrics)
+  (alien-m RunMetrics)
+  (time-ratio f64)
+  (rss-ratio f64))
+
+(struct ElfSeg
+  (filesz i64)
+  (memsz i64)
+  (flags str))
+
+(struct ElfInfo
+  (file-bytes i64)
+  (exec-file-bytes i64)
+  (ro-file-bytes i64)
+  (rw-file-bytes i64)
+  (rw-mem-bytes i64)
+  (segments (list ElfSeg)))
+
+(struct ModStat
+  (module str)
+  (loc i64)
+  (bytes i64))
+
+(struct SymEntry
+  (bytes i64)
+  (typ str)
+  (symbol str))
+
+(struct CatStat
+  (name str)
+  (bytes i64)
+  (symbols i64)
+  (pct f64))
+
+(struct DupStat
+  (kw str)
+  (bytes i64)
+  (symbols i64)
+  (modules (list str)))
+
+(struct SymBreakdown
+  (available bool)
+  (reason str)
+  (total-sym-bytes i64)
+  (total-symbols i64)
+  (by-category (list CatStat))
+  (by-module (list CatStat))
+  (top-symbols (list SymEntry))
+  (duplicated (list DupStat)))
+
+(struct PngDecoded
+  (w i64)
+  (h i64)
+  (color-type i64)
+  (pixels u8-vec))
+
+(struct ImgCheck
+  (ok bool)
+  (err str)
+  (width i64)
+  (height i64)
+  (color-type i64)
+  (mae f64)
+  (psnr-db f64))
+
+(struct VisCheck
+  (ok bool)
+  (max-px-diff i64)
+  (detail str))
+
+(struct Phase4Check
+  (name str)
+  (is-img bool)
+  (img ImgCheck)
+  (vis VisCheck))
+
+(struct ScalePoint
+  (tag str)
+  (ms f64)
+  (ms-x f64)
+  (rss-kb i64)
+  (rss-x f64))
+
+(struct ScaleGroup
+  (name str)
+  (alien-pts (list ScalePoint))
+  (ref-pts (list ScalePoint)))
+
+(struct SlowItem
+  (name str)
+  (alien-ms f64)
+  (ref-ms f64)
+  (ratio f64)
+  (alien-rss-kb i64)
+  (ref-rss-kb i64)
+  (rss-ratio f64))
+
+(struct CollectionSummary
+  (present bool)
+  (count i64)
+  (ref-total-ms f64)
+  (alien-total-ms f64)
+  (total-ratio f64)
+  (geomean-ratio f64)
+  (median-ratio f64)
+  (max-ratio f64)
+  (max-alien-rss-kb i64)
+  (max-ref-rss-kb i64)
+  (slowest-8 (list SlowItem))
+  (highest-rss-8 (list SlowItem))
+  (worst-ratio-8 (list SlowItem)))
+
+(struct Opts
+  (bob-alien str)
+  (bob-ref str)
+  (ref-repo str)
+  (save-baseline str)
+  (compare-path str)
+  (only-str str)
+  (symbol-breakdown bool)
+  (show-help bool))
+
+(struct SuiteRes
+  (bob-alien str)
+  (bob-ref str)
+  (ref-repo str)
+  (cpu-count i64)
+  (runner-floor-rss-kb i64)
+  (has-binary bool)
+  (ref-elf ElfInfo)
+  (alien-elf ElfInfo)
+  (size-ratio f64)
+  (src-modules (list ModStat))
+  (has-symbols bool)
+  (symbols SymBreakdown)
+  (cold-start (list PairCase))
+  (scaling (list PairCase))
+  (scaling-ratios (list ScaleGroup))
+  (bench-tasks (list PairCase))
+  (bench-tasks-summary CollectionSummary)
+  (modifier-stress (list PairCase))
+  (examples (list PairCase))
+  (examples-summary CollectionSummary)
+  (io-uv-rig (list PairCase))
+  (phase4 (list PairCase))
+  (phase4-checks (list Phase4Check)))
+
+;; --------------------------------------------------------------------------
+;; I/O & basic helpers
+;; --------------------------------------------------------------------------
+
+(def- write-stdout ((s str)) -> i64 (!io)
+  (sys-fd-write-bytes 1 s 0 (len s)))
+
+(def- write-stderr ((s str)) -> i64 (!io)
+  (sys-fd-write-bytes 2 s 0 (len s)))
+
+(def- eprintln ((s str)) -> i64 (!io)
+  (write-stderr (cat s "\n")))
+
+(def- println ((s str)) -> i64 (!io)
+  (write-stdout (cat s "\n")))
+
+(def- try-read-file ((path str)) -> (pair bool str) (!fs-ro !try)
+  (let ((tr (xa-try (lambda () -> str (read-file path)))))
+    (if (eq (at tr 0) 'ok) (cons t (at tr 1)) (cons nil ""))))
+
+(def- try-write-file ((path str) (data str)) -> bool (!fs !try)
+  (let ((tr (xa-try (lambda () -> bool (bytes-write-file data path 420)))))
+    (and (eq (at tr 0) 'ok) (at tr 1))))
+
+(def- file-size-i64 ((path str)) -> i64 !fs-ro
+  (let ((st (sys-stat path)))
+    (if (null st) 0 (car st))))
+
+(def- i64-min ((a i64) (b i64)) -> i64
+  (if (fx< a b) a b))
+
+(def- i64-max ((a i64) (b i64)) -> i64
+  (if (fx> a b) a b))
+
+(def- i64-abs ((x i64)) -> i64
+  (if (fx< x 0) (fx- 0 x) x))
+
+(def- f64-max-v ((a f64) (b f64)) -> f64
+  (if (f64> a b) a b))
+
+(def- pow10-i ((d i64) (acc f64)) -> f64
+  (if (fx<= d 0) acc (pow10-i (fx- d 1) (f64* acc 10.0))))
+
+;; Round half-to-even-ish matching typical float output via floor(x * 10^d + 0.5) / 10^d.
+(def- round-n ((x f64) (d i64)) -> f64
+  (if (not (bb/f64-finite-p x))
+    x
+    (let* ((sc (pow10-i d 1.0))
+           (neg (f64< x 0.0))
+           (ax (if neg (f64- 0.0 x) x))
+           (y (f64* ax sc))
+           (r (f64/ (f64-floor (f64+ y 0.5)) sc)))
+      (if (and neg (f64> r 0.0)) (f64- 0.0 r) r))))
+
+(def- fmt-f ((x f64) (d i64)) -> str
+  (bb/fmt-fixed x d))
+
+(def- fmt-json-f ((x f64)) -> str
+  (cond
+    ((not (bb/f64-finite-p x)) "null")
+    ((f64= x 0.0) "0.0")
+    (t (f64->str x))))
+
+(def- fmt-commas-pos ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let* ((rem (fx- n i))
+           ((s1 !strbuf) (if (and (fx> i 0) (fx= (mod rem 3) 0)) (strbuf-push-byte! sb 44) sb))
+           ((s2 !strbuf) (strbuf-push-byte! s1 (byte s i))))
+      (fmt-commas-pos s (fx+ i 1) n s2))))
+
+(def- fmt-commas ((v i64)) -> str
+  (let* ((neg (fx< v 0))
+         (raw (number-to-string (if neg (fx- 0 v) v)))
+         (body (fmt-commas-pos raw 0 (len raw) (strbuf-new 24))))
+    (if neg (cat "-" body) body)))
+
+(def- fmt-signed-commas ((v i64)) -> str
+  (if (fx>= v 0) (cat "+" (fmt-commas v)) (fmt-commas v)))
+
+(def- fmt-signed-f ((x f64) (d i64)) -> str
+  (let ((s (fmt-f x d)))
+    (if (and (fx> (len s) 0) (fx= (byte s 0) 45)) s (cat "+" s))))
+
+(def- pad-r ((s str) (w i64)) -> str
+  (if (fx>= (len s) w) s (pad-r (cat s " ") w)))
+
+(def- pad-l ((s str) (w i64)) -> str
+  (if (fx>= (len s) w) s (pad-l (cat " " s) w)))
+
+(def- str-cmp ((a str) (b str)) -> i64
+  (let* ((la (len a))
+         (lb (len b))
+         (m (i64-min la lb)))
+    (str-cmp-loop a b 0 m la lb)))
+
+(def- str-cmp-loop ((a str) (b str) (i i64) (m i64) (la i64) (lb i64)) -> i64
+  (if (fx>= i m)
+    (cond ((fx< la lb) -1) ((fx> la lb) 1) (t 0))
+    (let ((ca (byte a i)) (cb (byte b i)))
+      (cond ((fx< ca cb) -1) ((fx> ca cb) 1) (t (str-cmp-loop a b (fx+ i 1) m la lb))))))
+
+(def- list-len-str ((xs (list str)) (acc i64)) -> i64
+  (if (null xs) acc (list-len-str (cdr xs) (fx+ acc 1))))
+
+(def- str-in-list ((s str) (xs (list str))) -> bool
+  (cond ((null xs) nil) ((equal s (car xs)) t) (t (str-in-list s (cdr xs)))))
+
+(def- join-strs ((xs (list str)) (sep str)) -> str
+  (if (null xs)
+    ""
+    (join-strs-loop (cdr xs) sep (strbuf-push-str! (strbuf-new 64) (car xs)))))
+
+(def- join-strs-loop ((xs (list str)) (sep str) (sb !strbuf)) -> str
+  (if (null xs)
+    (strbuf-to-str sb)
+    (join-strs-loop (cdr xs) sep (strbuf-push-str! (strbuf-push-str! sb sep) (car xs)))))
+
+(def- split-lines ((s str)) -> (list str)
+  (bb/vec-to-list (bb/str-split-char s 10)))
+
+(def- str-split-ws-nonempty ((s str)) -> (list str)
+  (bb/vec-to-list (bb/str-split-ws s)))
+
+(def- replace-substr ((s str) (old str) (rep str)) -> str
+  (let ((ol (len old)))
+    (if (fx= ol 0) s (replace-substr-loop s old ol rep 0 (len s) (strbuf-new (len s))))))
+
+(def- replace-substr-loop ((s str) (old str) (ol i64) (rep str) (pos i64) (n i64) (sb !strbuf)) -> str
+  (let ((idx (bb/str-find-from s old pos)))
+    (if (fx< idx 0)
+      (strbuf-to-str (strbuf-push-slice! sb s pos n))
+      (let* (((s1 !strbuf) (strbuf-push-slice! sb s pos idx))
+             ((s2 !strbuf) (strbuf-push-str! s1 rep)))
+        (replace-substr-loop s old ol rep (fx+ idx ol) n s2)))))
+
+;; Generic list map helper (Alien's `map` builtin constructs a HAMT map).
+(def- (list-map-loop a b) ((f (fn (a) b)) (xs (list a)) (acc (list b))) -> (list b)
+  (if (null xs) (reverse acc) (list-map-loop f (cdr xs) (cons (funcall f (car xs)) acc))))
+
+(def- (list-map a b) ((f (fn (a) b)) (xs (list a))) -> (list b)
+  (list-map-loop f xs nil))
+
+;; --------------------------------------------------------------------------
+;; Generic merge-sort helpers (strings, i64, f64, ModStat, SymEntry, CatStat, SlowItem)
+;; --------------------------------------------------------------------------
+
+(def- (msort-take a) ((xs (list a)) (k i64) (acc (list a))) -> (list a)
+  (if (or (fx<= k 0) (null xs)) (reverse acc) (msort-take (cdr xs) (fx- k 1) (cons (car xs) acc))))
+
+(def- (msort-drop a) ((xs (list a)) (k i64)) -> (list a)
+  (if (or (fx<= k 0) (null xs)) xs (msort-drop (cdr xs) (fx- k 1))))
+
+(def- (msort-merge a) ((xs (list a)) (ys (list a)) (le (fn (a a) bool)) (acc (list a))) -> (list a)
+  (cond
+    ((null xs) (append (reverse acc) ys))
+    ((null ys) (append (reverse acc) xs))
+    ((funcall le (car xs) (car ys)) (msort-merge (cdr xs) ys le (cons (car xs) acc)))
+    (t (msort-merge xs (cdr ys) le (cons (car ys) acc)))))
+
+(def- (msort-len a) ((xs (list a)) (n i64)) -> i64
+  (if (null xs) n (msort-len (cdr xs) (fx+ n 1))))
+
+(def- (msort a) ((xs (list a)) (le (fn (a a) bool))) -> (list a)
+  (let ((n (msort-len xs 0)))
+    (if (fx<= n 1)
+      xs
+      (let* ((mid (fxshr n 1))
+             (lo (msort (msort-take xs mid nil) le))
+             (hi (msort (msort-drop xs mid) le)))
+        (msort-merge lo hi le nil)))))
+
+(def- sort-strings ((xs (list str))) -> (list str)
+  (msort xs (lambda ((a str) (b str)) -> bool (fx<= (str-cmp a b) 0))))
+
+(def- sort-i64 ((xs (list i64))) -> (list i64)
+  (msort xs (lambda ((a i64) (b i64)) -> bool (fx<= a b))))
+
+(def- sort-f64 ((xs (list f64))) -> (list f64)
+  (msort xs (lambda ((a f64) (b f64)) -> bool (or (f64< a b) (f64= a b)))))
+
+(def- dedup-sorted-strs ((xs (list str)) (prev str) (has-prev bool) (acc (list str))) -> (list str)
+  (if (null xs)
+    (reverse acc)
+    (let ((h (car xs)))
+      (if (and has-prev (equal h prev))
+        (dedup-sorted-strs (cdr xs) prev t acc)
+        (dedup-sorted-strs (cdr xs) h t (cons h acc))))))
+
+(def- uniq-sort-strs ((xs (list str))) -> (list str)
+  (dedup-sorted-strs (sort-strings xs) "" nil nil))
+
+(def- median-f64 ((xs (list f64))) -> f64
+  (let* ((s (sort-f64 xs))
+         (n (msort-len s 0)))
+    (cond
+      ((fx= n 0) 0.0)
+      ((fx= (mod n 2) 1) (nth (fxshr n 1) s))
+      (t (f64* 0.5 (f64+ (nth (fx- (fxshr n 1) 1) s) (nth (fxshr n 1) s)))))))
+
+(def- median-i64-int ((xs (list i64))) -> i64
+  (let* ((s (sort-i64 xs))
+         (n (msort-len s 0)))
+    (cond
+      ((fx= n 0) 0)
+      ((fx= (mod n 2) 1) (nth (fxshr n 1) s))
+      (t (fxshr (fx+ (nth (fx- (fxshr n 1) 1) s) (nth (fxshr n 1) s)) 1)))))
+
+(def- min-f64 ((xs (list f64)) (cur f64) (init bool)) -> f64
+  (if (null xs)
+    cur
+    (let ((h (car xs)))
+      (min-f64 (cdr xs) (if (or (not init) (f64< h cur)) h cur) t))))
+
+(def- max-f64 ((xs (list f64)) (cur f64) (init bool)) -> f64
+  (if (null xs)
+    cur
+    (let ((h (car xs)))
+      (max-f64 (cdr xs) (if (or (not init) (f64> h cur)) h cur) t))))
+
+(def- max-i64 ((xs (list i64)) (cur i64) (init bool)) -> i64
+  (if (null xs)
+    cur
+    (let ((h (car xs)))
+      (max-i64 (cdr xs) (if (or (not init) (fx> h cur)) h cur) t))))
+
+;; --------------------------------------------------------------------------
+;; Dynamic JSON read helpers (for vfork_runner output, visibility JSON, --compare)
+;; --------------------------------------------------------------------------
+
+(def- (jv-f64 a) ((v a) (dflt f64)) -> f64
+  (cond
+    ((f64p v) (jv-cast v))
+    ((fixnump v) (f64 (jv-cast v)))
+    (t dflt)))
+
+(def- (jv-i64 a) ((v a) (dflt i64)) -> i64
+  (cond
+    ((fixnump v) (jv-cast v))
+    ((f64p v) (bb/safe-f64->i64 (jv-cast v)))
+    (t dflt)))
+
+(def- (jv-get a b c) ((m a) (k str) (dflt b)) -> c
+  (if (mapp m)
+    (let ((mm (jv-cast m)))
+      (if (has mm k) (get mm k) (jv-cast dflt)))
+    (jv-cast dflt)))
+
+(def- (jv-keys a) ((m a)) -> (list str)
+  (if (mapp m) (map-keys (jv-cast m)) nil))
+
+;; --------------------------------------------------------------------------
+;; vfork() + execv() + wait4() isolated process runner (exact perf_full_suite.py parity)
+;; --------------------------------------------------------------------------
+
+(def- vfork-runner-c () -> str
+  (cat
+    "#define _GNU_SOURCE\n"
+    "#include <errno.h>\n"
+    "#include <fcntl.h>\n"
+    "#include <stdio.h>\n"
+    "#include <stdlib.h>\n"
+    "#include <string.h>\n"
+    "#include <sys/resource.h>\n"
+    "#include <sys/time.h>\n"
+    "#include <sys/wait.h>\n"
+    "#include <time.h>\n"
+    "#include <unistd.h>\n"
+    "int main(int argc, char **argv) {\n"
+    "    const char *cwd = NULL;\n"
+    "    const char *in_path = NULL;\n"
+    "    const char *out_path = \"/dev/null\";\n"
+    "    const char *err_path = \"/dev/null\";\n"
+    "    int i = 1;\n"
+    "    while (i < argc) {\n"
+    "        if (strcmp(argv[i], \"--\") == 0) { i++; break; }\n"
+    "        else if (strcmp(argv[i], \"--cwd\") == 0 && i + 1 < argc) { cwd = argv[i + 1]; i += 2; }\n"
+    "        else if (strcmp(argv[i], \"--stdin\") == 0 && i + 1 < argc) { in_path = argv[i + 1]; i += 2; }\n"
+    "        else if (strcmp(argv[i], \"--stdout\") == 0 && i + 1 < argc) { out_path = argv[i + 1]; i += 2; }\n"
+    "        else if (strcmp(argv[i], \"--stderr\") == 0 && i + 1 < argc) { err_path = argv[i + 1]; i += 2; }\n"
+    "        else { break; }\n"
+    "    }\n"
+    "    if (i >= argc) { fprintf(stderr, \"usage: vfork_runner ... -- EXE [ARGS...]\\n\"); return 2; }\n"
+    "    int fd_in = -1;\n"
+    "    if (in_path) { fd_in = open(in_path, O_RDONLY); if (fd_in < 0) { perror(\"open stdin\"); return 3; } }\n"
+    "    int fd_out = open(out_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);\n"
+    "    if (fd_out < 0) { perror(\"open stdout\"); return 3; }\n"
+    "    int fd_err = open(err_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);\n"
+    "    if (fd_err < 0) { perror(\"open stderr\"); return 3; }\n"
+    "    if (cwd && chdir(cwd) != 0) { perror(\"chdir\"); return 4; }\n"
+    "    char **child_argv = &argv[i];\n"
+    "    struct timespec t0, t1;\n"
+    "    clock_gettime(CLOCK_MONOTONIC, &t0);\n"
+    "    pid_t pid = vfork();\n"
+    "    if (pid == 0) {\n"
+    "        if (fd_in >= 0) { dup2(fd_in, 0); if (fd_in > 2) close(fd_in); }\n"
+    "        dup2(fd_out, 1); if (fd_out > 2) close(fd_out);\n"
+    "        dup2(fd_err, 2); if (fd_err > 2) close(fd_err);\n"
+    "        execv(child_argv[0], child_argv);\n"
+    "        _exit(127);\n"
+    "    }\n"
+    "    if (pid < 0) { perror(\"vfork\"); return 5; }\n"
+    "    int status = 0;\n"
+    "    struct rusage ru;\n"
+    "    memset(&ru, 0, sizeof(ru));\n"
+    "    while (wait4(pid, &status, 0, &ru) < 0) { if (errno == EINTR) continue; perror(\"wait4\"); return 6; }\n"
+    "    clock_gettime(CLOCK_MONOTONIC, &t1);\n"
+    "    if (fd_in >= 0) close(fd_in);\n"
+    "    close(fd_out);\n"
+    "    close(fd_err);\n"
+    "    double real_ms = (double)(t1.tv_sec - t0.tv_sec) * 1000.0 + (double)(t1.tv_nsec - t0.tv_nsec) / 1e6;\n"
+    "    double user_ms = (double)ru.ru_utime.tv_sec * 1000.0 + (double)ru.ru_utime.tv_usec / 1000.0;\n"
+    "    double sys_ms = (double)ru.ru_stime.tv_sec * 1000.0 + (double)ru.ru_stime.tv_usec / 1000.0;\n"
+    "    int rc = WIFEXITED(status) ? WEXITSTATUS(status) : (WIFSIGNALED(status) ? 128 + WTERMSIG(status) : 1);\n"
+    "    printf(\"{\\\"rc\\\":%d,\\\"real_ms\\\":%.4f,\\\"user_ms\\\":%.4f,\\\"sys_ms\\\":%.4f,\"\n"
+    "           \"\\\"peak_rss_kb\\\":%ld,\\\"minflt\\\":%ld,\\\"majflt\\\":%ld,\\\"nswap\\\":%ld}\\n\",\n"
+    "           rc, real_ms, user_ms, sys_ms, ru.ru_maxrss, ru.ru_minflt, ru.ru_majflt, ru.ru_nswap);\n"
+    "    return 0;\n"
+    "}\n"))
+
+(def- find-cc () -> (? str) (!fs-ro !exec)
+  (let ((c1 (sh/which "gcc")))
+    (if (not (null c1))
+      c1
+      (let ((c2 (sh/which "clang")))
+        (if (not (null c2)) c2 (sh/which "cc"))))))
+
+(def- compile-vfork-runner ((td str)) -> str (!io !fs !fs-ro !exec !try)
+  (let* ((cc (find-cc)))
+    (if (null cc)
+      (error "No C compiler (gcc/clang/cc) found to build vfork runner")
+      (let* ((c-path (sh/path-join td "vfork_runner.c"))
+             (bin-path (sh/path-join td "vfork_runner"))
+             (ok (try-write-file c-path (vfork-runner-c))))
+        (if (not ok)
+          (error "Failed to write vfork_runner.c")
+          (let ((ex (sh/exec-cmd (list cc "-O2" "-Wall" c-path "-o" bin-path) "")))
+            (if (not (fx= (at ex 0) 0))
+              (error (cat "Failed to compile vfork_runner: " (at ex 2)))
+              bin-path)))))))
+
+(def- parse-vfork-meta ((txt str)) -> VforkMeta
+  (let ((pr (json/parse (bb/str-trim txt))))
+    (if (not (car pr))
+      (error (cat "bad vfork_runner JSON: " (at pr 1)))
+      (let ((m (cdr pr)))
+        (make-vforkmeta
+          (jv-i64 (jv-get m "rc" (jv-cast 1)) 1)
+          (jv-f64 (jv-get m "real_ms" (jv-cast 0.0)) 0.0)
+          (jv-f64 (jv-get m "user_ms" (jv-cast 0.0)) 0.0)
+          (jv-f64 (jv-get m "sys_ms" (jv-cast 0.0)) 0.0)
+          (jv-i64 (jv-get m "peak_rss_kb" (jv-cast 0)) 0)
+          (jv-i64 (jv-get m "minflt" (jv-cast 0)) 0)
+          (jv-i64 (jv-get m "majflt" (jv-cast 0)) 0)
+          (jv-i64 (jv-get m "nswap" (jv-cast 0)) 0))))))
+
+(def- run-once-vfork ((runner str) (cmd (list str)) (cwd str) (stdout-p str) (stderr-p str)) -> VforkMeta (!io !fs-ro !exec)
+  (let* ((a0 (cons "--" cmd))
+         (a1 (if (fx> (len stderr-p) 0) (cons "--stderr" (cons stderr-p a0)) a0))
+         (a2 (if (fx> (len stdout-p) 0) (cons "--stdout" (cons stdout-p a1)) a1))
+         (a3 (if (fx> (len cwd) 0) (cons "--cwd" (cons cwd a2)) a2))
+         (ex (sh/exec-timeout 180 nil (cons runner a3) "")))
+    (if (not (fx= (at ex 0) 0))
+      (error (cat "vfork runner failed rc=" (number-to-string (at ex 0)) ": " (at ex 2)))
+      (parse-vfork-meta (at ex 1)))))
+
+(def- err-snippet ((err-p str)) -> str (!fs-ro !try)
+  (if (fx= (len err-p) 0)
+    ""
+    (let ((rd (try-read-file err-p)))
+      (if (car rd)
+        (let ((s (bb/str-trim (cdr rd))))
+          (if (fx> (len s) 300) (sub s 0 300) s))
+        ""))))
+
+(def- run-warmup-loop ((runner str) (cmd (list str)) (k i64) (cwd str) (err-p str)) -> bool (!io !fs-ro !exec !try)
+  (if (fx<= k 0)
+    t
+    (let ((m (run-once-vfork runner cmd cwd "" err-p)))
+      (if (not (fx= (vforkmeta-rc m) 0))
+        (error (cat "command exited " (number-to-string (vforkmeta-rc m)) ": "
+                    (join-strs cmd " ") "\nstderr: " (err-snippet err-p)))
+        (run-warmup-loop runner cmd (fx- k 1) cwd err-p)))))
+
+(def- run-samples-loop ((runner str) (cmd (list str)) (target i64) (cwd str) (err-p str)
+                        (adaptive bool) (acc (list VforkMeta)) (cnt i64)) -> (list VforkMeta) (!io !fs-ro !exec !try)
+  (if (fx>= cnt target)
+    (reverse acc)
+    (let ((m (run-once-vfork runner cmd cwd "" err-p)))
+      (if (not (fx= (vforkmeta-rc m) 0))
+        (error (cat "command exited " (number-to-string (vforkmeta-rc m)) ": "
+                    (join-strs cmd " ") "\nstderr: " (err-snippet err-p)))
+        (let* ((ncnt (fx+ cnt 1))
+               (ntarget (if (and adaptive (fx= ncnt 1) (not (f64< (vforkmeta-real-ms m) 2000.0)) (fx> target 2))
+                          2
+                          target)))
+          (run-samples-loop runner cmd ntarget cwd err-p adaptive (cons m acc) ncnt))))))
+
+(def- run-isolated ((runner str) (cmd (list str)) (runs i64) (warmup i64) (cwd str) (err-p str) (adaptive bool)) -> RunMetrics (!io !fs-ro !exec !try)
+  (let* ((_wu (run-warmup-loop runner cmd warmup cwd err-p))
+         (samples (run-samples-loop runner cmd runs cwd err-p adaptive nil 0))
+         (reals (list-map (lambda ((s VforkMeta)) -> f64 (vforkmeta-real-ms s)) samples))
+         (users (list-map (lambda ((s VforkMeta)) -> f64 (vforkmeta-user-ms s)) samples))
+         (syss (list-map (lambda ((s VforkMeta)) -> f64 (vforkmeta-sys-ms s)) samples))
+         (rsss (list-map (lambda ((s VforkMeta)) -> i64 (vforkmeta-peak-rss-kb s)) samples))
+         (minflts (list-map (lambda ((s VforkMeta)) -> i64 (vforkmeta-minflt s)) samples))
+         (majflts (list-map (lambda ((s VforkMeta)) -> i64 (vforkmeta-majflt s)) samples))
+         (nswaps (list-map (lambda ((s VforkMeta)) -> i64 (vforkmeta-nswap s)) samples)))
+    (make-runmetrics
+      (round-n (median-f64 reals) 4)
+      (round-n (min-f64 reals 0.0 nil) 4)
+      (round-n (max-f64 reals 0.0 nil) 4)
+      (round-n (median-f64 users) 4)
+      (round-n (median-f64 syss) 4)
+      (max-i64 rsss 0 nil)
+      (median-i64-int rsss)
+      (median-i64-int minflts)
+      (max-i64 majflts 0 nil)
+      (max-i64 nswaps 0 nil)
+      (msort-len samples 0)
+      nil 0 nil 0.0 nil 0)))
+
+(def- with-out-bytes ((m RunMetrics) (out-p str)) -> RunMetrics !fs-ro
+  (if (and (fx> (len out-p) 0) (sh/exists-p out-p))
+    (let* ((sz (file-size-i64 out-p))
+           (has-r (fx> sz 0))
+           (roo (if has-r (round-n (f64/ (f64* (f64 (runmetrics-peak-rss-kb m)) 1024.0) (f64 sz)) 2) 0.0)))
+      (make-runmetrics
+        (runmetrics-real-ms m) (runmetrics-real-min-ms m) (runmetrics-real-max-ms m)
+        (runmetrics-user-ms m) (runmetrics-sys-ms m)
+        (runmetrics-peak-rss-kb m) (runmetrics-median-rss-kb m)
+        (runmetrics-minflt m) (runmetrics-majflt m) (runmetrics-nswap m) (runmetrics-runs m)
+        t sz has-r roo (runmetrics-has-fixture m) (runmetrics-fixture-bytes m)))
+    m))
+
+(def- with-fixture-bytes ((m RunMetrics) (sz i64)) -> RunMetrics
+  (make-runmetrics
+    (runmetrics-real-ms m) (runmetrics-real-min-ms m) (runmetrics-real-max-ms m)
+    (runmetrics-user-ms m) (runmetrics-sys-ms m)
+    (runmetrics-peak-rss-kb m) (runmetrics-median-rss-kb m)
+    (runmetrics-minflt m) (runmetrics-majflt m) (runmetrics-nswap m) (runmetrics-runs m)
+    (runmetrics-has-out m) (runmetrics-out-bytes m) (runmetrics-has-rss-over-out m) (runmetrics-rss-over-out m)
+    t sz))
+
+(def- make-pair ((name str) (rm RunMetrics) (am RunMetrics)) -> PairCase
+  (let* ((r-ms (f64-max-v (runmetrics-real-ms rm) 1.0e-4))
+         (a-ms (runmetrics-real-ms am))
+         (r-rss (i64-max (runmetrics-peak-rss-kb rm) 1))
+         (a-rss (runmetrics-peak-rss-kb am)))
+    (make-paircase name rm am
+                   (round-n (f64/ a-ms r-ms) 3)
+                   (round-n (f64/ (f64 a-rss) (f64 r-rss)) 3))))
+
+(def- pair-cmd ((name str) (runner str) (ref-bin str) (alien-bin str)
+                (ref-cmd (list str)) (ref-out str)
+                (alien-cmd (list str)) (alien-out str)
+                (runs i64) (warmup i64) (cwd str) (err-p str) (adaptive bool)) -> PairCase (!io !fs-ro !exec !try)
+  (let* ((rm0 (run-isolated runner ref-cmd runs warmup cwd err-p adaptive))
+         (rm (with-out-bytes rm0 ref-out))
+         (am0 (run-isolated runner alien-cmd runs warmup cwd err-p adaptive))
+         (am (with-out-bytes am0 alien-out)))
+    (make-pair name rm am)))
+
+;; --------------------------------------------------------------------------
+;; ELF segment parser, source stats & -g symbol breakdown
+;; --------------------------------------------------------------------------
+
+(def- parse-hex-i64 ((s str)) -> i64
+  (let ((n (len s)))
+    (if (and (fx>= n 2) (fx= (byte s 0) 48) (or (fx= (byte s 1) 120) (fx= (byte s 1) 88)))
+      (parse-hex-loop s 2 n 0)
+      (parse-hex-loop s 0 n 0))))
+
+(def- parse-hex-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let* ((c (byte s i))
+           (d (cond
+                ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+                ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+                ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+                (t -1))))
+      (if (fx< d 0) acc (parse-hex-loop s (fx+ i 1) n (fx+ (fxshl acc 4) d))))))
+
+(def- take-range ((xs (list str)) (lo i64) (hi i64) (idx i64) (acc (list str))) -> (list str)
+  (cond
+    ((or (null xs) (fx>= idx hi)) (reverse acc))
+    ((fx< idx lo) (take-range (cdr xs) lo hi (fx+ idx 1) acc))
+    (t (take-range (cdr xs) lo hi (fx+ idx 1) (cons (car xs) acc)))))
+
+(def- parse-elf-lines ((lines (list str)) (eb i64) (rb i64) (rwb i64) (rwm i64) (segs (list ElfSeg))) -> (tuple i64 i64 i64 i64 (list ElfSeg))
+  (if (null lines)
+    (vec eb rb rwb rwm (reverse segs))
+    (let ((s (bb/str-trim (car lines))))
+      (if (not (bb/str-starts-with s "LOAD "))
+        (parse-elf-lines (cdr lines) eb rb rwb rwm segs)
+        (let* ((parts (str-split-ws-nonempty s))
+               (plen (msort-len parts 0)))
+          (if (fx< plen 7)
+            (parse-elf-lines (cdr lines) eb rb rwb rwm segs)
+            (let* ((filesz (parse-hex-i64 (nth 4 parts)))
+                   (memsz (parse-hex-i64 (nth 5 parts)))
+                   (flg (join-strs (take-range parts 6 (fx- plen 1) 0 nil) " "))
+                   (seg (make-elfseg filesz memsz flg)))
+              (cond
+                ((bb/str-has flg "E") (parse-elf-lines (cdr lines) (fx+ eb filesz) rb rwb rwm (cons seg segs)))
+                ((bb/str-has flg "W") (parse-elf-lines (cdr lines) eb rb (fx+ rwb filesz) (fx+ rwm memsz) (cons seg segs)))
+                (t (parse-elf-lines (cdr lines) eb (fx+ rb filesz) rwb rwm (cons seg segs)))))))))))
+
+(def- parse-elf-segments ((bin-path str)) -> ElfInfo (!fs-ro !exec)
+  (let* ((fbytes (file-size-i64 bin-path))
+         (re (sh/which "readelf")))
+    (if (null re)
+      (make-elfinfo fbytes 0 0 0 0 nil)
+      (let ((ex (sh/exec-cmd (list re "-lW" bin-path) "")))
+        (if (not (fx= (at ex 0) 0))
+          (make-elfinfo fbytes 0 0 0 0 nil)
+          (let ((t0 (parse-elf-lines (split-lines (at ex 1)) 0 0 0 0 nil)))
+            (make-elfinfo fbytes (at t0 0) (at t0 1) (at t0 2) (at t0 3) (at t0 4))))))))
+
+(def- list-dir-files-ext ((dir str) (ext str)) -> (list str) (!fs-ro !exec)
+  (if (not (sh/dir-p dir))
+    nil
+    (let ((ex (sh/exec-cmd (list "/bin/ls" "-1" dir) "")))
+      (if (not (fx= (at ex 0) 0))
+        nil
+        (let ((raw (sort-strings (split-lines (at ex 1)))))
+          (filter-ext-paths dir raw ext nil))))))
+
+(def- filter-ext-paths ((dir str) (names (list str)) (ext str) (acc (list str))) -> (list str)
+  (if (null names)
+    (reverse acc)
+    (let ((nm (bb/str-trim (car names))))
+      (if (and (fx> (len nm) 0) (bb/str-ends-with nm ext))
+        (filter-ext-paths dir (cdr names) ext (cons (sh/path-join dir nm) acc))
+        (filter-ext-paths dir (cdr names) ext acc)))))
+
+(def- count-lines-py ((s str) (i i64) (n i64) (cnt i64)) -> i64
+  (if (fx>= i n)
+    (if (and (fx> n 0) (not (fx= (byte s (fx- n 1)) 10))) (fx+ cnt 1) cnt)
+    (count-lines-py s (fx+ i 1) n (if (fx= (byte s i) 10) (fx+ cnt 1) cnt))))
+
+(def- collect-src-mod-loop ((paths (list str)) (acc (list ModStat))) -> (list ModStat) (!fs-ro !try)
+  (if (null paths)
+    (msort acc (lambda ((a ModStat) (b ModStat)) -> bool (fx>= (modstat-loc a) (modstat-loc b))))
+    (let* ((p (car paths))
+           (base (sh/basename p))
+           (mname (sub base 0 (fx- (len base) 4)))
+           (rd (try-read-file p))
+           (loc (if (car rd) (count-lines-py (cdr rd) 0 (len (cdr rd)) 0) 0))
+           (sz (file-size-i64 p)))
+      (collect-src-mod-loop (cdr paths) (cons (make-modstat mname loc sz) acc)))))
+
+(def- collect-src-modules ((src-dir str)) -> (list ModStat) (!fs-ro !exec !try)
+  (collect-src-mod-loop (list-dir-files-ext src-dir ".aln") nil))
+
+(def- find-bob-mod ((name str)) -> str
+  (let ((idx (bb/str-find-from name "bob_" 0)))
+    (if (fx< idx 0)
+      ""
+      (let* ((n (len name))
+             (end (bob-mod-end name (fx+ idx 4) n)))
+        (if (and (fx< end n) (fx= (byte name end) 47))
+          (sub name idx end)
+          "")))))
+
+(def- bob-mod-end ((s str) (i i64) (n i64)) -> i64
+  (if (fx>= i n)
+    i
+    (let ((c (byte s i)))
+      (if (or (and (fx>= c 97) (fx<= c 122))
+              (and (fx>= c 48) (fx<= c 57))
+              (fx= c 95))
+        (bob-mod-end s (fx+ i 1) n)
+        i))))
+
+(def- sym-module-name ((name str)) -> str
+  (let ((bm (find-bob-mod name)))
+    (cond
+      ((fx> (len bm) 0) bm)
+      ((fx>= (bb/str-find-from name "/" 0) 0)
+       (let* ((sl (bb/str-find-from name "/" 0))
+              (p0 (sub name 0 sl))
+              (p1 (replace-substr p0 "xfn___air_u_" ""))
+              (p2 (replace-substr p1 "__air_lam_" "")))
+         (cat "stdlib:" p2)))
+      ((or (bb/str-starts-with name "rt_")
+           (bb/str-starts-with name "alien_")
+           (bb/str-starts-with name "xa_"))
+       "<runtime>")
+      (t "<other>"))))
+
+(def- sym-category-name ((name str)) -> str
+  (cond
+    ((bb/str-starts-with name "xfn_") "xfn_specialized_clones")
+    ((or (bb/str-starts-with name "rt_") (bb/str-starts-with name "__")) "runtime_rt")
+    ((bb/str-has name ".lambda") "closure_lambdas")
+    (t "regular_fns")))
+
+(def- dup-keywords () -> (list str)
+  (list "crc32" "adler" "deflate" "inflate" "zlib" "zip"
+        "png" "hdr" "gif" "y4m" "fbm" "noise" "point-tri" "spline" "json"))
+
+(def- add-count-map ((m (map str (pair i64 i64))) (k str) (sz i64)) -> (map str (pair i64 i64))
+  (let ((cur (if (has m k) (get m k) (cons 0 0))))
+    (put m k (cons (fx+ (car cur) sz) (fx+ (cdr cur) 1)))))
+
+(def- dup-update ((dm (map str (tuple i64 i64 (list str)))) (lname str) (orig str) (sz i64) (kws (list str))) -> (map str (tuple i64 i64 (list str)))
+  (if (null kws)
+    dm
+    (let ((kw (car kws)))
+      (if (not (bb/str-has lname kw))
+        (dup-update dm lname orig sz (cdr kws))
+        (let* ((cur (if (has dm kw) (get dm kw) (vec 0 0 nil)))
+               (bm (find-bob-mod orig))
+               (mods (if (fx> (len bm) 0) (cons bm (at cur 2)) (at cur 2))))
+          (dup-update (put dm kw (vec (fx+ (at cur 0) sz) (fx+ (at cur 1) 1) mods)) lname orig sz (cdr kws)))))))
+
+(def- parse-nm-lines ((lines (list str)) (by-cat (map str (pair i64 i64))) (by-mod (map str (pair i64 i64)))
+                       (dm (map str (tuple i64 i64 (list str)))) (syms (list SymEntry)) (total i64) (cnt i64))
+    -> (tuple (map str (pair i64 i64)) (map str (pair i64 i64)) (map str (tuple i64 i64 (list str))) (list SymEntry) i64 i64)
+  (if (null lines)
+    (vec by-cat by-mod dm (reverse syms) total cnt)
+    (let* ((parts (str-split-ws-nonempty (car lines)))
+           (plen (msort-len parts 0)))
+      (if (fx< plen 3)
+        (parse-nm-lines (cdr lines) by-cat by-mod dm syms total cnt)
+        (let* ((sz (parse-hex-i64 (nth 0 parts)))
+               (typ (nth 1 parts))
+               (name (join-strs (take-range parts 2 plen 0 nil) " "))
+               (cat-k (sym-category-name name))
+               (mod-k (sym-module-name name))
+               (bc1 (add-count-map by-cat cat-k sz))
+               (bm1 (add-count-map by-mod mod-k sz))
+               (dm1 (dup-update dm (bb/str-lower name) name sz (dup-keywords)))
+               (sy1 (if (fx< cnt 30) (cons (make-symentry sz typ name) syms) syms)))
+          (parse-nm-lines (cdr lines) bc1 bm1 dm1 sy1 (fx+ total sz) (fx+ cnt 1)))))))
+
+(def- count-map-to-stats ((m (map str (pair i64 i64))) (keys (list str)) (denom i64) (acc (list CatStat))) -> (list CatStat)
+  (if (null keys)
+    (msort acc (lambda ((a CatStat) (b CatStat)) -> bool (fx>= (catstat-bytes a) (catstat-bytes b))))
+    (let* ((k (car keys))
+           (v (get m k))
+           (pct (round-n (f64/ (f64* 100.0 (f64 (car v))) (f64 denom)) 2)))
+      (count-map-to-stats m (cdr keys) denom (cons (make-catstat k (car v) (cdr v) pct) acc)))))
+
+(def- collect-dups ((dm (map str (tuple i64 i64 (list str)))) (kws (list str)) (acc (list DupStat))) -> (list DupStat)
+  (if (null kws)
+    (reverse acc)
+    (let ((kw (car kws)))
+      (if (not (has dm kw))
+        (collect-dups dm (cdr kws) acc)
+        (let ((v (get dm kw)))
+          (collect-dups dm (cdr kws) (cons (make-dupstat kw (at v 0) (at v 1) (uniq-sort-strs (at v 2))) acc)))))))
+
+(def- collect-symbol-breakdown ((repo-root str) (td str)) -> SymBreakdown (!io !fs-ro !exec)
+  (let* ((ah-opt (sh/getenv "ALIEN_HOME"))
+         (alien-home (if (null ah-opt) "/home/antigravity/.alien/v0.1.1/alien" ah-opt))
+         (alien-bin (sh/path-join alien-home "bin/alien"))
+         (alien-lib (sh/path-join alien-home "lib"))
+         (main-aln (sh/path-join repo-root "src/bob_main.aln")))
+    (if (not (and (sh/exists-p alien-bin) (sh/exists-p main-aln)))
+      (make-symbreakdown nil "alien compiler or src/bob_main.aln not found" 0 0 nil nil nil nil)
+      (let* ((dbg-elf (sh/path-join td "bob_alien_sym_inspect"))
+             (ex (sh/exec-timeout 180 nil
+                   (list alien-bin "-O2" "-g"
+                         "--lib-dir" (sh/path-join repo-root "src")
+                         "--lib-dir" alien-lib
+                         "--file" main-aln
+                         "--out-elf" dbg-elf)
+                   "")))
+        (if (or (not (fx= (at ex 0) 0)) (not (sh/exists-p dbg-elf)))
+          (let ((rsn (bb/str-trim (at ex 2))))
+            (make-symbreakdown nil
+              (cat "debug compile failed rc=" (number-to-string (at ex 0)) ": "
+                   (if (fx> (len rsn) 200) (sub rsn 0 200) rsn))
+              0 0 nil nil nil nil))
+          (let ((nm-bin (sh/which "nm")))
+            (if (null nm-bin)
+              (make-symbreakdown nil "nm not found" 0 0 nil nil nil nil)
+              (let ((nm-ex (sh/exec-cmd (list nm-bin "--size-sort" "-r" dbg-elf) "")))
+                (if (not (fx= (at nm-ex 0) 0))
+                  (make-symbreakdown nil "nm failed" 0 0 nil nil nil nil)
+                  (let* ((r (parse-nm-lines (split-lines (at nm-ex 1)) (make-map) (make-map) (make-map) nil 0 0))
+                         (total (at r 4))
+                         (denom (i64-max total 1))
+                         (bc (count-map-to-stats (at r 0) (map-keys (at r 0)) denom nil))
+                         (bm (count-map-to-stats (at r 1) (map-keys (at r 1)) denom nil))
+                         (dups (collect-dups (at r 2) (dup-keywords) nil)))
+                    (make-symbreakdown t "" total (at r 5) bc bm (at r 3) dups)))))))))))
+
+;; --------------------------------------------------------------------------
+;; Strict PNG decoder (signature, CRC32, IHDR, IDAT zlib, all 5 filters, IEND)
+;; --------------------------------------------------------------------------
+
+(def- read-u32-be ((s str) (off i64)) -> i64
+  (fxor
+    (fxor (fxshl (byte s off) 24) (fxshl (byte s (fx+ off 1)) 16))
+    (fxor (fxshl (byte s (fx+ off 2)) 8) (byte s (fx+ off 3)))))
+
+(def- png-magic-ok ((s str)) -> bool
+  (and (fx>= (len s) 8)
+       (fx= (byte s 0) 137) (fx= (byte s 1) 80) (fx= (byte s 2) 78) (fx= (byte s 3) 71)
+       (fx= (byte s 4) 13) (fx= (byte s 5) 10) (fx= (byte s 6) 26) (fx= (byte s 7) 10)))
+
+(def- png-scan-chunks ((s str) (pos i64) (n i64) (w i64) (h i64) (ct i64) (has-ihdr bool) (saw-iend bool) (idat !strbuf)) -> (tuple bool str i64 i64 i64 str)
+  (if (fx> (fx+ pos 8) n)
+    (if (and saw-iend has-ihdr (or (fx= ct 2) (fx= ct 6)))
+      (vec t "" w h ct (strbuf-to-str idat))
+      (vec nil (cat "incomplete PNG or unsupported color_type=" (number-to-string ct)) 0 0 0 ""))
+    (let ((clen (read-u32-be s pos)))
+      (if (or (fx< clen 0) (fx> (fx+ pos (fx+ 12 clen)) n))
+        (vec nil "truncated PNG chunk" 0 0 0 "")
+        (let* ((ctype (sub s (fx+ pos 4) (fx+ pos 8)))
+               (cdata-start (fx+ pos 8))
+               (crc-off (fx+ cdata-start clen))
+               (crc-got (read-u32-be s crc-off))
+               (crc-exp (fxand (bcd/crc32-str (sub s (fx+ pos 4) (fx+ clen (fx+ pos 8)))) 4294967295))
+               (nxt (fx+ crc-off 4)))
+          (cond
+            ((not (fx= crc-got crc-exp))
+             (vec nil (cat "PNG CRC mismatch in chunk " ctype) 0 0 0 ""))
+            ((equal ctype "IHDR")
+             (if (not (fx= clen 13))
+               (vec nil "bad IHDR length" 0 0 0 "")
+               (let* ((nw (read-u32-be s cdata-start))
+                      (nh (read-u32-be s (fx+ cdata-start 4)))
+                      (bd (byte s (fx+ cdata-start 8)))
+                      (nct (byte s (fx+ cdata-start 9)))
+                      (comp (byte s (fx+ cdata-start 10)))
+                      (filt (byte s (fx+ cdata-start 11)))
+                      (ilace (byte s (fx+ cdata-start 12))))
+                 (if (or (not (fx= bd 8)) (not (fx= comp 0)) (not (fx= filt 0)) (not (fx= ilace 0)))
+                   (vec nil (cat "unsupported IHDR bd=" (number-to-string bd)) 0 0 0 "")
+                   (png-scan-chunks s nxt n nw nh nct t saw-iend idat)))))
+            ((equal ctype "IDAT")
+             (png-scan-chunks s nxt n w h ct has-ihdr saw-iend (strbuf-push-slice! idat s cdata-start crc-off)))
+            ((equal ctype "IEND")
+             (if (and has-ihdr (or (fx= ct 2) (fx= ct 6)))
+               (vec t "" w h ct (strbuf-to-str idat))
+               (vec nil (cat "incomplete PNG or unsupported color_type=" (number-to-string ct)) 0 0 0 "")))
+            (t (png-scan-chunks s nxt n w h ct has-ihdr saw-iend idat))))))))
+
+(def- paeth ((a i64) (b i64) (c i64)) -> i64
+  (let* ((p (fx- (fx+ a b) c))
+         (pa (i64-abs (fx- p a)))
+         (pb (i64-abs (fx- p b)))
+         (pc (i64-abs (fx- p c))))
+    (cond
+      ((and (fx<= pa pb) (fx<= pa pc)) a)
+      ((fx<= pb pc) b)
+      (t c))))
+
+(def- unfilter-row ((raw &u8-vec) (src-off i64) (ftype i64) (bpp i64) (stride i64) (y i64) (i i64) (out !u8-vec)) -> !u8-vec
+  (if (fx>= i stride)
+    out
+    (let* ((dst-base (fx* y stride))
+           (s (u8-vec-ref raw (fx+ src-off i)))
+           (a (if (fx>= i bpp) (u8-vec-ref out (fx+ dst-base (fx- i bpp))) 0))
+           (b (if (fx> y 0) (u8-vec-ref out (fx+ (fx- dst-base stride) i)) 0))
+           (c (if (and (fx> y 0) (fx>= i bpp)) (u8-vec-ref out (fx+ (fx- dst-base stride) (fx- i bpp))) 0))
+           (pr (cond
+                 ((fx= ftype 0) 0)
+                 ((fx= ftype 1) a)
+                 ((fx= ftype 2) b)
+                 ((fx= ftype 3) (fxshr (fx+ a b) 1))
+                 ((fx= ftype 4) (paeth a b c))
+                 (t -1)))
+           (v (fxand (fx+ s pr) 255)))
+      (unfilter-row raw src-off ftype bpp stride y (fx+ i 1) (u8-vec-set out (fx+ dst-base i) v)))))
+
+(def- check-filters-ok ((raw &u8-vec) (h i64) (stride i64) (y i64)) -> bool
+  (if (fx>= y h)
+    t
+    (let ((ftype (u8-vec-ref raw (fx* y (fx+ stride 1)))))
+      (if (or (fx< ftype 0) (fx> ftype 4))
+        nil
+        (check-filters-ok raw h stride (fx+ y 1))))))
+
+(def- unfilter-all ((raw &u8-vec) (h i64) (stride i64) (bpp i64) (y i64) (out !u8-vec)) -> !u8-vec
+  (if (fx>= y h)
+    out
+    (let* ((row-off (fx* y (fx+ stride 1)))
+           (ftype (u8-vec-ref raw row-off)))
+      (unfilter-all raw h stride bpp (fx+ y 1) (unfilter-row raw (fx+ row-off 1) ftype bpp stride y 0 out)))))
+
+(def- decode-png-strict ((path str)) -> (bb/Res PngDecoded str) (!fs-ro !try)
+  (let ((rd (try-read-file path)))
+    (if (not (car rd))
+      (bb/Err (cat "cannot read PNG " path))
+      (let ((data (cdr rd)))
+        (if (not (png-magic-ok data))
+          (bb/Err "bad PNG signature")
+          (let ((sc (png-scan-chunks data 8 (len data) 0 0 0 nil nil (strbuf-new 4096))))
+            (if (not (at sc 0))
+              (bb/Err (at sc 1))
+              (let* ((w (at sc 2))
+                     (h (at sc 3))
+                     (ct (at sc 4))
+                     (bpp (if (fx= ct 2) 3 4))
+                     (stride (fx* w bpp))
+                     (need (fx* h (fx+ stride 1)))
+                     (inf (bcd/inflate-zlib (bb/str->u8-vec (at sc 5)) need)))
+                (match inf
+                  (bb/None (bb/Err "zlib decompress failed"))
+                  ((bb/Some raw)
+                   (cond
+                     ((not (fx= (u8-vec-len raw) need))
+                      (bb/Err "decompressed size mismatch"))
+                     ((not (check-filters-ok raw h stride 0))
+                      (bb/Err "unknown PNG filter"))
+                     (t
+                      (bb/Ok (make-pngdecoded w h ct
+                               (unfilter-all raw h stride bpp 0 (u8-vec-make (fx* h stride) 0))))))))))))))))
+
+(def- mae-psnr-loop ((a &u8-vec) (b &u8-vec) (i i64) (n i64) (abs-sum i64) (sq-sum i64)) -> (pair i64 i64)
+  (if (fx>= i n)
+    (cons abs-sum sq-sum)
+    (let* ((d (fx- (u8-vec-ref a i) (u8-vec-ref b i)))
+           (ad (i64-abs d)))
+      (mae-psnr-loop a b (fx+ i 1) n (fx+ abs-sum ad) (fx+ sq-sum (fx* d d))))))
+
+(def- image-mae-psnr ((ref-p str) (alien-p str)) -> ImgCheck (!fs-ro !try)
+  (match (decode-png-strict ref-p)
+    ((bb/Err e) (make-imgcheck nil e 0 0 0 999.0 0.0))
+    ((bb/Ok rimg)
+     (match (decode-png-strict alien-p)
+       ((bb/Err e) (make-imgcheck nil e 0 0 0 999.0 0.0))
+       ((bb/Ok aimg)
+        (let ((rw (pngdecoded-w rimg)) (rh (pngdecoded-h rimg)) (rct (pngdecoded-color-type rimg))
+              (aw (pngdecoded-w aimg)) (ah (pngdecoded-h aimg)) (act (pngdecoded-color-type aimg)))
+          (if (or (not (fx= rw aw)) (not (fx= rh ah)) (not (fx= rct act)))
+            (make-imgcheck nil
+              (cat "shape mismatch ref=(" (number-to-string rw) "," (number-to-string rh) ",ct=" (number-to-string rct)
+                   ") alien=(" (number-to-string aw) "," (number-to-string ah) ",ct=" (number-to-string act) ")")
+              0 0 0 999.0 0.0)
+            (let* ((n (u8-vec-len (pngdecoded-pixels rimg)))
+                   (denom (i64-max n 1))
+                   (sums (mae-psnr-loop (pngdecoded-pixels rimg) (pngdecoded-pixels aimg) 0 n 0 0))
+                   (mae (f64/ (f64 (car sums)) (f64 denom)))
+                   (mse (f64/ (f64 (cdr sums)) (f64 denom)))
+                   (psnr (if (f64= mse 0.0)
+                           99.99
+                           (f64* 20.0 (f64/ (bm/m-log (f64/ 255.0 (f64sqrt mse))) 2.302585092994046)))))
+              (make-imgcheck t "" aw ah act (round-n mae 3) (round-n psnr 2))))))))))
+
+(def- cmp-vis-parts ((rp JV) (ap JV) (keys (list str)) (max-d i64) (diffs (list str))) -> (pair i64 (list str))
+  (if (null keys)
+    (cons max-d (reverse diffs))
+    (let* ((pn (car keys))
+           (rpo (jv-get rp pn (jv-cast (make-map))))
+           (apo (jv-get ap pn (jv-cast (make-map))))
+           (rpx (jv-i64 (jv-get rpo "visible_pixels" (jv-cast -1)) -1))
+           (apx (jv-i64 (jv-get apo "visible_pixels" (jv-cast -1)) -1))
+           (d (i64-abs (fx- rpx apx)))
+           (mx (i64-max max-d d))
+           (tol (i64-max 4 (bb/safe-f64->i64 (f64* 0.03 (f64 (i64-max rpx 1))))))
+           (nd (if (or (not (eq (fx= rpx 0) (fx= apx 0))) (fx> d tol))
+                 (cons (cat pn ": ref=" (number-to-string rpx) " got=" (number-to-string apx)) diffs)
+                 diffs)))
+      (cmp-vis-parts rp ap (cdr keys) mx nd))))
+
+(def- compare-visibility-json ((ref-j str) (alien-j str)) -> VisCheck (!fs-ro !try)
+  (let ((r1 (try-read-file ref-j)) (r2 (try-read-file alien-j)))
+    (if (or (not (car r1)) (not (car r2)))
+      (make-vischeck nil 0 "JSON read error")
+      (let ((pr (json/parse (cdr r1))) (pa (json/parse (cdr r2))))
+        (if (or (not (car pr)) (not (car pa)))
+          (make-vischeck nil 0 "JSON parse error")
+          (let* ((rv (jv-get (cdr pr) "visibility" (jv-cast (make-map))))
+                 (av (jv-get (cdr pa) "visibility" (jv-cast (make-map))))
+                 (rw (jv-i64 (jv-get rv "width" (jv-cast -1)) -1))
+                 (rh (jv-i64 (jv-get rv "height" (jv-cast -1)) -1))
+                 (aw (jv-i64 (jv-get av "width" (jv-cast -2)) -2))
+                 (ah (jv-i64 (jv-get av "height" (jv-cast -2)) -2))
+                 (d0 (if (or (not (fx= rw aw)) (not (fx= rh ah)))
+                       (list (cat "size ref=(" (number-to-string rw) "," (number-to-string rh)
+                                  ") got=(" (number-to-string aw) "," (number-to-string ah) ")"))
+                       nil))
+                 (rp (jv-get rv "parts" (jv-cast (make-map))))
+                 (ap (jv-get av "parts" (jv-cast (make-map))))
+                 (rk (sort-strings (jv-keys rp)))
+                 (ak (sort-strings (jv-keys ap)))
+                 (d1 (if (not (equal (join-strs rk ",") (join-strs ak ",")))
+                       (cons "parts keys mismatch" d0)
+                       d0))
+                 (common (filter-common-keys rk ak nil))
+                 (cmp (cmp-vis-parts rp ap common 0 nil))
+                 (all-d (append (reverse d1) (cdr cmp))))
+            (make-vischeck (null all-d) (car cmp) (if (null all-d) "ok" (join-strs all-d "; ")))))))))
+
+(def- filter-common-keys ((a (list str)) (b (list str)) (acc (list str))) -> (list str)
+  (if (null a)
+    (reverse acc)
+    (let ((h (car a)))
+      (filter-common-keys (cdr a) b (if (str-in-list h b) (cons h acc) acc)))))
+
+;; --------------------------------------------------------------------------
+;; Scene generators (character-for-character parity with perf_full_suite.py)
+;; --------------------------------------------------------------------------
+
+(def- fmt-ox ((ox f64)) -> str
+  (f64->str ox))
+
+(def- mp-chunk ((k i64)) -> str
+  (let* ((ox (f64* (f64 k) 14.0))
+         (ks (number-to-string k))
+         (oxs (fmt-ox ox))
+         (oxm3 (fmt-ox (f64- ox 3.0)))
+         (oxp3 (fmt-ox (f64+ ox 3.0)))
+         (oxm2 (fmt-ox (f64- ox 2.0)))
+         (oxp2 (fmt-ox (f64+ ox 2.0)))
+         (oxp35 (fmt-ox (f64+ ox 3.5))))
+    (cat
+      "base_" ks " = box(10, 8, 1) | move(" oxs ", 0, 0) | mat('steel')\n"
+      "p1_" ks " = cyl(0.6, 4, 32) | move(" oxm3 ", -2, 0) | on(base_" ks ") | mat('brass')\n"
+      "p2_" ks " = cyl(0.6, 4, 32) | move(" oxp3 ", -2, 0) | on(base_" ks ") | mat('brass')\n"
+      "p3_" ks " = cyl(0.6, 4, 32) | move(" oxm3 ", 2, 0) | on(base_" ks ") | mat('brass')\n"
+      "p4_" ks " = cyl(0.6, 4, 32) | move(" oxp3 ", 2, 0) | on(base_" ks ") | mat('brass')\n"
+      "top_" ks " = box(10, 8, 0.8) | move(" oxs ", 0, 0) | on(p1_" ks ") | mat('oak')\n"
+      "s1_" ks " = sphere(1.1, 32, rings=16) | move(" oxm2 ", 0, 0) | on(top_" ks ") | mat('glass')\n"
+      "s2_" ks " = icosphere(1.0, 2) | move(" oxp2 ", 0, 0) | on(top_" ks ") | mat('ceramic')\n"
+      "t1_" ks " = torus(1.2, 0.25, 32, rings=16) | move(" oxs ", 0, 0) | on(top_" ks ") | mat('copper')\n"
+      "c1_" ks " = cone(0.9, 0.2, 2.2, 32) | move(" oxs ", -2.5, 0) | on(top_" ks ") | mat('red')\n"
+      "th_" ks " = thread(0.4, 0.5, 0.2, 4.0, 24) | move(" oxs ", 2.5, 0) | on(top_" ks ") | mat('steel')\n"
+      "pi_" ks " = pipe(0.8, 0.55, 1.5, 32) | move(" oxp35 ", 0, 0) | on(top_" ks ") | mat('gold')\n")))
+
+(def- make-multipart-loop ((k i64) (mult i64) (sb !strbuf)) -> str
+  (if (fx>= k mult)
+    (strbuf-to-str (strbuf-push-str! sb
+      (cat "light('point', at=(8, -8, 10), power=60)\n"
+           "camera(at=(14, -14, 10), target=(0, 0, 3), fov=45)\n")))
+    (make-multipart-loop (fx+ k 1) mult (strbuf-push-str! sb (mp-chunk k)))))
+
+(def- make-multipart-scene ((mult i64)) -> str
+  (make-multipart-loop 0 mult (strbuf-new (fx* mult 900))))
+
+(def- studio-scene ((denoise str)) -> str
+  (cat
+    "render(denoise=" denoise ")\n"
+    "backdrop = box(8, 8, 0.1, z0=-0.1) | mat(\"ceramic\", color=(0.85, 0.85, 0.87), roughness=0.7)\n"
+    "a = box(1.0, 1.0, 1.0, z0=0, at=(-0.8, 0, 0)) | bevel(all, 0.06, segs=2) | mat(\"red_plastic\")\n"
+    "b = sphere(0.5, segs=48, rings=24, at=(0.7, 0.2, 0.5)) | mat(\"gold\", roughness=0.25)\n"
+    "c = torus(0.45, 0.14, 48, rings=20) | move(0.0, -0.7, 0.14) | mat(\"glass\")\n"
+    "light(\"area\", at=(-2.5, -2.5, 3.2), look=(0, 0, 0.4), size=2.0, power=160)\n"
+    "light(\"area\", at=(2.8, 1.8, 2.2), look=(0, 0, 0.4), size=1.4, power=70, color=(0.9, 0.94, 1.0))\n"
+    "camera((2.6, -3.4, 2.0), (0, 0, 0.4), fov=38)\n"))
+
+(def- mod-stress-specs () -> (list (pair str str))
+  (list
+    (cons "mod_bevel_prism" "m = cyl(1.5, 2.0, segs=64) | bevel(all, 0.08, segs=4)\n")
+    (cons "mod_shell_nonconvex"
+          (cat "_half = [(0,-0.25),(0.16,-0.235),(0.2,-0.14),(0.17,-0.01),(0.12,0.06),(0.135,0.15),(0.115,0.24),(0,0.265)]\n"
+               "_out = spline(_half + [(-p[0], p[1]) for p in [_half[6-i] for i in range(6)]], 8, closed=true)\n"
+               "m = extrude2d(_out, 0, 0.1) | shell(0.004, open_top=false)\n"))
+    (cons "mod_subsurf3" "m = box(2, 2, 1.5) | cut(cyl(0.5, 2.5, segs=16)) | subsurf(3)\n")
+    (cons "mod_remesh_fine" "m = box(1, 1, 1) | add(sphere(0.65, at=(0.4, 0, 0))) | remesh(0.04)\n")
+    (cons "mod_decimate_8k_1k" "m = torus(2, 0.5, 128, rings=32) | decimate(faces=1000)\n")
+    (cons "mod_blend_smooth_add" "m = sphere(1.0, segs=32, rings=16) | smooth_add(box(1.4, 1.4, 1.4, at=(0.7, 0, 0)), 0.25)\n")
+    (cons "mod_pegboard_1x"
+          (cat "board = box(3, 2, 0.2)\n"
+               "  | cut(array(cyl(0.08, 0.4, segs=16, at=(-1.2,-0.7,0)), 7, (0.4,0,0)))\n"
+               "  | cut(array(cyl(0.08, 0.4, segs=16, at=(-1.2,0.7,0)), 7, (0.4,0,0)))\n"))
+    (cons "mod_pegboard_2x"
+          (cat "board = box(6, 2, 0.2)\n"
+               "  | cut(array(cyl(0.08, 0.4, segs=16, at=(-2.6,-0.7,0)), 14, (0.4,0,0)))\n"
+               "  | cut(array(cyl(0.08, 0.4, segs=16, at=(-2.6,0.7,0)), 14, (0.4,0,0)))\n"))
+    (cons "mod_pegboard_4x"
+          (cat "board = box(6, 4, 0.2)\n"
+               "  | cut(array(cyl(0.08, 0.4, segs=16, at=(-2.6,-1.4,0)), 14, (0.4,0,0)))\n"
+               "  | cut(array(cyl(0.08, 0.4, segs=16, at=(-2.6,-0.5,0)), 14, (0.4,0,0)))\n"
+               "  | cut(array(cyl(0.08, 0.4, segs=16, at=(-2.6,0.5,0)), 14, (0.4,0,0)))\n"
+               "  | cut(array(cyl(0.08, 0.4, segs=16, at=(-2.6,1.4,0)), 14, (0.4,0,0)))\n"))))
+
+;; --------------------------------------------------------------------------
+;; Collection summaries & scaling ratio helpers
+;; --------------------------------------------------------------------------
+
+(def- empty-summary () -> CollectionSummary
+  (make-collectionsummary nil 0 0.0 0.0 0.0 0.0 0.0 0.0 0 0 nil nil nil))
+
+(def- pair-to-slow ((p PairCase)) -> SlowItem
+  (make-slowitem
+    (paircase-name p)
+    (runmetrics-real-ms (paircase-alien-m p))
+    (runmetrics-real-ms (paircase-ref-m p))
+    (paircase-time-ratio p)
+    (runmetrics-peak-rss-kb (paircase-alien-m p))
+    (runmetrics-peak-rss-kb (paircase-ref-m p))
+    (paircase-rss-ratio p)))
+
+(def- take-slow-8 ((xs (list SlowItem)) (k i64) (acc (list SlowItem))) -> (list SlowItem)
+  (if (or (null xs) (fx>= k 8)) (reverse acc) (take-slow-8 (cdr xs) (fx+ k 1) (cons (car xs) acc))))
+
+(def- sum-ratios-log ((xs (list f64)) (acc f64)) -> f64
+  (if (null xs) acc (sum-ratios-log (cdr xs) (f64+ acc (bm/m-log (f64-max-v (car xs) 1.0e-6))))))
+
+(def- sum-f64 ((xs (list f64)) (acc f64)) -> f64
+  (if (null xs) acc (sum-f64 (cdr xs) (f64+ acc (car xs)))))
+
+(def- summarize-collection ((items (list PairCase))) -> CollectionSummary
+  (if (null items)
+    (empty-summary)
+    (let* ((cnt (msort-len items 0))
+           (ref-sum (sum-f64 (list-map (lambda ((p PairCase)) -> f64 (runmetrics-real-ms (paircase-ref-m p))) items) 0.0))
+           (aln-sum (sum-f64 (list-map (lambda ((p PairCase)) -> f64 (runmetrics-real-ms (paircase-alien-m p))) items) 0.0))
+           (ratios (list-map (lambda ((p PairCase)) -> f64 (paircase-time-ratio p)) items))
+           (geomean (bm/m-exp (f64/ (sum-ratios-log ratios 0.0) (f64 cnt))))
+           (slows (list-map pair-to-slow items))
+           (by-slow (msort slows (lambda ((a SlowItem) (b SlowItem)) -> bool (not (f64< (slowitem-alien-ms a) (slowitem-alien-ms b))))))
+           (by-rss (msort slows (lambda ((a SlowItem) (b SlowItem)) -> bool (fx>= (slowitem-alien-rss-kb a) (slowitem-alien-rss-kb b)))))
+           (by-ratio (msort slows (lambda ((a SlowItem) (b SlowItem)) -> bool (not (f64< (slowitem-ratio a) (slowitem-ratio b))))))
+           (max-a-rss (max-i64 (list-map (lambda ((p PairCase)) -> i64 (runmetrics-peak-rss-kb (paircase-alien-m p))) items) 0 nil))
+           (max-r-rss (max-i64 (list-map (lambda ((p PairCase)) -> i64 (runmetrics-peak-rss-kb (paircase-ref-m p))) items) 0 nil)))
+      (make-collectionsummary
+        t cnt
+        (round-n ref-sum 2)
+        (round-n aln-sum 2)
+        (round-n (f64/ aln-sum (f64-max-v ref-sum 1.0e-4)) 3)
+        (round-n geomean 3)
+        (round-n (median-f64 ratios) 3)
+        (round-n (max-f64 ratios 0.0 nil) 3)
+        max-a-rss max-r-rss
+        (take-slow-8 by-slow 0 nil)
+        (take-slow-8 by-rss 0 nil)
+        (take-slow-8 by-ratio 0 nil)))))
+
+(def- find-pair ((xs (list PairCase)) (name str)) -> (bb/Opt PairCase)
+  (cond
+    ((null xs) (bb/None))
+    ((equal (paircase-name (car xs)) name) (bb/Some (car xs)))
+    (t (find-pair (cdr xs) name))))
+
+(def- build-scale-pts ((xs (list PairCase)) (keys (list (pair str str))) (who str) (t1 f64) (r1 i64) (acc (list ScalePoint))) -> (list ScalePoint)
+  (if (null keys)
+    (reverse acc)
+    (let* ((kv (car keys))
+           (label (car kv))
+           (k (cdr kv)))
+      (match (find-pair xs k)
+        (bb/None (build-scale-pts xs (cdr keys) who t1 r1 acc))
+        ((bb/Some p)
+         (let* ((m (if (equal who "bob-alien") (paircase-alien-m p) (paircase-ref-m p)))
+                (ms (runmetrics-real-ms m))
+                (rk (runmetrics-peak-rss-kb m))
+                (pt (make-scalepoint label ms (round-n (f64/ ms t1) 2) rk (round-n (f64/ (f64 rk) (f64 r1)) 2))))
+           (build-scale-pts xs (cdr keys) who t1 r1 (cons pt acc))))))))
+
+(def- make-scale-grp ((grp-name str) (xs (list PairCase)) (keys (list (pair str str)))) -> (bb/Opt ScaleGroup)
+  (if (null keys)
+    (bb/None)
+    (match (find-pair xs (cdr (car keys)))
+      (bb/None (bb/None))
+      ((bb/Some p1)
+       (let* ((at1 (f64-max-v (runmetrics-real-ms (paircase-alien-m p1)) 1.0e-4))
+              (ar1 (i64-max (runmetrics-peak-rss-kb (paircase-alien-m p1)) 1))
+              (rt1 (f64-max-v (runmetrics-real-ms (paircase-ref-m p1)) 1.0e-4))
+              (rr1 (i64-max (runmetrics-peak-rss-kb (paircase-ref-m p1)) 1)))
+         (bb/Some (make-scalegroup grp-name
+                    (build-scale-pts xs keys "bob-alien" at1 ar1 nil)
+                    (build-scale-pts xs keys "bob-v1.3" rt1 rr1 nil))))))))
+
+(def- append-opt-grp ((opt (bb/Opt ScaleGroup)) (acc (list ScaleGroup))) -> (list ScaleGroup)
+  (match opt
+    (bb/None acc)
+    ((bb/Some g) (cons g acc))))
+
+;; --------------------------------------------------------------------------
+;; Benchmark collection sections
+;; --------------------------------------------------------------------------
+
+(def- want-grp ((only (list str)) (grp str)) -> bool
+  (or (null only) (str-in-list grp only)))
+
+(def- run-mp-scaling ((runner str) (ref-bin str) (alien-bin str) (td str) (err-p str)
+                      (modes (list str)) (mults (list i64)) (mp-paths (map i64 str)) (acc (list PairCase))) -> (list PairCase) (!io !fs-ro !exec !try)
+  (if (null modes)
+    (reverse acc)
+    (let* ((mode (car modes))
+           (acc1 (run-mp-mults runner ref-bin alien-bin td err-p mode mults mp-paths acc)))
+      (run-mp-scaling runner ref-bin alien-bin td err-p (cdr modes) mults mp-paths acc1))))
+
+(def- run-mp-mults ((runner str) (ref-bin str) (alien-bin str) (td str) (err-p str)
+                     (mode str) (mults (list i64)) (mp-paths (map i64 str)) (acc (list PairCase))) -> (list PairCase) (!io !fs-ro !exec !try)
+  (if (null mults)
+    acc
+    (let* ((mult (car mults))
+           (sp (get-or mp-paths mult ""))
+           (cname (cat "mp_" (number-to-string mult) "x_" mode))
+           (runs (cond ((fx= mult 16) 2) ((fx= mult 8) 3) (t 5)))
+           (wu (if (fx= mult 16) 0 1))
+           (p (if (equal mode "eval-only")
+                (pair-cmd cname runner ref-bin alien-bin
+                  (list ref-bin "eval" "--json" sp) ""
+                  (list alien-bin "eval" "--json" sp) ""
+                  runs wu "" err-p nil)
+                (let ((rop (sh/path-join td (cat "bob-v1.3_" cname ".glb")))
+                      (aop (sh/path-join td (cat "bob-alien_" cname ".glb"))))
+                  (pair-cmd cname runner ref-bin alien-bin
+                    (list ref-bin "eval" "--scene" "-o" rop "-q" sp) rop
+                    (list alien-bin "eval" "--scene" "-o" aop "-q" sp) aop
+                    runs wu "" err-p nil)))))
+      (run-mp-mults runner ref-bin alien-bin td err-p mode (cdr mults) mp-paths (cons p acc)))))
+
+(def- run-sm-scaling ((runner str) (ref-bin str) (alien-bin str) (td str) (err-p str)
+                      (modes (list str)) (tags (list str)) (sm-paths (map str str)) (acc (list PairCase))) -> (list PairCase) (!io !fs-ro !exec !try)
+  (if (null modes)
+    (reverse acc)
+    (let* ((mode (car modes))
+           (acc1 (run-sm-tags runner ref-bin alien-bin td err-p mode tags sm-paths acc)))
+      (run-sm-scaling runner ref-bin alien-bin td err-p (cdr modes) tags sm-paths acc1))))
+
+(def- run-sm-tags ((runner str) (ref-bin str) (alien-bin str) (td str) (err-p str)
+                    (mode str) (tags (list str)) (sm-paths (map str str)) (acc (list PairCase))) -> (list PairCase) (!io !fs-ro !exec !try)
+  (if (null tags)
+    acc
+    (let* ((tag (car tags))
+           (sp (get-or sm-paths tag ""))
+           (cname (cat "sm_" tag "_" mode))
+           (runs (if (equal tag "8x") 3 5))
+           (p (if (equal mode "eval-only")
+                (pair-cmd cname runner ref-bin alien-bin
+                  (list ref-bin "eval" "--json" sp) ""
+                  (list alien-bin "eval" "--json" sp) ""
+                  runs 1 "" err-p nil)
+                (let* ((ext (if (equal mode "eval+stl") "stl" "glb"))
+                       (rop (sh/path-join td (cat "bob-v1.3_" cname "." ext)))
+                       (aop (sh/path-join td (cat "bob-alien_" cname "." ext))))
+                  (pair-cmd cname runner ref-bin alien-bin
+                    (list ref-bin "eval" "-o" rop "-q" sp) rop
+                    (list alien-bin "eval" "-o" aop "-q" sp) aop
+                    runs 1 "" err-p nil)))))
+      (run-sm-tags runner ref-bin alien-bin td err-p mode (cdr tags) sm-paths (cons p acc)))))
+
+(def- write-mp-files ((td str) (mults (list i64)) (acc (map i64 str))) -> (map i64 str) (!fs !try)
+  (if (null mults)
+    acc
+    (let* ((m (car mults))
+           (p (sh/path-join td (cat "mp_" (number-to-string m) "x.pipe")))
+           (_ (try-write-file p (make-multipart-scene m))))
+      (write-mp-files td (cdr mults) (put acc m p)))))
+
+(def- write-sm-files ((td str) (specs (list (pair str str))) (acc (map str str))) -> (map str str) (!fs !try)
+  (if (null specs)
+    acc
+    (let* ((kv (car specs))
+           (p (sh/path-join td (cat "sm_" (car kv) ".pipe")))
+           (_ (try-write-file p (cdr kv))))
+      (write-sm-files td (cdr specs) (put acc (car kv) p)))))
+
+(def- run-bench-tasks ((runner str) (ref-bin str) (alien-bin str) (files (list str)) (err-p str) (acc (list PairCase))) -> (list PairCase) (!io !fs-ro !exec !try)
+  (if (null files)
+    (reverse acc)
+    (let* ((fp (car files))
+           (nm (sh/basename fp))
+           (p (pair-cmd nm runner ref-bin alien-bin
+                (list ref-bin "eval" "--json" fp) ""
+                (list alien-bin "eval" "--json" fp) ""
+                3 1 "" err-p nil)))
+      (run-bench-tasks runner ref-bin alien-bin (cdr files) err-p (cons p acc)))))
+
+(def- run-mod-stress ((runner str) (ref-bin str) (alien-bin str) (td str) (specs (list (pair str str))) (err-p str) (acc (list PairCase))) -> (list PairCase) (!io !fs !fs-ro !exec !try)
+  (if (null specs)
+    (reverse acc)
+    (let* ((kv (car specs))
+           (nm (car kv))
+           (sp (sh/path-join td (cat nm ".pipe")))
+           (_ (try-write-file sp (cdr kv)))
+           (wu (if (equal nm "mod_decimate_8k_1k") 0 1))
+           (p (pair-cmd nm runner ref-bin alien-bin
+                (list ref-bin "eval" "--json" sp) ""
+                (list alien-bin "eval" "--json" sp) ""
+                3 wu "" err-p t)))
+      (run-mod-stress runner ref-bin alien-bin td (cdr specs) err-p (cons p acc)))))
+
+(def- run-examples ((runner str) (ref-bin str) (alien-bin str) (ref-repo str) (files (list str)) (err-p str) (acc (list PairCase))) -> (list PairCase) (!io !fs-ro !exec !try)
+  (if (null files)
+    (reverse acc)
+    (let* ((fp (car files))
+           (nm (sh/basename fp))
+           (wu (if (or (equal nm "tree_real.pipe") (equal nm "pond_real.pipe") (equal nm "bicycle.pipe")) 0 1))
+           (p (pair-cmd nm runner ref-bin alien-bin
+                (list ref-bin "eval" "--json" fp) ""
+                (list alien-bin "eval" "--json" fp) ""
+                3 wu ref-repo err-p t)))
+      (run-examples runner ref-bin alien-bin ref-repo (cdr files) err-p (cons p acc)))))
+
+(def- run-io-fixtures ((runner str) (ref-bin str) (alien-bin str) (td str) (lg-pipe str) (exts (list str)) (err-p str) (acc (list PairCase))) -> (list PairCase) (!io !fs !fs-ro !exec !try)
+  (if (null exts)
+    (reverse acc)
+    (let* ((ext (car exts))
+           (fix-p (sh/path-join td (cat "fixture_16k." ext)))
+           (gen (sh/exec-timeout 180 nil (list ref-bin "eval" "--scene" "-o" fix-p "-q" lg-pipe) ""))
+           (_ (if (fx= (at gen 0) 0) 0 (error (cat "failed to generate fixture_16k." ext))))
+           (fix-sz (file-size-i64 fix-p))
+           (p-insp0 (pair-cmd (cat "inspect_16k_" ext) runner ref-bin alien-bin
+                      (list ref-bin "inspect" "--json" fix-p) ""
+                      (list alien-bin "inspect" "--json" fix-p) ""
+                      5 1 "" err-p nil))
+           (p-insp (make-paircase (paircase-name p-insp0)
+                     (with-fixture-bytes (paircase-ref-m p-insp0) fix-sz)
+                     (with-fixture-bytes (paircase-alien-m p-insp0) fix-sz)
+                     (paircase-time-ratio p-insp0) (paircase-rss-ratio p-insp0)))
+           (lp (sh/path-join td (cat "load_16k_" ext ".pipe")))
+           (_2 (try-write-file lp (cat "m = load(\"" fix-p "\")\n")))
+           (p-load (pair-cmd (cat "load_16k_" ext) runner ref-bin alien-bin
+                     (list ref-bin "eval" "--json" lp) ""
+                     (list alien-bin "eval" "--json" lp) ""
+                     5 1 "" err-p nil)))
+      (run-io-fixtures runner ref-bin alien-bin td lg-pipe (cdr exts) err-p (cons p-load (cons p-insp acc))))))
+
+(def- run-io-exports ((runner str) (ref-bin str) (alien-bin str) (td str) (exp-pipe str) (specs (list (pair str str))) (err-p str) (acc (list PairCase))) -> (list PairCase) (!io !fs-ro !exec !try)
+  (if (null specs)
+    (reverse acc)
+    (let* ((kv (car specs))
+           (ext (car kv))
+           (flag (cdr kv))
+           (rop (sh/path-join td (cat "bob-v1.3_exp." ext)))
+           (aop (sh/path-join td (cat "bob-alien_exp." ext)))
+           (p (pair-cmd (cat "export_" ext) runner ref-bin alien-bin
+                (list ref-bin "eval" "--scene" flag rop "-q" exp-pipe) rop
+                (list alien-bin "eval" "--scene" flag aop "-q" exp-pipe) aop
+                5 1 "" err-p nil)))
+      (run-io-exports runner ref-bin alien-bin td exp-pipe (cdr specs) err-p (cons p acc)))))
+
+(def- run-io-section ((runner str) (ref-bin str) (alien-bin str) (ref-repo str) (td str) (err-p str)) -> (list PairCase) (!io !fs !fs-ro !exec !try)
+  (let* ((_ (eprintln "[4/5] Benchmarking large-mesh inspect/load, STEP/SVG/USDZ export, unwrap, skinned GLB..."))
+         (lg-pipe (sh/path-join td "lg16k.pipe"))
+         (_w1 (try-write-file lg-pipe "t = torus(2, 0.5, 256, rings=32) | mat('steel')\n"))
+         (fix-cases (run-io-fixtures runner ref-bin alien-bin td lg-pipe (list "glb" "stl" "obj" "3mf") err-p nil))
+         (exp-pipe (sh/path-join td "exp_scene.pipe"))
+         (_w2 (try-write-file exp-pipe (make-multipart-scene 1)))
+         (exp-cases (run-io-exports runner ref-bin alien-bin td exp-pipe
+                      (list (cons "step" "-o") (cons "svg" "--draw") (cons "usdz" "-o")) err-p nil))
+         (uv-pipe (sh/path-join td "unwrap_4k.pipe"))
+         (_w3 (try-write-file uv-pipe "m = torus(2, 0.5, 64, rings=32) | unwrap(45, 0.01)\n"))
+         (p-uv (pair-cmd "unwrap_4k" runner ref-bin alien-bin
+                 (list ref-bin "eval" "--json" uv-pipe) ""
+                 (list alien-bin "eval" "--json" uv-pipe) ""
+                 5 1 "" err-p nil))
+         (wc-ep (sh/path-join ref-repo "examples/walk_cycle.pipe"))
+         (wc-r (sh/path-join td "bob-v1.3_rig_walk_cycle_glb.glb"))
+         (wc-a (sh/path-join td "bob-alien_rig_walk_cycle_glb.glb"))
+         (p-wc (pair-cmd "rig_walk_cycle_glb" runner ref-bin alien-bin
+                 (list ref-bin "eval" "--scene" "-o" wc-r "-q" wc-ep) wc-r
+                 (list alien-bin "eval" "--scene" "-o" wc-a "-q" wc-ep) wc-a
+                 3 0 ref-repo err-p t))
+         (ch-ep (sh/path-join ref-repo "examples/character.pipe"))
+         (ch-r (sh/path-join td "bob-v1.3_rig_character_glb.glb"))
+         (ch-a (sh/path-join td "bob-alien_rig_character_glb.glb"))
+         (p-ch (pair-cmd "rig_character_glb" runner ref-bin alien-bin
+                 (list ref-bin "eval" "--scene" "-o" ch-r "-q" ch-ep) ch-r
+                 (list alien-bin "eval" "--scene" "-o" ch-a "-q" ch-ep) ch-a
+                 3 1 ref-repo err-p t)))
+    (append fix-cases (append exp-cases (list p-uv p-wc p-ch)))))
+
+(def- run-vis-cases ((runner str) (ref-bin str) (alien-bin str) (td str) (studio-on str) (err-p str)
+                     (sizes (list str)) (cases (list PairCase)) (checks (list Phase4Check))) -> (pair (list PairCase) (list Phase4Check)) (!io !fs-ro !exec !try)
+  (if (null sizes)
+    (cons (reverse cases) (reverse checks))
+    (let* ((sz (car sizes))
+           (cname (cat "vis_" sz))
+           (p (pair-cmd cname runner ref-bin alien-bin
+                (list ref-bin "eval" "--visibility" "--size" sz "--json" studio-on) ""
+                (list alien-bin "eval" "--visibility" "--size" sz "--json" studio-on) ""
+                5 1 "" err-p nil))
+           (ref-vj (sh/path-join td (cat "ref_" cname ".json")))
+           (aln-vj (sh/path-join td (cat "aln_" cname ".json")))
+           (_1 (run-once-vfork runner (list ref-bin "eval" "--visibility" "--size" sz "--json" studio-on) "" ref-vj ""))
+           (_2 (run-once-vfork runner (list alien-bin "eval" "--visibility" "--size" sz "--json" studio-on) "" aln-vj ""))
+           (vc (compare-visibility-json ref-vj aln-vj))
+           (chk (make-phase4check cname nil (make-imgcheck nil "" 0 0 0 0.0 0.0) vc)))
+      (run-vis-cases runner ref-bin alien-bin td studio-on err-p (cdr sizes) (cons p cases) (cons chk checks)))))
+
+(def- run-render-specs ((runner str) (ref-bin str) (alien-bin str) (td str) (err-p str)
+                        (specs (list (tuple str str str str str)))
+                        (cases (list PairCase)) (checks (list Phase4Check))) -> (pair (list PairCase) (list Phase4Check)) (!io !fs-ro !exec !try)
+  (if (null specs)
+    (cons (reverse cases) (reverse checks))
+    (let* ((sp (car specs))
+           (cname (at sp 0))
+           (pipe-p (at sp 1))
+           (sz (at sp 2))
+           (spp (at sp 3))
+           (cwd (at sp 4))
+           (rop (sh/path-join td (cat "bob-v1.3_" cname ".png")))
+           (aop (sh/path-join td (cat "bob-alien_" cname ".png")))
+           (p (pair-cmd cname runner ref-bin alien-bin
+                (list ref-bin "render" "--out" rop "--size" sz "--spp" spp pipe-p) rop
+                (list alien-bin "render" "--out" aop "--size" sz "--spp" spp pipe-p) aop
+                3 0 cwd err-p t))
+           (ic (image-mae-psnr rop aop))
+           (chk (make-phase4check cname t ic (make-vischeck nil 0 ""))))
+      (run-render-specs runner ref-bin alien-bin td err-p (cdr specs) (cons p cases) (cons chk checks)))))
+
+(def- run-render-section ((runner str) (ref-bin str) (alien-bin str) (ref-repo str) (td str) (err-p str))
+    -> (tuple (list PairCase) (list Phase4Check) (list ScaleGroup)) (!io !fs !fs-ro !exec !try)
+  (let* ((_ (eprintln "[5/5] Benchmarking Phase 4 visibility & path tracer (+ MAE/PSNR verification)..."))
+         (s-on (sh/path-join td "studio_dn_on.pipe"))
+         (s-off (sh/path-join td "studio_dn_off.pipe"))
+         (_w1 (try-write-file s-on (studio-scene "true")))
+         (_w2 (try-write-file s-off (studio-scene "false")))
+         (vis-r (run-vis-cases runner ref-bin alien-bin td s-on err-p (list "160x120" "320x240") nil nil))
+         (v-cases (car vis-r))
+         (v-chks (cdr vis-r))
+         (v-grp (append-opt-grp
+                  (make-scale-grp "visibility_pixels" v-cases
+                    (list (cons "1x_160x120" "vis_160x120") (cons "4x_320x240" "vis_320x240")))
+                  nil))
+         (r-specs (list
+                    (vec "render_studio_160x120_spp16_dn_on" s-on "160x120" "16" "")
+                    (vec "render_studio_160x120_spp16_dn_off" s-off "160x120" "16" "")
+                    (vec "render_studio_320x240_spp8_dn_on" s-on "320x240" "8" "")
+                    (vec "render_material_spheres_160x120_spp8" (sh/path-join ref-repo "examples/material_spheres.pipe") "160x120" "8" ref-repo)
+                    (vec "render_studio_product_160x120_spp8" (sh/path-join ref-repo "examples/studio_product.pipe") "160x120" "8" ref-repo)))
+         (ren-r (run-render-specs runner ref-bin alien-bin td err-p r-specs nil nil)))
+    (vec (append v-cases (car ren-r)) (append v-chks (cdr ren-r)) v-grp)))
+
+;; --------------------------------------------------------------------------
+;; Exact JSON serializer (matches perf_full_suite.py schema, indent=2)
+;; --------------------------------------------------------------------------
+
+(def- sb-q! ((sb !strbuf) (s str)) -> !strbuf
+  (bb/sb-push-json-str! sb s t))
+
+(def- js-kv-str ((sb !strbuf) (ind str) (k str) (v str) (comma bool)) -> !strbuf
+  (let* (((s1 !strbuf) (strbuf-push-str! sb ind))
+         ((s2 !strbuf) (sb-q! s1 k))
+         ((s3 !strbuf) (strbuf-push-str! s2 ": "))
+         ((s4 !strbuf) (sb-q! s3 v)))
+    (strbuf-push-str! s4 (if comma ",\n" "\n"))))
+
+(def- js-kv-raw ((sb !strbuf) (ind str) (k str) (raw str) (comma bool)) -> !strbuf
+  (let* (((s1 !strbuf) (strbuf-push-str! sb ind))
+         ((s2 !strbuf) (sb-q! s1 k))
+         ((s3 !strbuf) (strbuf-push-str! s2 ": "))
+         ((s4 !strbuf) (strbuf-push-str! s3 raw)))
+    (strbuf-push-str! s4 (if comma ",\n" "\n"))))
+
+(def- js-metrics ((sb !strbuf) (ind str) (m RunMetrics)) -> !strbuf
+  (let* ((ind2 (cat ind "  "))
+         ((s0 !strbuf) (strbuf-push-str! sb "{\n"))
+         ((s1 !strbuf) (js-kv-raw s0 ind2 "real_ms" (fmt-json-f (runmetrics-real-ms m)) t))
+         ((s2 !strbuf) (js-kv-raw s1 ind2 "real_min_ms" (fmt-json-f (runmetrics-real-min-ms m)) t))
+         ((s3 !strbuf) (js-kv-raw s2 ind2 "real_max_ms" (fmt-json-f (runmetrics-real-max-ms m)) t))
+         ((s4 !strbuf) (js-kv-raw s3 ind2 "user_ms" (fmt-json-f (runmetrics-user-ms m)) t))
+         ((s5 !strbuf) (js-kv-raw s4 ind2 "sys_ms" (fmt-json-f (runmetrics-sys-ms m)) t))
+         ((s6 !strbuf) (js-kv-raw s5 ind2 "peak_rss_kb" (number-to-string (runmetrics-peak-rss-kb m)) t))
+         ((s7 !strbuf) (js-kv-raw s6 ind2 "median_rss_kb" (number-to-string (runmetrics-median-rss-kb m)) t))
+         ((s8 !strbuf) (js-kv-raw s7 ind2 "minflt" (number-to-string (runmetrics-minflt m)) t))
+         ((s9 !strbuf) (js-kv-raw s8 ind2 "majflt" (number-to-string (runmetrics-majflt m)) t))
+         ((s10 !strbuf) (js-kv-raw s9 ind2 "nswap" (number-to-string (runmetrics-nswap m)) t))
+         (more-out (runmetrics-has-out m))
+         ((s11 !strbuf) (js-kv-raw s10 ind2 "runs" (number-to-string (runmetrics-runs m)) more-out))
+         ((s12 !strbuf) (if more-out
+                          (js-kv-raw s11 ind2 "out_bytes" (number-to-string (runmetrics-out-bytes m)) (runmetrics-has-rss-over-out m))
+                          s11))
+         ((s13 !strbuf) (if (and more-out (runmetrics-has-rss-over-out m))
+                          (js-kv-raw s12 ind2 "rss_over_out" (fmt-json-f (runmetrics-rss-over-out m)) nil)
+                          s12)))
+    (strbuf-push-str! (strbuf-push-str! s13 ind) "}")))
+
+(def- js-pair-case ((sb !strbuf) (ind str) (p PairCase) (comma bool)) -> !strbuf
+  (let* ((ind2 (cat ind "  "))
+         (has-fix (runmetrics-has-fixture (paircase-alien-m p)))
+         ((s0 !strbuf) (strbuf-push-str! (sb-q! (strbuf-push-str! sb ind) (paircase-name p)) ": {\n"))
+         ((s1 !strbuf) (js-metrics (strbuf-push-str! s0 (cat ind2 "\"bob-v1.3\": ")) ind2 (paircase-ref-m p)))
+         ((s2 !strbuf) (strbuf-push-str! s1 ",\n"))
+         ((s3 !strbuf) (js-metrics (strbuf-push-str! s2 (cat ind2 "\"bob-alien\": ")) ind2 (paircase-alien-m p)))
+         ((s4 !strbuf) (strbuf-push-str! s3 ",\n"))
+         ((s5 !strbuf) (js-kv-raw s4 ind2 "time_ratio" (fmt-json-f (paircase-time-ratio p)) t))
+         ((s6 !strbuf) (js-kv-raw s5 ind2 "rss_ratio" (fmt-json-f (paircase-rss-ratio p)) has-fix))
+         ((s7 !strbuf) (if has-fix
+                         (js-kv-raw s6 ind2 "fixture_bytes" (number-to-string (runmetrics-fixture-bytes (paircase-alien-m p))) nil)
+                         s6)))
+    (strbuf-push-str! (strbuf-push-str! s7 ind) (if comma "},\n" "}\n"))))
+
+(def- js-pair-list ((sb !strbuf) (ind str) (xs (list PairCase))) -> !strbuf
+  (if (null xs)
+    sb
+    (js-pair-list (js-pair-case sb ind (car xs) (not (null (cdr xs)))) ind (cdr xs))))
+
+(def- js-pair-map ((sb !strbuf) (k str) (xs (list PairCase)) (comma bool)) -> !strbuf
+  (if (null xs)
+    (js-kv-raw sb "  " k "{}" comma)
+    (let* (((s0 !strbuf) (strbuf-push-str! (sb-q! (strbuf-push-str! sb "  ") k) ": {\n"))
+           ((s1 !strbuf) (js-pair-list s0 "    " xs)))
+      (strbuf-push-str! s1 (if comma "  },\n" "  }\n")))))
+
+(def- js-elf-segs ((sb !strbuf) (xs (list ElfSeg))) -> !strbuf
+  (if (null xs)
+    sb
+    (let* ((g (car xs))
+           ((s0 !strbuf) (strbuf-push-str! sb "        {\n"))
+           ((s1 !strbuf) (js-kv-raw s0 "          " "filesz" (number-to-string (elfseg-filesz g)) t))
+           ((s2 !strbuf) (js-kv-raw s1 "          " "memsz" (number-to-string (elfseg-memsz g)) t))
+           ((s3 !strbuf) (js-kv-str s2 "          " "flags" (elfseg-flags g) nil))
+           ((s4 !strbuf) (strbuf-push-str! s3 (if (null (cdr xs)) "        }\n" "        },\n"))))
+      (js-elf-segs s4 (cdr xs)))))
+
+(def- js-elf-info ((sb !strbuf) (k str) (e ElfInfo) (comma bool)) -> !strbuf
+  (let* (((s0 !strbuf) (strbuf-push-str! (sb-q! (strbuf-push-str! sb "    ") k) ": {\n"))
+         ((s1 !strbuf) (js-kv-raw s0 "      " "file_bytes" (number-to-string (elfinfo-file-bytes e)) t))
+         ((s2 !strbuf) (js-kv-raw s1 "      " "exec_file_bytes" (number-to-string (elfinfo-exec-file-bytes e)) t))
+         ((s3 !strbuf) (js-kv-raw s2 "      " "ro_file_bytes" (number-to-string (elfinfo-ro-file-bytes e)) t))
+         ((s4 !strbuf) (js-kv-raw s3 "      " "rw_file_bytes" (number-to-string (elfinfo-rw-file-bytes e)) t))
+         ((s5 !strbuf) (js-kv-raw s4 "      " "rw_mem_bytes" (number-to-string (elfinfo-rw-mem-bytes e)) t))
+         ((s6 !strbuf) (if (null (elfinfo-segments e))
+                         (js-kv-raw s5 "      " "segments" "[]" nil)
+                         (strbuf-push-str! (js-elf-segs (strbuf-push-str! s5 "      \"segments\": [\n") (elfinfo-segments e)) "      ]\n"))))
+    (strbuf-push-str! s6 (if comma "    },\n" "    }\n"))))
+
+(def- js-mod-stats ((sb !strbuf) (xs (list ModStat))) -> !strbuf
+  (if (null xs)
+    sb
+    (let* ((m (car xs))
+           ((s0 !strbuf) (strbuf-push-str! sb "      {\n"))
+           ((s1 !strbuf) (js-kv-str s0 "        " "module" (modstat-module m) t))
+           ((s2 !strbuf) (js-kv-raw s1 "        " "loc" (number-to-string (modstat-loc m)) t))
+           ((s3 !strbuf) (js-kv-raw s2 "        " "bytes" (number-to-string (modstat-bytes m)) nil))
+           ((s4 !strbuf) (strbuf-push-str! s3 (if (null (cdr xs)) "      }\n" "      },\n"))))
+      (js-mod-stats s4 (cdr xs)))))
+
+(def- js-cat-map ((sb !strbuf) (xs (list CatStat))) -> !strbuf
+  (if (null xs)
+    sb
+    (let* ((c (car xs))
+           ((s0 !strbuf) (strbuf-push-str! (sb-q! (strbuf-push-str! sb "        ") (catstat-name c)) ": {\n"))
+           ((s1 !strbuf) (js-kv-raw s0 "          " "bytes" (number-to-string (catstat-bytes c)) t))
+           ((s2 !strbuf) (js-kv-raw s1 "          " "symbols" (number-to-string (catstat-symbols c)) t))
+           ((s3 !strbuf) (js-kv-raw s2 "          " "pct" (fmt-json-f (catstat-pct c)) nil))
+           ((s4 !strbuf) (strbuf-push-str! s3 (if (null (cdr xs)) "        }\n" "        },\n"))))
+      (js-cat-map s4 (cdr xs)))))
+
+(def- js-cat-list ((sb !strbuf) (xs (list CatStat))) -> !strbuf
+  (if (null xs)
+    sb
+    (let* ((c (car xs))
+           ((s0 !strbuf) (strbuf-push-str! sb "        {\n"))
+           ((s1 !strbuf) (js-kv-str s0 "          " "module" (catstat-name c) t))
+           ((s2 !strbuf) (js-kv-raw s1 "          " "bytes" (number-to-string (catstat-bytes c)) t))
+           ((s3 !strbuf) (js-kv-raw s2 "          " "symbols" (number-to-string (catstat-symbols c)) t))
+           ((s4 !strbuf) (js-kv-raw s3 "          " "pct" (fmt-json-f (catstat-pct c)) nil))
+           ((s5 !strbuf) (strbuf-push-str! s4 (if (null (cdr xs)) "        }\n" "        },\n"))))
+      (js-cat-list s5 (cdr xs)))))
+
+(def- js-top-syms ((sb !strbuf) (xs (list SymEntry))) -> !strbuf
+  (if (null xs)
+    sb
+    (let* ((e (car xs))
+           ((s0 !strbuf) (strbuf-push-str! sb "        {\n"))
+           ((s1 !strbuf) (js-kv-raw s0 "          " "bytes" (number-to-string (symentry-bytes e)) t))
+           ((s2 !strbuf) (js-kv-str s1 "          " "type" (symentry-typ e) t))
+           ((s3 !strbuf) (js-kv-str s2 "          " "symbol" (symentry-symbol e) nil))
+           ((s4 !strbuf) (strbuf-push-str! s3 (if (null (cdr xs)) "        }\n" "        },\n"))))
+      (js-top-syms s4 (cdr xs)))))
+
+(def- js-str-arr-inline ((sb !strbuf) (xs (list str))) -> !strbuf
+  (let (((s0 !strbuf) (strbuf-push-byte! sb 91)))
+    (strbuf-push-byte! (js-str-arr-loop s0 xs) 93)))
+
+(def- js-str-arr-loop ((sb !strbuf) (xs (list str))) -> !strbuf
+  (if (null xs)
+    sb
+    (let* (((s1 !strbuf) (sb-q! sb (car xs)))
+           ((s2 !strbuf) (if (null (cdr xs)) s1 (strbuf-push-str! s1 ", "))))
+      (js-str-arr-loop s2 (cdr xs)))))
+
+(def- js-dups ((sb !strbuf) (xs (list DupStat))) -> !strbuf
+  (if (null xs)
+    sb
+    (let* ((d (car xs))
+           ((s0 !strbuf) (strbuf-push-str! (sb-q! (strbuf-push-str! sb "        ") (dupstat-kw d)) ": {\n"))
+           ((s1 !strbuf) (js-kv-raw s0 "          " "bytes" (number-to-string (dupstat-bytes d)) t))
+           ((s2 !strbuf) (js-kv-raw s1 "          " "symbols" (number-to-string (dupstat-symbols d)) t))
+           ((s3 !strbuf) (strbuf-push-str! (js-str-arr-inline (strbuf-push-str! s2 "          \"modules\": ") (dupstat-modules d)) "\n"))
+           ((s4 !strbuf) (strbuf-push-str! s3 (if (null (cdr xs)) "        }\n" "        },\n"))))
+      (js-dups s4 (cdr xs)))))
+
+(def- js-symbols ((sb !strbuf) (sy SymBreakdown)) -> !strbuf
+  (if (not (symbreakdown-available sy))
+    (let* (((s0 !strbuf) (strbuf-push-str! sb "    \"symbols\": {\n"))
+           ((s1 !strbuf) (js-kv-raw s0 "      " "available" "false" t))
+           ((s2 !strbuf) (js-kv-str s1 "      " "reason" (symbreakdown-reason sy) nil)))
+      (strbuf-push-str! s2 "    }\n"))
+    (let* (((s0 !strbuf) (strbuf-push-str! sb "    \"symbols\": {\n"))
+           ((s1 !strbuf) (js-kv-raw s0 "      " "available" "true" t))
+           ((s2 !strbuf) (js-kv-raw s1 "      " "total_sym_bytes" (number-to-string (symbreakdown-total-sym-bytes sy)) t))
+           ((s3 !strbuf) (js-kv-raw s2 "      " "total_symbols" (number-to-string (symbreakdown-total-symbols sy)) t))
+           ((s4 !strbuf) (if (null (symbreakdown-by-category sy))
+                           (js-kv-raw s3 "      " "by_category" "{}" t)
+                           (strbuf-push-str! (js-cat-map (strbuf-push-str! s3 "      \"by_category\": {\n") (symbreakdown-by-category sy)) "      },\n")))
+           ((s5 !strbuf) (if (null (symbreakdown-by-module sy))
+                           (js-kv-raw s4 "      " "by_module" "[]" t)
+                           (strbuf-push-str! (js-cat-list (strbuf-push-str! s4 "      \"by_module\": [\n") (symbreakdown-by-module sy)) "      ],\n")))
+           ((s6 !strbuf) (if (null (symbreakdown-top-symbols sy))
+                           (js-kv-raw s5 "      " "top_symbols" "[]" t)
+                           (strbuf-push-str! (js-top-syms (strbuf-push-str! s5 "      \"top_symbols\": [\n") (symbreakdown-top-symbols sy)) "      ],\n")))
+           ((s7 !strbuf) (if (null (symbreakdown-duplicated sy))
+                           (js-kv-raw s6 "      " "duplicated_subsystems" "{}" nil)
+                           (strbuf-push-str! (js-dups (strbuf-push-str! s6 "      \"duplicated_subsystems\": {\n") (symbreakdown-duplicated sy)) "      }\n"))))
+      (strbuf-push-str! s7 "    }\n"))))
+
+(def- js-scale-pts ((sb !strbuf) (xs (list ScalePoint))) -> !strbuf
+  (if (null xs)
+    sb
+    (let* ((pt (car xs))
+           ((s0 !strbuf) (strbuf-push-str! (sb-q! (strbuf-push-str! sb "        ") (scalepoint-tag pt)) ": {\n"))
+           ((s1 !strbuf) (js-kv-raw s0 "          " "ms" (fmt-json-f (scalepoint-ms pt)) t))
+           ((s2 !strbuf) (js-kv-raw s1 "          " "ms_x" (fmt-json-f (scalepoint-ms-x pt)) t))
+           ((s3 !strbuf) (js-kv-raw s2 "          " "rss_kb" (number-to-string (scalepoint-rss-kb pt)) t))
+           ((s4 !strbuf) (js-kv-raw s3 "          " "rss_x" (fmt-json-f (scalepoint-rss-x pt)) nil))
+           ((s5 !strbuf) (strbuf-push-str! s4 (if (null (cdr xs)) "        }\n" "        },\n"))))
+      (js-scale-pts s5 (cdr xs)))))
+
+(def- js-scale-ratios ((sb !strbuf) (xs (list ScaleGroup))) -> !strbuf
+  (if (null xs)
+    (js-kv-raw sb "  " "scaling_ratios" "{}" t)
+    (let* (((s0 !strbuf) (strbuf-push-str! sb "  \"scaling_ratios\": {\n"))
+           ((s1 !strbuf) (js-scale-grps s0 xs)))
+      (strbuf-push-str! s1 "  },\n"))))
+
+(def- js-scale-grps ((sb !strbuf) (xs (list ScaleGroup))) -> !strbuf
+  (if (null xs)
+    sb
+    (let* ((g (car xs))
+           ((s0 !strbuf) (strbuf-push-str! (sb-q! (strbuf-push-str! sb "    ") (scalegroup-name g)) ": {\n"))
+           ((s1 !strbuf) (strbuf-push-str! (js-scale-pts (strbuf-push-str! s0 "      \"bob-alien\": {\n") (scalegroup-alien-pts g)) "      },\n"))
+           ((s2 !strbuf) (strbuf-push-str! (js-scale-pts (strbuf-push-str! s1 "      \"bob-v1.3\": {\n") (scalegroup-ref-pts g)) "      }\n"))
+           ((s3 !strbuf) (strbuf-push-str! s2 (if (null (cdr xs)) "    }\n" "    },\n"))))
+      (js-scale-grps s3 (cdr xs)))))
+
+(def- js-slow-list ((sb !strbuf) (kind i64) (xs (list SlowItem))) -> !strbuf
+  (if (null xs)
+    sb
+    (let* ((it (car xs))
+           ((s0 !strbuf) (strbuf-push-str! sb "      {\n"))
+           ((s1 !strbuf) (js-kv-str s0 "        " "name" (slowitem-name it) t))
+           ((s2 !strbuf)
+            (cond
+              ((fx= kind 0)
+               (let* (((a !strbuf) (js-kv-raw s1 "        " "alien_ms" (fmt-json-f (slowitem-alien-ms it)) t))
+                      ((b !strbuf) (js-kv-raw a "        " "ref_ms" (fmt-json-f (slowitem-ref-ms it)) t))
+                      ((c !strbuf) (js-kv-raw b "        " "ratio" (fmt-json-f (slowitem-ratio it)) t))
+                      ((d !strbuf) (js-kv-raw c "        " "alien_rss_kb" (number-to-string (slowitem-alien-rss-kb it)) t)))
+                 (js-kv-raw d "        " "ref_rss_kb" (number-to-string (slowitem-ref-rss-kb it)) nil)))
+              ((fx= kind 1)
+               (let* (((a !strbuf) (js-kv-raw s1 "        " "alien_rss_kb" (number-to-string (slowitem-alien-rss-kb it)) t))
+                      ((b !strbuf) (js-kv-raw a "        " "ref_rss_kb" (number-to-string (slowitem-ref-rss-kb it)) t))
+                      ((c !strbuf) (js-kv-raw b "        " "rss_ratio" (fmt-json-f (slowitem-rss-ratio it)) t)))
+                 (js-kv-raw c "        " "alien_ms" (fmt-json-f (slowitem-alien-ms it)) nil)))
+              (t
+               (let* (((a !strbuf) (js-kv-raw s1 "        " "ratio" (fmt-json-f (slowitem-ratio it)) t))
+                      ((b !strbuf) (js-kv-raw a "        " "alien_ms" (fmt-json-f (slowitem-alien-ms it)) t))
+                      ((c !strbuf) (js-kv-raw b "        " "ref_ms" (fmt-json-f (slowitem-ref-ms it)) t)))
+                 (js-kv-raw c "        " "alien_rss_kb" (number-to-string (slowitem-alien-rss-kb it)) nil)))))
+           ((s3 !strbuf) (strbuf-push-str! s2 (if (null (cdr xs)) "      }\n" "      },\n"))))
+      (js-slow-list s3 kind (cdr xs)))))
+
+(def- js-summary ((sb !strbuf) (k str) (s CollectionSummary) (comma bool)) -> !strbuf
+  (if (not (collectionsummary-present s))
+    (js-kv-raw sb "  " k "{}" comma)
+    (let* (((s0 !strbuf) (strbuf-push-str! (sb-q! (strbuf-push-str! sb "  ") k) ": {\n"))
+           ((s1 !strbuf) (js-kv-raw s0 "    " "count" (number-to-string (collectionsummary-count s)) t))
+           ((s2 !strbuf) (js-kv-raw s1 "    " "ref_total_ms" (fmt-json-f (collectionsummary-ref-total-ms s)) t))
+           ((s3 !strbuf) (js-kv-raw s2 "    " "alien_total_ms" (fmt-json-f (collectionsummary-alien-total-ms s)) t))
+           ((s4 !strbuf) (js-kv-raw s3 "    " "total_ratio" (fmt-json-f (collectionsummary-total-ratio s)) t))
+           ((s5 !strbuf) (js-kv-raw s4 "    " "geomean_ratio" (fmt-json-f (collectionsummary-geomean-ratio s)) t))
+           ((s6 !strbuf) (js-kv-raw s5 "    " "median_ratio" (fmt-json-f (collectionsummary-median-ratio s)) t))
+           ((s7 !strbuf) (js-kv-raw s6 "    " "max_ratio" (fmt-json-f (collectionsummary-max-ratio s)) t))
+           ((s8 !strbuf) (js-kv-raw s7 "    " "max_alien_rss_kb" (number-to-string (collectionsummary-max-alien-rss-kb s)) t))
+           ((s9 !strbuf) (js-kv-raw s8 "    " "max_ref_rss_kb" (number-to-string (collectionsummary-max-ref-rss-kb s)) t))
+           ((s10 !strbuf) (strbuf-push-str! (js-slow-list (strbuf-push-str! s9 "    \"slowest_8\": [\n") 0 (collectionsummary-slowest-8 s)) "    ],\n"))
+           ((s11 !strbuf) (strbuf-push-str! (js-slow-list (strbuf-push-str! s10 "    \"highest_rss_8\": [\n") 1 (collectionsummary-highest-rss-8 s)) "    ],\n"))
+           ((s12 !strbuf) (strbuf-push-str! (js-slow-list (strbuf-push-str! s11 "    \"worst_ratio_8\": [\n") 2 (collectionsummary-worst-ratio-8 s)) "    ]\n")))
+      (strbuf-push-str! s12 (if comma "  },\n" "  }\n")))))
+
+(def- js-p4-checks ((sb !strbuf) (xs (list Phase4Check))) -> !strbuf
+  (if (null xs)
+    sb
+    (let* ((c (car xs))
+           (comma (not (null (cdr xs))))
+           ((s0 !strbuf) (strbuf-push-str! (sb-q! (strbuf-push-str! sb "    ") (phase4check-name c)) ": {\n"))
+           ((s1 !strbuf)
+             (if (phase4check-is-img c)
+               (let ((ic (phase4check-img c)))
+                 (if (imgcheck-ok ic)
+                   (let* (((a !strbuf) (js-kv-raw s0 "      " "ok" "true" t))
+                          ((b !strbuf) (js-kv-raw a "      " "width" (number-to-string (imgcheck-width ic)) t))
+                          ((d !strbuf) (js-kv-raw b "      " "height" (number-to-string (imgcheck-height ic)) t))
+                          ((e !strbuf) (js-kv-raw d "      " "color_type" (number-to-string (imgcheck-color-type ic)) t))
+                          ((f !strbuf) (js-kv-raw e "      " "mae" (fmt-json-f (imgcheck-mae ic)) t)))
+                     (js-kv-raw f "      " "psnr_db" (fmt-json-f (imgcheck-psnr-db ic)) nil))
+                   (let* (((a !strbuf) (js-kv-raw s0 "      " "ok" "false" t))
+                          ((b !strbuf) (js-kv-str a "      " "error" (imgcheck-err ic) t))
+                          ((d !strbuf) (js-kv-raw b "      " "mae" (fmt-json-f (imgcheck-mae ic)) t)))
+                     (js-kv-raw d "      " "psnr_db" (fmt-json-f (imgcheck-psnr-db ic)) nil))))
+               (let* ((vc (phase4check-vis c))
+                      ((a !strbuf) (js-kv-raw s0 "      " "ok" (if (vischeck-ok vc) "true" "false") t))
+                      ((b !strbuf) (js-kv-raw a "      " "max_px_diff" (number-to-string (vischeck-max-px-diff vc)) t)))
+                 (js-kv-str b "      " "detail" (vischeck-detail vc) nil))))
+           ((s2 !strbuf) (strbuf-push-str! s1 (if comma "    },\n" "    }\n"))))
+      (js-p4-checks s2 (cdr xs)))))
+
+(def- suite-to-json ((res SuiteRes)) -> str
+  (let* (((s0 !strbuf) (strbuf-push-str! (strbuf-new 32768) "{\n  \"meta\": {\n"))
+         ((s1 !strbuf) (js-kv-str s0 "    " "bob_alien" (suiteres-bob-alien res) t))
+         ((s2 !strbuf) (js-kv-str s1 "    " "bob_ref" (suiteres-bob-ref res) t))
+         ((s3 !strbuf) (js-kv-str s2 "    " "ref_repo" (suiteres-ref-repo res) t))
+         ((s4 !strbuf) (js-kv-raw s3 "    " "cpu_count" (number-to-string (suiteres-cpu-count res)) t))
+         ((s5 !strbuf) (js-kv-raw s4 "    " "runner_floor_rss_kb" (number-to-string (suiteres-runner-floor-rss-kb res)) nil))
+         ((s6 !strbuf) (strbuf-push-str! s5 "  },\n"))
+         ((s7 !strbuf)
+          (if (not (suiteres-has-binary res))
+            (js-kv-raw s6 "  " "binary" "{}" t)
+            (let* (((b0 !strbuf) (strbuf-push-str! s6 "  \"binary\": {\n"))
+                   ((b1 !strbuf) (js-elf-info b0 "bob-v1.3" (suiteres-ref-elf res) t))
+                   ((b2 !strbuf) (js-elf-info b1 "bob-alien" (suiteres-alien-elf res) t))
+                   ((b3 !strbuf) (js-kv-raw b2 "    " "size_ratio" (fmt-json-f (suiteres-size-ratio res)) t))
+                   ((b4 !strbuf) (if (null (suiteres-src-modules res))
+                                   (js-kv-raw b3 "    " "src_modules" "[]" (suiteres-has-symbols res))
+                                   (strbuf-push-str!
+                                     (js-mod-stats (strbuf-push-str! b3 "    \"src_modules\": [\n") (suiteres-src-modules res))
+                                     (if (suiteres-has-symbols res) "    ],\n" "    ]\n"))))
+                   ((b5 !strbuf) (if (suiteres-has-symbols res) (js-symbols b4 (suiteres-symbols res)) b4)))
+              (strbuf-push-str! b5 "  },\n"))))
+         ((s8 !strbuf) (js-pair-map s7 "cold_start" (suiteres-cold-start res) t))
+         ((s9 !strbuf) (js-pair-map s8 "scaling" (suiteres-scaling res) t))
+         ((s10 !strbuf) (js-scale-ratios s9 (suiteres-scaling-ratios res)))
+         ((s11 !strbuf) (js-pair-map s10 "bench_tasks" (suiteres-bench-tasks res) t))
+         ((s12 !strbuf) (js-summary s11 "bench_tasks_summary" (suiteres-bench-tasks-summary res) t))
+         ((s13 !strbuf) (js-pair-map s12 "modifier_stress" (suiteres-modifier-stress res) t))
+         ((s14 !strbuf) (js-pair-map s13 "examples" (suiteres-examples res) t))
+         ((s15 !strbuf) (js-summary s14 "examples_summary" (suiteres-examples-summary res) t))
+         ((s16 !strbuf) (js-pair-map s15 "io_uv_rig" (suiteres-io-uv-rig res) t))
+         ((s17 !strbuf) (js-pair-map s16 "phase4" (suiteres-phase4 res) t))
+         ((s18 !strbuf) (if (null (suiteres-phase4-checks res))
+                          (js-kv-raw s17 "  " "phase4_checks" "{}" nil)
+                          (strbuf-push-str! (js-p4-checks (strbuf-push-str! s17 "  \"phase4_checks\": {\n") (suiteres-phase4-checks res)) "  }\n"))))
+    (strbuf-to-str (strbuf-push-str! s18 "}\n"))))
+
+;; --------------------------------------------------------------------------
+;; Report printing (exact parity with perf_full_suite.py print_report)
+;; --------------------------------------------------------------------------
+
+(def- fmt-case-rows ((xs (list PairCase)) (has-base bool) (base-cases JV)) -> i64 !io
+  (if (null xs)
+    0
+    (let* ((p (car xs))
+           (cname (paircase-name p))
+           (rm (paircase-ref-m p))
+           (am (paircase-alien-m p))
+           (base-ent (if (and has-base (mapp base-cases)) (jv-get base-cases cname (jv-cast nil)) (jv-cast nil))))
+      (if (and has-base (mapp base-ent))
+        (let* ((bm (jv-get base-ent "bob-alien" (jv-cast (make-map))))
+               (bm-ms (jv-f64 (jv-get bm "real_ms" (jv-cast 0.0)) 0.0))
+               (bm-rss (jv-i64 (jv-get bm "peak_rss_kb" (jv-cast 0)) 0))
+               (sp (f64/ bm-ms (f64-max-v (runmetrics-real-ms am) 1.0e-6)))
+               (ar (f64/ (runmetrics-real-ms am) (f64-max-v (runmetrics-real-ms rm) 1.0e-6)))
+               (_ (println (cat "| " cname " | " (fmt-f (runmetrics-real-ms rm) 2)
+                                " | " (fmt-f bm-ms 2) " | " (fmt-f (runmetrics-real-ms am) 2)
+                                " | **" (fmt-f sp 2) "x** | " (fmt-f ar 2) "x | "
+                                (fmt-commas bm-rss) " | " (fmt-commas (runmetrics-peak-rss-kb am))
+                                " | " (fmt-commas (runmetrics-peak-rss-kb rm)) " | "
+                                (fmt-commas (runmetrics-minflt am)) " | "
+                                (number-to-string (runmetrics-majflt am)) " | "
+                                (number-to-string (runmetrics-nswap am)) " |"))))
+          (fmt-case-rows (cdr xs) has-base base-cases))
+        (let ((_ (println (cat "| " cname " | " (fmt-f (runmetrics-real-ms rm) 2)
+                               " | " (fmt-f (runmetrics-real-ms am) 2)
+                               " | " (fmt-f (paircase-time-ratio p) 2) "x | "
+                               (fmt-commas (runmetrics-peak-rss-kb am)) " | "
+                               (fmt-commas (runmetrics-peak-rss-kb rm)) " | "
+                               (fmt-f (paircase-rss-ratio p) 2) "x | "
+                               (fmt-commas (runmetrics-minflt am)) " | "
+                               (number-to-string (runmetrics-majflt am)) " | "
+                               (number-to-string (runmetrics-nswap am)) " |"))))
+          (fmt-case-rows (cdr xs) has-base base-cases))))))
+
+(def- fmt-case-table ((title str) (cases (list PairCase)) (has-base bool) (base-doc JV) (sec-key str)) -> i64 !io
+  (let* ((_1 (println (cat "\n### " title)))
+         (bc (if (and has-base (mapp base-doc)) (jv-get base-doc sec-key (jv-cast nil)) (jv-cast nil)))
+         (use-b (and has-base (mapp bc)))
+         (_2 (if use-b
+               (progn (println "| Case | Ref (ms) | Before (ms) | After (ms) | Speedup | After/Ref | Before RSS | After RSS | Ref RSS | MinFlt | MajFlt | Swap |")
+                      (println "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"))
+               (progn (println "| Case | Ref (ms) | Alien (ms) | Alien/Ref | Alien RSS (KB) | Ref RSS (KB) | RSS Ratio | MinFlt | MajFlt | Swap |")
+                      (println "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|")))))
+    (fmt-case-rows cases use-b bc)))
+
+(def- print-slow-list ((xs (list SlowItem)) (mode i64)) -> i64 !io
+  (if (null xs)
+    0
+    (let* ((it (car xs))
+           (_ (cond
+                ((fx= mode 0)
+                 (println (cat "    " (pad-r (slowitem-name it) 26)
+                               ": alien=" (pad-l (fmt-f (slowitem-alien-ms it) 2) 8)
+                               "ms ref=" (pad-l (fmt-f (slowitem-ref-ms it) 2) 7)
+                               "ms (" (pad-l (fmt-f (slowitem-ratio it) 2) 5) "x) | rss="
+                               (fmt-commas (slowitem-alien-rss-kb it)) "KB (ref "
+                               (fmt-commas (slowitem-ref-rss-kb it)) "KB)")))
+                ((fx= mode 1)
+                 (println (cat "    " (pad-r (slowitem-name it) 26)
+                               ": alien_rss=" (fmt-commas (slowitem-alien-rss-kb it))
+                               "KB ref_rss=" (fmt-commas (slowitem-ref-rss-kb it))
+                               "KB (" (fmt-f (slowitem-rss-ratio it) 2) "x) | "
+                               (fmt-f (slowitem-alien-ms it) 2) "ms")))
+                (t
+                 (println (cat "    " (pad-r (slowitem-name it) 26)
+                               ": " (pad-l (fmt-f (slowitem-ratio it) 2) 6)
+                               "x (alien=" (pad-l (fmt-f (slowitem-alien-ms it) 2) 7)
+                               "ms vs ref=" (pad-l (fmt-f (slowitem-ref-ms it) 2) 6) "ms)"))))))
+      (print-slow-list (cdr xs) mode))))
+
+(def- print-scale-pts ((pts (list ScalePoint))) -> str
+  (join-strs
+    (list-map (lambda ((p ScalePoint)) -> str
+           (cat (scalepoint-tag p) ": " (fmt-f (scalepoint-ms p) 1) "ms (" (fmt-f (scalepoint-ms-x p) 2)
+                "x) / " (fmt-commas (scalepoint-rss-kb p)) "KB (" (fmt-f (scalepoint-rss-x p) 2) "x)"))
+         pts)
+    " -> "))
+
+(def- print-scale-grps ((gs (list ScaleGroup))) -> i64 !io
+  (if (null gs)
+    0
+    (let* ((g (car gs))
+           (_1 (println (cat "  " (pad-r (scalegroup-name g) 20) " [bob-alien]: " (print-scale-pts (scalegroup-alien-pts g)))))
+           (_2 (println (cat "  " (pad-r (scalegroup-name g) 20) " [bob-v1.3 ]: " (print-scale-pts (scalegroup-ref-pts g))))))
+      (print-scale-grps (cdr gs)))))
+
+(def- print-p4-checks ((xs (list Phase4Check))) -> i64 !io
+  (if (null xs)
+    0
+    (let* ((c (car xs))
+           (_ (if (phase4check-is-img c)
+                (let ((ic (phase4check-img c)))
+                  (println (cat "    " (pad-r (phase4check-name c) 40)
+                                ": ok=" (if (imgcheck-ok ic) "True" "False")
+                                " MAE=" (fmt-f (imgcheck-mae ic) 3)
+                                " PSNR=" (fmt-f (imgcheck-psnr-db ic) 2) "dB ("
+                                (number-to-string (imgcheck-width ic)) "x"
+                                (number-to-string (imgcheck-height ic)) ")")))
+                (let ((vc (phase4check-vis c)))
+                  (println (cat "    " (pad-r (phase4check-name c) 40)
+                                ": ok=" (if (vischeck-ok vc) "True" "False")
+                                " max_px_diff=" (number-to-string (vischeck-max-px-diff vc))
+                                " (" (vischeck-detail vc) ")"))))))
+      (print-p4-checks (cdr xs)))))
+
+(def- take-cats-8 ((xs (list CatStat)) (k i64) (acc (list str))) -> (list str)
+  (if (or (null xs) (fx>= k 8))
+    (reverse acc)
+    (let ((m (car xs)))
+      (take-cats-8 (cdr xs) (fx+ k 1)
+        (cons (cat (catstat-name m) "=" (number-to-string (fxshr (catstat-bytes m) 10))
+                   "KB (" (fmt-f (catstat-pct m) 2) "%)") acc)))))
+
+(def- take-syms-8 ((xs (list SymEntry)) (k i64) (acc (list str))) -> (list str)
+  (if (or (null xs) (fx>= k 8))
+    (reverse acc)
+    (let ((s (car xs)))
+      (take-syms-8 (cdr xs) (fx+ k 1)
+        (cons (cat (symentry-symbol s) "=" (number-to-string (fxshr (symentry-bytes s) 10)) "KB") acc)))))
+
+(def- print-report ((res SuiteRes) (has-base bool) (base-doc JV)) -> i64 !io
+  (let* ((_1 (println "=========================================================================="))
+         (_2 (println "  bob-alien Full-Stack Performance, Scaling, Memory & Binary-Size Report"))
+         (_3 (println "=========================================================================="))
+         (_4 (println (cat "Runner vfork() RSS floor probe: "
+                           (fmt-commas (suiteres-runner-floor-rss-kb res)) " KB (CPUs="
+                           (number-to-string (suiteres-cpu-count res)) ")")))
+         (_5 (if (not (suiteres-has-binary res))
+               0
+               (let* ((rb (suiteres-ref-elf res))
+                      (ab (suiteres-alien-elf res))
+                      (_a (println "\n### 1. Binary Size & Cold Start"))
+                      (_b (println (cat "- Binary file: bob-v1.3=" (fmt-commas (elfinfo-file-bytes rb))
+                                        " B (exec=" (fmt-commas (elfinfo-exec-file-bytes rb))
+                                        " B) | bob-alien=" (fmt-commas (elfinfo-file-bytes ab))
+                                        " B (exec=" (fmt-commas (elfinfo-exec-file-bytes ab))
+                                        " B, rw=" (fmt-commas (elfinfo-rw-file-bytes ab))
+                                        " B) -> **" (fmt-f (suiteres-size-ratio res) 2) "x**")))
+                      (_c (if (and has-base (mapp base-doc) (mapp (jv-get base-doc "binary" (jv-cast nil))))
+                            (let* ((bb (jv-get (jv-get base-doc "binary" (jv-cast (make-map))) "bob-alien" (jv-cast (make-map))))
+                                   (ob (jv-i64 (jv-get bb "file_bytes" (jv-cast 0)) 0))
+                                   (pct (f64/ (f64* 100.0 (f64 (fx- (elfinfo-file-bytes ab) ob))) (f64 (i64-max ob 1)))))
+                              (println (cat "- Binary vs baseline: " (fmt-commas ob) " B -> "
+                                            (fmt-commas (elfinfo-file-bytes ab)) " B (" (fmt-signed-f pct 1) "%)")))
+                            0))
+                      (_d (if (and (suiteres-has-symbols res) (symbreakdown-available (suiteres-symbols res)))
+                            (let* ((sy (suiteres-symbols res))
+                                   (cats (join-strs
+                                           (list-map (lambda ((c CatStat)) -> str
+                                                  (cat (catstat-name c) "=" (number-to-string (fxshr (catstat-bytes c) 10))
+                                                       "KB (" (fmt-f (catstat-pct c) 2) "%)"))
+                                                (symbreakdown-by-category sy))
+                                           ", "))
+                                   (_x1 (println (cat "- Symbol breakdown: " (fmt-commas (symbreakdown-total-sym-bytes sy))
+                                                      " B across " (fmt-commas (symbreakdown-total-symbols sy)) " symbols")))
+                                   (_x2 (println (cat "  Categories: " cats)))
+                                   (_x3 (println (cat "  Top 8 modules: " (join-strs (take-cats-8 (symbreakdown-by-module sy) 0 nil) ", ")))))
+                              (println (cat "  Top 8 symbols: " (join-strs (take-syms-8 (symbreakdown-top-symbols sy) 0 nil) ", "))))
+                            0)))
+                 (if (null (suiteres-cold-start res))
+                   0
+                   (fmt-case-table "Cold Start" (suiteres-cold-start res) has-base base-doc "cold_start")))))
+         (_6 (if (null (suiteres-scaling res)) 0
+               (fmt-case-table "2. Phase 1/2 Scaling" (suiteres-scaling res) has-base base-doc "scaling")))
+         (_7 (if (null (suiteres-scaling-ratios res)) 0
+               (progn (println "\n### Scaling Ratios (Time & Peak RSS)")
+                      (print-scale-grps (suiteres-scaling-ratios res)))))
+         (_8 (let ((s (suiteres-bench-tasks-summary res)))
+               (if (not (collectionsummary-present s)) 0
+                 (let* ((bs (if (and has-base (mapp base-doc)) (jv-get base-doc "bench_tasks_summary" (jv-cast nil)) (jv-cast nil)))
+                        (line0 (cat "- Total: ref=" (fmt-f (collectionsummary-ref-total-ms s) 1)
+                                    "ms | alien=" (fmt-f (collectionsummary-alien-total-ms s) 1)
+                                    "ms (" (fmt-f (collectionsummary-total-ratio s) 2)
+                                    "x) | geomean=" (fmt-f (collectionsummary-geomean-ratio s) 2)
+                                    "x | median=" (fmt-f (collectionsummary-median-ratio s) 2)
+                                    "x | max_rss: alien=" (fmt-commas (collectionsummary-max-alien-rss-kb s))
+                                    "KB vs ref=" (fmt-commas (collectionsummary-max-ref-rss-kb s)) "KB"))
+                        (line1 (if (mapp bs)
+                                 (let ((bms (jv-f64 (jv-get bs "alien_total_ms" (jv-cast 0.0)) 0.0)))
+                                   (cat line0 " | vs baseline: **" (fmt-f (f64/ bms (f64-max-v (collectionsummary-alien-total-ms s) 1.0e-4)) 2) "x**"))
+                                 line0))
+                        (_a (println (cat "\n### 3a. Phase 2 Modeling: " (number-to-string (collectionsummary-count s))
+                                          "/" (number-to-string (collectionsummary-count s)) " bench/tasks/*.pipe")))
+                        (_b (println line1))
+                        (_c (println "  Slowest 8 tasks:"))
+                        (_d (print-slow-list (collectionsummary-slowest-8 s) 0))
+                        (_e (println "  Highest RSS 8 tasks:")))
+                   (print-slow-list (collectionsummary-highest-rss-8 s) 1)))))
+         (_9 (if (null (suiteres-modifier-stress res)) 0
+               (fmt-case-table "3b. Phase 2 Scaled Modifier Stress" (suiteres-modifier-stress res) has-base base-doc "modifier_stress")))
+         (_10 (let ((s (suiteres-examples-summary res)))
+                (if (not (collectionsummary-present s)) 0
+                  (let* ((bs (if (and has-base (mapp base-doc)) (jv-get base-doc "examples_summary" (jv-cast nil)) (jv-cast nil)))
+                         (line0 (cat "- Total: ref=" (fmt-f (collectionsummary-ref-total-ms s) 1)
+                                     "ms | alien=" (fmt-f (collectionsummary-alien-total-ms s) 1)
+                                     "ms (" (fmt-f (collectionsummary-total-ratio s) 2)
+                                     "x) | geomean=" (fmt-f (collectionsummary-geomean-ratio s) 2)
+                                     "x | median=" (fmt-f (collectionsummary-median-ratio s) 2)
+                                     "x | max_rss: alien=" (fmt-commas (collectionsummary-max-alien-rss-kb s))
+                                     "KB vs ref=" (fmt-commas (collectionsummary-max-ref-rss-kb s)) "KB"))
+                         (line1 (if (mapp bs)
+                                  (let ((bms (jv-f64 (jv-get bs "alien_total_ms" (jv-cast 0.0)) 0.0)))
+                                    (cat line0 " | vs baseline: **" (fmt-f (f64/ bms (f64-max-v (collectionsummary-alien-total-ms s) 1.0e-4)) 2) "x**"))
+                                  line0))
+                         (_a (println (cat "\n### 4a. Phase 3 Examples: " (number-to-string (collectionsummary-count s))
+                                           "/" (number-to-string (collectionsummary-count s)) " examples/*.pipe")))
+                         (_b (println line1))
+                         (_c (println "  Slowest 8 examples:"))
+                         (_d (print-slow-list (collectionsummary-slowest-8 s) 0))
+                         (_e (println "  Highest RSS 8 examples:"))
+                         (_f (print-slow-list (collectionsummary-highest-rss-8 s) 1))
+                         (_g (println "  Worst Ratio 8 examples:")))
+                    (print-slow-list (collectionsummary-worst-ratio-8 s) 2)))))
+         (_11 (if (null (suiteres-io-uv-rig res)) 0
+                (fmt-case-table "4b. Phase 3 I/O, Exports, UV & Animated Rig" (suiteres-io-uv-rig res) has-base base-doc "io_uv_rig")))
+         (_12 (if (null (suiteres-phase4 res)) 0
+                (let* ((_a (fmt-case-table "5. Phase 4 Visibility & Path Tracer" (suiteres-phase4 res) has-base base-doc "phase4"))
+                       (_b (match (find-pair (suiteres-phase4 res) "render_studio_160x120_spp16_dn_on")
+                             (bb/None 0)
+                             ((bb/Some pon)
+                              (match (find-pair (suiteres-phase4 res) "render_studio_160x120_spp16_dn_off")
+                                (bb/None 0)
+                                ((bb/Some poff)
+                                 (let* ((on (paircase-alien-m pon))
+                                        (off (paircase-alien-m poff))
+                                        (ron (paircase-ref-m pon))
+                                        (roff (paircase-ref-m poff)))
+                                   (println (cat "\n  Denoiser delta (160x120 spp=16): "
+                                                 "alien RSS " (fmt-commas (runmetrics-peak-rss-kb off)) "KB -> "
+                                                 (fmt-commas (runmetrics-peak-rss-kb on)) "KB ("
+                                                 (fmt-signed-commas (fx- (runmetrics-peak-rss-kb on) (runmetrics-peak-rss-kb off))) "KB), "
+                                                 "time " (fmt-f (runmetrics-real-ms off) 1) "ms -> "
+                                                 (fmt-f (runmetrics-real-ms on) 1) "ms ("
+                                                 (fmt-signed-f (f64- (runmetrics-real-ms on) (runmetrics-real-ms off)) 1) "ms) | "
+                                                 "ref RSS " (fmt-commas (runmetrics-peak-rss-kb roff)) "KB -> "
+                                                 (fmt-commas (runmetrics-peak-rss-kb ron)) "KB ("
+                                                 (fmt-signed-commas (fx- (runmetrics-peak-rss-kb ron) (runmetrics-peak-rss-kb roff))) "KB)"))))))))
+                       (_c (if (null (suiteres-phase4-checks res)) 0
+                             (progn (println "\n  Phase 4 Quality / Parity Checks vs bob-v1.3:")
+                                    (print-p4-checks (suiteres-phase4-checks res))))))
+                  0))))
+    0))
+
+;; --------------------------------------------------------------------------
+;; CLI parsing & repo root resolution
+;; --------------------------------------------------------------------------
+
+(def- parse-cli-loop ((args (list str)) (o Opts)) -> (bb/Res Opts str)
+  (if (null args)
+    (bb/Ok o)
+    (let ((a (car args)) (rest (cdr args)))
+      (cond
+        ((or (equal a "-h") (equal a "--help"))
+         (bb/Ok (make-opts (opts-bob-alien o) (opts-bob-ref o) (opts-ref-repo o)
+                           (opts-save-baseline o) (opts-compare-path o) (opts-only-str o)
+                           (opts-symbol-breakdown o) t)))
+        ((equal a "--symbol-breakdown")
+         (parse-cli-loop rest (make-opts (opts-bob-alien o) (opts-bob-ref o) (opts-ref-repo o)
+                                         (opts-save-baseline o) (opts-compare-path o) (opts-only-str o)
+                                         t nil)))
+        ((equal a "--bob-alien")
+         (if (null rest) (bb/Err "missing value for --bob-alien")
+           (parse-cli-loop (cdr rest) (make-opts (car rest) (opts-bob-ref o) (opts-ref-repo o)
+                                                 (opts-save-baseline o) (opts-compare-path o) (opts-only-str o)
+                                                 (opts-symbol-breakdown o) nil))))
+        ((equal a "--bob-ref")
+         (if (null rest) (bb/Err "missing value for --bob-ref")
+           (parse-cli-loop (cdr rest) (make-opts (opts-bob-alien o) (car rest) (opts-ref-repo o)
+                                                 (opts-save-baseline o) (opts-compare-path o) (opts-only-str o)
+                                                 (opts-symbol-breakdown o) nil))))
+        ((equal a "--ref-repo")
+         (if (null rest) (bb/Err "missing value for --ref-repo")
+           (parse-cli-loop (cdr rest) (make-opts (opts-bob-alien o) (opts-bob-ref o) (car rest)
+                                                 (opts-save-baseline o) (opts-compare-path o) (opts-only-str o)
+                                                 (opts-symbol-breakdown o) nil))))
+        ((equal a "--save-baseline")
+         (if (null rest) (bb/Err "missing value for --save-baseline")
+           (parse-cli-loop (cdr rest) (make-opts (opts-bob-alien o) (opts-bob-ref o) (opts-ref-repo o)
+                                                 (car rest) (opts-compare-path o) (opts-only-str o)
+                                                 (opts-symbol-breakdown o) nil))))
+        ((equal a "--compare")
+         (if (null rest) (bb/Err "missing value for --compare")
+           (parse-cli-loop (cdr rest) (make-opts (opts-bob-alien o) (opts-bob-ref o) (opts-ref-repo o)
+                                                 (opts-save-baseline o) (car rest) (opts-only-str o)
+                                                 (opts-symbol-breakdown o) nil))))
+        ((equal a "--only")
+         (if (null rest) (bb/Err "missing value for --only")
+           (parse-cli-loop (cdr rest) (make-opts (opts-bob-alien o) (opts-bob-ref o) (opts-ref-repo o)
+                                                 (opts-save-baseline o) (opts-compare-path o) (car rest)
+                                                 (opts-symbol-breakdown o) nil))))
+        ((bb/str-starts-with a "--bob-alien=")
+         (parse-cli-loop rest (make-opts (sub a 12 (len a)) (opts-bob-ref o) (opts-ref-repo o)
+                                         (opts-save-baseline o) (opts-compare-path o) (opts-only-str o)
+                                         (opts-symbol-breakdown o) nil)))
+        ((bb/str-starts-with a "--bob-ref=")
+         (parse-cli-loop rest (make-opts (opts-bob-alien o) (sub a 10 (len a)) (opts-ref-repo o)
+                                         (opts-save-baseline o) (opts-compare-path o) (opts-only-str o)
+                                         (opts-symbol-breakdown o) nil)))
+        ((bb/str-starts-with a "--ref-repo=")
+         (parse-cli-loop rest (make-opts (opts-bob-alien o) (opts-bob-ref o) (sub a 11 (len a))
+                                         (opts-save-baseline o) (opts-compare-path o) (opts-only-str o)
+                                         (opts-symbol-breakdown o) nil)))
+        ((bb/str-starts-with a "--save-baseline=")
+         (parse-cli-loop rest (make-opts (opts-bob-alien o) (opts-bob-ref o) (opts-ref-repo o)
+                                         (sub a 16 (len a)) (opts-compare-path o) (opts-only-str o)
+                                         (opts-symbol-breakdown o) nil)))
+        ((bb/str-starts-with a "--compare=")
+         (parse-cli-loop rest (make-opts (opts-bob-alien o) (opts-bob-ref o) (opts-ref-repo o)
+                                         (opts-save-baseline o) (sub a 10 (len a)) (opts-only-str o)
+                                         (opts-symbol-breakdown o) nil)))
+        ((bb/str-starts-with a "--only=")
+         (parse-cli-loop rest (make-opts (opts-bob-alien o) (opts-bob-ref o) (opts-ref-repo o)
+                                         (opts-save-baseline o) (opts-compare-path o) (sub a 7 (len a))
+                                         (opts-symbol-breakdown o) nil)))
+        (t (bb/Err (cat "unknown argument: " a)))))))
+
+(def- parse-only ((raw str)) -> (list str)
+  (if (fx= (len raw) 0)
+    nil
+    (filter-nonempty-trim (bb/vec-to-list (bb/str-split-char raw 44)) nil)))
+
+(def- filter-nonempty-trim ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs)
+    (reverse acc)
+    (let ((s (bb/str-trim (car xs))))
+      (filter-nonempty-trim (cdr xs) (if (fx> (len s) 0) (cons s acc) acc)))))
+
+(def- resolve-abs ((p str)) -> str (!fs-ro !exec)
+  (let ((rp (sh/realpath p)))
+    (if (stringp rp) rp (let ((ap (sh/abs-path p))) (if (stringp ap) ap p)))))
+
+(def- find-repo-root ((argv0 str)) -> str (!fs-ro !exec)
+  (let ((sp (sh/getenv "ALIEN_SCRIPT_PATH")))
+    (cond
+      ((and (stringp sp) (fx> (len sp) 0))
+       (sh/dirname (sh/dirname (resolve-abs sp))))
+      ((sh/exists-p "src/bob_main.aln")
+       (let ((c (sh/cwd))) (if (null c) "." c)))
+      (t
+       (sh/dirname (sh/dirname (resolve-abs argv0)))))))
+
+(def- usage () -> str
+  (cat
+    "usage: perf_full_suite [--bob-alien PATH] [--bob-ref PATH] [--ref-repo PATH]\n"
+    "                       [--save-baseline PATH] [--compare PATH]\n"
+    "                       [--only cold,scale,tasks,mod,examples,io,render]\n"
+    "                       [--symbol-breakdown] [-h|--help]\n"))
+
+(def- collect-suite ((alien-bin str) (ref-bin str) (ref-repo str) (repo-root str)
+                     (only (list str)) (sym-bd bool)) -> SuiteRes (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "bob_full_perf"
+    (lambda ((td str)) -> SuiteRes
+      (let* ((runner (compile-vfork-runner td))
+             (err-p (sh/path-join td "last_stderr.txt"))
+             (floor-probe (run-once-vfork runner (list ref-bin "version") "" "" ""))
+             (floor-rss (vforkmeta-peak-rss-kb floor-probe))
+             (cpus (sh/nproc))
+             (want-cold (or (want-grp only "cold") (want-grp only "binary")))
+             (ref-elf (if want-cold (parse-elf-segments ref-bin) (make-elfinfo 0 0 0 0 0 nil)))
+             (alien-elf (if want-cold (parse-elf-segments alien-bin) (make-elfinfo 0 0 0 0 0 nil)))
+             (size-ratio (if want-cold (round-n (f64/ (f64 (elfinfo-file-bytes alien-elf)) (f64 (i64-max (elfinfo-file-bytes ref-elf) 1))) 3) 0.0))
+             (src-mods (if want-cold (collect-src-modules (sh/path-join repo-root "src")) nil))
+             (sy-bd (if (and want-cold sym-bd)
+                      (progn (eprintln "[1/5] Collecting -g symbol breakdown...")
+                             (collect-symbol-breakdown repo-root td))
+                      (make-symbreakdown nil "" 0 0 nil nil nil nil)))
+             (cold-cases
+               (if (not want-cold)
+                 nil
+                 (let* ((bp (sh/path-join td "box_min.pipe"))
+                        (_w (try-write-file bp "b = box(2, 3, 4)\n"))
+                        (_m (eprintln "[1/5] Benchmarking cold start..."))
+                        (cv (pair-cmd "version" runner ref-bin alien-bin
+                              (list ref-bin "version") "" (list alien-bin "version") "" 10 2 "" err-p nil))
+                        (cb (pair-cmd "box_eval" runner ref-bin alien-bin
+                              (list ref-bin "eval" "--json" bp) "" (list alien-bin "eval" "--json" bp) "" 7 1 "" err-p nil)))
+                   (list cv cb))))
+             (want-scale (want-grp only "scale"))
+             (scale-cases
+               (if (not want-scale)
+                 nil
+                 (let* ((_m (eprintln "[2/5] Benchmarking Phase 1/2 scaling (multi-part 12/48/96/192 & torus 2k/8k/16k)..."))
+                        (mp-paths (write-mp-files td (list 1 4 8 16) (make-map)))
+                        (mp-c (run-mp-scaling runner ref-bin alien-bin td err-p (list "eval-only" "eval+glb") (list 1 4 8 16) mp-paths nil))
+                        (sm-paths (write-sm-files td
+                                    (list (cons "1x" "t = torus(2, 0.5, 64, rings=16)\n")
+                                          (cons "4x" "t = torus(2, 0.5, 128, rings=32)\n")
+                                          (cons "8x" "t = torus(2, 0.5, 256, rings=32)\n"))
+                                    (make-map)))
+                        (sm-c (run-sm-scaling runner ref-bin alien-bin td err-p (list "eval-only" "eval+stl" "eval+glb") (list "1x" "4x" "8x") sm-paths nil)))
+                   (append mp-c sm-c))))
+             (sr0 (if (not want-scale) nil
+                    (let* ((a0 (append-opt-grp (make-scale-grp "mp_N_eval-only" scale-cases
+                                                 (list (cons "1x" "mp_1x_eval-only") (cons "4x" "mp_4x_eval-only") (cons "8x" "mp_8x_eval-only") (cons "16x" "mp_16x_eval-only"))) nil))
+                           (a1 (append-opt-grp (make-scale-grp "mp_N_eval+glb" scale-cases
+                                                 (list (cons "1x" "mp_1x_eval+glb") (cons "4x" "mp_4x_eval+glb") (cons "8x" "mp_8x_eval+glb") (cons "16x" "mp_16x_eval+glb"))) a0))
+                           (a2 (append-opt-grp (make-scale-grp "sm_N_eval-only" scale-cases
+                                                 (list (cons "1x" "sm_1x_eval-only") (cons "4x" "sm_4x_eval-only") (cons "8x" "sm_8x_eval-only"))) a1))
+                           (a3 (append-opt-grp (make-scale-grp "sm_N_eval+stl" scale-cases
+                                                 (list (cons "1x" "sm_1x_eval+stl") (cons "4x" "sm_4x_eval+stl") (cons "8x" "sm_8x_eval+stl"))) a2))
+                           (a4 (append-opt-grp (make-scale-grp "sm_N_eval+glb" scale-cases
+                                                 (list (cons "1x" "sm_1x_eval+glb") (cons "4x" "sm_4x_eval+glb") (cons "8x" "sm_8x_eval+glb"))) a3)))
+                      (reverse a4))))
+             (task-cases
+               (if (not (want-grp only "tasks"))
+                 nil
+                 (let* ((tf (list-dir-files-ext (sh/path-join ref-repo "bench/tasks") ".pipe"))
+                        (_m (eprintln (cat "[3/5] Benchmarking " (number-to-string (list-len-str tf 0)) " bench/tasks/*.pipe..."))))
+                   (run-bench-tasks runner ref-bin alien-bin tf err-p nil))))
+             (task-sum (summarize-collection task-cases))
+             (mod-cases
+               (if (not (want-grp only "mod"))
+                 nil
+                 (let* ((specs (mod-stress-specs))
+                        (_m (eprintln (cat "[3/5] Benchmarking " (number-to-string (msort-len specs 0)) " scaled modifier stress cases..."))))
+                   (run-mod-stress runner ref-bin alien-bin td specs err-p nil))))
+             (sr1 (if (null mod-cases) sr0
+                    (append sr0 (reverse (append-opt-grp
+                                           (make-scale-grp "pegboard_N" mod-cases
+                                             (list (cons "1x" "mod_pegboard_1x") (cons "2x" "mod_pegboard_2x") (cons "4x" "mod_pegboard_4x")))
+                                           nil)))))
+             (ex-cases
+               (if (not (want-grp only "examples"))
+                 nil
+                 (let* ((ef (list-dir-files-ext (sh/path-join ref-repo "examples") ".pipe"))
+                        (_m (eprintln (cat "[4/5] Benchmarking " (number-to-string (list-len-str ef 0)) " examples/*.pipe..."))))
+                   (run-examples runner ref-bin alien-bin ref-repo ef err-p nil))))
+             (ex-sum (summarize-collection ex-cases))
+             (io-cases (if (want-grp only "io") (run-io-section runner ref-bin alien-bin ref-repo td err-p) nil))
+             (p4-tup (if (want-grp only "render")
+                       (run-render-section runner ref-bin alien-bin ref-repo td err-p)
+                       (vec nil nil nil)))
+             (sr2 (append sr1 (at p4-tup 2))))
+        (make-suiteres alien-bin ref-bin ref-repo cpus floor-rss
+          want-cold ref-elf alien-elf size-ratio src-mods (and want-cold sym-bd) sy-bd
+          cold-cases scale-cases sr2
+          task-cases task-sum mod-cases
+          ex-cases ex-sum io-cases
+          (at p4-tup 0) (at p4-tup 1))))))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((raw (sys-argv))
+         (argv0 (if (null raw) "perf_full_suite" (car raw)))
+         (tail (if (null raw) nil (cdr raw)))
+         (def-opts (make-opts "build/bob-alien" "/home/antigravity/ref/bin/bob-v1.3" "/home/antigravity/ref/bob" "" "" "" nil nil)))
+    (match (parse-cli-loop tail def-opts)
+      ((bb/Err e)
+       (let ((_ (eprintln (cat "error: " e "\n" (usage))))) 2))
+      ((bb/Ok o)
+       (if (opts-show-help o)
+         (let ((_ (write-stdout (usage)))) 0)
+         (let* ((alien-abs (resolve-abs (opts-bob-alien o)))
+                (ref-abs (resolve-abs (opts-bob-ref o)))
+                (repo-abs (resolve-abs (opts-ref-repo o)))
+                (repo-root (find-repo-root argv0))
+                (only (parse-only (opts-only-str o)))
+                (res (collect-suite alien-abs ref-abs repo-abs repo-root only (opts-symbol-breakdown o)))
+                (_save (if (fx> (len (opts-save-baseline o)) 0)
+                         (if (try-write-file (opts-save-baseline o) (suite-to-json res))
+                           (eprintln (cat "Saved baseline JSON to " (opts-save-baseline o)))
+                           (error (cat "Failed to save baseline JSON to " (opts-save-baseline o))))
+                         0))
+                (base-pair
+                  (if (fx> (len (opts-compare-path o)) 0)
+                    (let ((rd (try-read-file (opts-compare-path o))))
+                      (if (not (car rd))
+                        (cons nil (jv-cast nil))
+                        (let ((pr (json/parse (cdr rd))))
+                          (if (car pr) (cons t (cdr pr)) (cons nil (jv-cast nil))))))
+                    (cons nil (jv-cast nil))))
+                (_pr (print-report res (car base-pair) (cdr base-pair))))
+           0))))))

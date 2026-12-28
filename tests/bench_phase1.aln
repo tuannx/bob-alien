@@ -1,0 +1,215 @@
+;;; bench_phase1.aln -- Phase 1 head-to-head benchmark harness: bob-alien vs bob-v1.3.
+;;; Pure native Alien port of tests/bench_phase1.py (zero Python calls).
+
+(import bob_base :as bb)
+(import sh :as sh)
+
+(def- write-stdout ((s str)) -> i64 !io
+  (sys-fd-write-bytes 1 s 0 (len s)))
+
+(def- write-stderr ((s str)) -> i64 !io
+  (sys-fd-write-bytes 2 s 0 (len s)))
+
+(def- str-eq ((a str) (b str)) -> bool
+  (equal a b))
+
+(def- usage () -> str
+  "Usage: bench_phase1 --bob-alien PATH --bob-ref PATH --ref-repo PATH\n")
+
+(def- parse-args ((args (list str)) (ba str) (br str) (rr str)) -> (tuple bool str str str str)
+  (if (null args)
+    (cond
+      ((fx= (len ba) 0) (vec nil "" "" "" "missing required --bob-alien"))
+      ((fx= (len br) 0) (vec nil "" "" "" "missing required --bob-ref"))
+      ((fx= (len rr) 0) (vec nil "" "" "" "missing required --ref-repo"))
+      (t (vec t ba br rr "")))
+    (let ((arg (car args))
+          (rest (cdr args)))
+      (cond
+        ((or (str-eq arg "-h") (str-eq arg "--help"))
+         (vec nil "" "" "" "HELP"))
+        ((str-eq arg "--bob-alien")
+         (if (null rest)
+           (vec nil "" "" "" "missing value for --bob-alien")
+           (parse-args (cdr rest) (car rest) br rr)))
+        ((str-eq arg "--bob-ref")
+         (if (null rest)
+           (vec nil "" "" "" "missing value for --bob-ref")
+           (parse-args (cdr rest) ba (car rest) rr)))
+        ((str-eq arg "--ref-repo")
+         (if (null rest)
+           (vec nil "" "" "" "missing value for --ref-repo")
+           (parse-args (cdr rest) ba br (car rest))))
+        (t (vec nil "" "" "" (cat "unknown argument: " arg)))))))
+
+(def- fmt-commas-loop ((s str) (i i64) (n i64) (out !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str out)
+    (let* ((rem (fx- n i))
+           ((o1 !strbuf) (if (and (fx> i 0) (fx= (fxmod rem 3) 0))
+                           (strbuf-push-byte! out 44)
+                           out))
+           ((o2 !strbuf) (strbuf-push-byte! o1 (byte s i))))
+      (fmt-commas-loop s (fx+ i 1) n o2))))
+
+(def- fmt-commas ((v i64)) -> str
+  (if (fx< v 0)
+    (let* ((s (number-to-string (fx- 0 v)))
+           ((sb !strbuf) (strbuf-new (fx+ (len s) 8))))
+      (cat "-" (fmt-commas-loop s 0 (len s) sb)))
+    (let* ((s (number-to-string v))
+           ((sb !strbuf) (strbuf-new (fx+ (len s) 8))))
+      (fmt-commas-loop s 0 (len s) sb))))
+
+(def- fmt-f2 ((x f64)) -> str
+  (bb/fmt-fixed x 2))
+
+(def- insert-sorted-f64 ((xs (list f64)) (v f64)) -> (list f64)
+  (cond
+    ((null xs) (list v))
+    ((or (f64< v (car xs)) (f64= v (car xs))) (cons v xs))
+    (t (cons (car xs) (insert-sorted-f64 (cdr xs) v)))))
+
+(def- sort-f64 ((xs (list f64)) (acc (list f64))) -> (list f64)
+  (if (null xs)
+    acc
+    (sort-f64 (cdr xs) (insert-sorted-f64 acc (car xs)))))
+
+(def- nth-f64 ((xs (list f64)) (idx i64)) -> f64
+  (cond
+    ((null xs) 0.0)
+    ((fx<= idx 0) (car xs))
+    (t (nth-f64 (cdr xs) (fx- idx 1)))))
+
+(def- list-len-f64 ((xs (list f64)) (n i64)) -> i64
+  (if (null xs) n (list-len-f64 (cdr xs) (fx+ n 1))))
+
+(def- median-f64 ((xs (list f64))) -> f64
+  (let* ((s (sort-f64 xs nil))
+         (n (list-len-f64 s 0)))
+    (cond
+      ((fx= n 0) 0.0)
+      ((fx= (fxmod n 2) 1) (nth-f64 s (fx/ n 2)))
+      (t (f64/ (f64+ (nth-f64 s (fx- (fx/ n 2) 1)) (nth-f64 s (fx/ n 2))) 2.0)))))
+
+(def- run-once-ms ((argv (list (? str)))) -> (pair bool f64) (!io !exec)
+  (let* ((t0 (sys-time-ns))
+         (res (sh/exec-cmd argv ""))
+         (t1 (sys-time-ns))
+         (rc (at res 0))
+         (ms (f64/ (f64 (if (fx> t1 t0) (fx- t1 t0) 0)) 1000000.0)))
+    (cons (fx= rc 0) ms)))
+
+(def- measure-loop ((argv (list (? str))) (rem i64) (acc (list f64))) -> (pair bool (list f64)) (!io !exec)
+  (if (fx<= rem 0)
+    (cons t acc)
+    (let ((r (run-once-ms argv)))
+      (if (not (car r))
+        (cons nil acc)
+        (measure-loop argv (fx- rem 1) (cons (cdr r) acc))))))
+
+(def- measure-runs ((argv (list (? str))) (n i64)) -> (pair bool f64) (!io !exec)
+  (let ((warm (sh/exec-cmd argv "")))
+    (if (not (fx= (at warm 0) 0))
+      (cons nil 0.0)
+      (let ((ms (measure-loop argv n nil)))
+        (if (not (car ms))
+          (cons nil 0.0)
+          (cons t (median-f64 (cdr ms))))))))
+
+(def- measure-rss-kb ((time-bin (? str)) (argv (list (? str)))) -> (pair bool i64) (!io !fs !exec !try)
+  (if (null time-bin)
+    (cons t 0)
+    (let* ((res (sh/exec-timed-rss time-bin nil argv ""))
+           (rc (at res 0))
+           (rss (at res 4)))
+      (if (not (fx= rc 0))
+        (cons nil 0)
+        (cons t (if (and (not (null rss)) (fixnump rss)) rss 0))))))
+
+(def- write-text-file ((path str) (content str)) -> bool (!fs !try)
+  (let ((tr (xa-try (lambda () -> bool (bytes-write-file content path 420)))))
+    (and (eq (at tr 0) 'ok) (at tr 1))))
+
+(def- scene12-src () -> str
+  (cat
+    "base = box(10, 8, 1) | mat('steel')\n"
+    "p1 = cyl(0.6, 4, 32) | move(-3, -2, 0) | on(base) | mat('brass')\n"
+    "p2 = cyl(0.6, 4, 32) | move(3, -2, 0) | on(base) | mat('brass')\n"
+    "p3 = cyl(0.6, 4, 32) | move(-3, 2, 0) | on(base) | mat('brass')\n"
+    "p4 = cyl(0.6, 4, 32) | move(3, 2, 0) | on(base) | mat('brass')\n"
+    "top = box(10, 8, 0.8) | on(p1) | mat('oak')\n"
+    "s1 = sphere(1.1, 32, rings=16) | move(-2, 0, 0) | on(top) | mat('glass')\n"
+    "s2 = icosphere(1.0, 2) | move(2, 0, 0) | on(top) | mat('ceramic')\n"
+    "t1 = torus(1.2, 0.25, 32, rings=16) | move(0, 0, 0) | on(top) | mat('copper')\n"
+    "c1 = cone(0.9, 0.2, 2.2, 32) | move(0, -2.5, 0) | on(top) | mat('red')\n"
+    "th = thread(0.4, 0.5, 0.2, 4.0, 24) | move(0, 2.5, 0) | on(top) | mat('steel')\n"
+    "pi = pipe(0.8, 0.55, 1.5, 32) | move(3.5, 0, 0) | on(top) | mat('gold')\n"
+    "group('rig', ['base', 'p1', 'p2', 'p3', 'p4', 'top', 's1', 's2', 't1', 'c1', 'th', 'pi'])\n"
+    "light('point', at=(8, -8, 10), power=60)\n"
+    "camera(at=(14, -14, 10), target=(0, 0, 3), fov=45)\n"))
+
+(def- safe-ratio ((a f64) (b f64)) -> str
+  (if (f64= b 0.0) "inf" (cat (fmt-f2 (f64/ a b)) "x")))
+
+(def- run-bench ((alien str) (ref str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((sz-ref (sh/file-size ref))
+         (sz-aln (sh/file-size alien))
+         (td (sh/mktemp-dir "p2c_diff_bp1_")))
+    (if (null td)
+      (let ((_ (write-stderr "bench_phase1: failed to create temp dir\n"))) 1)
+      (let* ((simple-p (sh/path-join td "simple.pipe"))
+             (scene-p (sh/path-join td "scene12.pipe"))
+             (glb-r (sh/path-join td "ref.glb"))
+             (glb-a (sh/path-join td "alien.glb"))
+             (w1 (write-text-file simple-p "b = box(2, 3, 4)\n"))
+             (w2 (write-text-file scene-p (scene12-src))))
+        (if (not (and w1 w2))
+          (let ((_rm (sh/rm-rf td))
+                (_ (write-stderr "bench_phase1: failed to write temp .pipe fixtures\n")))
+            1)
+          (let* ((time-bin (sh/find-gnu-time))
+                 (cold-r (measure-runs (list ref "version") 10))
+                 (cold-a (measure-runs (list alien "version") 10))
+                 (simp-r (measure-runs (list ref "eval" "--json" simple-p) 10))
+                 (simp-a (measure-runs (list alien "eval" "--json" simple-p) 10))
+                 (scn-r (measure-runs (list ref "eval" "--scene" "-o" glb-r scene-p) 10))
+                 (scn-a (measure-runs (list alien "eval" "--scene" "-o" glb-a scene-p) 10))
+                 (rss-r (measure-rss-kb time-bin (list ref "eval" "--scene" "-o" glb-r scene-p)))
+                 (rss-a (measure-rss-kb time-bin (list alien "eval" "--scene" "-o" glb-a scene-p)))
+                 (_rm (sh/rm-rf td)))
+            (if (not (and (car cold-r) (car cold-a) (car simp-r) (car simp-a)
+                          (car scn-r) (car scn-a) (car rss-r) (car rss-a)))
+              (let ((_ (write-stderr "bench_phase1: benchmark subprocess failed\n"))) 1)
+              (let* ((_n (if (null time-bin)
+                           (write-stderr "note: /usr/bin/time not installed; Peak RSS row omitted\n")
+                           0))
+                     (_1 (write-stdout "| Metric | bob-v1.3 (Rattle) | bob-alien (Alien) | Ratio (alien/ref) |\n"))
+                     (_2 (write-stdout "|---|---:|---:|---:|\n"))
+                     (_3 (write-stdout (cat "| Binary size (bytes) | " (fmt-commas sz-ref) " | " (fmt-commas sz-aln)
+                                            " | " (safe-ratio (f64 sz-aln) (f64 sz-ref)) " |\n")))
+                     (_4 (write-stdout (cat "| Cold start `version` (ms) | " (fmt-f2 (cdr cold-r)) " | " (fmt-f2 (cdr cold-a))
+                                            " | " (safe-ratio (cdr cold-a) (cdr cold-r)) " |\n")))
+                     (_5 (write-stdout (cat "| Simple eval `box(2,3,4)` (ms) | " (fmt-f2 (cdr simp-r)) " | " (fmt-f2 (cdr simp-a))
+                                            " | " (safe-ratio (cdr simp-a) (cdr simp-r)) " |\n")))
+                     (_6 (write-stdout (cat "| 12-part scene + GLB (ms) | " (fmt-f2 (cdr scn-r)) " | " (fmt-f2 (cdr scn-a))
+                                            " | " (safe-ratio (cdr scn-a) (cdr scn-r)) " |\n")))
+                     (_7 (if (and (fx> (cdr rss-r) 0) (fx> (cdr rss-a) 0))
+                           (write-stdout (cat "| Peak RSS 12-part + GLB (KB) | " (fmt-commas (cdr rss-r)) " | " (fmt-commas (cdr rss-a))
+                                              " | " (safe-ratio (f64 (cdr rss-a)) (f64 (cdr rss-r))) " |\n"))
+                           0)))
+                0))))))))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((raw (sys-argv))
+         (args (if (null raw) nil (cdr raw)))
+         (pa (parse-args args "" "" "")))
+    (if (not (at pa 0))
+      (if (str-eq (at pa 4) "HELP")
+        (let ((_ (write-stdout (usage)))) 0)
+        (let ((_ (write-stderr (cat "bench_phase1: " (at pa 4) "\n" (usage))))) 2))
+      (let ((alien (sh/abs-path (at pa 1)))
+            (ref (sh/abs-path (at pa 2))))
+        (if (or (null alien) (null ref))
+          (let ((_ (write-stderr "bench_phase1: failed to resolve paths\n"))) 1)
+          (run-bench alien ref))))))

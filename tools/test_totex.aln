@@ -1,0 +1,664 @@
+;;; test_totex.aln -- Pure-Alien test suite for build/bob-totex.
+;;; Ports all 9 tests from tools/test_totex.py with zero Python calls (uses Alien
+;;; png_enc/jpeg_enc + minimal TIFF 6.0 / EXIF APP1 builders + pure-Alien RGBE decoder).
+;;; Run: alien-run --lib-dir src --lib-dir $ALIEN_LIB tools/test_totex.aln
+
+(import bob_base :as bb)
+(import bob_math :as bm)
+(import jpeg_enc :as jenc)
+(import png_enc :as penc)
+(import result :as res)
+(import sh :as sh)
+
+(def- write-stdout ((s str)) -> i64 !io
+  (sys-fd-write-bytes 1 s 0 (len s)))
+
+(def- bin-totex () -> str !exec
+  (let ((e (sh/getenv-or "BOB_TOTEX" "")))
+    (if (fx> (len e) 0) e "build/bob-totex")))
+
+(def- make-tmp () -> str (!exec !fs-ro !fs-rw !io)
+  (let* ((dir (cat "/tmp/p2c_tools_totex_" (sh/rand-hex 4)))
+         (_ (sh/mkdir-p dir)))
+    dir))
+
+(def- try-write-raw ((path str) (data str)) -> bool (!fs !try)
+  (let ((tr (xa-try (lambda () -> bool (bytes-write-file data path 420)))))
+    (and (eq (at tr 0) 'ok) (at tr 1))))
+
+(def- try-read-raw ((path str)) -> (? str) (!fs-ro !try)
+  (let ((tr (xa-try (lambda () -> str (read-file path)))))
+    (if (eq (at tr 0) 'ok) (at tr 1) nil)))
+
+(def- check-case ((counts (pair i64 i64)) (label str) (ok bool)) -> (pair i64 i64) !io
+  (if ok
+    (let ((_ (write-stdout (cat "ok   " label "\n"))))
+      (cons (fx+ (car counts) 1) (cdr counts)))
+    (let ((_ (write-stdout (cat "FAIL " label "\n"))))
+      (cons (car counts) (fx+ (cdr counts) 1)))))
+
+(def- push-u16-le ((sb !strbuf) (v i64)) -> !strbuf
+  (strbuf-push-byte! (strbuf-push-byte! sb (fxand v 255)) (fxand (fxshr v 8) 255)))
+
+(def- push-u32-le ((sb !strbuf) (v i64)) -> !strbuf
+  (let* (((s1 !strbuf) (strbuf-push-byte! sb (fxand v 255)))
+         ((s2 !strbuf) (strbuf-push-byte! s1 (fxand (fxshr v 8) 255)))
+         ((s3 !strbuf) (strbuf-push-byte! s2 (fxand (fxshr v 16) 255))))
+    (strbuf-push-byte! s3 (fxand (fxshr v 24) 255))))
+
+(def- push-u16-be ((sb !strbuf) (v i64)) -> !strbuf
+  (strbuf-push-byte! (strbuf-push-byte! sb (fxand (fxshr v 8) 255)) (fxand v 255)))
+
+(def- push-f32-le ((sb !strbuf) (x f64)) -> !strbuf
+  (push-u32-le sb (fxand (f64->f32-bits x) 4294967295)))
+
+(def- tiff-entry ((sb !strbuf) (tag i64) (typ i64) (cnt i64) (val i64)) -> !strbuf
+  (let* (((s1 !strbuf) (push-u16-le sb tag))
+         ((s2 !strbuf) (push-u16-le s1 typ))
+         ((s3 !strbuf) (push-u32-le s2 cnt)))
+    (if (fx= typ 3)
+      (push-u16-le (push-u16-le s3 val) 0)
+      (push-u32-le s3 val))))
+
+(def- make-tiff ((w i64) (h i64) (bps i64) (sfmt i64) (pixels str)) -> str
+  (let* ((ntags 10)
+         (strip-off (fx+ 14 (fx* ntags 12)))
+         ((s0 !strbuf) (strbuf-new (fx+ strip-off (len pixels))))
+         ((s1 !strbuf) (strbuf-push-str! s0 "II"))
+         ((s2 !strbuf) (push-u16-le s1 42))
+         ((s3 !strbuf) (push-u32-le s2 8))
+         ((s4 !strbuf) (push-u16-le s3 ntags))
+         ((s5 !strbuf) (tiff-entry s4 256 4 1 w))
+         ((s6 !strbuf) (tiff-entry s5 257 4 1 h))
+         ((s7 !strbuf) (tiff-entry s6 258 3 1 bps))
+         ((s8 !strbuf) (tiff-entry s7 259 3 1 1))
+         ((s9 !strbuf) (tiff-entry s8 262 3 1 1))
+         ((s10 !strbuf) (tiff-entry s9 273 4 1 strip-off))
+         ((s11 !strbuf) (tiff-entry s10 277 3 1 1))
+         ((s12 !strbuf) (tiff-entry s11 278 4 1 h))
+         ((s13 !strbuf) (tiff-entry s12 279 4 1 (len pixels)))
+         ((s14 !strbuf) (tiff-entry s13 339 3 1 sfmt))
+         ((s15 !strbuf) (push-u32-le s14 0)))
+    (strbuf-to-str (strbuf-push-str! s15 pixels))))
+
+(def- pack-i32-list ((xs (list i64)) (sb !strbuf)) -> str
+  (if (null xs)
+    (strbuf-to-str sb)
+    (pack-i32-list (cdr xs) (push-u32-le sb (fxand (car xs) 4294967295)))))
+
+(def- pack-u8-list ((xs (list i64)) (sb !strbuf)) -> str
+  (if (null xs)
+    (strbuf-to-str sb)
+    (pack-u8-list (cdr xs) (strbuf-push-byte! sb (fxand (car xs) 255)))))
+
+(def- pack-f32-list ((xs (list f64)) (sb !strbuf)) -> str
+  (if (null xs)
+    (strbuf-to-str sb)
+    (pack-f32-list (cdr xs) (push-f32-le sb (car xs)))))
+
+(def- inject-exif-orient ((jpg str) (orient i64)) -> str
+  (if (or (fx< (len jpg) 2) (not (fx= (byte jpg 0) 255)) (not (fx= (byte jpg 1) 216)))
+    jpg
+    (let* (((s0 !strbuf) (strbuf-new (fx+ (len jpg) 40)))
+           ((s1 !strbuf) (strbuf-push-byte! (strbuf-push-byte! s0 255) 216))
+           ((s2 !strbuf) (strbuf-push-byte! (strbuf-push-byte! s1 255) 225))
+           ((s3 !strbuf) (push-u16-be s2 34))
+           ((s4 !strbuf) (strbuf-push-str! s3 "Exif"))
+           ((s5 !strbuf) (strbuf-push-byte! (strbuf-push-byte! s4 0) 0))
+           ((s6 !strbuf) (strbuf-push-str! s5 "II"))
+           ((s7 !strbuf) (push-u16-le s6 42))
+           ((s8 !strbuf) (push-u32-le s7 8))
+           ((s9 !strbuf) (push-u16-le s8 1))
+           ((s10 !strbuf) (tiff-entry s9 274 3 1 orient))
+           ((s11 !strbuf) (push-u32-le s10 0)))
+      (strbuf-to-str (strbuf-push-str! s11 (sub jpg 2 (len jpg)))))))
+
+(def- encode-png ((w i64) (h i64) (ch i64) (depth i64) (cs sym) (px u8-vec)) -> str
+  (match (penc/png-encode-raw w h ch depth cs px (vec) 0 1 'none)
+    ((res/Ok data) data)
+    ((res/Err _) "")))
+
+;; Radiance HDR header parser: returns (values ok w h body-start)
+(def- parse-i64-at ((s str) (i i64) (n i64) (acc i64)) -> (pair i64 i64)
+  (if (and (fx< i n) (fx>= (byte s i) 48) (fx<= (byte s i) 57))
+    (parse-i64-at s (fx+ i 1) n (fx+ (fx* acc 10) (fx- (byte s i) 48)))
+    (cons acc i)))
+
+(def- parse-hdr-head ((data str)) -> (tuple bool i64 i64 i64)
+  (let ((pfx "#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y "))
+    (if (not (bb/str-starts-with data pfx))
+      (vec nil 0 0 0)
+      (let* ((n (len data))
+             (hp (parse-i64-at data (len pfx) n 0))
+             (h (car hp))
+             (p1 (cdr hp)))
+        (if (or (fx<= h 0) (not (bb/str-starts-with (sub data p1 n) " +X ")))
+          (vec nil 0 0 0)
+          (let* ((wp (parse-i64-at data (fx+ p1 4) n 0))
+                 (w (car wp))
+                 (p2 (cdr wp)))
+            (if (or (fx<= w 0) (fx>= p2 n) (not (fx= (byte data p2) 10)))
+              (vec nil 0 0 0)
+              (vec t w h (fx+ p2 1)))))))))
+
+(def- decode-rle-ch ((data str) (pos i64) (n i64) (w i64) (got i64) (dst !u8-vec)) -> (tuple bool i64 u8-vec)
+  (cond
+    ((fx= got w) (vec t pos dst))
+    ((or (fx> got w) (fx>= pos n)) (vec nil pos dst))
+    (t
+     (let ((b (byte data pos)))
+       (if (fx> b 128)
+         (let ((cnt (fx- b 128)))
+           (if (or (fx>= (fx+ pos 1) n) (fx> (fx+ got cnt) w))
+             (vec nil pos dst)
+             (let* ((val (byte data (fx+ pos 1)))
+                    ((d1 !u8-vec) (fill-u8 dst got cnt val)))
+               (decode-rle-ch data (fx+ pos 2) n w (fx+ got cnt) d1))))
+         (let ((cnt b))
+           (if (or (fx<= cnt 0) (fx> (fx+ pos (fx+ 1 cnt)) n) (fx> (fx+ got cnt) w))
+             (vec nil pos dst)
+             (let (((d1 !u8-vec) (copy-u8 data (fx+ pos 1) dst got cnt)))
+               (decode-rle-ch data (fx+ pos (fx+ 1 cnt)) n w (fx+ got cnt) d1)))))))))
+
+(def- fill-u8 ((dst !u8-vec) (off i64) (cnt i64) (val i64)) -> !u8-vec
+  (if (fx<= cnt 0)
+    dst
+    (let (((d1 !u8-vec) (u8-vec-set dst off val)))
+      (fill-u8 d1 (fx+ off 1) (fx- cnt 1) val))))
+
+(def- copy-u8 ((src str) (soff i64) (dst !u8-vec) (doff i64) (cnt i64)) -> !u8-vec
+  (if (fx<= cnt 0)
+    dst
+    (let (((d1 !u8-vec) (u8-vec-set dst doff (byte src soff))))
+      (copy-u8 src (fx+ soff 1) d1 (fx+ doff 1) (fx- cnt 1)))))
+
+(def- skip-rle-ch ((data str) (pos i64) (n i64) (w i64) (got i64)) -> (pair bool i64)
+  (cond
+    ((fx= got w) (cons t pos))
+    ((or (fx> got w) (fx>= pos n)) (cons nil pos))
+    (t
+     (let ((b (byte data pos)))
+       (cond
+         ((fx> b 128)
+          (let ((cnt (fx- b 128)))
+            (if (fx>= (fx+ pos 1) n)
+              (cons nil pos)
+              (skip-rle-ch data (fx+ pos 2) n w (fx+ got cnt)))))
+         ((fx<= b 0) (cons nil pos))
+         (t (skip-rle-ch data (fx+ pos (fx+ 1 b)) n w (fx+ got b))))))))
+
+(def- validate-scanlines ((data str) (pos i64) (n i64) (w i64) (rows-left i64)) -> (pair bool i64)
+  (cond
+    ((fx<= rows-left 0) (cons (fx= pos n) pos))
+    ((or (fx> (fx+ pos 4) n)
+         (not (fx= (byte data pos) 2))
+         (not (fx= (byte data (fx+ pos 1)) 2))
+         (not (fx= (byte data (fx+ pos 2)) (fxand (fxshr w 8) 255)))
+         (not (fx= (byte data (fx+ pos 3)) (fxand w 255))))
+     (cons nil pos))
+    (t
+     (let* ((r0 (skip-rle-ch data (fx+ pos 4) n w 0))
+            (r1 (if (car r0) (skip-rle-ch data (cdr r0) n w 0) (cons nil 0)))
+            (r2 (if (car r1) (skip-rle-ch data (cdr r1) n w 0) (cons nil 0)))
+            (r3 (if (car r2) (skip-rle-ch data (cdr r2) n w 0) (cons nil 0))))
+       (if (car r3)
+         (validate-scanlines data (cdr r3) n w (fx- rows-left 1))
+         (cons nil (cdr r3)))))))
+
+(def- decode-row-rgbe ((data str) (pos i64) (n i64) (w i64)) -> (tuple bool i64 u8-vec u8-vec u8-vec u8-vec)
+  (if (or (fx> (fx+ pos 4) n)
+          (not (fx= (byte data pos) 2))
+          (not (fx= (byte data (fx+ pos 1)) 2))
+          (not (fx= (byte data (fx+ pos 2)) (fxand (fxshr w 8) 255)))
+          (not (fx= (byte data (fx+ pos 3)) (fxand w 255))))
+    (vec nil 0 (u8-vec-make 0 0) (u8-vec-make 0 0) (u8-vec-make 0 0) (u8-vec-make 0 0))
+    (let* ((r0 (decode-rle-ch data (fx+ pos 4) n w 0 (u8-vec-make w 0)))
+           (r1 (if (at r0 0) (decode-rle-ch data (at r0 1) n w 0 (u8-vec-make w 0)) (vec nil 0 (u8-vec-make 0 0))))
+           (r2 (if (at r1 0) (decode-rle-ch data (at r1 1) n w 0 (u8-vec-make w 0)) (vec nil 0 (u8-vec-make 0 0))))
+           (r3 (if (at r2 0) (decode-rle-ch data (at r2 1) n w 0 (u8-vec-make w 0)) (vec nil 0 (u8-vec-make 0 0)))))
+      (vec (at r3 0) (at r3 1) (at r0 2) (at r1 2) (at r2 2) (at r3 2)))))
+
+(def- frexp-down ((x f64) (e i64)) -> (pair f64 i64)
+  (if (not (f64< x 1.0)) (frexp-down (f64* x 0.5) (fx+ e 1)) (cons x e)))
+
+(def- frexp-up ((x f64) (e i64)) -> (pair f64 i64)
+  (if (f64< x 0.5) (frexp-up (f64* x 2.0) (fx- e 1)) (cons x e)))
+
+(def- frexp-pos ((x f64)) -> (pair f64 i64)
+  (cond
+    ((not (f64< x 1.0)) (frexp-down x 0))
+    ((f64< x 0.5) (frexp-up x 0))
+    (t (cons x 0))))
+
+(def- make-lut ((linear bool) (v i64) (dst !f64-vec)) -> f64-vec
+  (if (fx>= v 256)
+    dst
+    (let* ((x (f64/ (f64 v) 255.0))
+           (lv (cond
+                 (linear x)
+                 ((fx<= v 10) (f64/ x 12.92))
+                 (t (bm/m-pow (f64/ (f64+ x 0.055) 1.055) 2.4))))
+           ((d1 !f64-vec) (f64-vec-set dst v lv)))
+      (make-lut linear (fx+ v 1) d1))))
+
+(def- scalar-rgbe ((r f64) (g f64) (b f64)) -> (tuple i64 i64 i64 i64)
+  (let ((peak (bb/f64-max r (bb/f64-max g b))))
+    (if (f64= peak 0.0)
+      (vec 0 0 0 0)
+      (let* ((fe (frexp-pos peak))
+             (sc (f64/ (f64* (car fe) 256.0) peak))
+             (er (bb/safe-f64->i64 (f64* r sc)))
+             (eg (bb/safe-f64->i64 (f64* g sc)))
+             (eb (bb/safe-f64->i64 (f64* b sc))))
+        (vec (if (fx> er 255) 255 er)
+             (if (fx> eg 255) 255 eg)
+             (if (fx> eb 255) 255 eb)
+             (fx+ (cdr fe) 128))))))
+
+;; Test 1: RLE packet boundaries (sizes 1,3,4,126,127,128,129,130,131,254,255) with LF byte 10 in G channel,
+;; plus 128-literal + 2-literal + 4-run row.
+(def- expected-rle-lf ((size i64)) -> str
+  (let* ((full (fx/ size 127))
+         (tail (fx- size (fx* full 127)))
+         ((s0 !strbuf) (strbuf-new (fx+ size 16)))
+         ((s1 !strbuf) (push-full-lf s0 full))
+         ((s2 !strbuf) (cond
+                         ((fx>= tail 4) (strbuf-push-byte! (strbuf-push-byte! s1 (fx+ 128 tail)) 10))
+                         ((fx> tail 0) (push-lit-lf (strbuf-push-byte! s1 tail) tail))
+                         (t s1))))
+    (strbuf-to-str s2)))
+
+(def- push-full-lf ((sb !strbuf) (n i64)) -> !strbuf
+  (if (fx<= n 0)
+    sb
+    (push-full-lf (strbuf-push-byte! (strbuf-push-byte! sb 255) 10) (fx- n 1))))
+
+(def- push-lit-lf ((sb !strbuf) (n i64)) -> !strbuf
+  (if (fx<= n 0)
+    sb
+    (push-lit-lf (strbuf-push-byte! sb 10) (fx- n 1))))
+
+(def- test-packet-boundaries ((bin str) (dir str) (c (pair i64 i64))) -> (pair i64 i64) (!io !exec !fs !fs-ro !try)
+  (let* ((sizes (list 1 3 4 126 127 128 129 130 131 254 255))
+         (ok-sizes (check-packet-sizes bin dir sizes 0 t))
+         ;; Row of 134 px: 128 distinct G=0..127, 2 literal G=97,98 ('a','b'), 4 run G=120 ('x').
+         (w 134)
+         (px (fill-lit-row (u8-vec-make (fx* (fx* w 2) 3) 0) 0 w))
+         (png-d (encode-png w 2 3 8 'rgb px))
+         (src (sh/path-join dir "pkt_lit.png"))
+         (dst (sh/path-join dir "pkt_lit.hdr"))
+         (_w (try-write-raw src png-d))
+         (r (sh/exec-cmd (list bin src dst "--linear") nil))
+         (hdr (if-some (d (try-read-raw dst)) d ""))
+         (hd (parse-hdr-head hdr))
+         (ok-lit (if (and (fx= (at r 0) 0) (at hd 0))
+                   (let* ((pos (fx+ (at hd 3) 4))
+                          (r0 (skip-rle-ch hdr pos (len hdr) w 0))
+                          (gstart (cdr r0))
+                          (gskip (if (car r0) (skip-rle-ch hdr gstart (len hdr) w 0) (cons nil 0)))
+                          (graw (if (car gskip) (sub hdr gstart (cdr gskip)) ""))
+                          ((esb !strbuf) (strbuf-new 140))
+                          ((es1 !strbuf) (push-lit-seq esb 0 128))
+                          ((es2 !strbuf) (strbuf-push-byte! es1 2))
+                          ((es3 !strbuf) (strbuf-push-byte! es2 97))
+                          ((es4 !strbuf) (strbuf-push-byte! es3 98))
+                          ((es5 !strbuf) (strbuf-push-byte! es4 132))
+                          ((es6 !strbuf) (strbuf-push-byte! es5 120))
+                          (want (strbuf-to-str es6)))
+                     (and (car gskip) (equal graw want)))
+                   nil)))
+    (check-case c "test_packet_boundaries" (and ok-sizes ok-lit))))
+
+(def- push-lit-seq ((sb !strbuf) (i i64) (lim i64)) -> !strbuf
+  (cond
+    ((fx= i 0) (push-lit-seq (strbuf-push-byte! sb 128) 1 lim))
+    ((fx> i lim) sb)
+    (t (push-lit-seq (strbuf-push-byte! sb (fx- i 1)) (fx+ i 1) lim))))
+
+(def- fill-lit-row ((px !u8-vec) (x i64) (w i64)) -> u8-vec
+  (if (fx>= x w)
+    px
+    (let* ((g (cond
+                ((fx< x 128) (fx* x 2))
+                ((fx= x 128) 194)
+                ((fx= x 129) 196)
+                (t 240)))
+           (o0 (fx* x 3))
+           (o1 (fx* (fx+ w x) 3))
+           ((p1 !u8-vec) (u8-vec-set px o0 255))
+           ((p2 !u8-vec) (u8-vec-set p1 (fx+ o0 1) g))
+           ((p3 !u8-vec) (u8-vec-set p2 (fx+ o0 2) 0))
+           ((p4 !u8-vec) (u8-vec-set p3 o1 255))
+           ((p5 !u8-vec) (u8-vec-set p4 (fx+ o1 1) g))
+           ((p6 !u8-vec) (u8-vec-set p5 (fx+ o1 2) 0)))
+      (fill-lit-row p6 (fx+ x 1) w))))
+
+(def- fill-lf-exact ((px !u8-vec) (x i64) (w i64) (size i64)) -> u8-vec
+  (if (fx>= x w)
+    px
+    (let* ((g (if (fx< x size) 20 240))
+           (o0 (fx* x 3))
+           (o1 (fx* (fx+ w x) 3))
+           ((p1 !u8-vec) (u8-vec-set px o0 255))
+           ((p2 !u8-vec) (u8-vec-set p1 (fx+ o0 1) g))
+           ((p3 !u8-vec) (u8-vec-set p2 (fx+ o0 2) 0))
+           ((p4 !u8-vec) (u8-vec-set p3 o1 255))
+           ((p5 !u8-vec) (u8-vec-set p4 (fx+ o1 1) g))
+           ((p6 !u8-vec) (u8-vec-set p5 (fx+ o1 2) 0)))
+      (fill-lf-exact p6 (fx+ x 1) w size))))
+
+(def- check-packet-sizes ((bin str) (dir str) (sizes (list i64)) (idx i64) (ok bool)) -> bool (!io !exec !fs !fs-ro !try)
+  (if (null sizes)
+    ok
+    (let* ((sz (car sizes))
+           (w (let ((minw (fx+ sz 4))) (if (fx< minw 8) 8 minw)))
+           (px (fill-lf-exact (u8-vec-make (fx* (fx* w 2) 3) 0) 0 w sz))
+           (src (sh/path-join dir (cat "pkt_" (number-to-string idx) ".png")))
+           (dst (sh/path-join dir (cat "pkt_" (number-to-string idx) ".hdr")))
+           (_w (try-write-raw src (encode-png w 2 3 8 'rgb px)))
+           (r (sh/exec-cmd (list bin src dst "--linear") nil))
+           (hdr (if-some (d (try-read-raw dst)) d ""))
+           (hd (parse-hdr-head hdr))
+           (this-ok
+             (if (and (fx= (at r 0) 0) (at hd 0))
+               (let* ((pos (fx+ (at hd 3) 4))
+                      (r0 (skip-rle-ch hdr pos (len hdr) w 0))
+                      (gstart (cdr r0))
+                      (gskip (if (car r0) (skip-rle-ch hdr gstart (len hdr) w 0) (cons nil 0)))
+                      (graw (if (car gskip) (sub hdr gstart (cdr gskip)) ""))
+                      (want-pfx (expected-rle-lf sz)))
+                 (and (car gskip) (bb/str-starts-with graw want-pfx)))
+               nil)))
+      (check-packet-sizes bin dir (cdr sizes) (fx+ idx 1) (and ok this-ok)))))
+
+;; Test 2: 256x256 RGB (r, g, min(r, g)) both linear and sRGB vs scalar frexp.
+(def- fill-256-img ((px !u8-vec) (r i64) (g i64)) -> u8-vec
+  (cond
+    ((fx>= r 256) px)
+    ((fx>= g 256) (fill-256-img px (fx+ r 1) 0))
+    (t
+     (let* ((o (fx* (fx+ (fx* r 256) g) 3))
+            ((p1 !u8-vec) (u8-vec-set px o r))
+            ((p2 !u8-vec) (u8-vec-set p1 (fx+ o 1) g))
+            ((p3 !u8-vec) (u8-vec-set p2 (fx+ o 2) (if (fx< r g) r g))))
+       (fill-256-img p3 r (fx+ g 1))))))
+
+(def- check-256-row ((cr &u8-vec) (cg &u8-vec) (cb &u8-vec) (ce &u8-vec)
+                     (lut &f64-vec) (y i64) (x i64)) -> bool
+  (if (fx>= x 256)
+    t
+    (let* ((exp (scalar-rgbe (f64-vec-ref lut y)
+                             (f64-vec-ref lut x)
+                             (f64-vec-ref lut (if (fx< x y) x y)))))
+      (if (and (fx= (u8-vec-ref cr x) (at exp 0))
+               (fx= (u8-vec-ref cg x) (at exp 1))
+               (fx= (u8-vec-ref cb x) (at exp 2))
+               (fx= (u8-vec-ref ce x) (at exp 3)))
+        (check-256-row cr cg cb ce lut y (fx+ x 1))
+        nil))))
+
+(def- check-256-rows ((hdr str) (pos i64) (n i64) (lut &f64-vec) (y i64)) -> bool
+  (if (fx>= y 256)
+    (fx= pos n)
+    (let ((row (decode-row-rgbe hdr pos n 256)))
+      (if (and (at row 0) (check-256-row (at row 2) (at row 3) (at row 4) (at row 5) lut y 0))
+        (check-256-rows hdr (at row 1) n lut (fx+ y 1))
+        nil))))
+
+(def- test-rgbe-scalar ((bin str) (dir str) (c (pair i64 i64))) -> (pair i64 i64) (!io !exec !fs !fs-ro !try)
+  (let* ((src (sh/path-join dir "rgbe256.png"))
+         (dlin (sh/path-join dir "rgbe256_lin.hdr"))
+         (dsrg (sh/path-join dir "rgbe256_srgb.hdr"))
+         (px (fill-256-img (u8-vec-make (fx* (fx* 256 256) 3) 0) 0 0))
+         (_w (try-write-raw src (encode-png 256 256 3 8 'rgb px)))
+         (r1 (sh/exec-cmd (list bin src dlin "--linear") nil))
+         (r2 (sh/exec-cmd (list bin src dsrg) nil))
+         (h1 (if-some (d (try-read-raw dlin)) d ""))
+         (h2 (if-some (d (try-read-raw dsrg)) d ""))
+         (hd1 (parse-hdr-head h1))
+         (hd2 (parse-hdr-head h2))
+         (ok1 (and (fx= (at r1 0) 0) (at hd1 0) (fx= (at hd1 1) 256) (fx= (at hd1 2) 256)
+                   (check-256-rows h1 (at hd1 3) (len h1) (make-lut t 0 (f64-vec-make 256 0.0)) 0)))
+         (ok2 (and (fx= (at r2 0) 0) (at hd2 0) (fx= (at hd2 1) 256) (fx= (at hd2 2) 256)
+                   (check-256-rows h2 (at hd2 3) (len h2) (make-lut nil 0 (f64-vec-make 256 0.0)) 0))))
+    (check-case c "test_rgbe_matches_scalar_conversion" (and ok1 ok2))))
+
+;; Test 3: 1024x257 final partial strip.
+(def- fill-red-strip ((px !u8-vec) (i i64) (npix i64)) -> u8-vec
+  (if (fx>= i npix)
+    (let* ((last (fx* (fx- npix 1) 3))
+           ((p1 !u8-vec) (u8-vec-set px last 0))
+           ((p2 !u8-vec) (u8-vec-set p1 (fx+ last 1) 0)))
+      (u8-vec-set p2 (fx+ last 2) 255))
+    (let* ((o (fx* i 3))
+           ((p1 !u8-vec) (u8-vec-set px o 255)))
+      (fill-red-strip p1 (fx+ i 1) npix))))
+
+(def- walk-to-row ((hdr str) (pos i64) (n i64) (w i64) (y i64) (target i64)) -> (tuple bool i64 u8-vec u8-vec u8-vec u8-vec)
+  (let ((row (decode-row-rgbe hdr pos n w)))
+    (if (or (not (at row 0)) (fx= y target))
+      row
+      (walk-to-row hdr (at row 1) n w (fx+ y 1) target))))
+
+(def- test-final-partial-strip ((bin str) (dir str) (c (pair i64 i64))) -> (pair i64 i64) (!io !exec !fs !fs-ro !try)
+  (let* ((src (sh/path-join dir "strip.png"))
+         (dst (sh/path-join dir "strip.hdr"))
+         (px (fill-red-strip (u8-vec-make (fx* (fx* 1024 257) 3) 0) 0 (fx* 1024 257)))
+         (_w (try-write-raw src (encode-png 1024 257 3 8 'rgb px)))
+         (r (sh/exec-cmd (list bin src dst "--linear") nil))
+         (hdr (if-some (d (try-read-raw dst)) d ""))
+         (hd (parse-hdr-head hdr))
+         (ok (if (and (fx= (at r 0) 0) (at hd 0) (fx= (at hd 1) 1024) (fx= (at hd 2) 257))
+               (let* ((row255 (walk-to-row hdr (at hd 3) (len hdr) 1024 0 255))
+                      (row256 (if (at row255 0) (decode-row-rgbe hdr (at row255 1) (len hdr) 1024) row255)))
+                 (and (at row255 0) (at row256 0) (fx= (at row256 1) (len hdr))
+                      (fx= (u8-vec-ref (at row255 2) 1023) 128)
+                      (fx= (u8-vec-ref (at row255 3) 1023) 0)
+                      (fx= (u8-vec-ref (at row255 4) 1023) 0)
+                      (fx= (u8-vec-ref (at row255 5) 1023) 129)
+                      (fx= (u8-vec-ref (at row256 2) 1023) 0)
+                      (fx= (u8-vec-ref (at row256 3) 1023) 0)
+                      (fx= (u8-vec-ref (at row256 4) 1023) 128)
+                      (fx= (u8-vec-ref (at row256 5) 1023) 129)))
+               nil)))
+    (check-case c "test_final_partial_strip" ok)))
+
+;; Test 4: deep images (16-bit PNG, 32-bit int TIFF, 32-bit float TIFF) scale down instead of clipping.
+(def- put-u16be-vec ((dst !u8-vec) (idx i64) (v i64)) -> !u8-vec
+  (let* ((o (fx* idx 2))
+         ((d1 !u8-vec) (u8-vec-set dst o (fxand (fxshr v 8) 255))))
+    (u8-vec-set d1 (fx+ o 1) (fxand v 255))))
+
+(def- fill-g16-8x2 ((px !u8-vec) (i i64)) -> u8-vec
+  (if (fx>= i 16)
+    px
+    (let* ((col (fx- i (fx* (fx/ i 8) 8)))
+           (val (cond ((fx= col 0) 0) ((fx= col 1) 1000) (t 65535))))
+      (fill-g16-8x2 (put-u16be-vec px i val) (fx+ i 1)))))
+
+(def- test-deep-images ((bin str) (dir str) (c (pair i64 i64))) -> (pair i64 i64) (!io !exec !fs !fs-ro !try)
+  (let* ((p16 (sh/path-join dir "deep16.png"))
+         (o16 (sh/path-join dir "deep16.hdr"))
+         (px16 (fill-g16-8x2 (u8-vec-make 32 0) 0))
+         (_w1 (try-write-raw p16 (encode-png 8 2 1 16 'gray px16)))
+         (r1 (sh/exec-cmd (list bin p16 o16 "--linear") nil))
+         (h1 (if-some (d (try-read-raw o16)) d ""))
+         (hd1 (parse-hdr-head h1))
+         (row1 (if (at hd1 0) (decode-row-rgbe h1 (at hd1 3) (len h1) 8)
+                 (vec nil 0 (u8-vec-make 0 0) (u8-vec-make 0 0) (u8-vec-make 0 0) (u8-vec-make 0 0))))
+         (e3 (scalar-rgbe (f64/ 3.0 255.0) (f64/ 3.0 255.0) (f64/ 3.0 255.0)))
+         (ok1 (and (fx= (at r1 0) 0) (at row1 0)
+                   (fx= (u8-vec-ref (at row1 2) 0) 0) (fx= (u8-vec-ref (at row1 5) 0) 0)
+                   (fx= (u8-vec-ref (at row1 2) 1) (at e3 0)) (fx= (u8-vec-ref (at row1 5) 1) (at e3 3))
+                   (fx= (u8-vec-ref (at row1 2) 2) 128) (fx= (u8-vec-ref (at row1 5) 2) 129)))
+         ;; 32-bit signed int TIFF: 0 and 100000
+         (pi32 (sh/path-join dir "deepi.tiff"))
+         (oi32 (sh/path-join dir "deepi.hdr"))
+         (vals-i (list 0 100000 0 100000 0 100000 0 100000 0 100000 0 100000 0 100000 0 100000))
+         (_w2 (try-write-raw pi32 (make-tiff 8 2 32 2 (pack-i32-list vals-i (strbuf-new 64)))))
+         (r2 (sh/exec-cmd (list bin pi32 oi32 "--linear") nil))
+         (h2 (if-some (d (try-read-raw oi32)) d ""))
+         (hd2 (parse-hdr-head h2))
+         (row2 (if (at hd2 0) (decode-row-rgbe h2 (at hd2 3) (len h2) 8)
+                 (vec nil 0 (u8-vec-make 0 0) (u8-vec-make 0 0) (u8-vec-make 0 0) (u8-vec-make 0 0))))
+         (ok2 (and (fx= (at r2 0) 0) (at row2 0)
+                   (fx= (u8-vec-ref (at row2 2) 0) 0) (fx= (u8-vec-ref (at row2 5) 0) 0)
+                   (fx= (u8-vec-ref (at row2 2) 1) 128) (fx= (u8-vec-ref (at row2 5) 1) 129)))
+         ;; 32-bit float TIFF: 0.0 and 1.0
+         (pf32 (sh/path-join dir "deepf.tiff"))
+         (of32 (sh/path-join dir "deepf.hdr"))
+         (vals-f (list 0.0 1.0 0.0 1.0 0.0 1.0 0.0 1.0 0.0 1.0 0.0 1.0 0.0 1.0 0.0 1.0))
+         (_w3 (try-write-raw pf32 (make-tiff 8 2 32 3 (pack-f32-list vals-f (strbuf-new 64)))))
+         (r3 (sh/exec-cmd (list bin pf32 of32 "--linear") nil))
+         (h3 (if-some (d (try-read-raw of32)) d ""))
+         (hd3 (parse-hdr-head h3))
+         (row3 (if (at hd3 0) (decode-row-rgbe h3 (at hd3 3) (len h3) 8)
+                 (vec nil 0 (u8-vec-make 0 0) (u8-vec-make 0 0) (u8-vec-make 0 0) (u8-vec-make 0 0))))
+         (ok3 (and (fx= (at r3 0) 0) (at row3 0)
+                   (fx= (u8-vec-ref (at row3 2) 0) 0) (fx= (u8-vec-ref (at row3 5) 0) 0)
+                   (fx= (u8-vec-ref (at row3 2) 1) 128) (fx= (u8-vec-ref (at row3 5) 1) 129))))
+    (check-case c "test_deep_images_scale_down_instead_of_clipping" (and ok1 ok2 ok3))))
+
+;; Test 5: signed TIFF keeps positive heights and clamps negative ones (3 subtests).
+(def- repeat4-i ((xs (list i64))) -> (list i64)
+  (append xs (append xs (append xs xs))))
+
+(def- check-signed-sub ((bin str) (dir str) (tag str) (heights (list i64)) (want (list i64))) -> bool (!exec !fs !fs-ro !try)
+  (let* ((pi (sh/path-join dir (cat "si_" tag ".tiff")))
+         (pl (sh/path-join dir (cat "sl_" tag ".tiff")))
+         (oi (sh/path-join dir (cat "si_" tag ".hdr")))
+         (ol (sh/path-join dir (cat "sl_" tag ".hdr")))
+         (_w1 (try-write-raw pi (make-tiff 8 2 32 2 (pack-i32-list (repeat4-i heights) (strbuf-new 64)))))
+         (_w2 (try-write-raw pl (make-tiff 8 2 8 1 (pack-u8-list (repeat4-i want) (strbuf-new 16)))))
+         (r1 (sh/exec-cmd (list bin pi oi "--linear") nil))
+         (r2 (sh/exec-cmd (list bin pl ol "--linear") nil))
+         (d1 (if-some (d (try-read-raw oi)) d "A"))
+         (d2 (if-some (d (try-read-raw ol)) d "B")))
+    (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (equal d1 d2))))
+
+(def- test-signed-tiff ((bin str) (dir str) (c (pair i64 i64))) -> (pair i64 i64) (!io !exec !fs !fs-ro !try)
+  (let ((ok (and (check-signed-sub bin dir "0" (list -1 0 32768 65535) (list 0 0 128 255))
+                 (check-signed-sub bin dir "1" (list -1 0 50000 100000) (list 0 0 127 255))
+                 (check-signed-sub bin dir "2" (list -5 -4 -3 -2) (list 0 0 0 0)))))
+    (check-case c "test_signed_tiff_keeps_positive_heights_and_clamps_negative_ones" ok)))
+
+;; Test 6: EXIF orientation 6 (ROTATE_270) and 2 (FLIP_LEFT_RIGHT) on 32x16 RGB JPEG.
+(def- fill-quad-rgb ((px !u8-vec) (y i64) (x i64) (w i64) (h i64) (mode i64)) -> u8-vec
+  (cond
+    ((fx>= y h) px)
+    ((fx>= x w) (fill-quad-rgb px (fx+ y 1) 0 w h mode))
+    (t
+     (let* ((is-red
+              (cond
+                ((fx= mode 0) (and (fx< x 16) (fx< y 8)))
+                ((fx= mode 6) (and (fx>= x 8) (fx< y 16)))
+                (t (and (fx>= x 16) (fx< y 8)))))
+            (o (fx* (fx+ (fx* y w) x) 3))
+            ((p1 !u8-vec) (u8-vec-set px o (if is-red 255 0)))
+            ((p2 !u8-vec) (u8-vec-set p1 (fx+ o 1) 0))
+            ((p3 !u8-vec) (u8-vec-set p2 (fx+ o 2) (if is-red 0 255))))
+       (fill-quad-rgb p3 y (fx+ x 1) w h mode)))))
+
+(def- test-photo-orientation ((bin str) (dir str) (c (pair i64 i64))) -> (pair i64 i64) (!io !exec !fs !fs-ro !try)
+  (let* ((raw0 (bb/u8-vec->str (fill-quad-rgb (u8-vec-make (fx* (fx* 32 16) 3) 0) 0 0 32 16 0)))
+         (jpg0 (match (jenc/jpeg-encode-raw raw0 32 16 3 95) ((res/Ok s) s) ((res/Err _) "")))
+         ;; Orientation 6: 32x16 rotated 90 CW -> 16x32, scaled to --max 16 -> 8x16, red at top-right (x=6,y=2), blue at top-left (x=1,y=2).
+         (p6 (sh/path-join dir "exif6.jpg"))
+         (o6 (sh/path-join dir "exif6.hdr"))
+         (_w6 (try-write-raw p6 (inject-exif-orient jpg0 6)))
+         (r6 (sh/exec-cmd (list bin p6 o6 "--max" "16") nil))
+         (h6 (if-some (d (try-read-raw o6)) d ""))
+         (hd6 (parse-hdr-head h6))
+         (row6 (if (at hd6 0) (walk-to-row h6 (at hd6 3) (len h6) (at hd6 1) 0 2)
+                 (vec nil 0 (u8-vec-make 0 0) (u8-vec-make 0 0) (u8-vec-make 0 0) (u8-vec-make 0 0))))
+         (ok6 (and (fx= (len jpg0) (len jpg0)) (fx> (len jpg0) 0)
+                   (fx= (at r6 0) 0) (at hd6 0) (fx= (at hd6 1) 8) (fx= (at hd6 2) 16)
+                   (at row6 0)
+                   (fx> (u8-vec-ref (at row6 2) 6) (u8-vec-ref (at row6 4) 6))
+                   (fx> (u8-vec-ref (at row6 4) 1) (u8-vec-ref (at row6 2) 1))))
+         ;; Orientation 2: 32x16 flipped L/R -> 16x8 at --max 16, red at top-right (x=12,y=1), blue at top-left (x=2,y=1).
+         (p2 (sh/path-join dir "exif2.jpg"))
+         (o2 (sh/path-join dir "exif2.hdr"))
+         (_w2 (try-write-raw p2 (inject-exif-orient jpg0 2)))
+         (r2 (sh/exec-cmd (list bin p2 o2 "--max" "16") nil))
+         (h2 (if-some (d (try-read-raw o2)) d ""))
+         (hd2 (parse-hdr-head h2))
+         (row2 (if (at hd2 0) (walk-to-row h2 (at hd2 3) (len h2) (at hd2 1) 0 1)
+                 (vec nil 0 (u8-vec-make 0 0) (u8-vec-make 0 0) (u8-vec-make 0 0) (u8-vec-make 0 0))))
+         (ok2 (and (fx= (at r2 0) 0) (at hd2 0) (fx= (at hd2 1) 16) (fx= (at hd2 2) 8)
+                   (at row2 0)
+                   (fx> (u8-vec-ref (at row2 2) 12) (u8-vec-ref (at row2 4) 12))
+                   (fx> (u8-vec-ref (at row2 4) 2) (u8-vec-ref (at row2 2) 2)))))
+    (check-case c "test_main_applies_photo_orientation" (and ok6 ok2))))
+
+;; Test 7: 100x50 RGB (200, 100, 50) writes readable scanlines.
+(def- fill-solid-rgb ((px !u8-vec) (i i64) (npix i64) (r i64) (g i64) (b i64)) -> u8-vec
+  (if (fx>= i npix)
+    px
+    (let* ((o (fx* i 3))
+           ((p1 !u8-vec) (u8-vec-set px o r))
+           ((p2 !u8-vec) (u8-vec-set p1 (fx+ o 1) g))
+           ((p3 !u8-vec) (u8-vec-set p2 (fx+ o 2) b)))
+      (fill-solid-rgb p3 (fx+ i 1) npix r g b))))
+
+(def- test-readable-scanlines ((bin str) (dir str) (c (pair i64 i64))) -> (pair i64 i64) (!io !exec !fs !fs-ro !try)
+  (let* ((src (sh/path-join dir "scan.png"))
+         (dst (sh/path-join dir "scan.hdr"))
+         (px (fill-solid-rgb (u8-vec-make (fx* (fx* 100 50) 3) 0) 0 (fx* 100 50) 200 100 50))
+         (_w (try-write-raw src (encode-png 100 50 3 8 'rgb px)))
+         (r (sh/exec-cmd (list bin src dst) nil))
+         (hdr (if-some (d (try-read-raw dst)) d ""))
+         (hd (parse-hdr-head hdr))
+         (ok (if (and (fx= (at r 0) 0) (at hd 0) (fx= (at hd 1) 100) (fx= (at hd 2) 50))
+               (car (validate-scanlines hdr (at hd 3) (len hdr) 100 50))
+               nil)))
+    (check-case c "test_main_writes_readable_scanlines" ok)))
+
+;; Test 8: 4x1 white -> 8x2.
+(def- test-small-sides ((bin str) (dir str) (c (pair i64 i64))) -> (pair i64 i64) (!io !exec !fs !fs-ro !try)
+  (let* ((src (sh/path-join dir "small.png"))
+         (dst (sh/path-join dir "small.hdr"))
+         (px (u8-vec-make 12 255))
+         (_w (try-write-raw src (encode-png 4 1 3 8 'rgb px)))
+         (r (sh/exec-cmd (list bin src dst) nil))
+         (hdr (if-some (d (try-read-raw dst)) d ""))
+         (hd (parse-hdr-head hdr))
+         (b0 (at hd 3))
+         (ok (and (fx= (at r 0) 0) (at hd 0) (fx= (at hd 1) 8) (fx= (at hd 2) 2)
+                  (fx<= (fx+ b0 4) (len hdr))
+                  (fx= (byte hdr b0) 2)
+                  (fx= (byte hdr (fx+ b0 1)) 2)
+                  (fx= (byte hdr (fx+ b0 2)) 0)
+                  (fx= (byte hdr (fx+ b0 3)) 8))))
+    (check-case c "test_main_fixes_sides_too_small_for_radiance" ok)))
+
+;; Test 9: 40000x2 gray PNG refused with "32767".
+(def- test-refuses-wide ((bin str) (dir str) (c (pair i64 i64))) -> (pair i64 i64) (!io !exec !fs !fs-ro !try)
+  (let* ((src (sh/path-join dir "wide.png"))
+         (dst (sh/path-join dir "wide.hdr"))
+         (px (u8-vec-make 80000 0))
+         (_w (try-write-raw src (encode-png 40000 2 1 8 'gray px)))
+         (r (sh/exec-cmd (list bin src dst "--max" "100000") nil))
+         (ok (and (not (fx= (at r 0) 0)) (bb/str-has (at r 2) "32767"))))
+    (check-case c "test_main_refuses_a_width_radiance_cannot_encode" ok)))
+
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
+  (let* ((bin (bin-totex))
+         (dir (make-tmp))
+         (c0 (cons 0 0))
+         (c1 (test-packet-boundaries bin dir c0))
+         (c2 (test-rgbe-scalar bin dir c1))
+         (c3 (test-final-partial-strip bin dir c2))
+         (c4 (test-deep-images bin dir c3))
+         (c5 (test-signed-tiff bin dir c4))
+         (c6 (test-photo-orientation bin dir c5))
+         (c7 (test-readable-scanlines bin dir c6))
+         (c8 (test-small-sides bin dir c7))
+         (c9 (test-refuses-wide bin dir c8))
+         (_ (sh/rm-rf dir))
+         (pass (car c9))
+         (fail (cdr c9))
+         (_p (write-stdout (cat "test_totex: " (number-to-string pass) "/"
+                                (number-to-string (fx+ pass fail)) " passed, "
+                                (number-to-string fail) " failed\n"))))
+    (if (fx= fail 0) 0 1)))

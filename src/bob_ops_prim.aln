@@ -1,0 +1,1039 @@
+;;; bob_ops_prim.aln -- Core geometric primitives and transform combinators.
+;;; Pure --caps none --strict-types module matching Bob v1.3 mesh.rt (lines 1085-1748) and ops.rt.
+
+(module bob_ops_prim
+  (export make-box make-plane make-ngon
+          revolve make-cyl make-cone make-pipe make-sphere make-icosphere make-torus
+          make-thread make-terrain extrude2d circle turn sweep skin tube
+          op-move op-rot op-scale op-align op-on op-mirror op-array op-radial
+          op-join op-smooth op-flat op-pivot)
+
+  (import bob_base :as bb)
+  (import bob_math :as bm)
+  (import bob_mesh :as bms)
+  (import bob_csg :as csg)
+
+  ;; Module-local unboxed scalar helpers (avoid cross-module f64 boxing).
+  (def- pr-f64-neg ((x f64)) -> f64 (f64- 0.0 x))
+  (def- pr-fabs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+  (def- pr-fmin ((a f64) (b f64)) -> f64 (if (f64< a b) a b))
+  (def- pr-fmax ((a f64) (b f64)) -> f64 (if (f64> a b) a b))
+  (def- pr-fclamp ((x f64) (lo f64) (hi f64)) -> f64
+    (cond
+      ((f64< x lo) lo)
+      ((f64> x hi) hi)
+      (t x)))
+  (def- pr-f64<= ((a f64) (b f64)) -> bool (or (f64< a b) (f64= a b)))
+  (def- pr-f64>= ((a f64) (b f64)) -> bool (or (f64> a b) (f64= a b)))
+
+  ;; Helper: build a box centered at origin of size (sx, sy, sz).
+  (def make-box ((sx f64) (sy f64) (sz f64)) -> bms/Mesh
+    (let* ((hx (f64* sx 0.5))
+           (hy (f64* sy 0.5))
+           (hz (f64* sz 0.5))
+           (nx (pr-f64-neg hx))
+           (ny (pr-f64-neg hy))
+           (nz (pr-f64-neg hz))
+           (vs (vec (bm/v3 nx ny nz)
+                    (bm/v3 hx ny nz)
+                    (bm/v3 nx hy nz)
+                    (bm/v3 hx hy nz)
+                    (bm/v3 nx ny hz)
+                    (bm/v3 hx ny hz)
+                    (bm/v3 nx hy hz)
+                    (bm/v3 hx hy hz)))
+           (fs (vec (vec 0 2 3 1)
+                    (vec 4 5 7 6)
+                    (vec 0 1 5 4)
+                    (vec 2 6 7 3)
+                    (vec 0 4 6 2)
+                    (vec 1 3 7 5))))
+      (bms/mesh-build vs fs)))
+
+  ;; Helper: flat rectangular plane at z = 0.
+  (def make-plane ((sx f64) (sy f64)) -> bms/Mesh
+    (let* ((hx (f64* sx 0.5))
+           (hy (f64* sy 0.5))
+           (nx (pr-f64-neg hx))
+           (ny (pr-f64-neg hy))
+           (vs (vec (bm/v3 nx ny 0.0) (bm/v3 hx ny 0.0) (bm/v3 hx hy 0.0) (bm/v3 nx hy 0.0)))
+           (fs (vec (vec 0 1 2 3))))
+      (bms/mesh-build vs fs)))
+
+  ;; Regular n-gon circle points in XY plane.
+  (def- circle-fill ((out (!vec bm/V2)) (r f64) (n i64) (j i64)) -> (!vec bm/V2)
+    (if (fx>= j n)
+      out
+      (let ((a (f64/ (f64* (bm/tau) (f64 j)) (f64 n))))
+        (circle-fill (vec-set out j (bm/v2 (f64* r (bm/m-cos a)) (f64* r (bm/m-sin a)))) r n (fx+ j 1)))))
+
+  (def circle ((r f64) (n i64)) -> (vec bm/V2)
+    (if (fx< n 3)
+      (vec)
+      (circle-fill (vec-make n (bm/v2-zero)) r n 0)))
+
+  ;; Surface of revolution around Z from a profile of (r, z) points, bottom to top.
+  (def- trig-tab-fill ((ct !f64-vec) (st !f64-vec) (segs i64) (phase f64) (j i64)) -> (tuple f64-vec f64-vec)
+    (if (fx>= j segs)
+      (vec ct st)
+      (let* ((a (f64+ phase (f64/ (f64* (bm/tau) (f64 j)) (f64 segs))))
+             ((ct1 !f64-vec) (f64-vec-set ct j (bm/m-cos a)))
+             ((st1 !f64-vec) (f64-vec-set st j (bm/m-sin a))))
+        (trig-tab-fill ct1 st1 segs phase (fx+ j 1)))))
+
+  (def- rev-clean-pole-loop ((prof (&vec bm/V2)) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let* ((pt (vec-ref prof i))
+             (r (bm/v2-x pt))
+             (z (bm/v2-y pt))
+             (pv (vec-ref prof (fx- i 1)))
+             (step (f64+ (pr-fabs (f64- r (bm/v2-x pv))) (pr-fabs (f64- z (bm/v2-y pv)))))
+             (ok-r (if (fx= (fx+ i 1) n)
+                     (f64< (pr-fabs r) 1.0e-12)
+                     (pr-f64>= r 1.0e-12))))
+        (if (and (bb/f64-finite-p r) (bb/f64-finite-p z) ok-r (f64> step 1.0e-12))
+          (rev-clean-pole-loop prof (fx+ i 1) n)
+          nil))))
+
+  (def- rev-clean-pole-p ((prof (&vec bm/V2)) (n i64) (segs i64) (closed bool)) -> bool
+    (if (or closed (fx< n 3) (fx< (fx* (fx- n 1) segs) 65536))
+      nil
+      (let* ((p0 (vec-ref prof 0))
+             (r0 (bm/v2-x p0))
+             (z0 (bm/v2-y p0)))
+        (if (and (bb/f64-finite-p r0) (bb/f64-finite-p z0) (f64< (pr-fabs r0) 1.0e-12))
+          (rev-clean-pole-loop prof 1 n)
+          nil))))
+
+  (def- rev-plan-rs ((prof (&vec bm/V2)) (n i64) (segs i64) (i i64) (vcount i64) (rs !i64-vec)) -> (tuple i64 i64-vec)
+    (if (fx>= i n)
+      (vec vcount rs)
+      (let ((r (bm/v2-x (vec-ref prof i))))
+        (if (and (f64< r 1.0e-12) (f64> r -1.0e-12))
+          (rev-plan-rs prof n segs (fx+ i 1) (fx+ vcount 1) (i64-vec-set rs i (fx- -1 vcount)))
+          (rev-plan-rs prof n segs (fx+ i 1) (fx+ vcount segs) (i64-vec-set rs i vcount))))))
+
+  (def- rev-count-faces ((rs &i64-vec) (n i64) (segs i64) (closed bool) (i i64) (acc i64)) -> i64
+    (if (if closed (fx>= i n) (fx>= (fx+ i 1) n))
+      (let* ((c1 (if (and (not closed) (fx>= (i64-vec-ref rs 0) 0)) 1 0))
+             (c2 (if (and (not closed) (fx>= (i64-vec-ref rs (fx- n 1)) 0)) 1 0)))
+        (fx+ acc (fx+ c1 c2)))
+      (let* ((nxt (if (fx< (fx+ i 1) n) (fx+ i 1) 0))
+             (a (i64-vec-ref rs i))
+             (b (i64-vec-ref rs nxt))
+             (add (if (and (fx< a 0) (fx< b 0)) 0 segs)))
+        (rev-count-faces rs n segs closed (fx+ i 1) (fx+ acc add)))))
+
+  (def- rev-fill-ring ((out (!vec bm/V3)) (ct &f64-vec) (st &f64-vec) (r f64) (z f64)
+                      (base i64) (j i64) (segs i64)) -> (!vec bm/V3)
+    (if (fx>= j segs)
+      out
+      (rev-fill-ring
+        (vec-set out (fx+ base j) (bm/v3 (f64* r (f64-vec-ref ct j)) (f64* r (f64-vec-ref st j)) z))
+        ct st r z base (fx+ j 1) segs)))
+
+  (def- rev-fill-verts ((out (!vec bm/V3)) (prof (&vec bm/V2)) (rs &i64-vec) (ct &f64-vec) (st &f64-vec)
+                       (i i64) (n i64) (segs i64)) -> (!vec bm/V3)
+    (if (fx>= i n)
+      out
+      (let* ((pt (vec-ref prof i))
+             (r (bm/v2-x pt))
+             (z (bm/v2-y pt))
+             (ri (i64-vec-ref rs i)))
+        (if (fx< ri 0)
+          (rev-fill-verts (vec-set out (fx- -1 ri) (bm/v3 0.0 0.0 z)) prof rs ct st (fx+ i 1) n segs)
+          (rev-fill-verts (rev-fill-ring out ct st r z ri 0 segs) prof rs ct st (fx+ i 1) n segs)))))
+
+  (def- rev-fill-band ((out (!vec (vec i64))) (a i64) (b i64) (segs i64) (foff i64) (j i64)) -> (!vec (vec i64))
+    (if (fx>= j segs)
+      out
+      (let* ((jn (if (fx< (fx+ j 1) segs) (fx+ j 1) 0))
+             (f (cond
+                  ((fx< a 0) (vec (fx- -1 a) (fx+ b jn) (fx+ b j)))
+                  ((fx< b 0) (vec (fx+ a j) (fx+ a jn) (fx- -1 b)))
+                  (t (vec (fx+ a j) (fx+ a jn) (fx+ b jn) (fx+ b j))))))
+        (rev-fill-band (vec-set out (fx+ foff j) f) a b segs foff (fx+ j 1)))))
+
+  (def- rev-fill-bands-only ((out (!vec (vec i64))) (rs &i64-vec) (n i64) (segs i64) (closed bool)
+                             (i i64) (foff i64)) -> (!vec (vec i64))
+    (if (if closed (fx>= i n) (fx>= (fx+ i 1) n))
+      (let* ((first-r (i64-vec-ref rs 0))
+             (has-f (and (not closed) (fx>= first-r 0)))
+             ((o1 (!vec (vec i64))) (if has-f (vec-set out foff (cap-rev-fill (vec-make segs 0) first-r segs 0)) out))
+             (f1 (if has-f (fx+ foff 1) foff))
+             (last-r (i64-vec-ref rs (fx- n 1)))
+             (has-l (and (not closed) (fx>= last-r 0))))
+        (if has-l (vec-set o1 f1 (cap-fwd-fill (vec-make segs 0) last-r segs 0)) o1))
+      (let* ((nxt (if (fx< (fx+ i 1) n) (fx+ i 1) 0))
+             (a (i64-vec-ref rs i))
+             (b (i64-vec-ref rs nxt)))
+        (if (and (fx< a 0) (fx< b 0))
+          (rev-fill-bands-only out rs n segs closed (fx+ i 1) foff)
+          (rev-fill-bands-only (rev-fill-band out a b segs foff 0) rs n segs closed (fx+ i 1) (fx+ foff segs))))))
+
+  (def- cap-rev-fill ((out (!vec i64)) (base i64) (segs i64) (j i64)) -> (!vec i64)
+    (if (fx>= j segs) out (cap-rev-fill (vec-set out j (fx+ base (fx- (fx- segs 1) j))) base segs (fx+ j 1))))
+
+  (def- cap-fwd-fill ((out (!vec i64)) (base i64) (segs i64) (j i64)) -> (!vec i64)
+    (if (fx>= j segs) out (cap-fwd-fill (vec-set out j (fx+ base j)) base segs (fx+ j 1))))
+
+  (def revolve ((profile (vec bm/V2)) (segs i64) (phase f64)) -> bms/Mesh
+    (let ((n0 (vec-len profile)))
+      (if (or (fx< n0 2) (fx< segs 3))
+        (bms/mesh-empty)
+        (let* ((p0 (vec-ref profile 0))
+               (plast (vec-ref profile (fx- n0 1)))
+               (closed (and (fx> n0 3) (f64= (bm/v2-x p0) (bm/v2-x plast)) (f64= (bm/v2-y p0) (bm/v2-y plast))))
+               (n (if closed (fx- n0 1) n0)))
+          (if (rev-clean-pole-p profile n segs closed)
+            (bms/mesh-make-revolve profile segs phase)
+            (let* ((pl (rev-plan-rs profile n segs 0 0 (i64-vec-make n 0)))
+                   (nv (at pl 0))
+                   (rs (at pl 1))
+                   (nf (rev-count-faces rs n segs closed 0 0))
+                   (tr (trig-tab-fill (f64-vec-make segs 0.0) (f64-vec-make segs 0.0) segs phase 0))
+                   ((vs0 (!vec bm/V3)) (vec-make nv (bm/v3-zero)))
+                   (vs (rev-fill-verts vs0 profile rs (at tr 0) (at tr 1) 0 n segs))
+                   ((fs0 (!vec (vec i64))) (vec-make nf (vec)))
+                   (fs (rev-fill-bands-only fs0 rs n segs closed 0 0)))
+              (bms/mesh-orient (bms/mesh-build vs fs))))))))
+
+  ;; Direct frustum/cylinder builder skipping profile vec, rs table, trig vecs, and mesh-orient.
+  (def- frustum-verts-fill ((out (!vec bm/V3)) (r0 f64) (r1 f64) (hz f64) (segs i64) (j i64)) -> (!vec bm/V3)
+    (if (fx>= j segs)
+      out
+      (let* ((a (f64/ (f64* (bm/tau) (f64 j)) (f64 segs)))
+             (c (bm/m-cos a))
+             (s (bm/m-sin a))
+             ((o1 (!vec bm/V3)) (vec-set out j (bm/v3 (f64* r0 c) (f64* r0 s) (pr-f64-neg hz))))
+             ((o2 (!vec bm/V3)) (vec-set o1 (fx+ segs j) (bm/v3 (f64* r1 c) (f64* r1 s) hz))))
+        (frustum-verts-fill o2 r0 r1 hz segs (fx+ j 1)))))
+
+  (def- frustum-faces-fill ((out (!vec (vec i64))) (segs i64) (j i64)) -> (!vec (vec i64))
+    (if (fx>= j segs)
+      (let* (((o1 (!vec (vec i64))) (vec-set out segs (cap-rev-fill (vec-make segs 0) 0 segs 0))))
+        (vec-set o1 (fx+ segs 1) (cap-fwd-fill (vec-make segs 0) segs segs 0)))
+      (let ((jn (if (fx< (fx+ j 1) segs) (fx+ j 1) 0)))
+        (frustum-faces-fill (vec-set out j (vec j jn (fx+ segs jn) (fx+ segs j))) segs (fx+ j 1)))))
+
+  (def make-cyl ((r f64) (h f64) (segs i64)) -> bms/Mesh
+    (let ((hz (f64* h 0.5)))
+      (if (and (fx>= segs 3) (f64> r 1.0e-12) (f64> h 0.0))
+        (bms/mesh-build
+          (frustum-verts-fill (vec-make (fx* segs 2) (bm/v3-zero)) r r hz segs 0)
+          (frustum-faces-fill (vec-make (fx+ segs 2) (vec)) segs 0))
+        (revolve (vec (bm/v2 r (pr-f64-neg hz)) (bm/v2 r hz)) segs 0.0))))
+
+  (def make-cone ((r0 f64) (r1 f64) (h f64) (segs i64)) -> bms/Mesh
+    (let ((hz (f64* h 0.5)))
+      (if (and (fx>= segs 3) (f64> r0 1.0e-12) (f64> r1 1.0e-12) (f64> h 0.0))
+        (bms/mesh-build
+          (frustum-verts-fill (vec-make (fx* segs 2) (bm/v3-zero)) r0 r1 hz segs 0)
+          (frustum-faces-fill (vec-make (fx+ segs 2) (vec)) segs 0))
+        (revolve (vec (bm/v2 r0 (pr-f64-neg hz)) (bm/v2 r1 hz)) segs 0.0))))
+
+  (def make-ngon ((r f64) (h f64) (sides i64)) -> bms/Mesh
+    (let ((hz (f64* h 0.5)))
+      (extrude2d (circle r sides) (pr-f64-neg hz) hz)))
+
+  ;; Hollow cylinder (pipe).
+  (def- pipe-verts-fill ((out (!vec bm/V3)) (ro f64) (ri f64) (hz f64) (nhz f64) (segs i64) (j i64)) -> (!vec bm/V3)
+    (if (fx>= j segs)
+      out
+      (let* ((a (f64/ (f64* (bm/tau) (f64 j)) (f64 segs)))
+             (c (bm/m-cos a))
+             (s (bm/m-sin a))
+             (o (fx* j 4))
+             ((o1 (!vec bm/V3)) (vec-set out o (bm/v3 (f64* ro c) (f64* ro s) nhz)))
+             ((o2 (!vec bm/V3)) (vec-set o1 (fx+ o 1) (bm/v3 (f64* ro c) (f64* ro s) hz)))
+             ((o3 (!vec bm/V3)) (vec-set o2 (fx+ o 2) (bm/v3 (f64* ri c) (f64* ri s) nhz)))
+             ((o4 (!vec bm/V3)) (vec-set o3 (fx+ o 3) (bm/v3 (f64* ri c) (f64* ri s) hz))))
+        (pipe-verts-fill o4 ro ri hz nhz segs (fx+ j 1)))))
+
+  (def- pipe-faces-fill ((out (!vec (vec i64))) (segs i64) (j i64)) -> (!vec (vec i64))
+    (if (fx>= j segs)
+      out
+      (let* ((a (fx* j 4))
+             (jn (if (fx< (fx+ j 1) segs) (fx+ j 1) 0))
+             (b (fx* jn 4))
+             ((o1 (!vec (vec i64))) (vec-set out a (vec a b (fx+ b 1) (fx+ a 1))))
+             ((o2 (!vec (vec i64))) (vec-set o1 (fx+ a 1) (vec (fx+ a 2) (fx+ a 3) (fx+ b 3) (fx+ b 2))))
+             ((o3 (!vec (vec i64))) (vec-set o2 (fx+ a 2) (vec (fx+ a 1) (fx+ b 1) (fx+ b 3) (fx+ a 3))))
+             ((o4 (!vec (vec i64))) (vec-set o3 (fx+ a 3) (vec a (fx+ a 2) (fx+ b 2) b))))
+        (pipe-faces-fill o4 segs (fx+ j 1)))))
+
+  (def make-pipe ((ro f64) (ri f64) (h f64) (segs i64)) -> bms/Mesh
+    (if (fx< segs 3)
+      (bms/mesh-empty)
+      (let* ((hz (f64* h 0.5))
+             ((vs0 (!vec bm/V3)) (vec-make (fx* segs 4) (bm/v3-zero)))
+             ((fs0 (!vec (vec i64))) (vec-make (fx* segs 4) (vec))))
+        (bms/mesh-build (pipe-verts-fill vs0 ro ri hz (pr-f64-neg hz) segs 0) (pipe-faces-fill fs0 segs 0)))))
+
+  ;; UV sphere matching Bob mesh.rt::make_sphere.
+  (def- sphere-prof-fill ((out (!vec bm/V2)) (r f64) (rings i64) (i i64)) -> (!vec bm/V2)
+    (if (fx> i rings)
+      out
+      (let* ((t0 (f64+ (f64* (bm/pi) -0.5) (f64/ (f64* (bm/pi) (f64 i)) (f64 rings))))
+             (rr (if (or (fx= i 0) (fx= i rings)) 0.0 (f64* r (bm/m-cos t0)))))
+        (sphere-prof-fill (vec-set out i (bm/v2 rr (f64* r (bm/m-sin t0)))) r rings (fx+ i 1)))))
+
+  (def make-sphere ((r f64) (segs i64) (rings i64)) -> bms/Mesh
+    (if (or (fx< segs 3) (fx< rings 2))
+      (bms/mesh-empty)
+      (let ((prof (sphere-prof-fill (vec-make (fx+ rings 1) (bm/v2-zero)) r rings 0)))
+        (if (or (not (f64> r 0.0)) (rev-clean-pole-p prof (fx+ rings 1) segs nil))
+          (revolve prof segs 0.0)
+          (let* ((n (fx+ rings 1))
+                 (pl (rev-plan-rs prof n segs 0 0 (i64-vec-make n 0)))
+                 (nv (at pl 0))
+                 (rs (at pl 1))
+                 (nf (rev-count-faces rs n segs nil 0 0))
+                 (tr (trig-tab-fill (f64-vec-make segs 0.0) (f64-vec-make segs 0.0) segs 0.0 0))
+                 ((vs0 (!vec bm/V3)) (vec-make nv (bm/v3-zero)))
+                 (vs (rev-fill-verts vs0 prof rs (at tr 0) (at tr 1) 0 n segs))
+                 ((fs0 (!vec (vec i64))) (vec-make nf (vec)))
+                 (fs (rev-fill-bands-only fs0 rs n segs nil 0 0)))
+            (bms/mesh-build vs fs))))))
+
+  ;; Torus matching Bob mesh.rt::make_torus (zero-cons + precomputed ring tables).
+  (def- torus-ring-tab ((rr !f64-vec) (zz !f64-vec) (big-r f64) (r f64) (rings i64) (j i64)) -> (tuple f64-vec f64-vec)
+    (if (fx>= j rings)
+      (vec rr zz)
+      (let* ((v (f64/ (f64* (bm/tau) (f64 j)) (f64 rings)))
+             ((r1 !f64-vec) (f64-vec-set rr j (f64+ big-r (f64* r (bm/m-cos v)))))
+             ((z1 !f64-vec) (f64-vec-set zz j (f64* r (bm/m-sin v)))))
+        (torus-ring-tab r1 z1 big-r r rings (fx+ j 1)))))
+
+  (def- torus-fill-v-inner ((out (!vec bm/V3)) (rr &f64-vec) (zz &f64-vec) (cu f64) (su f64)
+                            (base i64) (rings i64) (j i64)) -> (!vec bm/V3)
+    (if (fx>= j rings)
+      out
+      (let ((rad (f64-vec-ref rr j)))
+        (torus-fill-v-inner
+          (vec-set out (fx+ base j) (bm/v3 (f64* rad cu) (f64* rad su) (f64-vec-ref zz j)))
+          rr zz cu su base rings (fx+ j 1)))))
+
+  (def- torus-fill-v ((out (!vec bm/V3)) (rr &f64-vec) (zz &f64-vec) (segs i64) (rings i64) (i i64)) -> (!vec bm/V3)
+    (if (fx>= i segs)
+      out
+      (let* ((u (f64/ (f64* (bm/tau) (f64 i)) (f64 segs)))
+             ((o1 (!vec bm/V3)) (torus-fill-v-inner out rr zz (bm/m-cos u) (bm/m-sin u) (fx* i rings) rings 0)))
+        (torus-fill-v o1 rr zz segs rings (fx+ i 1)))))
+
+  (def- torus-fill-f-inner ((out (!vec (vec i64))) (b0 i64) (b1 i64) (rings i64) (j i64)) -> (!vec (vec i64))
+    (if (fx>= j rings)
+      out
+      (let ((jn (if (fx< (fx+ j 1) rings) (fx+ j 1) 0)))
+        (torus-fill-f-inner
+          (vec-set out (fx+ b0 j) (vec (fx+ b0 j) (fx+ b1 j) (fx+ b1 jn) (fx+ b0 jn)))
+          b0 b1 rings (fx+ j 1)))))
+
+  (def- torus-fill-f ((out (!vec (vec i64))) (segs i64) (rings i64) (i i64)) -> (!vec (vec i64))
+    (if (fx>= i segs)
+      out
+      (let* ((inext (if (fx< (fx+ i 1) segs) (fx+ i 1) 0))
+             ((o1 (!vec (vec i64))) (torus-fill-f-inner out (fx* i rings) (fx* inext rings) rings 0)))
+        (torus-fill-f o1 segs rings (fx+ i 1)))))
+
+  (def make-torus ((big-r f64) (r f64) (segs i64) (rings i64)) -> bms/Mesh
+    (if (or (fx< segs 3) (fx< rings 3))
+      (bms/mesh-empty)
+      (let* ((tot (fx* segs rings))
+             (rt (torus-ring-tab (f64-vec-make rings 0.0) (f64-vec-make rings 0.0) big-r r rings 0))
+             ((vs0 (!vec bm/V3)) (vec-make tot (bm/v3-zero)))
+             (vs (torus-fill-v vs0 (at rt 0) (at rt 1) segs rings 0))
+             ((fs0 (!vec (vec i64))) (vec-make tot (vec)))
+             (fs (torus-fill-f fs0 segs rings 0))
+             (m (bms/mesh-build vs fs)))
+        (if (and (f64> r 0.0) (f64> big-r r)) m (bms/mesh-orient m)))))
+
+  ;; Icosphere matching Bob mesh.rt::make_icosphere.
+  (def- ico-edge-key ((a i64) (b i64)) -> i64
+    (if (fx< a b) (+ (* a 268435456) b) (+ (* b 268435456) a)))
+
+  (def- copy-v3-fill ((dst (!vec bm/V3)) (src (vec bm/V3)) (i i64) (n i64)) -> (!vec bm/V3)
+    (if (fx>= i n) dst (copy-v3-fill (vec-set dst i (vec-ref src i)) src (fx+ i 1) n)))
+
+  (def- ico-scale-fill ((dst (!vec bm/V3)) (src (vec bm/V3)) (r f64) (i i64) (n i64)) -> (!vec bm/V3)
+    (if (fx>= i n)
+      dst
+      (ico-scale-fill (vec-set dst i (bm/v3-scale (bm/v3-norm (vec-ref src i)) r)) src r (fx+ i 1) n)))
+
+  (def- ico-coord ((k i64) (t0 f64)) -> f64
+    (cond
+      ((fx= k 48) (pr-f64-neg t0))
+      ((fx= k 52) t0)
+      (t (f64- (f64 k) 50.0))))
+
+  (def- ico-init-verts ((s str) (t0 f64) (i i64) (acc (list bm/V3))) -> (vec bm/V3)
+    (if (fx>= i 36)
+      (bb/list-to-vec (reverse acc))
+      (ico-init-verts s t0 (fx+ i 3)
+        (cons (bm/v3 (ico-coord (byte s i) t0)
+                     (ico-coord (byte s (fx+ i 1)) t0)
+                     (ico-coord (byte s (fx+ i 2)) t0))
+              acc))))
+
+  (def- ico-init-tris ((s str) (i i64) (acc (list (vec i64)))) -> (list (vec i64))
+    (if (fx>= i 60)
+      (reverse acc)
+      (ico-init-tris s (fx+ i 3)
+        (cons (vec (fx- (byte s i) 97)
+                   (fx- (byte s (fx+ i 1)) 97)
+                   (fx- (byte s (fx+ i 2)) 97))
+              acc))))
+
+  ;; Note: uses a map-backed midpoint cache during subdivision; for large subdiv (<=4 -> 2562 verts) this is fast.
+  (def- ico-subdiv-fast ((verts (vec bm/V3)) (tris (list (vec i64))) (rem i64)) -> (tuple (vec bm/V3) (list (vec i64)))
+    (if (fx<= rem 0)
+      (vec verts tris)
+      (let ((r (ico-subdiv-list verts tris (map) nil (vec-len verts) nil)))
+        (ico-subdiv-fast (at r 0) (at r 1) (fx- rem 1)))))
+
+  (def- ico-mid-list ((base-v (vec bm/V3)) (extra (list bm/V3)) (nv i64) (cache (map i64 i64))
+                      (a i64) (b i64)) -> (tuple (list bm/V3) i64 (map i64 i64) i64)
+    (let ((k (ico-edge-key a b)))
+      (if (map-has cache k)
+        (vec extra nv cache (map-get-or cache k 0))
+        (let* ((pa (if (fx< a (vec-len base-v)) (vec-ref base-v a) (list-nth-v3 extra (fx- (fx- nv 1) a))))
+               (pb (if (fx< b (vec-len base-v)) (vec-ref base-v b) (list-nth-v3 extra (fx- (fx- nv 1) b))))
+               (p (bm/v3-scale (bm/v3-add pa pb) 0.5)))
+          (vec (cons p extra) (fx+ nv 1) (map-put cache k nv) nv)))))
+
+  (def- list-nth-v3 ((xs (list bm/V3)) (k i64)) -> bm/V3
+    (if (or (null xs) (fx<= k 0))
+      (if (null xs) (bm/v3-zero) (car xs))
+      (list-nth-v3 (cdr xs) (fx- k 1))))
+
+  (def- ico-subdiv-list ((base-v (vec bm/V3)) (tris (list (vec i64))) (cache (map i64 i64))
+                         (extra (list bm/V3)) (nv i64) (acc (list (vec i64)))) -> (tuple (vec bm/V3) (list (vec i64)))
+    (if (null tris)
+      (let* ((exv (bb/list-to-vec (reverse extra)))
+             (nb (vec-len base-v))
+             (ne (vec-len exv)))
+        (if (fx= ne 0)
+          (vec base-v (reverse acc))
+          (let (((out (!vec bm/V3)) (vec-make (fx+ nb ne) (bm/v3-zero))))
+            (vec (copy-v3-off (copy-v3-fill out base-v 0 nb) exv nb 0 ne) (reverse acc)))))
+      (let* ((tr (car tris))
+             (t0 (vec-ref tr 0))
+             (t1 (vec-ref tr 1))
+             (t2 (vec-ref tr 2))
+             (r0 (ico-mid-list base-v extra nv cache t0 t1))
+             (r1 (ico-mid-list base-v (at r0 0) (at r0 1) (at r0 2) t1 t2))
+             (r2 (ico-mid-list base-v (at r1 0) (at r1 1) (at r1 2) t2 t0))
+             (m0 (at r0 3))
+             (m1 (at r1 3))
+             (m2 (at r2 3))
+             (a1 (cons (vec t0 m0 m2) acc))
+             (a2 (cons (vec t1 m1 m0) a1))
+             (a3 (cons (vec t2 m2 m1) a2))
+             (a4 (cons (vec m0 m1 m2) a3)))
+        (ico-subdiv-list base-v (cdr tris) (at r2 2) (at r2 0) (at r2 1) a4))))
+
+  (def- copy-v3-off ((dst (!vec bm/V3)) (src (vec bm/V3)) (off i64) (i i64) (n i64)) -> (!vec bm/V3)
+    (if (fx>= i n) dst (copy-v3-off (vec-set dst (fx+ off i) (vec-ref src i)) src off (fx+ i 1) n)))
+
+  (def make-icosphere ((r f64) (subdiv i64)) -> bms/Mesh
+    (let* ((t0 (f64* (f64+ 1.0 (f64sqrt 5.0)) 0.5))
+           (v0 (ico-init-verts "142342102302214234210230421423021023" t0 0 nil))
+           (t-list (ico-init-tris "alfafbabhahkaklbfjflelkckhghbidjedecdcgdgidijejfcelgckighjib" 0 nil))
+           (sub (ico-subdiv-fast v0 t-list (if (fx< subdiv 0) 0 subdiv)))
+           (vs (at sub 0))
+           (nv (vec-len vs))
+           ((scaled (!vec bm/V3)) (vec-make nv (bm/v3-zero))))
+      (bms/mesh-build (ico-scale-fill scaled vs r 0 nv) (bb/list-to-vec (at sub 1)))))
+
+  ;; Screw thread matching Bob mesh.rt::make_thread (precomputed trig + pre-allocated vecs).
+  (def- thread-ring-fill ((out (!vec bm/V3)) (ct &f64-vec) (st &f64-vec) (r0 f64) (dr f64)
+                          (zp f64) (fade f64) (z f64) (base i64) (segs i64) (j i64)) -> (!vec bm/V3)
+    (if (fx>= j segs)
+      out
+      (let* ((f (f64/ (f64 j) (f64 segs)))
+             (ph0 (f64- zp f))
+             (ph (f64- ph0 (f64-floor ph0)))
+             (w (pr-fclamp (f64/ (pr-fmin (f64- ph 0.12) (f64- 0.88 ph)) 0.32) 0.0 1.0))
+             (r (f64+ r0 (f64* (f64* dr w) fade))))
+        (thread-ring-fill
+          (vec-set out (fx+ base j) (bm/v3 (f64* r (f64-vec-ref ct j)) (f64* r (f64-vec-ref st j)) z))
+          ct st r0 dr zp fade z base segs (fx+ j 1)))))
+
+  (def- thread-verts-fill ((out (!vec bm/V3)) (ct &f64-vec) (st &f64-vec) (r0 f64) (r1 f64)
+                           (p f64) (h f64) (segs i64) (rings i64) (i i64)) -> (!vec bm/V3)
+    (if (fx> i rings)
+      out
+      (let* ((z (f64* (f64/ (f64 i) (f64 rings)) h))
+             (fade (pr-fclamp (f64/ (pr-fmin z (f64- h z)) (f64* p 0.35)) 0.0 1.0))
+             (dr (f64- r1 r0)))
+        (thread-verts-fill
+          (thread-ring-fill out ct st r0 dr (f64/ z p) fade z (fx* i segs) segs 0)
+          ct st r0 r1 p h segs rings (fx+ i 1)))))
+
+  (def- thread-band-fill ((out (!vec (vec i64))) (vs (&vec bm/V3)) (segs i64) (i i64) (j i64)) -> (!vec (vec i64))
+    (if (fx>= j segs)
+      out
+      (let* ((a (fx* i segs))
+             (b (fx+ a segs))
+             (k (if (fx< (fx+ j 1) segs) (fx+ j 1) 0))
+             (q0 (fx+ a j))
+             (q1 (fx+ a k))
+             (q2 (fx+ b k))
+             (q3 (fx+ b j))
+             (p0 (vec-ref vs q0)) (p1 (vec-ref vs q1))
+             (p2 (vec-ref vs q2)) (p3 (vec-ref vs q3))
+             (d02x (f64- (bm/v3-x p0) (bm/v3-x p2)))
+             (d02y (f64- (bm/v3-y p0) (bm/v3-y p2)))
+             (d02z (f64- (bm/v3-z p0) (bm/v3-z p2)))
+             (d13x (f64- (bm/v3-x p1) (bm/v3-x p3)))
+             (d13y (f64- (bm/v3-y p1) (bm/v3-y p3)))
+             (d13z (f64- (bm/v3-z p1) (bm/v3-z p3)))
+             (d02 (f64+ (f64+ (f64* d02x d02x) (f64* d02y d02y)) (f64* d02z d02z)))
+             (d13 (f64+ (f64+ (f64* d13x d13x) (f64* d13y d13y)) (f64* d13z d13z)))
+             (fo (fxshl (fx+ a j) 1)))
+        (if (pr-f64<= d02 d13)
+          (let* (((o1 (!vec (vec i64))) (vec-set out fo (vec q0 q1 q2)))
+                 ((o2 (!vec (vec i64))) (vec-set o1 (fx+ fo 1) (vec q0 q2 q3))))
+            (thread-band-fill o2 vs segs i (fx+ j 1)))
+          (let* (((o1 (!vec (vec i64))) (vec-set out fo (vec q1 q2 q3)))
+                 ((o2 (!vec (vec i64))) (vec-set o1 (fx+ fo 1) (vec q1 q3 q0))))
+            (thread-band-fill o2 vs segs i (fx+ j 1)))))))
+
+  (def- thread-faces-fill ((out (!vec (vec i64))) (vs (&vec bm/V3)) (segs i64) (rings i64) (i i64)) -> (!vec (vec i64))
+    (if (fx>= i rings)
+      (let* ((fbase (fxshl (fx* rings segs) 1))
+             (top (fx* rings segs))
+             ((o1 (!vec (vec i64))) (vec-set out fbase (cap-rev-fill (vec-make segs 0) 0 segs 0))))
+        (vec-set o1 (fx+ fbase 1) (cap-fwd-fill (vec-make segs 0) top segs 0)))
+      (thread-faces-fill (thread-band-fill out vs segs i 0) vs segs rings (fx+ i 1))))
+
+  (def make-thread ((r0 f64) (r1 f64) (p f64) (h f64) (segs i64) (rings i64)) -> bms/Mesh
+    (if (or (fx< segs 3) (fx< rings 1) (pr-f64<= p 0.0))
+      (bms/mesh-empty)
+      (let* ((tr (trig-tab-fill (f64-vec-make segs 0.0) (f64-vec-make segs 0.0) segs 0.0 0))
+             (nv (fx* (fx+ rings 1) segs))
+             (nf (fx+ (fxshl (fx* rings segs) 1) 2))
+             (vs (thread-verts-fill (vec-make nv (bm/v3-zero)) (at tr 0) (at tr 1) r0 r1 p h segs rings 0))
+             (fs (thread-faces-fill (vec-make nf (vec)) vs segs rings 0)))
+        (bms/mesh-build vs fs))))
+
+  ;; Terrain heightfield matching Bob mesh.rt::make_terrain.
+  (def- terrain-smooth-t ((t0 f64)) -> f64
+    (f64* (f64* t0 t0) (f64- 3.0 (f64* 2.0 t0))))
+
+  ;; Zero-alloc scalar 3D value noise matching bm/value-noise bit-exactly (no f64-vec-make 8, V3, or NoiseSample).
+  (def- terrain-h-loop ((px f64) (py f64) (z f64) (oct i64) (i i64) (ridged f64)
+                        (s f64) (a f64) (w f64) (gx f64) (gy f64)) -> f64
+    (if (fx>= i oct)
+      s
+      (let* ((fin (and (bb/f64-finite-p px) (bb/f64-finite-p py) (bb/f64-finite-p z)))
+             (nan (f64/ 0.0 0.0))
+             (xi (if fin (f64-floor px) 0.0))
+             (yi (if fin (f64-floor py) 0.0))
+             (zi (if fin (f64-floor z) 0.0))
+             (tx (f64- px xi))
+             (ty (f64- py yi))
+             (tz (f64- z zi))
+             (fx (terrain-smooth-t tx))
+             (fy (terrain-smooth-t ty))
+             (fz (terrain-smooth-t tz))
+             (ix (if fin (bb/safe-f64->int xi) 0))
+             (iy (if fin (bb/safe-f64->int yi) 0))
+             (iz (if fin (bb/safe-f64->int zi) 0))
+             (ix1 (+ ix 1))
+             (iy1 (+ iy 1))
+             (iz1 (+ iz 1))
+             (c000 (if fin (bm/hash3 ix iy iz) 0.0))
+             (c100 (if fin (bm/hash3 ix1 iy iz) 0.0))
+             (c010 (if fin (bm/hash3 ix iy1 iz) 0.0))
+             (c110 (if fin (bm/hash3 ix1 iy1 iz) 0.0))
+             (c001 (if fin (bm/hash3 ix iy iz1) 0.0))
+             (c101 (if fin (bm/hash3 ix1 iy iz1) 0.0))
+             (c011 (if fin (bm/hash3 ix iy1 iz1) 0.0))
+             (c111 (if fin (bm/hash3 ix1 iy1 iz1) 0.0))
+             (k1 (f64- c100 c000))
+             (k2 (f64- c010 c000))
+             (k3 (f64- c001 c000))
+             (k4 (f64- (f64- c110 c010) k1))
+             (k5 (f64- (f64- c011 c001) k2))
+             (k6 (f64- (f64- c101 c001) k1))
+             (k7 (f64- (f64+ (f64- (f64- c111 c011) c101) c001) k4))
+             (n (if fin
+                  (f64+
+                    (f64+
+                      (f64+
+                        (f64+ c000 (f64* k1 fx))
+                        (f64+ (f64* k2 fy) (f64* k3 fz)))
+                      (f64+
+                        (f64* (f64* k4 fx) fy)
+                        (f64* (f64* k5 fy) fz)))
+                    (f64+
+                      (f64* (f64* k6 fz) fx)
+                      (f64* (f64* (f64* k7 fx) fy) fz)))
+                  nan))
+             (dnx (if fin
+                    (f64* (f64* (f64* 6.0 tx) (f64- 1.0 tx))
+                          (f64+ (f64+ k1 (f64* k4 fy)) (f64+ (f64* k6 fz) (f64* (f64* k7 fy) fz))))
+                    nan))
+             (dny (if fin
+                    (f64* (f64* (f64* 6.0 ty) (f64- 1.0 ty))
+                          (f64+ (f64+ k2 (f64* k4 fx)) (f64+ (f64* k5 fz) (f64* (f64* k7 fx) fz))))
+                    nan))
+             (r0 (f64- 1.0 (pr-fabs (f64- (f64* 2.0 n) 1.0))))
+             (r (f64* (f64* r0 r0) w))
+             (nw (pr-fclamp (f64* r 2.0) 0.0 1.0))
+             (ngx (f64+ gx (f64* dnx a)))
+             (ngy (f64+ gy (f64* dny a)))
+             (fbm (f64/ (f64- (f64* 2.0 n) 1.0)
+                        (f64+ (f64+ 1.0 (f64* ngx ngx)) (f64* ngy ngy))))
+             (nsum (f64+ s (f64* a (f64+ (f64* ridged r) (f64* (f64- 1.0 ridged) fbm)))))
+             (nqx (f64+ (f64- (f64* px 1.6) (f64* py 1.2)) 3.1))
+             (nqy (f64+ (f64+ (f64* px 1.2) (f64* py 1.6)) 7.7)))
+        (terrain-h-loop nqx nqy z oct (fx+ i 1) ridged nsum (f64* a 0.5) nw ngx ngy))))
+
+  (def- terrain-raw-fill ((hs !f64-vec) (sx f64) (sy f64) (f f64) (z f64) (zb f64) (nx i64) (ny i64) (w i64)
+                          (oct i64) (ridged f64) (row-i i64) (i i64) (k i64) (total i64)
+                          (lo f64) (hi f64)) -> (tuple f64-vec f64 f64)
+    (if (fx>= k total)
+      (vec hs lo hi)
+      (let* ((ix (if (fx> i nx) (fx* (fx- (fx+ nx 2) i) nx) i))
+             (x (f64* sx (f64- (f64/ (f64 ix) (f64 nx)) 0.5)))
+             (y (f64* sy (f64- (f64/ (f64 row-i) (f64 ny)) 0.5)))
+             (h (if (fx> i nx)
+                  zb
+                  (terrain-h-loop (f64+ (f64/ x f) 0.37) (f64+ (f64/ y f) 0.61) z oct 0 ridged 0.0 0.5 1.0 0.0 0.0)))
+             (nlo (if (fx<= i nx) (pr-fmin lo h) lo))
+             (nhi (if (fx<= i nx) (pr-fmax hi h) hi))
+             (ni (fx+ i 1))
+             (next-i (if (fx>= ni w) 0 ni))
+             (next-r (if (fx>= ni w) (fx+ row-i 1) row-i)))
+        (terrain-raw-fill (f64-vec-set hs k h) sx sy f z zb nx ny w oct ridged next-r next-i (fx+ k 1) total nlo nhi))))
+
+  (def- terrain-shape-fill ((dst (!vec bm/V3)) (hs &f64-vec) (sx f64) (sy f64) (long f64) (height f64)
+                            (falloff f64) (fx0 f64) (fy0 f64) (fz-inv f64) (d1-inv f64)
+                            (dip f64) (lo f64) (span f64) (nx i64) (ny i64) (w i64)
+                            (row-i i64) (i i64) (k i64) (n i64)) -> (!vec bm/V3)
+    (if (fx>= k n)
+      dst
+      (let* ((ix (if (fx> i nx) (fx* (fx- (fx+ nx 2) i) nx) i))
+             (px (f64* sx (f64- (f64/ (f64 ix) (f64 nx)) 0.5)))
+             (py (f64* sy (f64- (f64/ (f64 row-i) (f64 ny)) 0.5)))
+             (raw-h (f64-vec-ref hs k))
+             (ni (fx+ i 1))
+             (next-i (if (fx>= ni w) 0 ni))
+             (next-r (if (fx>= ni w) (fx+ row-i 1) row-i)))
+        (if (fx> i nx)
+          (terrain-shape-fill (vec-set dst k (bm/v3 px py raw-h)) hs sx sy long height falloff fx0 fy0 fz-inv d1-inv dip lo span nx ny w next-r next-i (fx+ k 1) n)
+          (let* ((h0 (f64/ (f64- raw-h lo) span))
+                 (h1 (f64* (f64* h0 (f64sqrt (pr-fmax h0 0.0))) height))
+                 (d1 (f64/ (pr-fmin (f64- (f64* sx 0.5) (pr-fabs px)) (f64- (f64* sy 0.5) (pr-fabs py))) d1-inv))
+                 (h2 (f64* h1 (bm/smooth-step 0.0 1.0 d1)))
+                 (ddx (f64- px fx0))
+                 (ddy (f64- py fy0))
+                 (d2 (f64/ (f64sqrt (f64+ (f64* ddx ddx) (f64* ddy ddy))) fz-inv))
+                 (b (f64* dip (pr-fmax (f64- 1.0 (f64* d2 d2)) 0.0)))
+                 (hz (f64- (f64* (f64+ h2 b) (bm/smooth-step 1.0 2.0 d2)) b)))
+            (terrain-shape-fill (vec-set dst k (bm/v3 px py hz)) hs sx sy long height falloff fx0 fy0 fz-inv d1-inv dip lo span nx ny w next-r next-i (fx+ k 1) n))))))
+
+  (def- terrain-col-fill ((out (!vec (vec i64))) (w i64) (ny i64) (k i64) (kn i64) (off i64) (j i64)) -> (!vec (vec i64))
+    (if (fx>= j ny)
+      out
+      (let ((a (fx+ (fx* j w) k))
+            (b (fx+ (fx* j w) kn)))
+        (terrain-col-fill (vec-set out (fx+ off j) (vec a b (fx+ b w) (fx+ a w))) w ny k kn off (fx+ j 1)))))
+
+  (def- terrain-faces-fill ((out (!vec (vec i64))) (w i64) (ny i64) (k i64)) -> (!vec (vec i64))
+    (if (fx>= k w)
+      out
+      (let* ((kn (if (fx< (fx+ k 1) w) (fx+ k 1) 0))
+             ((o1 (!vec (vec i64))) (terrain-col-fill out w ny k kn (fx* k ny) 0)))
+        (terrain-faces-fill o1 w ny (fx+ k 1)))))
+
+  (def make-terrain ((sx f64) (sy f64) (height f64) (res i64) (seed f64) (oct i64)
+                     (ridged f64) (falloff f64) (feature f64) (flat bm/V3)) -> bms/Mesh
+    (let* ((long (pr-fmax (pr-fmax sx sy) 1.0e-12))
+           (nx-i (bb/safe-f64->i64 (bm/f64-round (pr-fmax 2.0 (f64/ (f64* (f64 res) sx) long)))))
+           (ny-i (bb/safe-f64->i64 (bm/f64-round (pr-fmax 2.0 (f64/ (f64* (f64 res) sy) long)))))
+           (nx (if (fx< nx-i 2) 2 nx-i))
+           (ny (if (fx< ny-i 2) 2 ny-i))
+           (f (if (f64> feature 0.0) feature (f64* long 0.3)))
+           (dip (if (f64> (bm/v3-z flat) 0.0) (f64* height 0.03) 0.0))
+           (zb (f64- (pr-f64-neg dip) (f64* height 0.005)))
+           (w (fx+ nx 3))
+           (total (fx* w (fx+ ny 1)))
+           (z (f64+ (f64* seed 3.71) 0.5))
+           (raw (terrain-raw-fill (f64-vec-make total 0.0) sx sy f z zb nx ny w oct ridged 0 0 0 total 1.0e300 -1.0e300))
+           (hs (at raw 0))
+           (lo (at raw 1))
+           (hi (at raw 2))
+           (span (pr-fmax (f64- hi lo) 1.0e-9))
+           (d1-inv (pr-fmax (f64* falloff long) 1.0e-12))
+           (fz-inv (pr-fmax (bm/v3-z flat) 1.0e-12))
+           ((dst (!vec bm/V3)) (vec-make total (bm/v3-zero)))
+           (vs (terrain-shape-fill dst hs sx sy long height falloff (bm/v3-x flat) (bm/v3-y flat) fz-inv d1-inv dip lo span nx ny w 0 0 0 total))
+           (nquad (fx* w ny))
+           ((fs0 (!vec (vec i64))) (vec-make (fx+ nquad 2) (vec)))
+           ((fs1 (!vec (vec i64))) (terrain-faces-fill fs0 w ny 0))
+           ((fs2 (!vec (vec i64))) (vec-set fs1 nquad (cap-rev-fill (vec-make w 0) 0 w 0)))
+           (fs (vec-set fs2 (fx+ nquad 1) (cap-fwd-fill (vec-make w 0) (fx* ny w) w 0))))
+      (bms/mesh-with-smooth (bms/mesh-build vs fs) 70.0)))
+
+  ;; 2D polygon extrusion matching Bob mesh.rt::extrude2d.
+  (def- poly-area2 ((pts (vec bm/V2)) (n i64) (i i64) (acc f64)) -> f64
+    (if (fx>= i n)
+      acc
+      (let* ((j (if (fx< (fx+ i 1) n) (fx+ i 1) 0))
+             (a (vec-ref pts i))
+             (b (vec-ref pts j)))
+        (poly-area2 pts n (fx+ i 1)
+          (f64+ acc (f64- (f64* (bm/v2-x a) (bm/v2-y b)) (f64* (bm/v2-x b) (bm/v2-y a))))))))
+
+  (def- extrude-verts ((pts (vec bm/V2)) (n i64) (z0 f64) (z1 f64) (ccw bool) (i i64) (acc (list bm/V3))) -> (vec bm/V3)
+    (if (fx>= i n)
+      (bb/list-to-vec (reverse acc))
+      (let* ((idx (if ccw i (fx- (fx- n 1) i)))
+             (p (vec-ref pts idx)))
+        (extrude-verts pts n z0 z1 ccw (fx+ i 1)
+          (cons (bm/v3 (bm/v2-x p) (bm/v2-y p) z1)
+                (cons (bm/v3 (bm/v2-x p) (bm/v2-y p) z0) acc))))))
+
+  (def- extrude-caps ((n i64) (i i64) (bot (list i64)) (top (list i64))) -> (tuple (vec i64) (vec i64))
+    (if (fx>= i n)
+      (vec (bb/list-to-vec (reverse bot)) (bb/list-to-vec (reverse top)))
+      (extrude-caps n (fx+ i 1)
+        (cons (fx* (fx- (fx- n 1) i) 2) bot)
+        (cons (fx+ (fx* i 2) 1) top))))
+
+  (def- extrude-sides ((n i64) (i i64) (acc (list (vec i64)))) -> (list (vec i64))
+    (if (fx>= i n)
+      acc
+      (let* ((jn (if (fx< (fx+ i 1) n) (fx+ i 1) 0))
+             (a (fx* i 2))
+             (b (fx* jn 2)))
+        (extrude-sides n (fx+ i 1) (cons (vec a b (fx+ b 1) (fx+ a 1)) acc)))))
+
+  ;; Remove consecutive duplicate points including trailing == first (mesh.rt::extrude2d, de514a1).
+  (def- extrude-dedup ((pts (&vec bm/V2)) (n i64) (i i64) (acc (list bm/V2))) -> (vec bm/V2)
+    (if (fx>= i n)
+      (bb/list-to-vec (reverse acc))
+      (let* ((a (vec-ref pts i))
+             (nxt (if (fx< (fx+ i 1) n) (fx+ i 1) 0))
+             (b (vec-ref pts nxt))
+             (same (and (f64= (bm/v2-x a) (bm/v2-x b)) (f64= (bm/v2-y a) (bm/v2-y b)))))
+        (extrude-dedup pts n (fx+ i 1) (if same acc (cons a acc))))))
+
+  (def extrude2d ((pts0 (vec bm/V2)) (z0 f64) (z1 f64)) -> bms/Mesh
+    (let ((n0 (vec-len pts0)))
+      (if (fx< n0 3)
+        (bms/mesh-empty)
+        (let* ((pts (extrude-dedup pts0 n0 0 nil))
+               (n (vec-len pts)))
+          (if (fx< n 3)
+            (bms/mesh-empty)
+            (let* ((lo (pr-fmin z0 z1))
+                   (hi (pr-fmax z0 z1))
+                   (ccw (f64> (poly-area2 pts n 0 0.0) 0.0))
+                   (vs (extrude-verts pts n lo hi ccw 0 nil))
+                   (caps (extrude-caps n 0 nil nil))
+                   (sides (extrude-sides n 0 nil)))
+              (bms/mesh-build vs (bb/list-to-vec (reverse (cons (at caps 1) (cons (at caps 0) sides)))))))))))
+
+  ;; Rotate direction v by the rotation taking unit a to unit b (mesh.rt::turn).
+  (def turn ((v bm/V3) (a bm/V3) (b bm/V3)) -> bm/V3
+    (let* ((ax (bm/v3-cross a b))
+           (s (bm/v3-len ax)))
+      (if (pr-f64<= s 1.0e-9)
+        v
+        (let* ((k (bm/v3-scale ax (f64/ 1.0 s)))
+               (g (bm/m-atan2 s (pr-fclamp (bm/v3-dot a b) -1.0 1.0)))
+               (cg (bm/m-cos g))
+               (sg (bm/m-sin g)))
+          (bm/v3-norm
+            (bm/v3-add
+              (bm/v3-add (bm/v3-scale v cg) (bm/v3-scale (bm/v3-cross k v) sg))
+              (bm/v3-scale k (f64* (bm/v3-dot k v) (f64- 1.0 cg)))))))))
+
+  ;; Skin loops of equal length into a solid mesh (mesh.rt::skin).
+  (def- skin-collect-verts ((rings (vec (vec bm/V3))) (i i64) (n i64) (k i64) (j i64) (acc (list bm/V3))) -> (vec bm/V3)
+    (cond
+      ((fx>= i n) (bb/list-to-vec (reverse acc)))
+      ((fx>= j k) (skin-collect-verts rings (fx+ i 1) n k 0 acc))
+      (t (skin-collect-verts rings i n k (fx+ j 1) (cons (vec-ref (vec-ref rings i) j) acc)))))
+
+  (def- skin-quads ((n i64) (k i64) (spans i64) (i i64) (j i64) (acc (list (vec i64)))) -> (list (vec i64))
+    (cond
+      ((fx>= i spans) acc)
+      ((fx>= j k) (skin-quads n k spans (fx+ i 1) 0 acc))
+      (t
+       (let* ((a (fx* i k))
+              (b (fx* (fxmod (fx+ i 1) n) k))
+              (jn (fxmod (fx+ j 1) k)))
+         (skin-quads n k spans i (fx+ j 1)
+           (cons (vec (fx+ a j) (fx+ a jn) (fx+ b jn) (fx+ b j)) acc))))))
+
+  (def- skin-valid-p ((rings (vec (vec bm/V3))) (i i64) (n i64) (k i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((fx= (vec-len (vec-ref rings i)) k) (skin-valid-p rings (fx+ i 1) n k))
+      (t nil)))
+
+  (def skin ((rings (vec (vec bm/V3))) (closed bool)) -> bms/Mesh
+    (let* ((n (vec-len rings))
+           (k (if (fx> n 0) (vec-len (vec-ref rings 0)) 0)))
+      (if (or (fx< n 2) (fx< k 3) (not (skin-valid-p rings 0 n k)))
+        (bms/mesh-empty)
+        (let* ((vs (skin-collect-verts rings 0 n k 0 nil))
+               (spans (if closed n (fx- n 1)))
+               (f0 (skin-quads n k spans 0 0 nil))
+               (fs (if closed
+                     f0
+                     (cons (cap-fwd-fill (vec-make k 0) (fx* (fx- n 1) k) k 0)
+                           (cons (cap-rev-fill (vec-make k 0) 0 k 0) f0)))))
+          (bms/mesh-orient (bms/mesh-build vs (bb/list-to-vec (reverse fs))))))))
+
+  ;; Helper: spread value across scale vector.
+  (def- spread-val ((v (vec f64)) (f f64)) -> f64
+    (let ((n (vec-len v)))
+      (cond
+        ((fx= n 0) 1.0)
+        ((fx= n 1) (vec-ref v 0))
+        (t
+         (let* ((x (f64* (pr-fclamp f 0.0 1.0) (f64 (fx- n 1))))
+                (i0 (bb/safe-f64->i64-floor x))
+                (i
+                  (cond
+                    ((fx< i0 0) 0)
+                    ((fx> i0 (fx- n 2)) (fx- n 2))
+                    (t i0)))
+                (a (vec-ref v i)))
+           (f64+ a (f64* (f64- (vec-ref v (fx+ i 1)) a) (f64- x (f64 i)))))))))
+
+  (def- clean-path-loop ((pin (vec bm/V3)) (i i64) (n i64) (tol f64) (acc (list bm/V3))) -> (list bm/V3)
+    (if (fx>= i n)
+      (reverse acc)
+      (let ((p (vec-ref pin i)))
+        (if (or (null acc) (f64> (bm/v3-len (bm/v3-sub p (car acc))) tol))
+          (clean-path-loop pin (fx+ i 1) n tol (cons p acc))
+          (clean-path-loop pin (fx+ i 1) n tol acc)))))
+
+  (def- prof-max-size ((prof (vec bm/V2)) (i i64) (n i64) (acc f64)) -> f64
+    (if (fx>= i n)
+      acc
+      (let ((p (vec-ref prof i)))
+        (prof-max-size prof (fx+ i 1) n (pr-fmax acc (pr-fmax (pr-fabs (bm/v2-x p)) (pr-fabs (bm/v2-y p))))))))
+
+  (def- sweep-ring ((prof (vec bm/V2)) (p bm/V3) (u bm/V3) (w bm/V3) (k bm/V3)
+                    (s f64) (c f64) (ang f64) (j i64) (np i64) (acc (list bm/V3))) -> (vec bm/V3)
+    (if (fx>= j np)
+      (bb/list-to-vec (reverse acc))
+      (let* ((pp (vec-ref prof j))
+             (px (bm/v2-x pp))
+             (py (bm/v2-y pp))
+             (rx (if (f64= ang 0.0) px (f64- (f64* px (bm/m-cos ang)) (f64* py (bm/m-sin ang)))))
+             (ry (if (f64= ang 0.0) py (f64+ (f64* px (bm/m-sin ang)) (f64* py (bm/m-cos ang)))))
+             (q0 (bm/v3-scale (bm/v3-add (bm/v3-scale u rx) (bm/v3-scale w ry)) s))
+             (q1 (bm/v3-add q0 (bm/v3-scale k (f64* (bm/v3-dot k q0) (f64- (f64/ 1.0 c) 1.0))))))
+        (sweep-ring prof p u w k s c ang (fx+ j 1) np (cons (bm/v3-add p q1) acc)))))
+
+  (def- sweep-rings-loop ((path (vec bm/V3)) (n i64) (prof (vec bm/V2)) (scale (vec f64))
+                          (twist f64) (closed bool) (up bool) (top bm/V3)
+                          (d0 bm/V3) (prev-u bm/V3) (prev-t bm/V3) (i i64)
+                          (acc (list (vec bm/V3)))) -> (tuple (list (vec bm/V3)) bm/V3)
+    (if (fx>= i n)
+      (vec acc prev-t)
+      (let* ((has-in (or closed (fx> i 0)))
+             (has-out (or closed (fx< (fx+ i 1) n)))
+             (p (vec-ref path i))
+             (pi0 (fxmod (fx- (fx+ i n) 1) n))
+             (ni0 (fxmod (fx+ i 1) n))
+             (d-in0 (if has-in (bm/v3-norm (bm/v3-sub p (vec-ref path pi0))) d0))
+             (d-out (if has-out (bm/v3-norm (bm/v3-sub (vec-ref path ni0) p)) d-in0))
+             (d-in (if has-in d-in0 d-out))
+             (bis (bm/v3-add d-in d-out))
+             (bis-len (bm/v3-len bis)))
+        (if (and closed up (pr-f64<= bis-len 1.0e-9))
+          (vec nil prev-t)
+          (let* ((tdir (if (f64> bis-len 1.0e-9) (bm/v3-norm bis) d-in))
+                 (c (pr-fmax (bm/v3-dot tdir d-in) 0.25))
+                 (bend (bm/v3-sub d-out d-in))
+                 (k (if (f64> (bm/v3-len bend) 1.0e-9) (bm/v3-norm bend) (bm/v3-zero)))
+                 (has-top (f64> (bm/v3-len2 top) 0.0)))
+            (if (and has-top
+                     (f64< (pr-fmin (bm/v3-len (bm/v3-cross top d-in)) (bm/v3-len (bm/v3-cross top d-out)))
+                           (f64* (bm/v3-len top) 1.0e-6)))
+              (vec nil prev-t)
+              (let* ((u (cond
+                          (has-top (bm/v3-norm (bm/v3-cross tdir top)))
+                          ((and up (fx> i 0)) (turn prev-u prev-t tdir))
+                          ((fx> i 0) (turn (turn prev-u prev-t d-in) d-in tdir))
+                          (t (bm/v3-norm (bm/v3-sub prev-u (bm/v3-scale tdir (bm/v3-dot prev-u tdir)))))))
+                     (w (if has-top (bm/v3-cross u tdir) (bm/v3-cross tdir u)))
+                     (f (f64/ (f64 i) (f64 (fx- n 1))))
+                     (s (spread-val scale f))
+                     (ang (f64* (bm/deg twist) f))
+                     (ring (sweep-ring prof p u w k s c ang 0 (vec-len prof) nil)))
+                (sweep-rings-loop path n prof scale twist closed up top d0 u tdir (fx+ i 1) (cons ring acc)))))))))
+
+  (def- round-end-max ((end-ring (vec bm/V3)) (at0 bm/V3) (i i64) (n i64) (acc f64)) -> f64
+    (if (fx>= i n) acc (round-end-max end-ring at0 (fx+ i 1) n (pr-fmax acc (bm/v3-dist (vec-ref end-ring i) at0)))))
+
+  (def- round-end-one ((end-ring (vec bm/V3)) (at0 bm/V3) (d bm/V3) (c f64) (s f64) (i i64) (n i64) (acc (list bm/V3))) -> (vec bm/V3)
+    (if (fx>= i n)
+      (bb/list-to-vec (reverse acc))
+      (let ((p (bm/v3-add (bm/v3-add at0 (bm/v3-scale (bm/v3-sub (vec-ref end-ring i) at0) c)) (bm/v3-scale d s))))
+        (round-end-one end-ring at0 d c s (fx+ i 1) n (cons p acc)))))
+
+  (def- round-end-loop ((end-ring (vec bm/V3)) (at0 bm/V3) (d bm/V3) (high f64) (j i64) (lim i64) (acc (list (vec bm/V3)))) -> (list (vec bm/V3))
+    (if (fx>= j lim)
+      acc
+      (let* ((a (f64* (f64* (bm/pi) 0.125) (f64 j)))
+             (c (if (fx= j 4) 0.0 (bm/m-cos a)))
+             (s (f64* high (bm/m-sin a))))
+        (round-end-loop end-ring at0 d high (fx+ j 1) lim (cons (round-end-one end-ring at0 d c s 0 (vec-len end-ring) nil) acc)))))
+
+  (def- round-end ((rings (list (vec bm/V3))) (at0 bm/V3) (d bm/V3)) -> (list (vec bm/V3))
+    (if (null rings)
+      rings
+      (let* ((end-ring (car rings))
+             (high (round-end-max end-ring at0 0 (vec-len end-ring) 0.0))
+             (lim (if (f64> high 0.0) 5 1)))
+        (round-end-loop end-ring at0 d high 1 lim rings))))
+
+  (def- any-zero-scale ((v (vec f64)) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) nil)
+      ((f64= (vec-ref v i) 0.0) t)
+      (t (any-zero-scale v (fx+ i 1) n))))
+
+  (def- closed-path-distinct ((path (vec bm/V3)) (a bm/V3) (b bm/V3) (tol f64) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      nil
+      (let ((p (vec-ref path i)))
+        (if (and (f64> (bm/v3-len (bm/v3-sub p a)) tol) (f64> (bm/v3-len (bm/v3-sub p b)) tol))
+          t
+          (closed-path-distinct path a b tol (fx+ i 1) n)))))
+
+  (def sweep ((path-in (vec bm/V3)) (prof (vec bm/V2)) (scale (vec f64)) (twist f64)
+              (closed bool) (up bool) (top bm/V3) (cap i64)) -> bms/Mesh
+    (let* ((sz (prof-max-size prof 0 (vec-len prof) 1.0))
+           (tol (f64* 1.0e-12 sz))
+           (cl0 (clean-path-loop path-in 0 (vec-len path-in) tol nil))
+           (cl1 (if (and closed (fx> (length cl0) 2))
+                  (let ((rev (reverse cl0)))
+                    (if (pr-f64<= (bm/v3-len (bm/v3-sub (car cl0) (car rev))) tol)
+                      (reverse (cdr rev))
+                      cl0))
+                  cl0))
+           (path (bb/list-to-vec cl1))
+           (n (vec-len path)))
+      (cond
+        ((or (fx< n 2) (fx< (vec-len prof) 3)) (bms/mesh-empty))
+        ((and closed (not (closed-path-distinct path (vec-ref path 0) (vec-ref path 1) tol 0 n)))
+         (bms/mesh-empty))
+        (t
+         (let* ((d0 (bm/v3-norm (bm/v3-sub (vec-ref path 1) (vec-ref path 0))))
+                (sd (if closed (bm/v3-norm (bm/v3-sub (vec-ref path 1) (vec-ref path (fx- n 1)))) d0))
+                (prev-u (if (not up)
+                          (bm/perp d0)
+                          (bm/v3-norm (bm/v3-cross sd (if (f64< (pr-fabs (bm/v3-z sd)) 0.9) (bm/v3 0.0 0.0 1.0) (bm/v3 1.0 0.0 0.0))))))
+                (sr (sweep-rings-loop path n prof scale twist closed up top d0 prev-u d0 0 nil))
+                (rrev (at sr 0))
+                (last-t (at sr 1)))
+           (if (null rrev)
+             (bms/mesh-empty)
+             (let* ((rf1 (if (and (not closed) (fx= cap 1))
+                           (reverse (round-end (reverse rrev) (vec-ref path 0) (bm/v3-neg d0)))
+                           rrev))
+                    (rf2 (if (and (not closed) (fx> cap 0))
+                           (round-end rf1 (vec-ref path (fx- n 1)) last-t)
+                           rf1))
+                    (m0 (skin (bb/list-to-vec (reverse rf2)) closed)))
+               (if (or (fx> cap 0) (any-zero-scale scale 0 (vec-len scale)))
+                 (bms/mesh-orient (bms/mesh-weld m0 tol))
+                 m0))))))))
+
+  (def tube ((path-in (vec bm/V3)) (r f64) (segs i64) (closed bool)) -> bms/Mesh
+    (sweep path-in (circle r segs) (vec 1.0) 0.0 closed nil (bm/v3-zero) 0))
+
+  ;; --------------------------------------------------------------------------
+  ;; Transforms & combinators
+  ;; --------------------------------------------------------------------------
+
+  (def op-move ((m bms/Mesh) (d bm/V3)) -> bms/Mesh
+    (bms/mesh-translate m (bm/v3-x d) (bm/v3-y d) (bm/v3-z d)))
+
+  (def op-rot ((m bms/Mesh) (deg-v bm/V3)) -> bms/Mesh
+    (if (and (f64= (bm/v3-x deg-v) 0.0) (f64= (bm/v3-y deg-v) 0.0) (f64= (bm/v3-z deg-v) 0.0))
+      m
+      (bms/mesh-turn m (bm/mat-euler-deg deg-v))))
+
+  (def op-scale ((m bms/Mesh) (s bm/V3)) -> bms/Mesh
+    (bms/mesh-scale-xyz m (bm/v3-x s) (bm/v3-y s) (bm/v3-z s)))
+
+  (def op-align ((m bms/Mesh) (axis i64) (mode i64) (val f64)) -> bms/Mesh
+    (let* ((bb (bms/mesh-bbox m))
+           (lo (bm/aabb-lo bb))
+           (hi (bm/aabb-hi bb))
+           (cur (cond
+                  ((fx= mode 0) (bm/v3-axis lo axis))
+                  ((fx= mode 2) (bm/v3-axis hi axis))
+                  (t (f64* (f64+ (bm/v3-axis lo axis) (bm/v3-axis hi axis)) 0.5))))
+           (d (f64- val cur)))
+      (cond
+        ((fx= axis 0) (bms/mesh-translate m d 0.0 0.0))
+        ((fx= axis 1) (bms/mesh-translate m 0.0 d 0.0))
+        (t (bms/mesh-translate m 0.0 0.0 d)))))
+
+  (def op-on ((m bms/Mesh) (target bms/Mesh)) -> bms/Mesh
+    (let ((top-z (bm/v3-z (bm/aabb-hi (bms/mesh-bbox target)))))
+      (op-align m 2 0 top-z)))
+
+  (def op-join ((a bms/Mesh) (b bms/Mesh)) -> bms/Mesh
+    (bms/mesh-append a b))
+
+  ;; Phase 2 mirror/array/radial combine copies via CSG union-all (matching ops.rt and lang.rt).
+  (def op-mirror ((m bms/Mesh) (axis i64)) -> bms/Mesh
+    (let ((mm (cond
+                ((fx= axis 0) (bms/mesh-scale-xyz m -1.0 1.0 1.0))
+                ((fx= axis 1) (bms/mesh-scale-xyz m 1.0 -1.0 1.0))
+                (t (bms/mesh-scale-xyz m 1.0 1.0 -1.0)))))
+      (csg/union-all (vec m mm))))
+
+  (def- array-loop ((m bms/Mesh) (n i64) (step bm/V3) (i i64) (acc (list bms/Mesh))) -> (vec bms/Mesh)
+    (if (fx>= i n)
+      (bb/list-to-vec (reverse acc))
+      (let ((fi (f64 i)))
+        (array-loop m n step (fx+ i 1)
+          (cons (bms/mesh-translate m (f64* (bm/v3-x step) fi) (f64* (bm/v3-y step) fi) (f64* (bm/v3-z step) fi)) acc)))))
+
+  (def op-array ((m bms/Mesh) (n i64) (step bm/V3)) -> bms/Mesh
+    (if (fx<= n 0)
+      (bms/mesh-empty)
+      (csg/union-all (array-loop m n step 0 nil))))
+
+  (def- radial-loop ((m bms/Mesh) (n i64) (r f64) (axis i64) (i i64) (acc (list bms/Mesh))) -> (vec bms/Mesh)
+    (if (fx>= i n)
+      (bb/list-to-vec (reverse acc))
+      (let* ((a (f64/ (f64* (bm/tau) (f64 i)) (f64 n)))
+             (off (bm/mat-trans (if (fx= axis 0) (bm/v3 0.0 r 0.0) (bm/v3 r 0.0 0.0))))
+             (rot (cond
+                    ((fx= axis 0) (bm/mat-rot-x a))
+                    ((fx= axis 1) (bm/mat-rot-y a))
+                    (t (bm/mat-rot-z a))))
+             (copy (bms/mesh-transformed m (bm/mat-mul rot off))))
+        (radial-loop m n r axis (fx+ i 1) (cons copy acc)))))
+
+  (def op-radial ((m bms/Mesh) (n i64) (r f64) (axis i64)) -> bms/Mesh
+    (if (fx<= n 0)
+      (bms/mesh-empty)
+      (csg/union-all (radial-loop m n r axis 0 nil))))
+
+  (def op-smooth ((m bms/Mesh) (angle f64)) -> bms/Mesh
+    (bms/mesh-with-smooth m (if (pr-f64<= angle 0.0) -1.0 angle)))
+
+  (def op-flat ((m bms/Mesh)) -> bms/Mesh
+    (bms/mesh-with-smooth m -1.0))
+
+  (def op-pivot ((m bms/Mesh) (mode i64) (at0 bm/V3)) -> bms/Mesh
+    (bms/mesh-with-pivot m (bb/Some (bms/make-pivot mode at0)))))

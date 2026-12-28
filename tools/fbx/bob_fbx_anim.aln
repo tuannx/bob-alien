@@ -1,0 +1,463 @@
+;;; bob_fbx_anim.aln -- FBX takes, animation curves, skeleton joints, and skin clusters.
+;;; Pure --caps none --strict-types module matching upstream tools/fbx/fbx_anim.rt.
+
+(module bob_fbx_anim
+  (export fbx-position fbx-angles fbx-model fbx-layers
+          fbx-curve-node fbx-curve fbx-write-keys fbx-attribute
+          fbx-animate fbx-skeleton fbx-skin)
+
+  (import bob_base :as bb)
+  (import bob_math :as bm)
+  (import bob_rig :as rig)
+  (import bob_export_core :as bex)
+  (import bob_fbx_bin :as fb)
+
+  (def fbx-position ((p bm/V3)) -> rig/Moved
+    (rig/make-moved (rig/quat-one) (bm/v3-splat 1.0) p))
+
+  (def- wrap-near ((a f64) (b f64)) -> f64
+    (f64+ a (f64* (bm/f64-round (f64/ (f64- b a) 360.0)) 360.0)))
+
+  ;; XYZ Euler angles in degrees, matching fbx_anim.rt::angles with pole handling and unwrap.
+  (def fbx-angles ((q rig/Quat) (prev bm/V3)) -> bm/V3
+    (let* ((x (rig/quat-turn q (bm/v3 1.0 0.0 0.0)))
+           (y (rig/quat-turn q (bm/v3 0.0 1.0 0.0)))
+           (z (rig/quat-turn q (bm/v3 0.0 0.0 1.0)))
+           (c (f64sqrt (f64+ (f64* (bm/v3-x x) (bm/v3-x x)) (f64* (bm/v3-y x) (bm/v3-y x)))))
+           (pitch (bm/m-atan2 (f64- 0.0 (bm/v3-z x)) c))
+           (rad->deg (f64/ 180.0 (bm/pi)))
+           (r0
+             (if (f64< c 1e-8)
+               (let* ((yaw (bm/deg (bm/v3-z prev)))
+                      (ax (f64+ (bm/m-atan2 (f64- 0.0 (bm/v3-y z)) (bm/v3-y y))
+                                (if (f64< (bm/v3-z x) 0.0) yaw (f64- 0.0 yaw)))))
+                 (bm/v3 ax pitch yaw))
+               (bm/v3 (bm/m-atan2 (bm/v3-z y) (bm/v3-z z)) pitch (bm/m-atan2 (bm/v3-y x) (bm/v3-x x)))))
+           (r (bm/v3-scale r0 rad->deg))
+           (a (bm/v3 (wrap-near (bm/v3-x r) (bm/v3-x prev))
+                     (wrap-near (bm/v3-y r) (bm/v3-y prev))
+                     (wrap-near (bm/v3-z r) (bm/v3-z prev))))
+           (b (bm/v3 (wrap-near (f64+ (bm/v3-x r) 180.0) (bm/v3-x prev))
+                     (wrap-near (f64- 180.0 (bm/v3-y r)) (bm/v3-y prev))
+                     (wrap-near (f64+ (bm/v3-z r) 180.0) (bm/v3-z prev)))))
+      (if (not (f64> (bm/v3-len2 (bm/v3-sub a prev)) (bm/v3-len2 (bm/v3-sub b prev)))) a b)))
+
+  (def fbx-model ((f fb/FbxBuf) (id i64) (name str) (kind str)
+                  (parent i64) (home rig/Moved) (cm f64)) -> fb/FbxBuf
+    (let* ((ob (fb/fbx-object f "Model" id name kind))
+           (a (at ob 0))
+           (f1 (fb/fbx-integer (at ob 1) "Version" 232))
+           (pbg (fb/fbx-begin f1 "Properties70"))
+           (p1 (fb/fbx-p-vec (at pbg 1) "Lcl Translation" "Lcl Translation" (bm/v3-scale (rig/moved-by home) cm)))
+           (p2 (fb/fbx-p-vec p1 "Lcl Rotation" "Lcl Rotation" (fbx-angles (rig/moved-q home) (bm/v3-zero))))
+           (p3 (fb/fbx-p-vec p2 "Lcl Scaling" "Lcl Scaling" (rig/moved-s home)))
+           (p4 (if (equal kind "Null") p3 (fb/fbx-p-int p3 "DefaultAttributeIndex" "int" 0)))
+           (p5 (fb/fbx-p-int (fb/fbx-p-int (fb/fbx-p-int p4 "RotationOrder" "enum" 0) "RotationActive" "bool" 1) "InheritType" "enum" 1))
+           (f2 (fb/fbx-end (fb/fbx-text (fb/fbx-end p5 (at pbg 0)) "Culling" "CullingOff") a)))
+      (fb/fbx-link f2 id parent "")))
+
+  (def- layers-loop ((f fb/FbxBuf) (spans (&vec bex/GlbClip)) (fps i64)
+                     (i i64) (n i64) (acc (list i64))) -> (tuple (vec i64) fb/FbxBuf)
+    (if (fx>= i n)
+      (vec (bb/list-to-vec (reverse acc)) f)
+      (let* ((sp (vec-ref spans i))
+             (sn (bex/glbclip-n sp)))
+        (if (fx< sn 2)
+          (layers-loop f spans fps (fx+ i 1) n (cons 0 acc))
+          (let* ((nm0 (bex/glbclip-name sp))
+                 (nm (if (fx= (len nm0) 0) "clip" nm0))
+                 (stop (fb/fbx-ticks (fx- sn 1) fps))
+                 (rs (fb/fbx-reserve f))
+                 (stack-id (at rs 1))
+                 (ob (fb/fbx-object (at rs 0) "AnimationStack" stack-id nm ""))
+                 (pbg (fb/fbx-begin (at ob 1) "Properties70"))
+                 (f0 (fb/fbx-take (at pbg 1) nm stop))
+                 (p1 (fb/fbx-p-time (fb/fbx-p-time (fb/fbx-p-time (fb/fbx-p-time f0 "LocalStart" 0) "LocalStop" stop)
+                       "ReferenceStart" 0) "ReferenceStop" stop))
+                 (p2 (fb/fbx-p-real (fb/fbx-p-int p1 "BobLoop" "bool" (if (bex/glbclip-loops sp) 1 0))
+                       "BobSpeed" (bex/glbclip-speed sp)))
+                 (f1 (fb/fbx-end (fb/fbx-end p2 (at pbg 0)) (at ob 0)))
+                 (rl (fb/fbx-reserve f1))
+                 (lid (at rl 1))
+                 (lob (fb/fbx-object (at rl 0) "AnimationLayer" lid nm ""))
+                 (lpbg (fb/fbx-begin (at lob 1) "Properties70"))
+                 (f2 (fb/fbx-end (fb/fbx-end (fb/fbx-p-real (at lpbg 1) "Weight" 100.0) (at lpbg 0)) (at lob 0))))
+            (layers-loop (fb/fbx-link f2 lid stack-id "") spans fps (fx+ i 1) n (cons lid acc)))))))
+
+  (def fbx-layers ((f fb/FbxBuf) (spans (&vec bex/GlbClip)) (fps i64)) -> (tuple (vec i64) fb/FbxBuf)
+    (layers-loop f spans fps 0 (vec-len spans) nil))
+
+  (def- channel-name ((axis i64) (scalar str)) -> str
+    (cond
+      ((fx> (len scalar) 0) scalar)
+      ((fx= axis 0) "d|X")
+      ((fx= axis 1) "d|Y")
+      (t "d|Z")))
+
+  (def- curve-node-props ((f fb/FbxBuf) (home bm/V3) (scalar str) (i i64) (cnt i64)) -> fb/FbxBuf
+    (if (fx>= i cnt)
+      f
+      (let* ((pr (fb/fbx-property f (channel-name i scalar) "Number" "" "A")))
+        (curve-node-props (fb/fbx-leaf (fb/fbx-double (at pr 1) (bm/v3-axis home i)) (at pr 0) 1 5)
+          home scalar (fx+ i 1) cnt))))
+
+  (def fbx-curve-node ((f fb/FbxBuf) (layer i64) (target i64) (prop str) (name str)
+                       (home bm/V3) (scalar str)) -> (tuple i64 fb/FbxBuf)
+    (let* ((rs (fb/fbx-reserve f))
+           (id (at rs 1))
+           (ob (fb/fbx-object (at rs 0) "AnimationCurveNode" id name ""))
+           (pbg (fb/fbx-begin (at ob 1) "Properties70"))
+           (cnt (if (fx> (len scalar) 0) 1 3))
+           (f1 (fb/fbx-end (curve-node-props (at pbg 1) home scalar 0 cnt) (at pbg 0)))
+           (f2 (fb/fbx-end f1 (at ob 0))))
+      (vec id (fb/fbx-link (fb/fbx-link f2 id layer "") id target prop))))
+
+  (def- write-key-times! ((sb !strbuf) (keys (&vec (pair i64 f64))) (fps i64) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n)
+      sb
+      (write-key-times! (fb/sb-i64-le! sb (fb/fbx-ticks (car (vec-ref keys i)) fps)) keys fps (fx+ i 1) n)))
+
+  (def- check-key-vals ((f fb/FbxBuf) (keys (&vec (pair i64 f64))) (i i64) (n i64)) -> fb/FbxBuf
+    (if (fx>= i n) f (check-key-vals (fb/fbx-check-f32 f (cdr (vec-ref keys i))) keys (fx+ i 1) n)))
+
+  (def- write-key-vals! ((sb !strbuf) (keys (&vec (pair i64 f64))) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n) sb (write-key-vals! (fb/sb-f32! sb (cdr (vec-ref keys i))) keys (fx+ i 1) n)))
+
+  (def fbx-curve ((f fb/FbxBuf) (node i64) (axis i64) (scalar str) (home f64)
+                  (keys (&vec (pair i64 f64))) (fps i64)) -> fb/FbxBuf
+    (let* ((nk (vec-len keys))
+           (rs (fb/fbx-reserve f))
+           (id (at rs 1))
+           (ob (fb/fbx-object (at rs 0) "AnimationCurve" id "" ""))
+           (f1 (fb/fbx-integer (fb/fbx-number (at ob 1) "Default" home) "KeyVer" 4008))
+           (ta (fb/fbx-array-begin f1 "KeyTime" 108 nk))
+           (f2 (fb/fbx-array-finish (at ta 1) (at ta 0) "KeyTime" (write-key-times! (strbuf-new (fx* nk 8)) keys fps 0 nk)))
+           (f2c (check-key-vals f2 keys 0 nk))
+           (va (fb/fbx-array-begin f2c "KeyValueFloat" 102 nk))
+           (f3 (fb/fbx-array-finish (at va 1) (at va 0) "KeyValueFloat" (write-key-vals! (strbuf-new (fx* nk 4)) keys 0 nk)))
+           (fa (fb/fbx-array-begin f3 "KeyAttrFlags" 105 1))
+           (f4 (fb/fbx-array-finish (at fa 1) (at fa 0) "KeyAttrFlags" (fb/sb-u32-le! (strbuf-new 4) 4)))
+           (da (fb/fbx-array-begin f4 "KeyAttrDataFloat" 102 4))
+           (f5 (fb/fbx-array-finish (at da 1) (at da 0) "KeyAttrDataFloat" (fb/sb-i64-le! (fb/sb-i64-le! (strbuf-new 16) 0) 0)))
+           (ca (fb/fbx-array-begin f5 "KeyAttrRefCount" 105 1))
+           (f6 (fb/fbx-array-finish (at ca 1) (at ca 0) "KeyAttrRefCount" (fb/sb-u32-le! (strbuf-new 4) nk)))
+           (f7 (fb/fbx-end f6 (at ob 0))))
+      (fb/fbx-link f7 id node (channel-name axis scalar))))
+
+  (def- collect-axis-keys ((values (&vec bm/V3)) (axis i64) (scale f64) (i i64) (n i64)
+                           (acc (list (pair i64 f64)))) -> (vec (pair i64 f64))
+    (if (fx>= i n)
+      (bb/list-to-vec (reverse acc))
+      (let* ((x (bm/v3-axis (vec-ref values i) axis))
+             (keep (or (fx= i 0)
+                       (fx= (fx+ i 1) n)
+                       (not (f64= (bm/v3-axis (vec-ref values (fx- i 1)) axis) x))
+                       (not (f64= (bm/v3-axis (vec-ref values (fx+ i 1)) axis) x)))))
+        (collect-axis-keys values axis scale (fx+ i 1) n
+          (if keep (cons (cons i (f64* x scale)) acc) acc)))))
+
+  (def- write-axes-loop ((f fb/FbxBuf) (node i64) (scalar str) (initial bm/V3) (values (&vec bm/V3))
+                         (scale f64) (fps i64) (axis i64) (cnt i64)) -> fb/FbxBuf
+    (if (fx>= axis cnt)
+      f
+      (let* ((keys (collect-axis-keys values axis scale 0 (vec-len values) nil))
+             (f1 (fbx-curve f node axis scalar (f64* (bm/v3-axis initial axis) scale) keys fps)))
+        (write-axes-loop f1 node scalar initial values scale fps (fx+ axis 1) cnt))))
+
+  (def fbx-write-keys ((f fb/FbxBuf) (layer i64) (target i64) (prop str) (short str) (scalar str)
+                       (initial bm/V3) (values (&vec bm/V3)) (scale f64) (fps i64)) -> fb/FbxBuf
+    (let* ((cn (fbx-curve-node f layer target prop short (bm/v3-scale initial scale) scalar))
+           (cnt (if (fx> (len scalar) 0) 1 3)))
+      (write-axes-loop (at cn 1) (at cn 0) scalar initial values scale fps 0 cnt)))
+
+  (def- slice-v3 ((samples (&vec bm/V3)) (start i64) (k i64) (cnt i64) (acc (list bm/V3))) -> (vec bm/V3)
+    (if (fx>= k cnt)
+      (bb/list-to-vec (reverse acc))
+      (slice-v3 samples start (fx+ k 1) cnt (cons (vec-ref samples (fx+ start k)) acc))))
+
+  (def- attribute-loop ((f fb/FbxBuf) (target i64) (prop str) (scalar str) (samples (&vec bm/V3))
+                        (spans (&vec bex/GlbClip)) (layers (&vec i64)) (fps i64) (initial bm/V3)
+                        (i i64) (n i64)) -> fb/FbxBuf
+    (if (fx>= i n)
+      f
+      (let ((layer (vec-ref layers i)))
+        (if (fx= layer 0)
+          (attribute-loop f target prop scalar samples spans layers fps initial (fx+ i 1) n)
+          (let* ((sp (vec-ref spans i))
+                 (vals (slice-v3 samples (bex/glbclip-at sp) 0 (bex/glbclip-n sp) nil)))
+            (attribute-loop (fbx-write-keys f layer target prop prop scalar initial vals 1.0 fps)
+              target prop scalar samples spans layers fps initial (fx+ i 1) n))))))
+
+  (def fbx-attribute ((f fb/FbxBuf) (target i64) (prop str) (scalar str) (samples (&vec bm/V3))
+                      (spans (&vec bex/GlbClip)) (layers (&vec i64)) (fps i64)) -> fb/FbxBuf
+    (if (fx= (vec-len samples) 0)
+      f
+      (attribute-loop f target prop scalar samples spans layers fps (vec-ref samples 0) 0 (vec-len spans))))
+
+  (def- detect-channels ((samples (&vec rig/Moved)) (home rig/Moved)
+                         (i i64) (n i64) (mv bool) (tn bool) (sc bool)) -> (tuple bool bool bool)
+    (if (fx>= i n)
+      (vec mv tn sc)
+      (let* ((m (vec-ref samples i))
+             (mv1 (or mv (f64> (bm/v3-len2 (bm/v3-sub (rig/moved-by m) (rig/moved-by home))) 1e-18)))
+             (dq (rig/quat-mul (rig/moved-q m) (rig/quat-inv (rig/moved-q home))))
+             (tn1 (or tn (f64> (bm/v3-len2 (rig/quat-v dq)) 1e-24)))
+             (sc1 (or sc (f64> (bm/v3-len2 (bm/v3-sub (rig/moved-s m) (rig/moved-s home))) 1e-18))))
+        (if (and mv1 tn1 sc1)
+          (vec mv1 tn1 sc1)
+          (detect-channels samples home (fx+ i 1) n mv1 tn1 sc1)))))
+
+  (def- collect-channel ((samples (&vec rig/Moved)) (start i64) (sn i64) (kind i64)
+                         (k i64) (prev bm/V3) (acc (list bm/V3))) -> (tuple (vec bm/V3) bm/V3)
+    (if (fx>= k sn)
+      (vec (bb/list-to-vec (reverse acc)) prev)
+      (let* ((m (vec-ref samples (fx+ start k)))
+             (cur (cond
+                    ((fx= kind 0) (rig/moved-by m))
+                    ((fx= kind 1) (fbx-angles (rig/moved-q m) prev))
+                    (t (rig/moved-s m)))))
+        (collect-channel samples start sn kind (fx+ k 1) cur (cons cur acc)))))
+
+  (def- angle-gap ((v f64)) -> f64
+    (bm/fabs (bm/deg (f64- v (f64* (bm/f64-round (f64/ v 360.0)) 360.0)))))
+
+  (def- update-span-open ((sp bex/GlbClip) (kind i64) (first-v bm/V3) (last-v bm/V3) (free bool)) -> bex/GlbClip
+    (if (or (not (bex/glbclip-loops sp)) free)
+      sp
+      (let* ((d (bm/v3-sub last-v first-v))
+             (gap (if (fx= kind 1)
+                    (bm/fmax (angle-gap (bm/v3-x d)) (bm/fmax (angle-gap (bm/v3-y d)) (angle-gap (bm/v3-z d))))
+                    (bm/v3-len d))))
+        (bex/make-glbclip
+          (bex/glbclip-name sp) (bex/glbclip-secs sp) (bex/glbclip-loops sp)
+          (bex/glbclip-at sp) (bex/glbclip-n sp) (bex/glbclip-speed sp)
+          (bm/fmax (bex/glbclip-open sp) gap)))))
+
+  (def- animate-span ((f fb/FbxBuf) (target i64) (home rig/Moved) (base bm/V3) (samples (&vec rig/Moved))
+                      (cm f64) (sp bex/GlbClip) (layer i64) (fps i64) (free bool)
+                      (moves bool) (turns bool) (scales bool)) -> (tuple bex/GlbClip fb/FbxBuf)
+    (if (fx= layer 0)
+      (vec sp f)
+      (let* ((start (bex/glbclip-at sp))
+             (sn (bex/glbclip-n sp))
+             (r0 (if moves
+                   (let* ((cv (collect-channel samples start sn 0 0 base nil))
+                          (vals (at cv 0)))
+                     (vec (update-span-open sp 0 (vec-ref vals 0) (at cv 1) free)
+                          (fbx-write-keys f layer target "Lcl Translation" "T" "" (rig/moved-by home) vals cm fps)))
+                   (vec sp f)))
+             (r1 (if turns
+                   (let* ((cv (collect-channel samples start sn 1 0 base nil))
+                          (vals (at cv 0)))
+                     (vec (update-span-open (at r0 0) 1 (vec-ref vals 0) (at cv 1) free)
+                          (fbx-write-keys (at r0 1) layer target "Lcl Rotation" "R" "" base vals 1.0 fps)))
+                   r0)))
+        (if scales
+          (let* ((cv (collect-channel samples start sn 2 0 base nil))
+                 (vals (at cv 0)))
+            (vec (update-span-open (at r1 0) 2 (vec-ref vals 0) (at cv 1) free)
+                 (fbx-write-keys (at r1 1) layer target "Lcl Scaling" "S" "" (rig/moved-s home) vals 1.0 fps)))
+          r1))))
+
+  (def- animate-spans-loop ((f fb/FbxBuf) (target i64) (home rig/Moved) (base bm/V3)
+                            (samples (&vec rig/Moved)) (cm f64) (spans (&vec bex/GlbClip)) (layers (&vec i64))
+                            (fps i64) (free bool) (moves bool) (turns bool) (scales bool)
+                            (i i64) (n i64) (acc (list bex/GlbClip))) -> (tuple (vec bex/GlbClip) fb/FbxBuf)
+    (if (fx>= i n)
+      (vec (bb/list-to-vec (reverse acc)) f)
+      (let ((res (animate-span f target home base samples cm (vec-ref spans i) (vec-ref layers i)
+                   fps free moves turns scales)))
+        (animate-spans-loop (at res 1) target home base samples cm spans layers
+          fps free moves turns scales (fx+ i 1) n (cons (at res 0) acc)))))
+
+  (def fbx-animate ((f fb/FbxBuf) (target i64) (home rig/Moved) (samples (&vec rig/Moved))
+                    (cm f64) (spans (vec bex/GlbClip)) (layers (&vec i64)) (fps i64) (free bool))
+                    -> (tuple (vec bex/GlbClip) fb/FbxBuf)
+    (if (fx= (vec-len samples) 0)
+      (vec spans f)
+      (let* ((base (fbx-angles (rig/moved-q home) (bm/v3-zero)))
+             (ch (detect-channels samples home 0 (vec-len samples) nil nil nil)))
+        (animate-spans-loop f target home base samples cm spans layers fps free
+          (at ch 0) (at ch 1) (at ch 2) 0 (vec-len spans) nil))))
+
+  (def- joint-moved ((rg rig/Rig) (i i64) (rest bool)) -> rig/Moved
+    (let* ((n (vec-len (rig/rig-bones rg)))
+           (k (fxmod i n))
+           (b (rig/rig-get rg k))
+           (up (rig/bone-up b))
+           (par-head (if (fx= up (rig/rig-root)) (bm/v3-zero) (rig/bone-head (rig/rig-get rg up))))
+           (base-by (bm/v3-sub (rig/bone-head b) par-head)))
+      (if rest
+        (fbx-position base-by)
+        (rig/make-moved
+          (if (fx< i n) (rig/bone-q b) (rig/quat-half (rig/bone-q b)))
+          (bm/v3-splat 1.0)
+          (bm/v3-add base-by (rig/bone-mv b))))))
+
+  (def- joint-path ((poses (&vec rig/Rig)) (i i64) (j i64) (np i64) (acc (list rig/Moved))) -> (vec rig/Moved)
+    (if (fx>= j np)
+      (bb/list-to-vec (reverse acc))
+      (joint-path poses i (fx+ j 1) np (cons (joint-moved (vec-ref poses j) i nil) acc))))
+
+  (def- skeleton-loop ((f fb/FbxBuf) (t0 bex/GlbTake) (rg0 rig/Rig) (n i64)
+                       (cm f64) (spans (vec bex/GlbClip)) (layers (&vec i64)) (fps i64)
+                       (named bool) (i i64) (ids (vec i64))) -> (tuple (vec i64) (vec bex/GlbClip) fb/FbxBuf)
+    (if (fx>= i (fx* n 2))
+      (vec ids spans f)
+      (let* ((k (fxmod i n))
+             (bone (rig/rig-get rg0 k))
+             (up (rig/bone-up bone))
+             (parent (if (fx= up (rig/rig-root)) (vec-ref ids 0) (vec-ref ids (fx+ up 1))))
+             (rs (fb/fbx-reserve f))
+             (id (at rs 1))
+             (name (cat (rig/rig-alias rg0 k) (if (fx< i n) "" "_half")))
+             (home (joint-moved rg0 i named))
+             (f1 (fbx-model (at rs 0) id name "LimbNode" parent home cm))
+             (ra (fb/fbx-reserve f1))
+             (attr (at ra 1))
+             (ao (fb/fbx-object (at ra 0) "NodeAttribute" attr name "LimbNode"))
+             (a1 (fb/fbx-text (at ao 1) "TypeFlags" "Skeleton"))
+             (pbg (fb/fbx-begin a1 "Properties70"))
+             (p1 (fb/fbx-p-real (at pbg 1) "Size"
+                   (f64* (bm/v3-len (bm/v3-sub (rig/bone-tail bone) (rig/bone-head bone))) cm)))
+             (f2 (fb/fbx-link (fb/fbx-end (fb/fbx-end p1 (at pbg 0)) (at ao 0)) attr id ""))
+             (poses (bex/glbtake-poses t0))
+             (path (joint-path poses i 0 (vec-len poses) nil))
+             (an (fbx-animate f2 id home path cm spans layers fps (fx= k (rig/rig-base rg0))))
+             (ids1 (bb/list-to-vec (reverse (cons id (reverse (bb/vec-to-list ids)))))))
+        (skeleton-loop (at an 1) t0 rg0 n cm (at an 0) layers fps named (fx+ i 1) ids1))))
+
+  (def fbx-skeleton ((f fb/FbxBuf) (t0 bex/GlbTake) (cm f64) (spans (vec bex/GlbClip))
+                     (layers (&vec i64)) (fps i64)) -> (tuple (vec i64) (vec bex/GlbClip) fb/FbxBuf)
+    (let* ((rg0 (vec-ref (bex/glbtake-poses t0) 0))
+           (n (vec-len (rig/rig-bones rg0)))
+           (rs (fb/fbx-reserve f))
+           (root (at rs 1))
+           (f1 (fbx-model (at rs 0) root "skeleton" "Null" 0 (fbx-position (bm/v3-zero)) cm))
+           (named (fx> (len (bex/glbclip-name (vec-ref spans 0))) 0)))
+      (skeleton-loop f1 t0 rg0 n cm spans layers fps named 0 (vec root))))
+
+  (def- matrix-elems! ((sb !strbuf) (by bm/V3) (i i64)) -> !strbuf
+    (if (fx>= i 16)
+      sb
+      (let ((v (cond
+                 ((and (fx>= i 12) (fx< i 15)) (bm/v3-axis by (fx- i 12)))
+                 ((fx= (fxmod i 5) 0) 1.0)
+                 (t 0.0))))
+        (matrix-elems! (fb/sb-f64! sb v) by (fx+ i 1)))))
+
+  (def- fbx-matrix ((f fb/FbxBuf) (name str) (by bm/V3)) -> fb/FbxBuf
+    (let* ((f0 (fb/fbx-check-f64 (fb/fbx-check-f64 (fb/fbx-check-f64 f (bm/v3-x by)) (bm/v3-y by)) (bm/v3-z by)))
+           (ar (fb/fbx-array-begin f0 name 100 16)))
+      (fb/fbx-array-finish (at ar 1) (at ar 0) name (matrix-elems! (strbuf-new 128) by 0))))
+
+  (def- fbx-bind-node ((f fb/FbxBuf) (id i64) (by bm/V3)) -> fb/FbxBuf
+    (let ((bg (fb/fbx-begin f "PoseNode")))
+      (fb/fbx-end (fbx-matrix (fb/fbx-id (at bg 1) "Node" id) "Matrix" by) (at bg 0))))
+
+  (def- bind-pose-nodes ((f fb/FbxBuf) (ids (&vec i64)) (rg0 rig/Rig) (nb i64) (cm f64)
+                         (i i64) (cnt i64)) -> fb/FbxBuf
+    (if (fx>= i cnt)
+      f
+      (let ((head (bm/v3-scale (rig/bone-head (rig/rig-get rg0 (fxmod i nb))) cm)))
+        (bind-pose-nodes (fbx-bind-node f (vec-ref ids (fx+ i 1)) head) ids rg0 nb cm (fx+ i 1) cnt))))
+
+  (def- share-weight-at ((sh rig/Share) (slot i64)) -> (pair i64 f64)
+    (cond
+      ((fx= slot 0) (cons (rig/share-b0 sh) (rig/share-w0 sh)))
+      ((fx= slot 1) (cons (rig/share-b1 sh) (rig/share-w1 sh)))
+      ((fx= slot 2) (cons (rig/share-b2 sh) (rig/share-w2 sh)))
+      (t (cons (rig/share-b3 sh) (rig/share-w3 sh)))))
+
+  (def- collect-rest-cluster ((rest (&vec rig/Rest)) (ci i64) (i i64) (n i64)
+                              (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
+    (if (fx>= i n)
+      acc
+      (let* ((sh (rig/rest-s (vec-ref rest i)))
+             (a0 (let ((p (share-weight-at sh 0))) (if (and (fx= (car p) ci) (f64> (cdr p) 0.0)) (cons (cons i (cdr p)) acc) acc)))
+             (a1 (let ((p (share-weight-at sh 1))) (if (and (fx= (car p) ci) (f64> (cdr p) 0.0)) (cons (cons i (cdr p)) a0) a0)))
+             (a2 (let ((p (share-weight-at sh 2))) (if (and (fx= (car p) ci) (f64> (cdr p) 0.0)) (cons (cons i (cdr p)) a1) a1)))
+             (a3 (let ((p (share-weight-at sh 3))) (if (and (fx= (car p) ci) (f64> (cdr p) 0.0)) (cons (cons i (cdr p)) a2) a2))))
+        (collect-rest-cluster rest ci (fx+ i 1) n a3))))
+
+  (def- sum-ring-bone ((rest (&vec rig/Rest)) (ring (&vec i64)) (ci i64) (j i64) (rn i64) (acc f64)) -> f64
+    (if (fx>= j rn)
+      acc
+      (let* ((sh (rig/rest-s (vec-ref rest (vec-ref ring j))))
+             (p0 (share-weight-at sh 0)) (p1 (share-weight-at sh 1))
+             (p2 (share-weight-at sh 2)) (p3 (share-weight-at sh 3))
+             (s0 (if (and (fx= (car p0) ci) (f64> (cdr p0) 0.0)) (cdr p0) 0.0))
+             (s1 (if (and (fx= (car p1) ci) (f64> (cdr p1) 0.0)) (cdr p1) 0.0))
+             (s2 (if (and (fx= (car p2) ci) (f64> (cdr p2) 0.0)) (cdr p2) 0.0))
+             (s3 (if (and (fx= (car p3) ci) (f64> (cdr p3) 0.0)) (cdr p3) 0.0)))
+        (sum-ring-bone rest ring ci (fx+ j 1) rn (f64+ acc (f64+ (f64+ s0 s1) (f64+ s2 s3)))))))
+
+  (def- collect-fan-cluster ((rest (&vec rig/Rest)) (fans (&vec (pair i64 (vec i64)))) (ci i64)
+                             (j i64) (fn i64) (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
+    (if (fx>= j fn)
+      acc
+      (let* ((f0 (vec-ref fans j))
+             (ring (cdr f0))
+             (rn (vec-len ring))
+             (tot (if (fx> rn 0) (sum-ring-bone rest ring ci 0 rn 0.0) 0.0)))
+        (collect-fan-cluster rest fans ci (fx+ j 1) fn
+          (if (f64> tot 0.0) (cons (cons (car f0) (f64/ tot (f64 rn))) acc) acc)))))
+
+  (def- write-cluster-idx! ((sb !strbuf) (ws (&vec (pair i64 f64))) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n) sb (write-cluster-idx! (fb/sb-u32-le! sb (car (vec-ref ws i))) ws (fx+ i 1) n)))
+
+  (def- check-cluster-wt ((f fb/FbxBuf) (ws (&vec (pair i64 f64))) (i i64) (n i64)) -> fb/FbxBuf
+    (if (fx>= i n) f (check-cluster-wt (fb/fbx-check-f64 f (cdr (vec-ref ws i))) ws (fx+ i 1) n)))
+
+  (def- write-cluster-wt! ((sb !strbuf) (ws (&vec (pair i64 f64))) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n) sb (write-cluster-wt! (fb/sb-f64! sb (cdr (vec-ref ws i))) ws (fx+ i 1) n)))
+
+  (def- write-clusters-loop ((f fb/FbxBuf) (skin-id i64) (name str) (rest (&vec rig/Rest))
+                             (fans (&vec (pair i64 (vec i64)))) (ids (&vec i64)) (rg0 rig/Rig)
+                             (nb i64) (cm f64) (ci i64) (nc i64)) -> fb/FbxBuf
+    (if (fx>= ci nc)
+      f
+      (let* ((l0 (collect-rest-cluster rest ci 0 (vec-len rest) nil))
+             (l1 (collect-fan-cluster rest fans ci 0 (vec-len fans) l0)))
+        (if (null l1)
+          (write-clusters-loop f skin-id name rest fans ids rg0 nb cm (fx+ ci 1) nc)
+          (let* ((ws (bb/list-to-vec (reverse l1)))
+                 (nw (vec-len ws))
+                 (head (bm/v3-scale (rig/bone-head (rig/rig-get rg0 (fxmod ci nb))) cm))
+                 (rs (fb/fbx-reserve f))
+                 (cid (at rs 1))
+                 (ob (fb/fbx-object (at rs 0) "Deformer" cid name "Cluster"))
+                 (f1 (fb/fbx-integer (at ob 1) "Version" 100))
+                 (ia (fb/fbx-array-begin f1 "Indexes" 105 nw))
+                 (f2 (fb/fbx-array-finish (at ia 1) (at ia 0) "Indexes" (write-cluster-idx! (strbuf-new (fx* nw 4)) ws 0 nw)))
+                 (f2c (check-cluster-wt f2 ws 0 nw))
+                 (wa (fb/fbx-array-begin f2c "Weights" 100 nw))
+                 (f3 (fb/fbx-array-finish (at wa 1) (at wa 0) "Weights" (write-cluster-wt! (strbuf-new (fx* nw 8)) ws 0 nw)))
+                 (f4 (fbx-matrix (fbx-matrix (fbx-matrix f3 "Transform" (bm/v3-neg head)) "TransformLink" head)
+                       "TransformAssociateModel" (bm/v3-zero)))
+                 (f5 (fb/fbx-end f4 (at ob 0)))
+                 (f6 (fb/fbx-link (fb/fbx-link f5 cid skin-id "") (vec-ref ids (fx+ ci 1)) cid "")))
+            (write-clusters-loop f6 skin-id name rest fans ids rg0 nb cm (fx+ ci 1) nc))))))
+
+  (def fbx-skin ((f fb/FbxBuf) (model-id i64) (geo-id i64) (t0 bex/GlbTake) (ids (&vec i64))
+                 (cm f64) (fans (&vec (pair i64 (vec i64))))) -> fb/FbxBuf
+    (match (bex/glbtake-bind t0)
+      (bb/None f)
+      ((bb/Some bind)
+       (let* ((rg0 (vec-ref (bex/glbtake-poses t0) 0))
+              (nb (vec-len (rig/rig-bones rg0)))
+              (nm (bex/glbtake-name t0))
+              (rs (fb/fbx-reserve f))
+              (skin-id (at rs 1))
+              (ob (fb/fbx-object (at rs 0) "Deformer" skin-id nm "Skin"))
+              (f1 (fb/fbx-text (fb/fbx-number (fb/fbx-integer (at ob 1) "Version" 101) "Link_DeformAcuracy" 50.0) "SkinningType" "Linear"))
+              (f2 (fb/fbx-link (fb/fbx-end f1 (at ob 0)) skin-id geo-id ""))
+              (rp (fb/fbx-reserve f2))
+              (pose-id (at rp 1))
+              (po (fb/fbx-object (at rp 0) "Pose" pose-id nm "BindPose"))
+              (p1 (fb/fbx-integer (fb/fbx-integer (fb/fbx-text (at po 1) "Type" "BindPose") "Version" 100)
+                    "NbPoseNodes" (fx+ (vec-len ids) 1)))
+              (p2 (bind-pose-nodes (fbx-bind-node (fbx-bind-node p1 model-id (bm/v3-zero)) (vec-ref ids 0) (bm/v3-zero))
+                    ids rg0 nb cm 0 (fx- (vec-len ids) 1)))
+              (p3 (fb/fbx-end p2 (at po 0))))
+         (write-clusters-loop p3 skin-id nm (rig/bind-rest bind) fans ids rg0 nb cm 0 (fx- (vec-len ids) 1)))))))

@@ -1,0 +1,534 @@
+;;; srgb_convert.aln -- Rewrite linear-light colours in legacy Bob .pipe scripts to sRGB.
+;;; Pure-Alien port of tools/srgb_convert.py (zero external dependencies).
+;;; Core conversion logic is pure; IO capabilities (!io !fs !fs-ro !try) live only at the CLI boundary.
+
+(import bob_base :as bb)
+(import bob_math :as bm)
+
+;; --------------------------------------------------------------------------
+;; Character & token helpers
+;; --------------------------------------------------------------------------
+
+(def mark-line () -> str "# colours: sRGB")
+(def mark-suffix () -> str "# colours: sRGB (tools/srgb_convert.py)")
+
+(def ws-byte-p ((c i64)) -> bool
+  (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13) (fx= c 11) (fx= c 12)))
+
+(def digit-p ((c i64)) -> bool
+  (and (fx>= c 48) (fx<= c 57)))
+
+(def alpha-p ((c i64)) -> bool
+  (or (and (fx>= c 65) (fx<= c 90))
+      (and (fx>= c 97) (fx<= c 122))))
+
+(def word-start-p ((c i64)) -> bool
+  (or (alpha-p c) (fx= c 95)))
+
+(def word-char-p ((c i64)) -> bool
+  (or (alpha-p c) (digit-p c) (fx= c 95)))
+
+(def prev-blocks-word-p ((c i64)) -> bool
+  (or (alpha-p c) (digit-p c) (fx= c 95) (fx= c 46)))
+
+(def any-kw-p ((w str)) -> bool
+  (or (equal w "color")
+      (equal w "color2")
+      (equal w "emissive")
+      (equal w "edge")
+      (equal w "sss_color")
+      (equal w "fog_color")
+      (equal w "sun_color")))
+
+(def sky-kw-p ((w str)) -> bool
+  (or (equal w "top")
+      (equal w "horizon")
+      (equal w "bottom")
+      (equal w "glow")))
+
+(def sky-call-p ((call str)) -> bool
+  (or (equal call "world") (equal call "sky")))
+
+(def skip-ws ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (ws-byte-p (byte s i)))
+    (skip-ws s (fx+ i 1) n)
+    i))
+
+(def skip-word ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (word-char-p (byte s i)))
+    (skip-word s (fx+ i 1) n)
+    i))
+
+(def skip-digits ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (digit-p (byte s i)))
+    (skip-digits s (fx+ i 1) n)
+    i))
+
+(def find-byte ((s str) (ch i64) (i i64) (n i64)) -> i64
+  (cond
+    ((fx>= i n) -1)
+    ((fx= (byte s i) ch) i)
+    (t (find-byte s ch (fx+ i 1) n))))
+
+(def count-nl ((s str) (i i64) (stop i64) (acc i64)) -> i64
+  (let ((lim (let ((sn (len s))) (if (fx> stop sn) sn stop))))
+    (if (fx>= i lim)
+      acc
+      (count-nl s (fx+ i 1) lim (if (fx= (byte s i) 10) (fx+ acc 1) acc)))))
+
+(def match-paren ((s str) (i i64) (n i64) (depth i64)) -> i64
+  (if (fx>= i n)
+    n
+    (let* ((c (byte s i))
+           (nd (cond
+                 ((fx= c 40) (fx+ depth 1))
+                 ((fx= c 41) (fx- depth 1))
+                 (t depth))))
+      (if (fx= nd 0)
+        i
+        (match-paren s (fx+ i 1) n nd)))))
+
+;; Matches -?(\d+\.?\d*|\.\d+)([eE][-+]?\d+)? at s[pos..), returning end index or -1.
+(def match-num-at ((s str) (pos i64) (n i64)) -> i64
+  (let* ((i0 (if (and (fx< pos n) (fx= (byte s pos) 45)) (fx+ pos 1) pos))
+         (i1 (cond
+               ((fx>= i0 n) -1)
+               ((digit-p (byte s i0))
+                (let ((d1 (skip-digits s i0 n)))
+                  (if (and (fx< d1 n) (fx= (byte s d1) 46))
+                    (skip-digits s (fx+ d1 1) n)
+                    d1)))
+               ((fx= (byte s i0) 46)
+                (let ((d2 (skip-digits s (fx+ i0 1) n)))
+                  (if (fx> d2 (fx+ i0 1)) d2 -1)))
+               (t -1))))
+    (cond
+      ((fx< i1 0) -1)
+      ((and (fx< i1 n) (or (fx= (byte s i1) 101) (fx= (byte s i1) 69)))
+       (let* ((e0 (fx+ i1 1))
+              (e1 (if (and (fx< e0 n) (or (fx= (byte s e0) 45) (fx= (byte s e0) 43)))
+                    (fx+ e0 1)
+                    e0))
+              (e2 (skip-digits s e1 n)))
+         (if (fx> e2 e1) e2 i1)))
+      (t i1))))
+
+;; Equivalent to re.compile(r"\s*-?(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?\s*$").match(it).
+(def match-num-full-p ((it str)) -> bool
+  (let* ((n (len it))
+         (a (skip-ws it 0 n))
+         (b (match-num-at it a n)))
+    (if (fx< b 0)
+      nil
+      (fx= (skip-ws it b n) n))))
+
+;; Matches "[^"\n]*" or '[^'\n]*' at s[pos..), returning end index or -1.
+(def match-str-at ((s str) (pos i64) (n i64)) -> i64
+  (if (fx>= pos n)
+    -1
+    (let ((q (byte s pos)))
+      (if (not (or (fx= q 34) (fx= q 39)))
+        -1
+        (scan-str-end s q (fx+ pos 1) n)))))
+
+(def scan-str-end ((s str) (q i64) (i i64) (n i64)) -> i64
+  (cond
+    ((fx>= i n) -1)
+    ((fx= (byte s i) 10) -1)
+    ((fx= (byte s i) q) (fx+ i 1))
+    (t (scan-str-end s q (fx+ i 1) n))))
+
+;; Skip (\s|#.*\n)* for MORE regex.
+(def skip-ws-and-comments ((s str) (i i64) (n i64)) -> i64
+  (cond
+    ((fx>= i n) i)
+    ((ws-byte-p (byte s i)) (skip-ws-and-comments s (fx+ i 1) n))
+    ((fx= (byte s i) 35)
+     (let ((nl (find-byte s 10 (fx+ i 1) n)))
+       (if (fx< nl 0) i (skip-ws-and-comments s (fx+ nl 1) n))))
+    (t i)))
+
+(def match-kw-boundary ((s str) (i i64) (n i64) (kw str)) -> bool
+  (let ((klen (len kw)))
+    (cond
+      ((fx> (fx+ i klen) n) nil)
+      ((not (string-eq-at s i kw)) nil)
+      (t
+       (let ((after (fx+ i klen)))
+         (or (fx>= after n) (not (word-char-p (byte s after)))))))))
+
+;; Equivalent to MORE.match(text, pos) where MORE = (\s|#.*\n)*([-+*/%<>=!|\[]|(if|and|or)\b).
+(def more-match-p ((s str) (pos i64) (n i64)) -> bool
+  (let ((i (skip-ws-and-comments s pos n)))
+    (if (fx>= i n)
+      nil
+      (let ((c (byte s i)))
+        (or (fx= c 45) (fx= c 43) (fx= c 42) (fx= c 47) (fx= c 37)
+            (fx= c 60) (fx= c 62) (fx= c 61) (fx= c 33) (fx= c 124)
+            (fx= c 91)
+            (match-kw-boundary s i n "if")
+            (match-kw-boundary s i n "and")
+            (match-kw-boundary s i n "or"))))))
+
+;; Python-style !r string quoting for warning messages.
+(def py-repr-loop ((sb !strbuf) (s str) (q i64) (i i64) (n i64)) -> !strbuf
+  (if (fx>= i n)
+    sb
+    (let ((c (byte s i)))
+      (cond
+        ((fx= c 92) (py-repr-loop (strbuf-push-str! sb "\\\\") s q (fx+ i 1) n))
+        ((fx= c 10) (py-repr-loop (strbuf-push-str! sb "\\n") s q (fx+ i 1) n))
+        ((fx= c 13) (py-repr-loop (strbuf-push-str! sb "\\r") s q (fx+ i 1) n))
+        ((fx= c 9) (py-repr-loop (strbuf-push-str! sb "\\t") s q (fx+ i 1) n))
+        ((fx= c q)
+         (let (((s1 !strbuf) (strbuf-push-byte! sb 92)))
+           (py-repr-loop (strbuf-push-byte! s1 c) s q (fx+ i 1) n)))
+        (t (py-repr-loop (strbuf-push-byte! sb c) s q (fx+ i 1) n))))))
+
+(def has-byte-p ((s str) (ch i64) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) nil)
+    ((fx= (byte s i) ch) t)
+    (t (has-byte-p s ch (fx+ i 1) n))))
+
+(def py-repr ((s str)) -> str
+  (let* ((n (len s))
+         (use-dbl (and (has-byte-p s 39 0 n) (not (has-byte-p s 34 0 n))))
+         (q (if use-dbl 34 39))
+         ((sb0 !strbuf) (strbuf-push-byte! (strbuf-new (fx+ n 4)) q))
+         ((sb1 !strbuf) (py-repr-loop sb0 s q 0 n)))
+    (strbuf-to-str (strbuf-push-byte! sb1 q))))
+
+;; --------------------------------------------------------------------------
+;; Linear -> sRGB conversion (exact banker's rounding matching Python round)
+;; --------------------------------------------------------------------------
+
+;; Round x to nearest integer using IEEE-754 round-half-to-even (matching Python round()).
+(def round-half-even-i64 ((x f64)) -> i64
+  (let* ((neg (f64< x 0.0))
+         (ax (if neg (bb/f64-neg x) x))
+         (fl (f64-floor ax))
+         (frac (f64- ax fl))
+         (fi (bb/safe-f64->i64 fl))
+         (ri (cond
+               ((f64< frac 0.5) fi)
+               ((f64> frac 0.5) (fx+ fi 1))
+               ((fx= (fxand fi 1) 0) fi)
+               (t (fx+ fi 1)))))
+    (if neg (fx- 0 ri) ri)))
+
+(def lin-to-srgb-f64 ((c f64)) -> f64
+  (if (or (f64< c 0.0031308) (f64= c 0.0031308))
+    (f64* 12.92 c)
+    (f64- (f64* 1.055 (bm/m-pow c (f64/ 1.0 2.4))) 0.055)))
+
+(def srgb-to-lin-f64 ((x f64)) -> f64
+  (if (or (f64< x 0.04045) (f64= x 0.04045))
+    (f64/ x 12.92)
+    (bm/m-pow (f64/ (f64+ x 0.055) 1.055) 2.4)))
+
+(def trim-trailing-zeros ((s str) (n i64)) -> i64
+  (if (and (fx> n 0) (fx= (byte s (fx- n 1)) 48))
+    (trim-trailing-zeros s (fx- n 1))
+    n))
+
+(def push-zeros ((sb !strbuf) (k i64)) -> !strbuf
+  (if (fx<= k 0) sb (push-zeros (strbuf-push-byte! sb 48) (fx- k 1))))
+
+(def fmt-10k ((v i64)) -> str
+  (if (fx= v 0)
+    "0"
+    (let* ((neg (fx< v 0))
+           (av (if neg (fx- 0 v) v))
+           (whole (/ av 10000))
+           (wi (if (fixnump whole) whole 0))
+           (frac (mod av 10000))
+           (fi (if (fixnump frac) frac 0))
+           (fstr (number-to-string fi))
+           (pad (fx- 4 (len fstr)))
+           ((sb0 !strbuf) (strbuf-new 24))
+           ((sb1 !strbuf) (if neg (strbuf-push-byte! sb0 45) sb0))
+           ((sb2 !strbuf) (strbuf-push-str! sb1 (number-to-string wi))))
+      (if (fx= fi 0)
+        (strbuf-to-str sb2)
+        (let* ((raw (strbuf-to-str (strbuf-push-str! (push-zeros (strbuf-push-byte! sb2 46) pad) fstr)))
+               (n1 (trim-trailing-zeros raw (len raw)))
+               (n2 (if (and (fx> n1 0) (fx= (byte raw (fx- n1 1)) 46)) (fx- n1 1) n1)))
+          (sub raw 0 n2))))))
+
+(def srgb-str ((c f64)) -> str
+  (let ((s (lin-to-srgb-f64 c)))
+    (if (or (not (bb/f64-finite-p s)) (f64> (bb/f64-abs s) 1.0e11))
+      (bb/fmt-f64 s)
+      (let* ((r3 (round-half-even-i64 (f64* s 1000.0)))
+             (r3f (f64/ (f64 r3) 1000.0))
+             (use4 (and (f64> c 0.0)
+                        (f64> (bb/f64-abs (f64- (srgb-to-lin-f64 r3f) c))
+                              (f64* 0.01 c))))
+             (v10k (if use4 (round-half-even-i64 (f64* s 10000.0)) (fx* r3 10))))
+        (fmt-10k v10k)))))
+
+;; --------------------------------------------------------------------------
+;; Argument splitting & conversion
+;; --------------------------------------------------------------------------
+
+(def split-args-loop ((s str) (start i64) (i i64) (n i64) (depth i64) (acc (list str))) -> (vec str)
+  (if (fx>= i n)
+    (bb/list-to-vec (reverse (cons (sub s start n) acc)))
+    (let* ((c (byte s i))
+           (nd (cond
+                 ((or (fx= c 40) (fx= c 91)) (fx+ depth 1))
+                 ((or (fx= c 41) (fx= c 93)) (fx- depth 1))
+                 (t depth))))
+      (if (and (fx= c 44) (fx= depth 0))
+        (split-args-loop s (fx+ i 1) (fx+ i 1) n depth (cons (sub s start i) acc))
+        (split-args-loop s start (fx+ i 1) n nd acc)))))
+
+(def split-args ((s str)) -> (vec str)
+  (split-args-loop s 0 0 (len s) 0 nil))
+
+(def str-lead-end ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (ws-byte-p (byte s i)))
+    (str-lead-end s (fx+ i 1) n)
+    i))
+
+(def str-trail-start ((s str) (i i64)) -> i64
+  (if (and (fx> i 0) (ws-byte-p (byte s (fx- i 1))))
+    (str-trail-start s (fx- i 1))
+    i))
+
+(def join-comma-loop ((sb !strbuf) (xs (vec str)) (i i64) (n i64)) -> !strbuf
+  (if (fx>= i n)
+    sb
+    (let* (((s1 !strbuf) (if (fx> i 0) (strbuf-push-byte! sb 44) sb))
+           ((s2 !strbuf) (strbuf-push-str! s1 (vec-ref xs i))))
+      (join-comma-loop s2 xs (fx+ i 1) n))))
+
+(def join-comma ((xs (vec str))) -> str
+  (strbuf-to-str (join-comma-loop (strbuf-new 64) xs 0 (vec-len xs))))
+
+(def conv-items-loop ((items (vec str)) (k i64) (i i64) (n i64) (name str) (line i64)
+                      (out (list str)) (warns (list str))) -> (pair (vec str) (list str))
+  (if (fx>= i n)
+    (cons (bb/list-to-vec (reverse out)) warns)
+    (let ((it (vec-ref items i)))
+      (if (and (fx>= i k) (fx< i (fx+ k 3)))
+        (if (match-num-full-p it)
+          (let* ((in (len it))
+                 (ls (str-lead-end it 0 in))
+                 (ts (str-trail-start it in))
+                 (lead (sub it 0 ls))
+                 (trail (sub it ts in))
+                 (num-s (sub it ls ts))
+                 (val (match (bb/parse-f64 num-s)
+                        ((bb/Some v) v)
+                        (bb/None 0.0)))
+                 (conv (cat lead (srgb-str val) trail)))
+            (conv-items-loop items k (fx+ i 1) n name line (cons conv out) warns))
+          (let* ((tr (bb/str-trim it))
+                 (nw (if (fx> (len tr) 0)
+                       (cons (cat name ": line " (number-to-string line)
+                                  ": colour part " (py-repr tr)
+                                  " is an expression, left linear")
+                             warns)
+                       warns)))
+            (conv-items-loop items k (fx+ i 1) n name line (cons it out) nw)))
+        (conv-items-loop items k (fx+ i 1) n name line (cons it out) warns)))))
+
+;; --------------------------------------------------------------------------
+;; Main source scanner matching tools/srgb_convert.py::convert
+;; --------------------------------------------------------------------------
+
+(def match-kw-eq ((s str) (pos i64) (n i64)) -> i64
+  (if (and (fx< pos n) (fx= (byte s pos) 61))
+    (if (and (fx< (fx+ pos 1) n) (fx= (byte s (fx+ pos 1)) 61))
+      -1
+      (skip-ws s (fx+ pos 1) n))
+    -1))
+
+(def convert-kw-non-tuple ((text str) (name str) (n i64) (i i64) (rest i64) (v i64) (word str)
+                           (line i64) (stack (list str)) (sb !strbuf) (warns (list str))) -> (pair str (vec str))
+  (let ((nm (match-num-at text v n)))
+    (if (and (fx>= nm 0) (not (more-match-p text nm n)))
+      (let* ((val (match (bb/parse-f64 (sub text v nm))
+                    ((bb/Some x) x)
+                    (bb/None 0.0)))
+             ((s1 !strbuf) (strbuf-push-slice! sb text i v))
+             ((s2 !strbuf) (strbuf-push-str! s1 (srgb-str val)))
+             (nline (count-nl text i v line)))
+        (convert-loop text name n nm nline stack s2 warns))
+      (let* ((se (match-str-at text v n))
+             (nw (if (or (fx< se 0) (more-match-p text se n))
+                   (cons (cat name ": line " (number-to-string line)
+                              ": " word "= is not plain numbers, left linear")
+                         warns)
+                   warns))
+             ((s1 !strbuf) (strbuf-push-slice! sb text i rest))
+             (nline (count-nl text i rest line)))
+        (if (and (fx< rest n) (fx= (byte text rest) 40))
+          (convert-loop text name n (fx+ rest 1) nline (cons word stack)
+                        (strbuf-push-byte! s1 40) nw)
+          (convert-loop text name n rest nline stack s1 nw))))))
+
+(def convert-loop ((text str) (name str) (n i64) (i i64) (line i64)
+                   (stack (list str)) (sb !strbuf) (warns (list str))) -> (pair str (vec str))
+  (if (fx>= i n)
+    (cons (strbuf-to-str sb) (bb/list-to-vec (reverse warns)))
+    (let ((ch (byte text i)))
+      (cond
+        ;; Line comment #...
+        ((fx= ch 35)
+         (let* ((j0 (find-byte text 10 i n))
+                (j (if (fx< j0 0) n j0))
+                ((s1 !strbuf) (strbuf-push-slice! sb text i j)))
+           (convert-loop text name n j line stack s1 warns)))
+        ;; Double-quoted string literal (matching srgb_convert.py: no escape handling, no line update)
+        ((fx= ch 34)
+         (let* ((j0 (find-byte text 34 (fx+ i 1) n))
+                (j (if (fx< j0 0) (fx- n 1) j0))
+                ((s1 !strbuf) (strbuf-push-slice! sb text i (fx+ j 1))))
+           (convert-loop text name n (fx+ j 1) line stack s1 warns)))
+        ;; Identifier word
+        ((and (word-start-p ch)
+              (or (fx= i 0) (not (prev-blocks-word-p (byte text (fx- i 1))))))
+         (let* ((wend (skip-word text (fx+ i 1) n))
+                (word (sub text i wend))
+                (rest (skip-ws text wend n))
+                (call (if (null stack) "" (car stack)))
+                (v (match-kw-eq text rest n))
+                (has-kw (fx>= v 0))
+                (is-col (or (any-kw-p word)
+                            (and (sky-kw-p word) (sky-call-p call)))))
+           (cond
+             ((and has-kw is-col (not (null stack)))
+              (if (and (fx< v n) (fx= (byte text v) 40))
+                (let ((j (match-paren text v n 0)))
+                  (if (not (more-match-p text (fx+ j 1) n))
+                    (let* ((items (split-args (sub text (fx+ v 1) j)))
+                           (cr (conv-items-loop items 0 0 (vec-len items) name line nil warns))
+                           ((s1 !strbuf) (strbuf-push-slice! sb text i (fx+ v 1)))
+                           ((s2 !strbuf) (strbuf-push-str! s1 (join-comma (car cr))))
+                           ((s3 !strbuf) (strbuf-push-byte! s2 41))
+                           (nline (count-nl text i (fx+ j 1) line)))
+                      (convert-loop text name n (fx+ j 1) nline stack s3 (cdr cr)))
+                    (convert-kw-non-tuple text name n i rest v word line stack sb warns)))
+                (convert-kw-non-tuple text name n i rest v word line stack sb warns)))
+             ((and (equal word "color")
+                   (fx< rest n)
+                   (fx= (byte text rest) 40)
+                   (not has-kw))
+              (let* ((j (match-paren text rest n 0))
+                     (items (split-args (sub text (fx+ rest 1) j)))
+                     (ni (vec-len items))
+                     (k (if (and (fx>= ni 4) (not (match-num-full-p (vec-ref items 0)))) 1 0)))
+                (if (fx>= (fx- ni k) 3)
+                  (let* ((cr (conv-items-loop items k 0 ni name line nil warns))
+                         ((s1 !strbuf) (strbuf-push-slice! sb text i (fx+ rest 1)))
+                         ((s2 !strbuf) (strbuf-push-str! s1 (join-comma (car cr))))
+                         ((s3 !strbuf) (strbuf-push-byte! s2 41))
+                         (nline (count-nl text i (fx+ j 1) line)))
+                    (convert-loop text name n (fx+ j 1) nline stack s3 (cdr cr)))
+                  (let* ((last (if (fx> ni 0) (bb/str-trim (vec-ref items (fx- ni 1))) ""))
+                         (ln (len last))
+                         (se (match-str-at last 0 ln))
+                         (nw (if (and (fx> ln 0) (or (fx< se 0) (more-match-p last se ln)))
+                               (cons (cat name ": line " (number-to-string line)
+                                          ": color() is not called with three plain numbers, left linear")
+                                     warns)
+                               warns))
+                         ((s1 !strbuf) (strbuf-push-slice! sb text i (fx+ rest 1)))
+                         (nline (count-nl text i rest line)))
+                    (convert-loop text name n (fx+ rest 1) nline (cons word stack) s1 nw)))))
+             (t
+              (let* (((s1 !strbuf) (strbuf-push-slice! sb text i rest))
+                     (nline (count-nl text i rest line)))
+                (if (and (fx< rest n) (fx= (byte text rest) 40))
+                  (convert-loop text name n (fx+ rest 1) nline (cons word stack)
+                                (strbuf-push-byte! s1 40) warns)
+                  (convert-loop text name n rest nline stack s1 warns)))))))
+        ;; Plain characters
+        (t
+         (let* ((nstack (cond
+                          ((fx= ch 40) (cons "" stack))
+                          ((and (fx= ch 41) (not (null stack))) (cdr stack))
+                          (t stack)))
+                (nline (if (fx= ch 10) (fx+ line 1) line))
+                ((s1 !strbuf) (strbuf-push-byte! sb ch)))
+           (convert-loop text name n (fx+ i 1) nline nstack s1 warns)))))))
+
+(def convert ((text str) (name str)) -> (pair str (vec str))
+  (let ((n (len text)))
+    (convert-loop text name n 0 1 nil (strbuf-new (fx+ n 16)) nil)))
+
+;; --------------------------------------------------------------------------
+;; CLI boundary (!io !fs !fs-ro !try)
+;; --------------------------------------------------------------------------
+
+(def write-stdout ((s str)) -> i64 !io
+  (sys-fd-write-bytes 1 s 0 (len s)))
+
+(def write-stderr ((s str)) -> i64 !io
+  (sys-fd-write-bytes 2 s 0 (len s)))
+
+(def try-read-file ((path str)) -> (bb/Res str str) (!fs-ro !try)
+  (let ((tr (xa-try (lambda () -> str (read-file path)))))
+    (if (eq (at tr 0) 'ok)
+      (bb/Ok (at tr 1))
+      (bb/Err (cat "cannot read " path)))))
+
+(def try-write-bytes ((path str) (data str)) -> (bb/Res bool str) (!fs !try)
+  (let ((tr (xa-try (lambda () -> bool (bytes-write-file data path 420)))))
+    (if (eq (at tr 0) 'ok)
+      (if (at tr 1) (bb/Ok t) (bb/Err (cat "cannot write " path)))
+      (bb/Err (cat "cannot write " path)))))
+
+(def print-warns ((ws (vec str)) (i i64) (n i64)) -> i64 !io
+  (if (fx>= i n)
+    0
+    (let ((_ (write-stderr (cat "warning: " (vec-ref ws i) "\n"))))
+      (print-warns ws (fx+ i 1) n))))
+
+(def parse-args ((args (list str)) (check bool) (files (list str))) -> (pair bool (list str))
+  (if (null args)
+    (cons check (reverse files))
+    (let ((a (car args)))
+      (if (equal a "--check")
+        (parse-args (cdr args) t files)
+        (parse-args (cdr args) check (cons a files))))))
+
+(def process-files ((files (list str)) (check bool) (todo i64)) -> i64 (!io !fs !fs-ro !try)
+  (if (null files)
+    (if (and check (fx> todo 0)) 1 0)
+    (let ((f (car files)))
+      (match (try-read-file f)
+        ((bb/Err msg)
+         (let ((_ (write-stderr (cat "error: " msg "\n"))))
+           1))
+        ((bb/Ok text)
+          (if (bb/str-has text (mark-line))
+            (process-files (cdr files) check todo)
+            (let* ((res (convert text f))
+                   (new-text (car res))
+                   (warns (cdr res))
+                   (_ (print-warns warns 0 (vec-len warns))))
+              (cond
+                ((equal new-text text) (process-files (cdr files) check todo))
+                (check
+                 (let ((_ (write-stdout (cat f "\n"))))
+                   (process-files (cdr files) check (fx+ todo 1))))
+                (t
+                 (let* ((eol (if (bb/str-has text "\r\n") "\r\n" "\n"))
+                        (body (if (bb/str-ends-with new-text "\n") new-text (cat new-text eol)))
+                        (final (cat body (mark-suffix) eol)))
+                   (match (try-write-bytes f final)
+                     ((bb/Err msg)
+                      (let ((_ (write-stderr (cat "error: " msg "\n"))))
+                        1))
+                     ((bb/Ok _)
+                      (process-files (cdr files) check todo)))))))))))))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !try)
+  (let* ((raw-args (sys-argv))
+         (tail (if (null raw-args) nil (cdr raw-args)))
+         (parsed (parse-args tail nil nil)))
+    (process-files (cdr parsed) (car parsed) 0)))

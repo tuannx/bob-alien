@@ -1,0 +1,1085 @@
+;;; bob_uv.aln -- UV unwrapping, seam-preserving UV transfer/projection, PNG inflate/decode, and mipmapped sampling.
+;;; Pure --caps none --strict-types module matching Bob v1.3 unwrap.rt and uv.rt.
+
+(module bob_uv
+  (export unwrap
+          point-tri-dist
+          Img ImgV3 ImgPng ImgHdr
+          make-img make-img-png make-img-hdr
+          img-p img-w img-h img-px img-sample-at
+          uv-three uv-hold uv-drape uv-soup uv-extract uv-with uv-face uv-transform
+          srgb-to-lin adler32 inflate decode-png
+          img-smaller img-shrink img-sheet img-around img-pixel)
+
+  (import bob_base :as bb)
+  (import bob_math :as bm)
+  (import bob_codec :as bcd)
+  (import bob_mesh :as bms)
+  (import bob_csg_geom :as bcg)
+
+  ;; --------------------------------------------------------------------------
+  ;; Small helpers
+  ;; --------------------------------------------------------------------------
+
+  (def- fx->i64 ((x int)) -> i64
+    (if (fixnump x) x 0))
+
+  (def- i64-div3 ((x i64)) -> i64
+    (fx->i64 (/ x 3)))
+
+  (def- i64-div6 ((x i64)) -> i64
+    (fx->i64 (/ x 6)))
+
+  (def- i64-div-n ((x i64) (d i64)) -> i64
+    (fx->i64 (/ x d)))
+
+  (def- v3-eq ((a bm/V3) (b bm/V3)) -> bool
+    (and (f64= (bm/v3-x a) (bm/v3-x b))
+         (f64= (bm/v3-y a) (bm/v3-y b))
+         (f64= (bm/v3-z a) (bm/v3-z b))))
+
+  (def- v3-get ((xs (&vec bm/V3)) (i i64)) -> bm/V3
+    (if (and (fx>= i 0) (fx< i (vec-len xs)))
+      (vec-ref xs i)
+      (bm/v3-zero)))
+
+  (def- he-next ((h i64)) -> i64
+    (if (fx= (fxmod h 3) 2) (fx- h 2) (fx+ h 1)))
+
+  (def- he-prev ((h i64)) -> i64
+    (if (fx= (fxmod h 3) 0) (fx+ h 2) (fx- h 1)))
+
+  ;; --------------------------------------------------------------------------
+  ;; Part 1: UV Unwrapping (unwrap.rt:1-442)
+  ;; --------------------------------------------------------------------------
+
+  (def- limit-sq () -> f64 1.5625)
+  (def- inv-limit-sq () -> f64 0.64)
+
+  ;; 2D separating-axis test: whether CCW triangles (a0,a1,a2) and (b0,b1,b2) share at most an edge.
+  (def- edge-separates ((p bm/V3) (q bm/V3) (b0 bm/V3) (b1 bm/V3) (b2 bm/V3) (eps f64)) -> bool
+    (let* ((px (bm/v3-x p)) (py (bm/v3-y p))
+           (dx (f64- (bm/v3-x q) px))
+           (dy (f64- (bm/v3-y q) py))
+           (e (f64* eps (f64sqrt (f64+ (f64* dx dx) (f64* dy dy)))))
+           (c0 (f64- (f64* dx (f64- (bm/v3-y b0) py)) (f64* dy (f64- (bm/v3-x b0) px)))))
+      (if (f64> c0 e)
+        nil
+        (let ((c1 (f64- (f64* dx (f64- (bm/v3-y b1) py)) (f64* dy (f64- (bm/v3-x b1) px)))))
+          (if (f64> c1 e)
+            nil
+            (let ((c2 (f64- (f64* dx (f64- (bm/v3-y b2) py)) (f64* dy (f64- (bm/v3-x b2) px)))))
+              (not (f64> c2 e))))))))
+
+  (def- beside-tri ((a0 bm/V3) (a1 bm/V3) (a2 bm/V3) (b0 bm/V3) (b1 bm/V3) (b2 bm/V3) (eps f64)) -> bool
+    (or (edge-separates a0 a1 b0 b1 b2 eps)
+        (edge-separates a1 a2 b0 b1 b2 eps)
+        (edge-separates a2 a0 b0 b1 b2 eps)))
+
+  (def- tris-apart ((a0 bm/V3) (a1 bm/V3) (a2 bm/V3) (b0 bm/V3) (b1 bm/V3) (b2 bm/V3) (eps f64)) -> bool
+    (if (and (f64= eps 0.0) (f64> eps 1.0))
+      (tris-apart a0 a1 a2 b0 b1 b2 eps)
+      (or (beside-tri a0 a1 a2 b0 b1 b2 eps)
+          (beside-tri b0 b1 b2 a0 a1 a2 eps))))
+
+  (def- pgrid-along-ni ((x f64) (cell f64)) -> i64
+    (if (and (f64= cell 0.0) (f64> cell 1.0))
+      (pgrid-along-ni x cell)
+      (bcg/pgrid-along x cell)))
+
+  (def- net-at ((vs (&vec bm/V3)) (ts &i64-vec) (h i64)) -> bm/V3
+    (vec-ref vs (i64-vec-ref ts h)))
+
+  ;; Triangle of half-edge g laid on g: (along-x, height-y, length-z) with scalarized inner math.
+  (def- net-lay ((vs (&vec bm/V3)) (ts &i64-vec) (g i64)) -> bm/V3
+    (if (fx< g 0)
+      (net-lay vs ts 0)
+      (let* ((a (vec-ref vs (i64-vec-ref ts g)))
+             (b (vec-ref vs (i64-vec-ref ts (he-next g))))
+             (c (vec-ref vs (i64-vec-ref ts (he-prev g))))
+             (ax (bm/v3-x a)) (ay (bm/v3-y a)) (az (bm/v3-z a))
+             (ex (f64- (bm/v3-x b) ax))
+             (ey (f64- (bm/v3-y b) ay))
+             (ez (f64- (bm/v3-z b) az))
+             (fx (f64- (bm/v3-x c) ax))
+             (fy (f64- (bm/v3-y c) ay))
+             (fz (f64- (bm/v3-z c) az))
+             (l (f64sqrt (f64+ (f64+ (f64* ex ex) (f64* ey ey)) (f64* ez ez))))
+             (dot-fe (f64+ (f64+ (f64* fx ex) (f64* fy ey)) (f64* fz ez)))
+             (cx (f64- (f64* ey fz) (f64* ez fy)))
+             (cy (f64- (f64* ez fx) (f64* ex fz)))
+             (cz (f64- (f64* ex fy) (f64* ey fx)))
+             (cl (f64sqrt (f64+ (f64+ (f64* cx cx) (f64* cy cy)) (f64* cz cz)))))
+        (bm/v3 (f64/ dot-fe l) (f64/ cl l) l))))
+
+  ;; Where the third corner across half-edge h unfolds in UV plane (zero intermediate V3s).
+  (def- net-unfold ((vs (&vec bm/V3)) (ts &i64-vec) (twin &i64-vec) (uv (&vec bm/V3)) (h i64)) -> bm/V3
+    (if (fx< h 0)
+      (net-unfold vs ts twin uv 0)
+      (let* ((t0 (net-lay vs ts (i64-vec-ref twin h)))
+             (p (vec-ref uv (he-next h)))
+             (q (vec-ref uv h))
+             (dx (f64- (bm/v3-x q) (bm/v3-x p)))
+             (dy (f64- (bm/v3-y q) (bm/v3-y p)))
+             (dz (f64- (bm/v3-z q) (bm/v3-z p)))
+             (dl (f64sqrt (f64+ (f64+ (f64* dx dx) (f64* dy dy)) (f64* dz dz))))
+             (x (f64/ (bm/v3-x t0) (bm/v3-z t0)))
+             (y (f64/ (bm/v3-y t0) dl)))
+        (bm/v3 (f64+ (bm/v3-x p) (f64- (f64* dx x) (f64* dy y)))
+               (f64+ (bm/v3-y p) (f64+ (f64* dy x) (f64* dx y)))
+               (bm/v3-z p)))))
+
+  ;; Scalarized distortion check reusing already-computed `l = (net-lay vs ts g)` (zero V3 allocs!).
+  (def- net-fits-l ((l bm/V3) (u0 bm/V3) (u1 bm/V3) (u2 bm/V3)) -> bool
+    (if (and (f64= (bm/v3-z l) 0.0) (f64> (bm/v3-z l) 1.0))
+      (net-fits-l l u0 u1 u2)
+      (let* ((inv-z (f64/ 1.0 (bm/v3-z l)))
+             (inv-y (f64/ 1.0 (bm/v3-y l)))
+             (lx (bm/v3-x l))
+             (u0x (bm/v3-x u0)) (u0y (bm/v3-y u0)) (u0z (bm/v3-z u0))
+             (sx (f64* (f64- (bm/v3-x u1) u0x) inv-z))
+             (sy (f64* (f64- (bm/v3-y u1) u0y) inv-z))
+             (sz (f64* (f64- (bm/v3-z u1) u0z) inv-z))
+             (tx (f64* (f64- (f64- (bm/v3-x u2) u0x) (f64* sx lx)) inv-y))
+             (ty (f64* (f64- (f64- (bm/v3-y u2) u0y) (f64* sy lx)) inv-y))
+             (tz (f64* (f64- (f64- (bm/v3-z u2) u0z) (f64* sz lx)) inv-y))
+             (s2 (f64+ (f64+ (f64* sx sx) (f64* sy sy)) (f64* sz sz)))
+             (t2 (f64+ (f64+ (f64* tx tx) (f64* ty ty)) (f64* tz tz)))
+             (m (f64* (f64+ s2 t2) 0.5))
+             (d (f64- (f64* sx ty) (f64* sy tx)))
+             (md (f64- (f64* m m) (f64* d d)))
+             (r (f64sqrt (if (f64> md 0.0) md 0.0))))
+        (and (f64> d 0.0)
+             (f64< (f64+ m r) (limit-sq))
+             (f64> (f64- m r) (inv-limit-sq))))))
+
+  (def- middle-fan-walk ((vs (&vec bm/V3)) (ts &i64-vec) (twin &i64-vec) (uv (&vec bm/V3)) (piece &i64-vec)
+                         (g-tri i64) (n i64) (cx f64) (cy f64) (cz f64) (near2 f64) (right bool)
+                         (k i64) (step i64) (sx f64) (sy f64) (sz f64) (cnt f64)) -> (tuple f64 f64 f64 f64)
+    (if (fx>= step 64)
+      (vec sx sy sz cnt)
+      (let ((j (i64-vec-ref twin k)))
+        (if (or (fx< j 0) (fx= (i64-div3 j) g-tri) (not (fx= (i64-vec-ref piece (i64-div3 j)) 0)))
+          (vec sx sy sz cnt)
+          (let* ((p (he-next j))
+                 (q (he-prev j))
+                 (far (if right q p))
+                 (nk (if right p q))
+                 (o (i64-vec-ref twin far)))
+            (if (and (fx>= o 0) (fx= (i64-vec-ref piece (i64-div3 o)) n))
+              (let* ((up (net-unfold vs ts twin uv o))
+                     (dx (f64- (bm/v3-x up) cx))
+                     (dy (f64- (bm/v3-y up) cy))
+                     (dz (f64- (bm/v3-z up) cz))
+                     (d2 (f64+ (f64+ (f64* dx dx) (f64* dy dy)) (f64* dz dz))))
+                (if (not (f64> d2 near2))
+                  (middle-fan-walk vs ts twin uv piece g-tri n cx cy cz near2 right nk (fx+ step 1)
+                    (f64+ sx (bm/v3-x up)) (f64+ sy (bm/v3-y up)) (f64+ sz (bm/v3-z up)) (f64+ cnt 1.0))
+                  (middle-fan-walk vs ts twin uv piece g-tri n cx cy cz near2 right nk (fx+ step 1) sx sy sz cnt)))
+              (middle-fan-walk vs ts twin uv piece g-tri n cx cy cz near2 right nk (fx+ step 1) sx sy sz cnt)))))))
+
+  (def- net-middle ((vs (&vec bm/V3)) (ts &i64-vec) (twin &i64-vec) (uv (&vec bm/V3)) (piece &i64-vec)
+                    (h i64) (n i64) (c bm/V3) (near f64)) -> bm/V3
+    (let* ((g (i64-vec-ref twin h))
+           (g-tri (i64-div3 g))
+           (cx (bm/v3-x c)) (cy (bm/v3-y c)) (cz (bm/v3-z c))
+           (near2 (f64* near near))
+           (r0 (middle-fan-walk vs ts twin uv piece g-tri n cx cy cz near2 nil (he-next g) 0 cx cy cz 1.0))
+           (r1 (middle-fan-walk vs ts twin uv piece g-tri n cx cy cz near2 t (he-prev g) 0
+                 (at r0 0) (at r0 1) (at r0 2) (at r0 3)))
+           (inv (f64/ 1.0 (at r1 3))))
+      (bm/v3 (f64* (at r1 0) inv) (f64* (at r1 1) inv) (f64* (at r1 2) inv))))
+
+  ;; Spatial cell hash matching unwrap.rt:168.
+  (def- cell-bucket-key ((x i64) (y i64) (mask i64)) -> i64
+    (let* ((hy (bm/hash32 (u64-and y 4294967295)))
+           (h (bm/hash32 (u64-xor (u64-and x 4294967295) hy))))
+      (fxand (fx->i64 h) mask)))
+
+  (def- bucket-clear-p ((ts-list (list i64)) (piece &i64-vec) (uv (&vec bm/V3)) (n i64)
+                        (u0 bm/V3) (u1 bm/V3) (u2 bm/V3) (eps f64)) -> bool
+    (if (null ts-list)
+      t
+      (let ((t0 (car ts-list)))
+        (if (not (fx= (i64-vec-ref piece t0) n))
+          (bucket-clear-p (cdr ts-list) piece uv n u0 u1 u2 eps)
+          (let ((o (fx* t0 3)))
+            (if (tris-apart u0 u1 u2 (vec-ref uv o) (vec-ref uv (fx+ o 1)) (vec-ref uv (fx+ o 2)) eps)
+              (bucket-clear-p (cdr ts-list) piece uv n u0 u1 u2 eps)
+              nil))))))
+
+  ;; Zero-list direct 2D cell grid query and insertion!
+  (def- rect-cells-clear-p ((x0 i64) (x1 i64) (y i64) (y1 i64) (x i64) (mask i64)
+                            (cells (&vec (list i64))) (piece &i64-vec) (uv (&vec bm/V3))
+                            (n i64) (u0 bm/V3) (u1 bm/V3) (u2 bm/V3) (eps f64)) -> bool
+    (cond
+      ((fx> y y1) t)
+      ((fx> x x1) (rect-cells-clear-p x0 x1 (fx+ y 1) y1 x0 mask cells piece uv n u0 u1 u2 eps))
+      ((bucket-clear-p (vec-ref cells (cell-bucket-key x y mask)) piece uv n u0 u1 u2 eps)
+       (rect-cells-clear-p x0 x1 y y1 (fx+ x 1) mask cells piece uv n u0 u1 u2 eps))
+      (t nil)))
+
+  (def- rect-cells-insert ((x0 i64) (x1 i64) (y i64) (y1 i64) (x i64) (mask i64)
+                           (tri i64) (cells (!vec (list i64)))) -> (!vec (list i64))
+    (cond
+      ((fx> y y1) cells)
+      ((fx> x x1) (rect-cells-insert x0 x1 (fx+ y 1) y1 x0 mask tri cells))
+      (t
+       (let* ((k (cell-bucket-key x y mask))
+              (cur (vec-ref cells k)))
+         (rect-cells-insert x0 x1 y y1 (fx+ x 1) mask tri (vec-set cells k (cons tri cur)))))))
+
+  ;; Rotate piece to minimum-area upright bounding box (unwrap.rt:204-265).
+  (def- along-dir ((p bm/V3) (d bm/V3)) -> bm/V3
+    (bm/v3 (bm/v3-dot p d) (bm/v3-z (bm/v3-cross d p)) 0.0))
+
+  (def- collect-outline-loop ((got (list i64)) (twin &i64-vec) (piece &i64-vec) (uv (&vec bm/V3))
+                              (ps (list bm/V3)) (qs (list bm/V3))) -> (tuple (vec bm/V3) (vec bm/V3))
+    (if (null got)
+      (vec (bb/list-to-vec (reverse ps)) (bb/list-to-vec (reverse qs)))
+      (let* ((t0 (car got))
+             (pt (i64-vec-ref piece t0))
+             (h0 (fx* t0 3))
+             (h1 (fx+ h0 1))
+             (h2 (fx+ h0 2))
+             (p0 (vec-ref uv h0)) (p1 (vec-ref uv h1)) (p2 (vec-ref uv h2))
+             (o0 (i64-vec-ref twin h0))
+             (b0 (or (fx< o0 0) (not (fx= (i64-vec-ref piece (i64-div3 o0)) pt))
+                     (f64> (f64+ (bm/v3-dist (vec-ref uv (he-next o0)) p0) (bm/v3-dist (vec-ref uv o0) p1)) 0.0)))
+             (ps1 (if b0 (cons p0 ps) ps)) (qs1 (if b0 (cons p1 qs) qs))
+             (o1 (i64-vec-ref twin h1))
+             (b1 (or (fx< o1 0) (not (fx= (i64-vec-ref piece (i64-div3 o1)) pt))
+                     (f64> (f64+ (bm/v3-dist (vec-ref uv (he-next o1)) p1) (bm/v3-dist (vec-ref uv o1) p2)) 0.0)))
+             (ps2 (if b1 (cons p1 ps1) ps1)) (qs2 (if b1 (cons p2 qs1) qs1))
+             (o2 (i64-vec-ref twin h2))
+             (b2 (or (fx< o2 0) (not (fx= (i64-vec-ref piece (i64-div3 o2)) pt))
+                     (f64> (f64+ (bm/v3-dist (vec-ref uv (he-next o2)) p2) (bm/v3-dist (vec-ref uv o2) p0)) 0.0)))
+             (ps3 (if b2 (cons p2 ps2) ps2)) (qs3 (if b2 (cons p0 qs2) qs2)))
+        (collect-outline-loop (cdr got) twin piece uv ps3 qs3))))
+
+  ;; Zero-alloc scalarized 2D extent projection along unit direction (dx, dy).
+  (def- turned-extent-2d ((ps (&vec bm/V3)) (dx f64) (dy f64) (i i64) (np i64)
+                          (lox f64) (loy f64) (hix f64) (hiy f64)) -> (tuple f64 f64 f64 f64)
+    (if (fx>= i np)
+      (vec lox loy hix hiy)
+      (let* ((p (vec-ref ps i))
+             (px (bm/v3-x p)) (py (bm/v3-y p))
+             (ax (f64+ (f64* px dx) (f64* py dy)))
+             (ay (f64- (f64* dx py) (f64* dy px))))
+        (turned-extent-2d ps dx dy (fx+ i 1) np
+          (if (f64< ax lox) ax lox) (if (f64< ay loy) ay loy)
+          (if (f64> ax hix) ax hix) (if (f64> ay hiy) ay hiy)))))
+
+  (def- square-best-dir ((ps (&vec bm/V3)) (qs (&vec bm/V3)) (i i64) (np i64) (step i64)
+                         (best-a f64) (best-dx f64) (best-dy f64)) -> bm/V3
+    (if (fx>= i np)
+      (bm/v3 best-dx best-dy 0.0)
+      (let* ((p (vec-ref ps i)) (q (vec-ref qs i))
+             (vx (f64- (bm/v3-x q) (bm/v3-x p)))
+             (vy (f64- (bm/v3-y q) (bm/v3-y p)))
+             (vl (f64sqrt (f64+ (f64* vx vx) (f64* vy vy))))
+             (dx (if (f64> vl 1.0e-300) (f64/ vx vl) 0.0))
+             (dy (if (f64> vl 1.0e-300) (f64/ vy vl) 0.0))
+             (ex (turned-extent-2d ps dx dy 0 np 1.0e300 1.0e300 -1.0e300 -1.0e300))
+             (sx (f64- (at ex 2) (at ex 0)))
+             (sy (f64- (at ex 3) (at ex 1)))
+             (ar (f64* sx sy)))
+        (if (f64< ar (f64* best-a 0.999999))
+          (if (f64> sx sy)
+            (square-best-dir ps qs (fx+ i step) np step ar (bm/f64-neg dy) dx)
+            (square-best-dir ps qs (fx+ i step) np step ar dx dy))
+          (square-best-dir ps qs (fx+ i step) np step best-a best-dx best-dy)))))
+
+  ;; Compute island orientation + bbox inside a tight arena so outline vecs are freed immediately.
+  (def- island-square-params ((got (list i64)) (twin &i64-vec) (piece &i64-vec) (uv (&vec bm/V3))) -> (tuple bm/V3 bm/V3 bm/V3)
+    (with-arena
+      (let* ((ol (collect-outline-loop got twin piece uv nil nil))
+             (ps (at ol 0))
+             (qs (at ol 1))
+             (np (vec-len ps))
+             (step (fx+ (fxshr np 6) 1))
+             (bd (square-best-dir ps qs 0 np step 1.0e300 0.0 0.0))
+             (ex (turned-extent-2d ps (bm/v3-x bd) (bm/v3-y bd) 0 np 1.0e300 1.0e300 -1.0e300 -1.0e300))
+             (lo (bm/v3 (at ex 0) (at ex 1) 0.0))
+             (sz (bm/v3 (f64- (at ex 2) (at ex 0)) (f64- (at ex 3) (at ex 1)) 0.0)))
+        (vec bd lo sz))))
+
+  (def- apply-square-uv ((got (list i64)) (d bm/V3) (lo bm/V3) (uv (!vec bm/V3))) -> (!vec bm/V3)
+    (if (null got)
+      uv
+      (let* ((h0 (fx* (car got) 3))
+             (h1 (fx+ h0 1))
+             (h2 (fx+ h0 2))
+             ((u1 (!vec bm/V3)) (vec-set uv h0 (bm/v3-sub (along-dir (vec-ref uv h0) d) lo)))
+             ((u2 (!vec bm/V3)) (vec-set u1 h1 (bm/v3-sub (along-dir (vec-ref u1 h1) d) lo)))
+             ((u3 (!vec bm/V3)) (vec-set u2 h2 (bm/v3-sub (along-dir (vec-ref u2 h2) d) lo))))
+        (apply-square-uv (cdr got) d lo u3))))
+
+  ;; Mutual tail-recursive island grower & squarer threading all unique arrays in place!
+  (def- unwrap-grow-loop ((vs (&vec bm/V3)) (ts &i64-vec) (twin &i64-vec) (dir (&vec bm/V3))
+                          (tri-ord &i64-vec) (n i64) (pi i64) (tiny f64) (cell f64) (eps f64) (mask i64)
+                          (piece-id i64) (qf (list i64)) (qb (list i64)) (got (list i64))
+                          (uv (!vec bm/V3)) (piece !i64-vec) (cells (!vec (list i64)))
+                          (pos-k !i64-vec) (pos-v (!vec bm/V3)) (sizes (list bm/V3)))
+    -> (tuple (vec bm/V3) i64-vec (vec bm/V3))
+    (cond
+      ((and (null qf) (null qb))
+       (let* ((sp (island-square-params got twin piece uv))
+              (bd (at sp 0))
+              (lo (at sp 1))
+              (sz (at sp 2))
+              ((uv1 (!vec bm/V3)) (apply-square-uv got bd lo uv)))
+         (unwrap-pieces-loop vs ts twin dir tri-ord n (fx+ pi 1) tiny cell eps mask
+           uv1 piece cells pos-k pos-v (cons sz sizes))))
+      ((null qf)
+       (unwrap-grow-loop vs ts twin dir tri-ord n pi tiny cell eps mask piece-id
+         (reverse qb) nil got uv piece cells pos-k pos-v sizes))
+      (t
+       (let* ((h (car qf))
+              (qf1 (cdr qf))
+              (start (null got))
+              (g (if start h (i64-vec-ref twin h))))
+         (if (or (fx< g 0) (not (fx= (i64-vec-ref piece (i64-div3 g)) 0)))
+           (unwrap-grow-loop vs ts twin dir tri-ord n pi tiny cell eps mask piece-id
+             qf1 qb got uv piece cells pos-k pos-v sizes)
+           (let* ((w (i64-vec-ref ts (he-prev g)))
+                  (l (net-lay vs ts g))
+                  (u0 (if start (bm/v3-zero) (vec-ref uv (he-next h))))
+                  (u1 (if start (bm/v3 (bm/v3-z l) 0.0 0.0) (vec-ref uv h)))
+                  (u2 (if start
+                        (bm/v3 (bm/v3-x l) (bm/v3-y l) 0.0)
+                        (let* ((c0 (net-unfold vs ts twin uv h))
+                               (near (f64* (bm/fmax (bm/fabs (bm/v3-x l)) (bm/v3-y l)) 0.6))
+                               (pk (i64-vec-ref pos-k w))
+                               (old (vec-ref pos-v w)))
+                          (if (and (fx= pk piece-id) (bm/f64<= (bm/v3-dist old c0) near))
+                            old
+                            (net-middle vs ts twin uv piece h piece-id c0 near))))))
+             (if (not (net-fits-l l u0 u1 u2))
+               (unwrap-grow-loop vs ts twin dir tri-ord n pi tiny cell eps mask piece-id
+                 qf1 qb got uv piece cells pos-k pos-v sizes)
+               (let* ((lox (bm/fmin (bm/fmin (bm/v3-x u0) (bm/v3-x u1)) (bm/v3-x u2)))
+                      (loy (bm/fmin (bm/fmin (bm/v3-y u0) (bm/v3-y u1)) (bm/v3-y u2)))
+                      (hix (bm/fmax (bm/fmax (bm/v3-x u0) (bm/v3-x u1)) (bm/v3-x u2)))
+                      (hiy (bm/fmax (bm/fmax (bm/v3-y u0) (bm/v3-y u1)) (bm/v3-y u2)))
+                      (x0 (pgrid-along-ni lox cell))
+                      (x1 (pgrid-along-ni hix cell))
+                      (y0 (pgrid-along-ni loy cell))
+                      (y1 (pgrid-along-ni hiy cell)))
+                 (if (not (rect-cells-clear-p x0 x1 y0 y1 x0 mask cells piece uv piece-id u0 u1 u2 eps))
+                   (unwrap-grow-loop vs ts twin dir tri-ord n pi tiny cell eps mask piece-id
+                     qf1 qb got uv piece cells pos-k pos-v sizes)
+                   (let* ((gtri (i64-div3 g))
+                          (g1 (he-next g))
+                          (g2 (he-prev g))
+                          ((piece1 !i64-vec) (i64-vec-set piece gtri piece-id))
+                          ((cells1 (!vec (list i64))) (rect-cells-insert x0 x1 y0 y1 x0 mask gtri cells))
+                          ((uv1 (!vec bm/V3)) (vec-set (vec-set (vec-set uv g u0) g1 u1) g2 u2))
+                          (v0 (i64-vec-ref ts g))
+                          (v1 (i64-vec-ref ts g1))
+                          (v2 (i64-vec-ref ts g2))
+                          ((pk1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set pos-k v0 piece-id) v1 piece-id) v2 piece-id))
+                          ((pv1 (!vec bm/V3)) (vec-set (vec-set (vec-set pos-v v0 u0) v1 u1) v2 u2))
+                          (qb1 (if start (cons g qb) qb))
+                          (qb2 (cons g2 (cons g1 qb1))))
+                     (unwrap-grow-loop vs ts twin dir tri-ord n pi tiny cell eps mask piece-id
+                       qf1 qb2 (cons gtri got) uv1 piece1 cells1 pk1 pv1 sizes)))))))))))
+
+  (def- unwrap-pieces-loop ((vs (&vec bm/V3)) (ts &i64-vec) (twin &i64-vec) (dir (&vec bm/V3))
+                            (tri-ord &i64-vec) (n i64) (pi i64) (tiny f64) (cell f64) (eps f64) (mask i64)
+                            (uv (!vec bm/V3)) (piece !i64-vec) (cells (!vec (list i64)))
+                            (pos-k !i64-vec) (pos-v (!vec bm/V3)) (sizes (list bm/V3)))
+    -> (tuple (vec bm/V3) i64-vec (vec bm/V3))
+    (if (fx>= pi n)
+      (vec uv piece (bb/list-to-vec (reverse sizes)))
+      (let ((t0 (i64-vec-ref tri-ord pi)))
+        (if (and (fx= (i64-vec-ref piece t0) 0) (f64> (bm/v3-len (vec-ref dir t0)) tiny))
+          (let ((pid (fx+ (length sizes) 1)))
+            (unwrap-grow-loop vs ts twin dir tri-ord n pi tiny cell eps mask pid
+              (list (fx* t0 3)) nil nil uv piece cells pos-k pos-v sizes))
+          (unwrap-pieces-loop vs ts twin dir tri-ord n (fx+ pi 1) tiny cell eps mask
+            uv piece cells pos-k pos-v sizes)))))
+
+  ;; Skyline strip packing (unwrap.rt:270-323), scalarized inner query + per-trial arena.
+  (def- sky-level-y-loop ((sky (&vec bm/V2)) (j i64) (ns i64) (end f64) (y f64)) -> f64
+    (if (or (fx>= j ns) (not (f64< (bm/v2-x (vec-ref sky j)) end)))
+      y
+      (let ((lv (bm/v2-y (vec-ref sky j))))
+        (sky-level-y-loop sky (fx+ j 1) ns end (if (f64> lv y) lv y)))))
+
+  (def- sky-level-loop ((sky (&vec bm/V2)) (j i64) (ns i64) (end f64) (y f64) (low f64)) -> (tuple f64 i64 f64)
+    (if (or (fx>= j ns) (not (f64< (bm/v2-x (vec-ref sky j)) end)))
+      (vec y j low)
+      (let ((lv (bm/v2-y (vec-ref sky j))))
+        (sky-level-loop sky (fx+ j 1) ns end (if (f64> lv y) lv y) lv))))
+
+  (def- sky-level ((sky (&vec bm/V2)) (i i64) (wide f64)) -> (tuple f64 i64 f64)
+    (let ((end (f64* (f64+ (bm/v2-x (vec-ref sky i)) wide) (f64- 1.0 1.0e-12))))
+      (sky-level-loop sky i (vec-len sky) end 0.0 0.0)))
+
+  (def- pack-best-slot ((sky (&vec bm/V2)) (ns i64) (sx f64) (sy f64) (wide f64) (i i64) (lim i64)
+                        (best-y f64) (best-i i64)) -> i64
+    (if (fx>= i lim)
+      best-i
+      (let* ((rot (fx= (fxand i 1) 1))
+             (lw (if rot sy sx))
+             (lh (if rot sx sy))
+             (idx (fxshr i 1))
+             (x0 (bm/v2-x (vec-ref sky idx)))
+             (end (f64* (f64+ x0 lw) (f64- 1.0 1.0e-12)))
+             (y (f64+ (sky-level-y-loop sky idx ns end 0.0) lh)))
+        (if (and (f64< y best-y) (or (fx< i 2) (not (f64> (f64+ x0 lw) wide))))
+          (pack-best-slot sky ns sx sy wide (fx+ i 1) lim y i)
+          (pack-best-slot sky ns sx sy wide (fx+ i 1) lim best-y best-i)))))
+
+  (def- pack-update-sky ((sky (&vec bm/V2)) (from i64) (to i64) (x f64) (y f64) (sx f64) (sy f64)
+                         (wide f64) (last f64) (i i64) (ns i64) (acc (list bm/V2))) -> (vec bm/V2)
+    (if (fx>= i ns)
+      (bb/list-to-vec (reverse acc))
+      (let* ((a1 (if (fx= i from) (cons (bm/v2 x (f64+ y sy)) acc) acc))
+             (a2 (if (or (fx< i from) (fx>= i to)) (cons (vec-ref sky i) a1) a1))
+             (a3 (if (and (fx= (fx+ i 1) to) (f64< (f64+ x sx) wide)) (cons (bm/v2 (f64+ x sx) last) a2) a2)))
+        (pack-update-sky sky from to x y sx sy wide last (fx+ i 1) ns a3))))
+
+  (def- pack-boxes-loop ((sizes (&vec bm/V3)) (ord &i64-vec) (pad f64) (wide f64)
+                         (oi i64) (no i64) (sky (vec bm/V2)) (reach f64) (at-arr (!vec bm/V3)))
+    -> (tuple f64 (vec bm/V3))
+    (if (fx>= oi no)
+      (vec reach at-arr)
+      (let* ((b (i64-vec-ref ord oi))
+             (sb (vec-ref sizes b))
+             (s0x (f64+ (bm/v3-x sb) pad))
+             (s0y (f64+ (bm/v3-y sb) pad))
+             (ns (vec-len sky))
+             (bi (pack-best-slot sky ns s0x s0y wide 0 (fxshl ns 1) 1.0e300 0))
+             (rot (fx= (fxand bi 1) 1))
+             (sx (if rot s0y s0x))
+             (sy (if rot s0x s0y))
+             (sz (if rot 1.0 0.0))
+             (from (fxshr bi 1))
+             (lv (sky-level sky from sx))
+             (y (at lv 0)) (to (at lv 1)) (last (at lv 2))
+             (x (bm/v2-x (vec-ref sky from)))
+             ((at1 (!vec bm/V3)) (vec-set at-arr b (bm/v3 x y sz)))
+             (reach1 (bm/fmax reach (f64- (bm/fmax (f64+ x sx) (f64+ y sy)) pad)))
+             (sky1 (pack-update-sky sky from to x y sx sy wide last 0 ns nil)))
+        (pack-boxes-loop sizes ord pad wide (fx+ oi 1) no sky1 reach1 at1))))
+
+  (def- pack-strips ((sizes (&vec bm/V3)) (ord &i64-vec) (pad f64) (wide f64)) -> (tuple f64 (vec bm/V3))
+    (with-arena
+      (let (((at0 (!vec bm/V3)) (vec-make (vec-len sizes) (bm/v3-zero))))
+        (pack-boxes-loop sizes ord pad wide 0 (i64-vec-len ord) (vec (bm/v2 0.0 0.0)) 0.0 at0))))
+
+  (def- pack-strips-reach ((sizes (&vec bm/V3)) (ord &i64-vec) (pad f64) (wide f64)) -> f64
+    (with-arena
+      (let (((at0 (!vec bm/V3)) (vec-make (vec-len sizes) (bm/v3-zero))))
+        (at (pack-boxes-loop sizes ord pad wide 0 (i64-vec-len ord) (vec (bm/v2 0.0 0.0)) 0.0 at0) 0))))
+
+  (def- pack-try-widths ((sizes (&vec bm/V3)) (ord &i64-vec) (pad f64) (widest f64) (sq-area f64)
+                         (count f64) (k i64) (best-r f64) (best-w f64)) -> (tuple f64 (vec bm/V3))
+    (if (fx> k 11)
+      (pack-strips sizes ord pad best-w)
+      (let* ((wide (bm/fmax (f64+ widest pad)
+                     (f64* (f64+ sq-area (f64* pad count)) (f64+ (f64* (f64 k) 0.06) 0.9))))
+             (r (pack-strips-reach sizes ord pad wide)))
+        (if (f64< r best-r)
+          (pack-try-widths sizes ord pad widest sq-area count (fx+ k 1) r wide)
+          (pack-try-widths sizes ord pad widest sq-area count (fx+ k 1) best-r best-w)))))
+
+  (def- pack-margin-loop ((sizes (&vec bm/V3)) (ord &i64-vec) (margin f64) (widest f64)
+                          (sq-area f64) (count f64) (pad f64) (reach f64) (at-v (vec bm/V3)) (first bool))
+    -> (tuple f64 (vec bm/V3))
+    (cond
+      ((and (not first) (not (f64< pad (f64* margin reach)))) (vec reach at-v))
+      ((or (f64> (f64* pad count) (f64* sq-area 50.0)) (bm/f64>= (f64* margin count) 1.0))
+       (vec reach (vec)))
+      (t
+       (let* ((pad1 (f64* (f64* margin reach) 1.0005))
+              (wr (pack-try-widths sizes ord pad1 widest sq-area count 0 1.0e300 0.0)))
+         (pack-margin-loop sizes ord margin widest sq-area count pad1 (at wr 0) (at wr 1) nil)))))
+
+  ;; Half-edge setup for unwrap.
+  (def- unwrap-edge-keys ((vs (&vec bm/V3)) (ts &i64-vec) (h i64) (nh i64) (keys !i64-vec)
+                          (dir (!vec bm/V3)) (area f64)) -> (tuple i64-vec (vec bm/V3) f64)
+    (if (fx>= h nh)
+      (vec keys dir area)
+      (let* ((u (i64-vec-ref ts h))
+             (v (i64-vec-ref ts (he-next h)))
+             ((k1 !i64-vec) (i64-vec-set keys h (bcg/upkey u v))))
+        (if (fx= (fxmod h 3) 0)
+          (let* ((p (net-at vs ts h))
+                 (d (bm/v3-cross (bm/v3-sub (net-at vs ts (he-next h)) p) (bm/v3-sub (net-at vs ts (he-prev h)) p)))
+                 ((d1 (!vec bm/V3)) (vec-set dir (i64-div3 h) d)))
+            (unwrap-edge-keys vs ts (fx+ h 1) nh k1 d1 (f64+ area (f64* (bm/v3-len d) 0.5))))
+          (unwrap-edge-keys vs ts (fx+ h 1) nh k1 dir area)))))
+
+  (def- twin-run-end ((keys &i64-vec) (ord &i64-vec) (k0 i64) (j i64) (nh i64)) -> i64
+    (if (and (fx< j nh) (fx= (i64-vec-ref keys (i64-vec-ref ord j)) k0))
+      (twin-run-end keys ord k0 (fx+ j 1) nh)
+      j))
+
+  (def- unwrap-link-twins ((ts &i64-vec) (keys &i64-vec) (ord &i64-vec) (dir (&vec bm/V3))
+                           (tight f64) (tiny f64) (i i64) (nh i64) (twin !i64-vec)) -> !i64-vec
+    (if (fx>= i nh)
+      twin
+      (let* ((g (i64-vec-ref ord i))
+             (j (twin-run-end keys ord (i64-vec-ref keys g) (fx+ i 1) nh)))
+        (if (fx= (fx- j i) 2)
+          (let* ((h (i64-vec-ref ord (fx+ i 1)))
+                 (a (vec-ref dir (i64-div3 g)))
+                 (b (vec-ref dir (i64-div3 h)))
+                 (la (bm/v3-len a))
+                 (lb (bm/v3-len b)))
+            (if (and (not (fx= (i64-vec-ref ts g) (i64-vec-ref ts h)))
+                     (f64> (bm/fmin la lb) tiny)
+                     (bm/f64>= (bm/v3-dot a b) (f64* (f64* tight la) lb)))
+              (unwrap-link-twins ts keys ord dir tight tiny j nh
+                (i64-vec-set (i64-vec-set twin g h) h g))
+              (unwrap-link-twins ts keys ord dir tight tiny j nh twin)))
+          (unwrap-link-twins ts keys ord dir tight tiny j nh twin)))))
+
+  (def- unwrap-area-keys ((dir (&vec bm/V3)) (inv-l2 f64) (i i64) (n i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i n)
+      out
+      (let ((k (bm/f64-neg (bm/f64-round (f64* (f64* (bm/v3-len (vec-ref dir i)) inv-l2) 1.0e7)))))
+        (unwrap-area-keys dir inv-l2 (fx+ i 1) n (f64-vec-set out i k)))))
+
+  (def- next-pow2 ((cur i64) (need i64)) -> i64
+    (if (fx< cur need) (next-pow2 (fx* cur 2) need) cur))
+
+  (def- pack-size-keys ((sizes (&vec bm/V3)) (i i64) (ns i64) (widest f64) (ks !f64-vec)) -> (tuple f64 f64-vec)
+    (if (fx>= i ns)
+      (vec widest ks)
+      (let* ((s (vec-ref sizes i))
+             (w1 (bm/fmax widest (bm/v3-x s))))
+        (pack-size-keys sizes (fx+ i 1) ns w1 (f64-vec-set ks i (bm/f64-neg (bm/v3-y s)))))))
+
+  (def- unwrap-emit-out ((vs (&vec bm/V3)) (ts &i64-vec) (uv (&vec bm/V3)) (piece &i64-vec)
+                         (sizes (&vec bm/V3)) (at-v (&vec bm/V3)) (inv-reach f64)
+                         (i i64) (tot i64) (out (!vec bm/V3))) -> (!vec bm/V3)
+    (if (fx>= i tot)
+      out
+      (let* ((t0 (i64-div6 i))
+             (m6 (fxmod i 6))
+             (h (fx+ (fx* t0 3) (fxmod i 3)))
+             (val (if (fx< m6 3)
+                    (net-at vs ts h)
+                    (let ((k (i64-vec-ref piece t0))
+                          (p0 (vec-ref uv h)))
+                      (if (fx= k 0)
+                        p0
+                        (let* ((a (vec-ref at-v (fx- k 1)))
+                               (s (vec-ref sizes (fx- k 1)))
+                               (p1 (if (f64> (bm/v3-z a) 0.0)
+                                     (bm/v3 (f64- (bm/v3-y s) (bm/v3-y p0)) (bm/v3-x p0) 0.0)
+                                     p0))
+                               (p2 (bm/v3-scale (bm/v3-add p1 a) inv-reach)))
+                          (bm/v3 (bm/v3-x p2) (bm/v3-y p2) 1.0)))))))
+        (unwrap-emit-out vs ts uv piece sizes at-v inv-reach (fx+ i 1) tot (vec-set out i val)))))
+
+  ;; Stage 1 of unwrap inside a tight arena so keys/eord/akeys are freed immediately.
+  (def- unwrap-prep ((vs (vec bm/V3)) (ts &i64-vec) (nh i64) (n i64) (angle f64))
+    -> (tuple (vec bm/V3) i64-vec i64-vec f64 f64)
+    (with-arena
+      (let* ((bx (bms/mesh-extent vs))
+             (long (bm/v3-dist (bm/aabb-lo bx) (bm/aabb-hi bx)))
+             ((dir0 (!vec bm/V3)) (vec-make n (bm/v3-zero)))
+             (ek (unwrap-edge-keys vs ts 0 nh (i64-vec-make nh 0) dir0 0.0))
+             (keys (at ek 0))
+             (dir (at ek 1))
+             (area (at ek 2))
+             (eord (bcg/sort-order-i64 keys))
+             (tight (f64- (bm/m-cos (bm/deg angle)) 1.0e-9))
+             (tiny (f64* (f64* long long) 1.0e-10))
+             (twin (unwrap-link-twins ts keys eord dir tight tiny 0 nh (i64-vec-make nh -1)))
+             (akeys (unwrap-area-keys dir (f64/ 1.0 (f64* long long)) 0 n (f64-vec-make n 0.0)))
+             (tord (bcg/sort-order-f64 akeys)))
+        (vec dir twin tord area long))))
+
+  (def unwrap ((m bms/Mesh) (angle f64) (margin f64)) -> (vec bm/V3)
+    (let* ((tm (bms/tri-mesh m))
+           (vs (bms/trimesh-verts tm))
+           (ts (bms/trimesh-tris tm))
+           (nh (i64-vec-len ts))
+           (n (i64-div3 nh)))
+      (if (fx= n 0)
+        (vec)
+        (let* ((pr (unwrap-prep vs ts nh n angle))
+               (dir (at pr 0))
+               (twin (at pr 1))
+               (tord (at pr 2))
+               (area (at pr 3))
+               (long (at pr 4))
+               (tiny (f64* (f64* long long) 1.0e-10))
+               (ncells (next-pow2 64 n))
+               (cell (bm/fmax (f64* (f64sqrt (f64/ area (f64 n))) 2.0) (f64/ long 64.0)))
+               ((uv0 (!vec bm/V3)) (vec-make nh (bm/v3 0.0 0.0 1.0)))
+               ((cells0 (!vec (list i64))) (vec-make ncells nil))
+               ((pv0 (!vec bm/V3)) (vec-make (vec-len vs) (bm/v3-zero)))
+               (gr (unwrap-pieces-loop vs ts twin dir tord n 0 tiny cell (f64* long 1.0e-9)
+                     (fx- ncells 1) uv0 (i64-vec-make n 0) cells0 (i64-vec-make (vec-len vs) 0) pv0 nil))
+               (uv (at gr 0))
+               (piece (at gr 1))
+               (sizes (at gr 2))
+               (ns (vec-len sizes)))
+          (if (fx= ns 0)
+            (let (((out (!vec bm/V3)) (vec-make (fx* n 6) (bm/v3-zero))))
+              (unwrap-emit-out vs ts uv piece sizes (vec) 1.0 0 (fx* n 6) out))
+            (let* ((sk (pack-size-keys sizes 0 ns 0.0 (f64-vec-make ns 0.0)))
+                   (widest (at sk 0))
+                   (sord (bcg/sort-order-f64 (at sk 1)))
+                   (pm (pack-margin-loop sizes sord margin widest (f64sqrt area) (f64sqrt (f64 ns)) 0.0 0.0 (vec) t))
+                   (reach (at pm 0))
+                   (at-v (at pm 1)))
+              (if (fx< (vec-len at-v) ns)
+                (vec)
+                (let* ((tot (fx* n 6))
+                       ((out (!vec bm/V3)) (vec-make tot (bm/v3-zero))))
+                  (unwrap-emit-out vs ts uv piece sizes at-v (f64/ 1.0 reach) 0 tot out)))))))))
+
+  ;; --------------------------------------------------------------------------
+  ;; Part 2: UV Soup Transfer & Projection (uv.rt:1-225, lang.rt::point_tri_dist)
+  ;; --------------------------------------------------------------------------
+
+  (def point-tri-dist ((p bm/V3) (a bm/V3) (b bm/V3) (c bm/V3)) -> f64
+    (bm/point-tri-dist p a b c))
+
+  (def uv-three ((x (&vec bm/V3)) (i i64)) -> (tuple bm/V3 bm/V3 bm/V3)
+    (vec (v3-get x i) (v3-get x (fx+ i 1)) (v3-get x (fx+ i 2))))
+
+  (def- uv-mix ((x0 bm/V3) (x1 bm/V3) (x2 bm/V3) (w bm/V3)) -> bm/V3
+    (bm/v3-add (bm/v3-add (bm/v3-scale x0 (bm/v3-x w)) (bm/v3-scale x1 (bm/v3-y w)))
+               (bm/v3-scale x2 (bm/v3-z w))))
+
+  (def- near-build-boxes ((s (&vec bm/V3)) (i i64) (ns i64) (o i64) (out (!vec bm/Aabb))) -> (!vec bm/Aabb)
+    (if (fx>= i ns)
+      out
+      (let ((bx (bcg/tri-box (v3-get s i) (v3-get s (fx+ i 1)) (v3-get s (fx+ i 2)))))
+        (near-build-boxes s (fx+ i 6) ns (fx+ o 1) (vec-set out o bx)))))
+
+  (def- near-start ((s (&vec bm/V3))) -> (tuple bcg/Grid f64)
+    (let* ((ns (vec-len s))
+           (nt (i64-div6 (fx+ ns 5)))
+           (boxes (if (fx= nt 0)
+                    (vec)
+                    (let (((b0 (!vec bm/Aabb)) (vec-make nt (bm/aabb-empty))))
+                      (near-build-boxes s 0 ns 0 b0))))
+           (g (bcg/grid-new boxes))
+           (eps (bm/fmax (f64* (bm/v3-len (bcg/grid-size g)) 2.0e-6) 1.0e-300)))
+      (vec g eps)))
+
+  (def- near-on ((s (&vec bm/V3)) (j i64) (q bm/V3)) -> bm/V3
+    (if (fx< j 0)
+      (near-on s 0 q)
+      (let* ((p0 (vec-ref s j))
+             (p1 (vec-ref s (fx+ j 1)))
+             (p2 (vec-ref s (fx+ j 2)))
+             (e (bm/v3-sub p1 p0))
+             (f (bm/v3-sub p2 p0))
+             (d (bm/v3-sub q p0))
+             (m0 (bm/v3-cross e f))
+             (m (bm/v3-scale m0 (f64/ 1.0 (bm/fmax (bm/v3-len2 m0) 1.0e-300))))
+             (v (bm/v3-dot (bm/v3-cross d f) m))
+             (w (bm/v3-dot (bm/v3-cross e d) m)))
+        (uv-mix (vec-ref s (fx+ j 3)) (vec-ref s (fx+ j 4)) (vec-ref s (fx+ j 5))
+          (bm/v3 (f64- (f64- 1.0 v) w) v w)))))
+
+  (def- near-check-got ((s (&vec bm/V3)) (got &i64-vec) (q bm/V3) (i i64) (ng i64)
+                        (best-d f64) (best-j i64)) -> (tuple f64 i64)
+    (if (fx>= i ng)
+      (vec best-d best-j)
+      (let* ((j (fx* (i64-vec-ref got i) 6))
+             (d (bm/point-tri-dist q (v3-get s j) (v3-get s (fx+ j 1)) (v3-get s (fx+ j 2)))))
+        (if (f64< d best-d)
+          (near-check-got s got q (fx+ i 1) ng d j)
+          (near-check-got s got q (fx+ i 1) ng best-d best-j)))))
+
+  (def- near-at-loop ((s (&vec bm/V3)) (g bcg/Grid) (q bm/V3) (pad f64) (best-d f64) (best-j i64)) -> i64
+    (if (not (and (f64> best-d pad) (f64< pad 1.0e300)))
+      best-j
+      (let* ((got (bcg/grid-query g q q pad))
+             (r (near-check-got s got q 0 (i64-vec-len got) best-d best-j)))
+        (near-at-loop s g q (f64* pad 4.0) (at r 0) (at r 1)))))
+
+  (def- round-uv-pt ((o bm/V3)) -> bm/V3
+    (let ((k 1.0e7))
+      (bm/v3 (f64/ (bm/f64-round (f64* (bm/v3-x o) k)) k)
+             (f64/ (bm/f64-round (f64* (bm/v3-y o) k)) k)
+             (bm/v3-z o))))
+
+  (def- near-look-corner ((s (&vec bm/V3)) (g bcg/Grid) (eps f64) (j i64) (mid bm/V3) (t0 bm/V3) (q bm/V3)) -> bm/V3
+    (if (fx< j 0)
+      (near-look-corner s g eps 0 mid t0 q)
+      (let* ((ci (near-at-loop s g (bm/v3-lerp q mid 0.02) eps 1.0e300 0))
+             (o0 (near-on s ci q))
+             (far (near-on s j q))
+             (o (if (f64> (bm/v3-len2 (bm/v3-sub o0 far)) (f64+ (f64* (bm/v3-len2 (bm/v3-sub far t0)) 4.0) 1.0e-18))
+                  far
+                  o0)))
+        (round-uv-pt o))))
+
+  (def- soup-same-tri ((s (&vec bm/V3)) (j i64) (c0 bm/V3) (c1 bm/V3) (c2 bm/V3)) -> bool
+    (and (fx< (fx+ j 2) (vec-len s))
+         (v3-eq (vec-ref s j) c0)
+         (v3-eq (vec-ref s (fx+ j 1)) c1)
+         (v3-eq (vec-ref s (fx+ j 2)) c2)))
+
+  (def- uv-soup-loop ((vs (&vec bm/V3)) (ts &i64-vec) (s (&vec bm/V3)) (ti i64) (nt i64)
+                      (j i64) (has-g bool) (g bcg/Grid) (eps f64) (out (!vec bm/V3))) -> (!vec bm/V3)
+    (if (fx>= ti nt)
+      out
+      (let* ((to (fx* ti 3))
+             (o (fx* ti 6))
+             (c0 (v3-get vs (i64-vec-ref ts to)))
+             (c1 (v3-get vs (i64-vec-ref ts (fx+ to 1))))
+             (c2 (v3-get vs (i64-vec-ref ts (fx+ to 2))))
+             ((out1 (!vec bm/V3)) (vec-set (vec-set (vec-set out o c0) (fx+ o 1) c1) (fx+ o 2) c2)))
+        (if (or (fx= (vec-len s) 0) (soup-same-tri s j c0 c1 c2))
+          (let (((out2 (!vec bm/V3))
+                 (vec-set (vec-set (vec-set out1 (fx+ o 3) (v3-get s (fx+ j 3)))
+                                   (fx+ o 4) (v3-get s (fx+ j 4)))
+                          (fx+ o 5) (v3-get s (fx+ j 5)))))
+            (uv-soup-loop vs ts s (fx+ ti 1) nt (fx+ j 6) has-g g eps out2))
+          (let* ((ge (if has-g (vec g eps) (near-start s)))
+                 (g1 (at ge 0))
+                 (eps1 (at ge 1))
+                 (mid (uv-mix c0 c1 c2 (bm/v3-splat (f64/ 1.0 3.0))))
+                 (nj (near-at-loop s g1 mid eps1 1.0e300 0))
+                 (t0 (near-on s nj mid))
+                 (u0 (near-look-corner s g1 eps1 nj mid t0 c0))
+                 (u1 (near-look-corner s g1 eps1 nj mid t0 c1))
+                 (u2 (near-look-corner s g1 eps1 nj mid t0 c2))
+                 ((out2 (!vec bm/V3)) (vec-set (vec-set (vec-set out1 (fx+ o 3) u0) (fx+ o 4) u1) (fx+ o 5) u2)))
+            (uv-soup-loop vs ts s (fx+ ti 1) nt (fx+ nj 6) t g1 eps1 out2))))))
+
+  (def uv-soup ((m bms/Mesh) (uv (vec bm/V3))) -> (vec bm/V3)
+    (with-arena
+      (let* ((tm (bms/tri-mesh m))
+             (vs (bms/trimesh-verts tm))
+             (ts (bms/trimesh-tris tm))
+             (nt (i64-div3 (i64-vec-len ts))))
+        (if (fx= nt 0)
+          (vec)
+          (let (((out (!vec bm/V3)) (vec-make (fx* nt 6) (bm/v3-zero))))
+            (uv-soup-loop vs ts uv 0 nt 0 nil (bcg/grid-new (vec)) 0.0 out))))))
+
+  (def- uv-hold-fill ((soup (&vec bm/V3)) (ts &i64-vec) (i i64) (n i64) (out (!vec bm/V3))) -> (!vec bm/V3)
+    (if (fx>= i n)
+      out
+      (let* ((v (if (fx< (fxmod i 6) 3)
+                  (bm/v3-splat (f64 (i64-vec-ref ts (fx+ (fx* (i64-div6 i) 3) (fxmod i 3)))))
+                  (vec-ref soup i))))
+        (uv-hold-fill soup ts (fx+ i 1) n (vec-set out i v)))))
+
+  (def uv-hold ((m bms/Mesh) (uv (vec bm/V3))) -> (vec bm/V3)
+    (if (fx= (vec-len uv) 0)
+      uv
+      (let* ((soup (uv-soup m uv))
+             (ts (bms/trimesh-tris (bms/tri-mesh m)))
+             (n (vec-len soup))
+             ((out (!vec bm/V3)) (vec-make n (bm/v3-zero))))
+        (uv-hold-fill soup ts 0 n out))))
+
+  (def- uv-drape-fill ((uv (&vec bm/V3)) (vs (&vec bm/V3)) (i i64) (n i64) (out (!vec bm/V3))) -> (!vec bm/V3)
+    (if (fx>= i n)
+      out
+      (let* ((p (vec-ref uv i))
+             (v (if (fx< (fxmod i 6) 3)
+                  (v3-get vs (bb/safe-f64->i64 (bm/v3-x p)))
+                  p)))
+        (uv-drape-fill uv vs (fx+ i 1) n (vec-set out i v)))))
+
+  (def uv-drape ((m bms/Mesh) (uv (vec bm/V3))) -> (vec bm/V3)
+    (let ((n (vec-len uv)))
+      (if (fx= n 0)
+        uv
+        (let* ((vs (bms/trimesh-verts (bms/tri-mesh m)))
+               ((out (!vec bm/V3)) (vec-make n (bm/v3-zero))))
+          (uv-drape-fill uv vs 0 n out)))))
+
+  (def- uv-extract-fill ((soup (&vec bm/V3)) (ti i64) (nt i64) (out (!vec bm/V3))) -> (!vec bm/V3)
+    (if (fx>= ti nt)
+      out
+      (let ((s (fx* ti 6))
+            (d (fx* ti 3)))
+        (uv-extract-fill soup (fx+ ti 1) nt
+          (vec-set (vec-set (vec-set out d (vec-ref soup (fx+ s 3)))
+                            (fx+ d 1) (vec-ref soup (fx+ s 4)))
+                   (fx+ d 2) (vec-ref soup (fx+ s 5)))))))
+
+  (def uv-extract ((m bms/Mesh) (uv (vec bm/V3))) -> (vec bm/V3)
+    (if (fx= (vec-len uv) 0)
+      (vec)
+      (let* ((soup (uv-soup m uv))
+             (nt (i64-div6 (vec-len soup))))
+        (if (fx= nt 0)
+          (vec)
+          (let (((out (!vec bm/V3)) (vec-make (fx* nt 3) (bm/v3-zero))))
+            (uv-extract-fill soup 0 nt out))))))
+
+  (def- copy-v3-into ((dst (!vec bm/V3)) (src (&vec bm/V3)) (off i64) (i i64) (n i64)) -> (!vec bm/V3)
+    (if (fx>= i n) dst (copy-v3-into (vec-set dst (fx+ off i) (vec-ref src i)) src off (fx+ i 1) n)))
+
+  (def uv-with ((a bms/Mesh) (uv-a (vec bm/V3)) (b bms/Mesh) (uv-b (vec bm/V3))) -> (vec bm/V3)
+    (if (and (fx= (vec-len uv-a) 0) (fx= (vec-len uv-b) 0))
+      (vec)
+      (let* ((sa (uv-soup a uv-a))
+             (sb (uv-soup b uv-b))
+             (na (vec-len sa))
+             (nb (vec-len sb))
+             ((out (!vec bm/V3)) (vec-make (fx+ na nb) (bm/v3-zero)))
+             ((o1 (!vec bm/V3)) (copy-v3-into out sa 0 0 na)))
+        (copy-v3-into o1 sb na 0 nb))))
+
+  (def- uv-face-ok-p ((g (&vec i64)) (nvt i64) (i i64) (k i64)) -> bool
+    (cond
+      ((fx>= i k) t)
+      ((and (fx>= (vec-ref g i) 0) (fx< (vec-ref g i) nvt)) (uv-face-ok-p g nvt (fx+ i 1) k))
+      (t nil)))
+
+  (def- uv-face-fill ((f (&vec i64)) (g (&vec i64)) (vs (&vec bm/V3)) (vt (&vec bm/V3)) (ok bool)
+                      (i i64) (tot i64) (out (!vec bm/V3))) -> (!vec bm/V3)
+    (if (fx>= i tot)
+      out
+      (let* ((m3 (fxmod i 3))
+             (c (if (fx= m3 0) 0 (fx+ (i64-div6 i) m3)))
+             (v (cond
+                  ((fx< (fxmod i 6) 3) (v3-get vs (vec-ref f c)))
+                  (ok (v3-get vt (vec-ref g c)))
+                  (t (bm/v3-zero)))))
+        (uv-face-fill f g vs vt ok (fx+ i 1) tot (vec-set out i v)))))
+
+  (def uv-face ((f (vec i64)) (g (vec i64)) (vs (vec bm/V3)) (vt (vec bm/V3))) -> (vec bm/V3)
+    (let ((kf (vec-len f)))
+      (if (fx< kf 3)
+        (vec)
+        (let* ((ok (and (fx= kf (vec-len g)) (uv-face-ok-p g (vec-len vt) 0 kf)))
+               (tot (fx* (fx- kf 2) 6))
+               ((out (!vec bm/V3)) (vec-make tot (bm/v3-zero))))
+          (uv-face-fill f g vs vt ok 0 tot out)))))
+
+  (def- uv-xform-fill ((uv (&vec bm/V3)) (xf bm/Mat) (i i64) (n i64) (out (!vec bm/V3))) -> (!vec bm/V3)
+    (if (fx>= i n)
+      out
+      (let* ((p (vec-ref uv i))
+             (v (if (fx< (fxmod i 6) 3) (bm/mat-pt xf p) p)))
+        (uv-xform-fill uv xf (fx+ i 1) n (vec-set out i v)))))
+
+  (def uv-transform ((uv (vec bm/V3)) (xf bm/Mat)) -> (vec bm/V3)
+    (let ((n (vec-len uv)))
+      (if (fx= n 0)
+        uv
+        (let (((out (!vec bm/V3)) (vec-make n (bm/v3-zero))))
+          (uv-xform-fill uv xf 0 n out)))))
+
+  ;; --------------------------------------------------------------------------
+  ;; Part 3: Compact Img ADT, bob_codec Delegations, Mipmaps & Sampling (uv.rt:227-473)
+  ;; --------------------------------------------------------------------------
+
+  ;; Compact image representation supporting legacy V3 mipmaps + zero-copy PNG u8-vec & HDR f32-vec.
+  (data Img
+    (ImgV3 (w i64) (h i64) (px (vec bm/V3)))
+    (ImgPng (png bcd/PngImg) (lut f64-vec))
+    (ImgHdr (hdr bcd/HdrImg)))
+
+  (def make-img ((w i64) (h i64) (px (vec bm/V3))) -> Img
+    (ImgV3 w h px))
+
+  (def make-img-png ((im bcd/PngImg)) -> Img
+    (ImgPng im (if (bcd/pngimg-srgb im) (bcd/srgb-u8-lut) (f64-vec-make 0 0.0))))
+
+  (def make-img-hdr ((im bcd/HdrImg)) -> Img
+    (ImgHdr im))
+
+  (def img-w ((im Img)) -> i64
+    (match im
+      ((ImgV3 w _ _) w)
+      ((ImgPng p _) (bcd/pngimg-w p))
+      ((ImgHdr h) (bcd/hdrimg-w h))))
+
+  (def img-h ((im Img)) -> i64
+    (match im
+      ((ImgV3 _ h _) h)
+      ((ImgPng p _) (bcd/pngimg-h p))
+      ((ImgHdr h) (bcd/hdrimg-h h))))
+
+  (def img-px ((im Img)) -> (vec bm/V3)
+    (match im
+      ((ImgV3 _ _ px) px)
+      ((ImgPng p _) (bb/opt-unwrap-or (bcd/pngimg-to-v3-vec p) (vec)))
+      ((ImgHdr h) (bb/opt-unwrap-or (bcd/hdrimg-to-v3-vec h) (vec)))))
+
+  ;; Sample linear RGB pixel at flat index `idx` without expanding huge images to (vec V3).
+  (def img-sample-at ((im Img) (idx i64)) -> bm/V3
+    (match im
+      ((ImgV3 _ _ px) (v3-get px idx))
+      ((ImgPng p lut)
+       (let* ((rgb (bcd/pngimg-rgb p))
+              (o (fx* idx 3)))
+         (if (or (fx< idx 0) (fx>= (fx+ o 2) (u8-vec-len rgb)))
+           (bm/v3-zero)
+           (let ((r (u8-vec-ref rgb o))
+                 (g (u8-vec-ref rgb (fx+ o 1)))
+                 (b (u8-vec-ref rgb (fx+ o 2))))
+             (if (bcd/pngimg-srgb p)
+               (bm/v3 (f64-vec-ref lut r) (f64-vec-ref lut g) (f64-vec-ref lut b))
+               (bm/v3 (f64/ (f64 r) 255.0) (f64/ (f64 g) 255.0) (f64/ (f64 b) 255.0)))))))
+      ((ImgHdr h)
+       (let* ((px (bcd/hdrimg-px h))
+              (o (fx* idx 3)))
+         (if (or (fx< idx 0) (fx>= (fx+ o 2) (f32-vec-len px)))
+           (bm/v3-zero)
+           (bm/v3 (f32-vec-ref px o) (f32-vec-ref px (fx+ o 1)) (f32-vec-ref px (fx+ o 2))))))))
+
+  (def srgb-to-lin ((c bm/V3)) -> bm/V3
+    (bcd/srgb-to-lin c))
+
+  (def adler32 ((b &u8-vec)) -> i64
+    (bcd/adler32 b))
+
+  (def inflate ((b u8-vec) (size i64)) -> u8-vec
+    (bb/opt-unwrap-or (bcd/inflate-raw-at b 2 (u8-vec-len b) size) (u8-vec-make 0 0)))
+
+  (def decode-png ((b u8-vec) (srgb bool)) -> (bb/Opt Img)
+    (match (bcd/decode-png b srgb)
+      (bb/None (bb/None))
+      ((bb/Some im) (bb/Some (make-img-png im)))))
+
+  ;; Mipmaps and bilinear/trilinear repeating lookup (uv.rt:425-473).
+  (def img-smaller ((at i64) (w i64) (h i64)) -> (tuple i64 i64 i64)
+    (let ((nw (fxshr w 1))
+          (nh (fxshr h 1)))
+      (vec (fx+ at (fx* w h)) (if (fx> nw 1) nw 1) (if (fx> nh 1) nh 1))))
+
+  (def- mip-total-px ((w i64) (h i64) (acc i64)) -> i64
+    (let ((acc1 (fx+ acc (fx* w h))))
+      (if (and (fx<= w 1) (fx<= h 1))
+        acc1
+        (let ((nw (let ((x (fxshr w 1))) (if (fx> x 1) x 1)))
+              (nh (let ((x (fxshr h 1))) (if (fx> x 1) x 1))))
+          (mip-total-px nw nh acc1)))))
+
+  (def- wrap-coord ((v f64) (dim i64)) -> i64
+    (let ((i (fxmod (bb/safe-f64->i64-floor v) dim)))
+      (if (fx< i 0) (fx+ i dim) i)))
+
+  (def- pixel-px ((px (&vec bm/V3)) (at i64) (w i64) (h i64) (x f64) (y f64)) -> bm/V3
+    (if (or (fx<= w 0) (fx<= h 0))
+      (bm/v3-zero)
+      (let* ((xi1 (wrap-coord x w))
+             (yi1 (wrap-coord y h))
+             (idx (fx+ (fx+ at (fx* yi1 w)) xi1))
+             (last (let ((n (vec-len px))) (if (fx> n 0) (fx- n 1) 0))))
+        (v3-get px (if (fx< idx last) idx last)))))
+
+  (def- around-px ((px (&vec bm/V3)) (at i64) (w i64) (h i64) (u f64) (v f64)) -> bm/V3
+    (let* ((fw (f64 w))
+           (fh (f64 h))
+           (x (f64- (f64+ (f64* (f64- u (f64-floor u)) fw) fw) 0.5))
+           (y (f64- (f64+ (f64* (f64- (f64+ (f64-floor v) 1.0) v) fh) fh) 0.5))
+           (s (f64- x (f64-floor x)))
+           (x1 (f64+ x 1.0))
+           (y1 (f64+ y 1.0))
+           (c0 (bm/v3-lerp (pixel-px px at w h x y) (pixel-px px at w h x1 y) s))
+           (c1 (bm/v3-lerp (pixel-px px at w h x y1) (pixel-px px at w h x1 y1) s)))
+      (bm/v3-lerp c0 c1 (f64- y (f64-floor y)))))
+
+  (def img-pixel ((im Img) (at i64) (w i64) (h i64) (x f64) (y f64)) -> bm/V3
+    (if (or (fx<= w 0) (fx<= h 0))
+      (bm/v3-zero)
+      (match im
+        ((ImgV3 _ _ px) (pixel-px px at w h x y))
+        ((ImgPng p lut)
+         (bcd/pngimg-pixel-lin p (wrap-coord x w) (wrap-coord y h) lut))
+        ((ImgHdr hd)
+         (bcd/hdrimg-pixel hd (wrap-coord x w) (wrap-coord y h))))))
+
+  (def img-around ((im Img) (at i64) (w i64) (h i64) (u f64) (v f64)) -> bm/V3
+    (if (or (fx<= w 0) (fx<= h 0))
+      (bm/v3-zero)
+      (match im
+        ((ImgV3 _ _ px) (around-px px at w h u v))
+        (_
+         (let* ((fw (f64 w))
+                (fh (f64 h))
+                (x (f64- (f64+ (f64* (f64- u (f64-floor u)) fw) fw) 0.5))
+                (y (f64- (f64+ (f64* (f64- (f64+ (f64-floor v) 1.0) v) fh) fh) 0.5))
+                (s (f64- x (f64-floor x)))
+                (x1 (f64+ x 1.0))
+                (y1 (f64+ y 1.0))
+                (c0 (bm/v3-lerp (img-pixel im at w h x y) (img-pixel im at w h x1 y) s))
+                (c1 (bm/v3-lerp (img-pixel im at w h x y1) (img-pixel im at w h x1 y1) s)))
+           (bm/v3-lerp c0 c1 (f64- y (f64-floor y))))))))
+
+  (def- fill-base-from-img ((im Img) (i i64) (nb i64) (out (!vec bm/V3))) -> (!vec bm/V3)
+    (if (fx>= i nb)
+      out
+      (fill-base-from-img im (fx+ i 1) nb (vec-set out i (img-sample-at im i)))))
+
+  (def- shrink-level-fill ((px (!vec bm/V3)) (fat i64) (fw i64) (fh i64)
+                           (tat i64) (tw i64) (th i64) (i i64) (nt i64)) -> (!vec bm/V3)
+    (if (fx>= i nt)
+      px
+      (let* ((u (f64/ (f64+ (f64 (fxmod i tw)) 0.5) (f64 tw)))
+             (v (bm/f64-neg (f64/ (f64+ (f64 (i64-div-n i tw)) 0.5) (f64 th))))
+             (c (around-px px fat fw fh u v)))
+        (shrink-level-fill (vec-set px (fx+ tat i) c) fat fw fh tat tw th (fx+ i 1) nt))))
+
+  (def- shrink-all-levels ((px (!vec bm/V3)) (off i64) (w i64) (h i64)) -> (!vec bm/V3)
+    (if (and (fx<= w 1) (fx<= h 1))
+      px
+      (let* ((to (img-smaller off w h))
+             (tat (at to 0))
+             (tw (at to 1))
+             (th (at to 2))
+             ((px1 (!vec bm/V3)) (shrink-level-fill px off w h tat tw th 0 (fx* tw th))))
+        (shrink-all-levels px1 tat tw th))))
+
+  (def img-shrink ((im Img)) -> Img
+    (let* ((w (img-w im))
+           (h (img-h im)))
+      (if (or (fx<= w 0) (fx<= h 0) (fx> w (i64-div-n 25000000 h)))
+        im
+        (let* ((nb (fx* w h))
+               (tot (mip-total-px w h 0)))
+          (if (fx> tot 33554432)
+            im
+            (match im
+              ((ImgV3 _ _ base)
+               (if (fx= (vec-len base) 0)
+                 im
+                 (let* (((px0 (!vec bm/V3)) (vec-make tot (bm/v3-zero)))
+                        ((px1 (!vec bm/V3)) (copy-v3-into px0 base 0 0 (vec-len base)))
+                        (px2 (shrink-all-levels px1 0 w h)))
+                   (ImgV3 w h px2))))
+              (_
+               (let* (((px0 (!vec bm/V3)) (vec-make tot (bm/v3-zero)))
+                      ((px1 (!vec bm/V3)) (fill-base-from-img im 0 nb px0))
+                      (px2 (shrink-all-levels px1 0 w h)))
+                 (ImgV3 w h px2)))))))))
+
+  (def- sheet-mip-loop ((px-len i64) (off i64) (w i64) (h i64) (n f64)) -> (tuple i64 i64 i64 f64)
+    (if (and (bm/f64>= n 2.0) (fx< off px-len))
+      (let ((sm (img-smaller off w h)))
+        (sheet-mip-loop px-len (at sm 0) (at sm 1) (at sm 2) (f64* n 0.5)))
+      (vec off w h n)))
+
+  (def img-sheet ((im Img) (u0 bm/V3) (du bm/V3) (dv bm/V3) (off bm/V3)) -> bm/V3
+    (let* ((iw (img-w im))
+           (ih (img-h im)))
+      (if (or (fx<= iw 0) (fx<= ih 0))
+        (bm/v3-zero)
+        (let* ((w (f64 iw))
+               (h (f64 ih))
+               (u (f64+ (bm/v3-x u0) (f64/ (bm/v3-dot off du) w)))
+               (v (f64+ (bm/v3-y u0) (f64/ (bm/v3-dot off dv) h))))
+          (match im
+            ((ImgV3 _ _ px)
+             (let* ((n0 (f64* (bm/v3-z u0) (bm/fmax w h)))
+                    (ml (sheet-mip-loop (vec-len px) 0 iw ih n0))
+                    (at0 (at ml 0)) (w0 (at ml 1)) (h0 (at ml 2)) (n1 (at ml 3))
+                    (sm (img-smaller at0 w0 h0)))
+               (bm/v3-lerp (around-px px at0 w0 h0 u v)
+                           (around-px px (at sm 0) (at sm 1) (at sm 2) u v)
+                           (bm/fmax (f64- n1 1.0) 0.0))))
+            (_ (img-around im 0 iw ih u v))))))))

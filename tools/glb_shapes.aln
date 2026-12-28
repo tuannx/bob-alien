@@ -1,0 +1,1036 @@
+;;; glb_shapes.aln -- Add glTF morph targets (blendshapes) to a Bob GLB.
+;;; Pure native Alien port of tools/glb_shapes.py.
+;;; Usage: bob-glb-shapes BASE.glb OUT.glb NAME=VERSION.glb [NAME=VERSION.glb ...]
+
+(import json :as json)
+
+(type JV dyn)
+
+(def- (jv-cast a b) ((x a)) -> b
+  (let ((k__ 1)) (vec-ref (vec 0 x) k__)))
+
+(def- glb-magic () -> i64 1179937895)
+(def- glb-json-chunk () -> i64 1313821514)
+(def- glb-bin-chunk () -> i64 5130562)
+(def- gltf-float () -> i64 5126)
+(def- gltf-ushort () -> i64 5123)
+(def- gltf-uint () -> i64 5125)
+(def- gltf-array-buffer () -> i64 34962)
+(def- gltf-element-array-buffer () -> i64 34963)
+
+;; --- I/O helpers ---
+
+(def- write-stdout ((s str)) -> i64 !io
+  (sys-fd-write-bytes 1 s 0 (len s)))
+
+(def- write-stderr ((s str)) -> i64 !io
+  (sys-fd-write-bytes 2 s 0 (len s)))
+
+(def- try-read-bytes ((path str)) -> (pair bool str) (!fs-ro !try)
+  (let ((tr (xa-try (lambda () -> str (read-file path)))))
+    (if (eq (at tr 0) 'ok)
+      (cons t (at tr 1))
+      (cons nil (cat "cannot read " path)))))
+
+(def- try-write-bytes ((path str) (data str)) -> (pair bool str) (!fs !try)
+  (let ((tr (xa-try (lambda () -> bool (bytes-write-file data path 420)))))
+    (if (and (eq (at tr 0) 'ok) (at tr 1))
+      (cons t "")
+      (cons nil (cat "cannot write " path)))))
+
+;; --- JSON dynamic helpers ---
+
+(def- (jv-has a) ((m a) (k str)) -> bool
+  (and (mapp m) (map-has (jv-cast m) k)))
+
+(def- (jv-get a) ((m a) (k str)) -> JV
+  (map-get (jv-cast m) k))
+
+(def- (jv-put a b) ((m a) (k str) (v b)) -> JV
+  (jv-cast (map-put (jv-cast m) k (jv-cast v))))
+
+(def- (jv-del a) ((m a) (k str)) -> JV
+  (if (jv-has m k)
+    (jv-cast (map-del (jv-cast m) k))
+    (jv-cast m)))
+
+(def- (jv-keys a) ((m a)) -> (list str)
+  (if (mapp m) (map-keys (jv-cast m)) nil))
+
+(def- jv-empty-map () -> JV
+  (jv-cast (make-map)))
+
+(def- (jv-get-or-vec a) ((m a) (k str)) -> (vec JV)
+  (if (and (jv-has m k) (vecp (jv-get m k)))
+    (jv-cast (jv-get m k))
+    (vec)))
+
+(def- (jv-get-or-map a) ((m a) (k str)) -> JV
+  (if (and (jv-has m k) (mapp (jv-get m k)))
+    (jv-get m k)
+    (jv-empty-map)))
+
+(def- (jv-get-str a) ((m a) (k str) (dflt str)) -> str
+  (if (jv-has m k)
+    (let ((v (jv-get m k)))
+      (if (stringp v) (jv-cast v) dflt))
+    dflt))
+
+(def- (jv-get-i64 a) ((m a) (k str) (dflt i64)) -> i64
+  (if (jv-has m k)
+    (let ((v (jv-get m k)))
+      (if (fixnump v) (jv-cast v) dflt))
+    dflt))
+
+(def- jv-vec-copy ((src (&vec JV)) (i i64) (n i64) (dst (!vec JV))) -> (!vec JV)
+  (if (fx>= i n) dst (jv-vec-copy src (fx+ i 1) n (vec-set dst i (vec-ref src i)))))
+
+(def- (jv-vec-push a) ((vs (&vec JV)) (x a)) -> (vec JV)
+  (let* ((n (vec-len vs))
+         (xs (jv-vec-copy vs 0 n (vec-make (fx+ n 1) (jv-empty-map)))))
+    (vec-set xs n (jv-cast x))))
+
+(def- (jv-arr-set a) ((vs (vec JV)) (idx i64) (x a)) -> (vec JV)
+  (vec-set vs idx (jv-cast x)))
+
+;; --- Binary & float helpers ---
+
+(def- read-u16-le ((s str) (off i64)) -> i64
+  (fxand (bytes-u16-at s off) 65535))
+
+(def- read-u32-le ((s str) (off i64)) -> i64
+  (fxand (bytes-u32-at s off) 4294967295))
+
+(def- read-f32-le ((s str) (off i64)) -> f64
+  (f32-bits->f64 (read-u32-le s off)))
+
+(def- f32-canon-bits ((x f64)) -> i64
+  (let ((b (fxand (f64->f32-bits x) 4294967295)))
+    (if (fx= b 2147483648) 0 b)))
+
+(def- push-zeros! ((sb !strbuf) (k i64)) -> !strbuf
+  (if (fx<= k 0) sb (push-zeros! (strbuf-push-byte! sb 0) (fx- k 1))))
+
+(def- push-spaces! ((sb !strbuf) (k i64)) -> !strbuf
+  (if (fx<= k 0) sb (push-spaces! (strbuf-push-byte! sb 32) (fx- k 1))))
+
+(def- align4-pad ((n i64)) -> i64
+  (fxand (fx- 4 (fxand n 3)) 3))
+
+(def- zero-pad-str ((k i64)) -> str
+  (cond
+    ((fx<= k 0) "")
+    ((fx= k 1) (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) 0)))
+    ((fx= k 2) (strbuf-to-str (strbuf-push-u16! (strbuf-new 2) 0)))
+    (t (strbuf-to-str (push-zeros! (strbuf-new k) k)))))
+
+(def- flatten-chunks-loop ((xs (list str)) (sb !strbuf)) -> str
+  (if (null xs) (strbuf-to-str sb) (flatten-chunks-loop (cdr xs) (strbuf-push-str! sb (car xs)))))
+
+;; --- GLB reader & writer ---
+
+(def- read-glb-chunks ((data str) (off i64) (limit i64) (has-doc bool) (doc JV) (bin str)) -> (pair bool (tuple str JV str))
+  (cond
+    ((fx>= off limit)
+     (if has-doc
+       (cons t (vec "" doc bin))
+       (cons nil (vec "no JSON chunk" doc bin))))
+    ((fx> (fx+ off 8) limit)
+     (cons nil (vec "truncated chunk header" doc bin)))
+    (t
+     (let* ((sz (read-u32-le data off))
+            (kind (read-u32-le data (fx+ off 4)))
+            (start (fx+ off 8))
+            (end (fx+ start sz)))
+       (cond
+         ((or (fx< sz 0) (fx> end (len data)))
+          (cons nil (vec "chunk runs past end of file" doc bin)))
+         ((fx= kind (glb-json-chunk))
+          (let ((pr (json/parse (sub data start end))))
+            (if (car pr)
+              (read-glb-chunks data end limit t (jv-cast (cdr pr)) bin)
+              (cons nil (vec (cat "bad JSON chunk: " (jv-cast (cdr pr))) doc bin)))))
+         ((fx= kind (glb-bin-chunk))
+          (read-glb-chunks data end limit has-doc doc (sub data start end)))
+         (t
+          (read-glb-chunks data end limit has-doc doc bin)))))))
+
+(def- read-glb ((path str)) -> (pair bool (tuple str JV str)) (!fs-ro !try)
+  (let ((rd (try-read-bytes path)))
+    (if (not (car rd))
+      (cons nil (vec (cdr rd) (jv-empty-map) ""))
+      (let* ((data (cdr rd))
+             (n (len data)))
+        (if (fx< n 12)
+          (cons nil (vec (cat path ": not a glTF 2.0 GLB") (jv-empty-map) ""))
+          (let ((magic (read-u32-le data 0))
+                (ver (read-u32-le data 4))
+                (total (read-u32-le data 8)))
+            (if (or (not (fx= magic (glb-magic))) (not (fx= ver 2)))
+              (cons nil (vec (cat path ": not a glTF 2.0 GLB") (jv-empty-map) ""))
+              (let* ((lim (if (fx< total n) total n))
+                     (res (read-glb-chunks data 12 lim nil (jv-empty-map) "")))
+                (if (car res)
+                  res
+                  (cons nil (vec (cat path ": " (at (cdr res) 0)) (jv-empty-map) "")))))))))))
+
+(def- write-glb ((path str) (doc JV) (bin str)) -> (pair bool str) (!fs !try)
+  (let* ((js (json/stringify doc))
+         (jpad (align4-pad (len js)))
+         (jlen (fx+ (len js) jpad))
+         (blen0 (len bin))
+         (bpad (align4-pad blen0))
+         (bsize (fx+ blen0 bpad))
+         (total (fx+ 20 (fx+ jlen (if (fx> bsize 0) (fx+ 8 bsize) 0))))
+         ((sb0 !strbuf) (strbuf-new total))
+         ((sb1 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! sb0 (glb-magic)) 2) total))
+         ((sb2 !strbuf) (push-spaces! (strbuf-push-str! (strbuf-push-u32! (strbuf-push-u32! sb1 jlen) (glb-json-chunk)) js) jpad))
+         ((sb3 !strbuf) (if (fx> bsize 0)
+                          (push-zeros! (strbuf-push-str! (strbuf-push-u32! (strbuf-push-u32! sb2 bsize) (glb-bin-chunk)) bin) bpad)
+                          sb2)))
+    (try-write-bytes path (strbuf-to-str sb3))))
+
+;; --- Accessor helpers ---
+
+(def- comp-size ((ct i64)) -> i64
+  (cond
+    ((or (fx= ct 5120) (fx= ct 5121)) 1)
+    ((or (fx= ct 5122) (fx= ct 5123)) 2)
+    ((or (fx= ct 5125) (fx= ct 5126)) 4)
+    (t 0)))
+
+(def- type-parts ((ty str)) -> i64
+  (cond
+    ((equal ty "SCALAR") 1)
+    ((equal ty "VEC2") 2)
+    ((equal ty "VEC3") 3)
+    ((equal ty "VEC4") 4)
+    (t 0)))
+
+(def- acc-layout ((doc JV) (index i64)) -> (pair bool (tuple str i64 i64 i64 i64 i64))
+  (let* ((accs (jv-get-or-vec doc "accessors"))
+         (bvs (jv-get-or-vec doc "bufferViews")))
+    (if (or (fx< index 0) (fx>= index (vec-len accs)))
+      (cons nil (vec (cat "accessor " (number-to-string index) ": out of range") 0 0 0 0 0))
+      (let ((acc (vec-ref accs index)))
+        (if (or (jv-has acc "sparse") (not (jv-has acc "bufferView")))
+          (cons nil (vec (cat "accessor " (number-to-string index) ": expected plain data") 0 0 0 0 0))
+          (let* ((ct (jv-get-i64 acc "componentType" 0))
+                 (cs (comp-size ct))
+                 (np (type-parts (jv-get-str acc "type" "")))
+                 (sz (fx* cs np))
+                 (bvi (jv-get-i64 acc "bufferView" -1))
+                 (cnt (jv-get-i64 acc "count" 0)))
+            (if (or (fx= sz 0) (fx< bvi 0) (fx>= bvi (vec-len bvs)))
+              (cons nil (vec (cat "accessor " (number-to-string index) ": expected plain data") 0 0 0 0 0))
+              (let* ((bv (vec-ref bvs bvi))
+                     (start (fx+ (jv-get-i64 bv "byteOffset" 0) (jv-get-i64 acc "byteOffset" 0)))
+                     (step (jv-get-i64 bv "byteStride" sz)))
+                (cons t (vec "" start step sz cnt ct))))))))))
+
+(def- read-items-loop ((bin str) (start i64) (step i64) (sz i64) (i i64) (cnt i64) (dst (!vec str))) -> (vec str)
+  (if (fx>= i cnt)
+    dst
+    (let ((o (fx+ start (fx* i step))))
+      (read-items-loop bin start step sz (fx+ i 1) cnt (vec-set dst i (sub bin o (fx+ o sz)))))))
+
+(def- acc-items ((doc JV) (bin str) (index i64)) -> (pair bool (pair str (vec str)))
+  (let ((lay (acc-layout doc index)))
+    (if (not (car lay))
+      (cons nil (cons (at (cdr lay) 0) (vec)))
+      (let* ((p (cdr lay))
+             (start (at p 1))
+             (step (at p 2))
+             (sz (at p 3))
+             (cnt (at p 4)))
+        (if (and (fx> cnt 0) (fx> (fx+ start (fx+ (fx* (fx- cnt 1) step) sz)) (len bin)))
+          (cons nil (cons (cat "accessor " (number-to-string index) ": out of bounds") (vec)))
+          (cons t (cons "" (read-items-loop bin start step sz 0 cnt (vec-make cnt "")))))))))
+
+(def- decode-int-at ((bin str) (o i64) (ct i64)) -> i64
+  (cond
+    ((fx= ct 5120) (let ((b (byte bin o))) (if (fx>= b 128) (fx- b 256) b)))
+    ((fx= ct 5121) (byte bin o))
+    ((fx= ct 5122) (let ((v (read-u16-le bin o))) (if (fx>= v 32768) (fx- v 65536) v)))
+    ((fx= ct 5123) (read-u16-le bin o))
+    (t (read-u32-le bin o))))
+
+(def- read-indices-loop ((bin str) (start i64) (step i64) (ct i64) (i i64) (cnt i64) (dst (!vec i64))) -> (vec i64)
+  (if (fx>= i cnt)
+    dst
+    (let ((o (fx+ start (fx* i step))))
+      (read-indices-loop bin start step ct (fx+ i 1) cnt (vec-set dst i (decode-int-at bin o ct))))))
+
+(def- read-indices ((doc JV) (bin str) (index i64)) -> (pair bool (pair str (vec i64)))
+  (let ((lay (acc-layout doc index)))
+    (if (not (car lay))
+      (cons nil (cons (at (cdr lay) 0) (vec)))
+      (let* ((p (cdr lay))
+             (start (at p 1))
+             (step (at p 2))
+             (sz (at p 3))
+             (cnt (at p 4))
+             (ct (at p 5)))
+        (if (or (fx= ct (gltf-float)) (and (fx> cnt 0) (fx> (fx+ start (fx+ (fx* (fx- cnt 1) step) sz)) (len bin))))
+          (cons nil (cons (cat "accessor " (number-to-string index) ": invalid indices") (vec)))
+          (cons t (cons "" (read-indices-loop bin start step ct 0 cnt (vec-make cnt 0)))))))))
+
+(def- read-vec3-loop ((bin str) (start i64) (step i64) (i i64) (cnt i64) (dst !f64-vec)) -> f64-vec
+  (if (fx>= i cnt)
+    dst
+    (let* ((o (fx+ start (fx* i step)))
+           (d (fx* i 3))
+           ((d1 !f64-vec) (f64-vec-set dst d (read-f32-le bin o)))
+           ((d2 !f64-vec) (f64-vec-set d1 (fx+ d 1) (read-f32-le bin (fx+ o 4))))
+           ((d3 !f64-vec) (f64-vec-set d2 (fx+ d 2) (read-f32-le bin (fx+ o 8)))))
+      (read-vec3-loop bin start step (fx+ i 1) cnt d3))))
+
+(def- read-vec3 ((doc JV) (bin str) (index i64)) -> (pair bool (pair str f64-vec))
+  (let ((lay (acc-layout doc index)))
+    (if (not (car lay))
+      (cons nil (cons (at (cdr lay) 0) (f64-vec-make 0 0.0)))
+      (let* ((p (cdr lay))
+             (start (at p 1))
+             (step (at p 2))
+             (sz (at p 3))
+             (cnt (at p 4))
+             (ct (at p 5)))
+        (if (or (not (fx= ct (gltf-float))) (not (fx= sz 12))
+                (and (fx> cnt 0) (fx> (fx+ start (fx+ (fx* (fx- cnt 1) step) 12)) (len bin))))
+          (cons nil (cons (cat "accessor " (number-to-string index) ": expected float VEC3") (f64-vec-make 0 0.0)))
+          (cons t (cons "" (read-vec3-loop bin start step 0 cnt (f64-vec-make (fx* cnt 3) 0.0)))))))))
+
+;; --- BufferView / accessor appenders ---
+
+(def- append-bv ((bvs (vec JV)) (base-len i64) (chunks (list str)) (app-len i64) (raw str) (target i64))
+                 -> (tuple (vec JV) (list str) i64 i64)
+  (let* ((pad (align4-pad (fx+ base-len app-len)))
+         (c1 (if (fx> pad 0) (cons (zero-pad-str pad) chunks) chunks))
+         (boff (fx+ base-len (fx+ app-len pad)))
+         (c2 (cons raw c1))
+         (al2 (fx+ (fx+ app-len pad) (len raw)))
+         (bv (jv-put (jv-put (jv-put (jv-put (jv-empty-map)
+                "buffer" 0) "byteOffset" boff) "byteLength" (len raw)) "target" target))
+         (bvi (vec-len bvs)))
+    (vec (jv-vec-push bvs bv) c2 al2 bvi)))
+
+(def- pack-vec3-f32 ((vals &f64-vec) (i i64) (cnt i64) (sb !strbuf)) -> str
+  (if (fx>= i cnt)
+    (strbuf-to-str sb)
+    (let* ((o (fx* i 3))
+           ((s1 !strbuf) (strbuf-push-f32! (strbuf-push-f32! (strbuf-push-f32! sb
+                            (f64-vec-ref vals o))
+                            (f64-vec-ref vals (fx+ o 1)))
+                            (f64-vec-ref vals (fx+ o 2)))))
+      (pack-vec3-f32 vals (fx+ i 1) cnt s1))))
+
+(def- vec3-raw-bounds-loop ((raw str) (i i64) (cnt i64)
+                            (lx f64) (ly f64) (lz f64)
+                            (hx f64) (hy f64) (hz f64))
+                            -> (tuple (vec f64) (vec f64))
+  (if (fx>= i cnt)
+    (vec (vec lx ly lz) (vec hx hy hz))
+    (let* ((o (fx* i 12))
+           (x (read-f32-le raw o))
+           (y (read-f32-le raw (fx+ o 4)))
+           (z (read-f32-le raw (fx+ o 8))))
+      (vec3-raw-bounds-loop raw (fx+ i 1) cnt
+        (if (f64< x lx) x lx) (if (f64< y ly) y ly) (if (f64< z lz) z lz)
+        (if (f64> x hx) x hx) (if (f64> y hy) y hy) (if (f64> z hz) z hz)))))
+
+(def- append-vectors ((bvs (vec JV)) (accs (vec JV)) (base-len i64) (chunks (list str)) (app-len i64)
+                      (vals &f64-vec) (cnt i64) (bounds bool))
+                      -> (tuple (vec JV) (vec JV) (list str) i64 i64)
+  (let* ((raw (pack-vec3-f32 vals 0 cnt (strbuf-new (fx* cnt 12))))
+         (bv-res (append-bv bvs base-len chunks app-len raw (gltf-array-buffer)))
+         (bvs1 (at bv-res 0))
+         (c1 (at bv-res 1))
+         (al1 (at bv-res 2))
+         (bvi (at bv-res 3))
+         (acc0 (jv-put (jv-put (jv-put (jv-put (jv-empty-map)
+                 "bufferView" bvi)
+                 "componentType" (gltf-float))
+                 "count" cnt)
+                 "type" "VEC3"))
+         (acc1 (if (and bounds (fx> cnt 0))
+                 (let ((mm (vec3-raw-bounds-loop raw 1 cnt
+                             (read-f32-le raw 0) (read-f32-le raw 4) (read-f32-le raw 8)
+                             (read-f32-le raw 0) (read-f32-le raw 4) (read-f32-le raw 8))))
+                   (jv-put (jv-put acc0 "min" (at mm 0)) "max" (at mm 1)))
+                 acc0))
+         (ai (vec-len accs)))
+    (vec bvs1 (jv-vec-push accs acc1) c1 al1 ai)))
+
+;; --- Mesh corners & partner matching ---
+
+(type CornerSet (tuple i64 f64-vec f64-vec (vec str) (vec i64)))
+
+(def- one-part ((mesh JV) (name str)) -> (pair bool (pair str JV))
+  (let ((prims (jv-get-or-vec mesh "primitives")))
+    (if (not (fx= (vec-len prims) 1))
+      (cons nil (cons (cat name ": expected one list of triangles, as Bob writes it") (jv-empty-map)))
+      (let ((p (vec-ref prims 0)))
+        (if (or (not (jv-has p "indices")) (not (fx= (jv-get-i64 p "mode" 4) 4)))
+          (cons nil (cons (cat name ": expected one list of triangles, as Bob writes it") (jv-empty-map)))
+          (cons t (cons "" p)))))))
+
+(def- fill-corner-vecs ((pos &f64-vec) (nrm &f64-vec) (idx (&vec i64)) (i i64) (nc i64)
+                        (out-p !f64-vec) (out-n !f64-vec) (out-k (!vec str)))
+                        -> (tuple f64-vec f64-vec (vec str))
+  (if (fx>= i nc)
+    (vec out-p out-n out-k)
+    (let* ((vi (vec-ref idx i))
+           (s (fx* vi 3))
+           (d (fx* i 3))
+           (px (f64-vec-ref pos s))
+           (py (f64-vec-ref pos (fx+ s 1)))
+           (pz (f64-vec-ref pos (fx+ s 2)))
+           ((p1 !f64-vec) (f64-vec-set out-p d px))
+           ((p2 !f64-vec) (f64-vec-set p1 (fx+ d 1) py))
+           ((p3 !f64-vec) (f64-vec-set p2 (fx+ d 2) pz))
+           ((n1 !f64-vec) (f64-vec-set out-n d (f64-vec-ref nrm s)))
+           ((n2 !f64-vec) (f64-vec-set n1 (fx+ d 1) (f64-vec-ref nrm (fx+ s 1))))
+           ((n3 !f64-vec) (f64-vec-set n2 (fx+ d 2) (f64-vec-ref nrm (fx+ s 2))))
+           (key (strbuf-to-str (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-new 12)
+                                  (f32-canon-bits px))
+                                  (f32-canon-bits py))
+                                  (f32-canon-bits pz)))))
+      (fill-corner-vecs pos nrm idx (fx+ i 1) nc p3 n3 (vec-set out-k i key)))))
+
+(def- read-corners ((doc JV) (bin str) (prim JV)) -> (pair bool (pair str CornerSet))
+  (let* ((attrs (jv-get-or-map prim "attributes"))
+         (ri (read-indices doc bin (jv-get-i64 prim "indices" -1))))
+    (if (not (car ri))
+      (cons nil (cons (car (cdr ri)) (vec 0 (f64-vec-make 0 0.0) (f64-vec-make 0 0.0) (vec) (vec))))
+      (let ((rp (read-vec3 doc bin (jv-get-i64 attrs "POSITION" -1))))
+        (if (not (car rp))
+          (cons nil (cons (car (cdr rp)) (vec 0 (f64-vec-make 0 0.0) (f64-vec-make 0 0.0) (vec) (vec))))
+          (let ((rn (read-vec3 doc bin (jv-get-i64 attrs "NORMAL" -1))))
+            (if (not (car rn))
+              (cons nil (cons (car (cdr rn)) (vec 0 (f64-vec-make 0 0.0) (f64-vec-make 0 0.0) (vec) (vec))))
+              (let* ((idx (cdr (cdr ri)))
+                     (nc (vec-len idx))
+                     (fc (fill-corner-vecs (cdr (cdr rp)) (cdr (cdr rn)) idx 0 nc
+                           (f64-vec-make (fx* nc 3) 0.0) (f64-vec-make (fx* nc 3) 0.0) (vec-make nc ""))))
+                (cons t (cons "" (vec nc (at fc 0) (at fc 1) (at fc 2) idx)))))))))))
+
+(def- halves-p ((keys (&vec str)) (n i64) (t0 i64)) -> bool
+  (let ((k (fx* 3 t0)))
+    (and (fx>= k 0) (fx<= (fx+ k 6) n)
+         (equal (vec-ref keys k) (vec-ref keys (fx+ k 3)))
+         (equal (vec-ref keys (fx+ k 2)) (vec-ref keys (fx+ k 4))))))
+
+(def- direct-match-p ((base (&vec str)) (ver (&vec str)) (i i64) (n i64) (m (!map str str))) -> bool
+  (if (fx>= i n)
+    t
+    (let ((p (vec-ref base i))
+          (q (vec-ref ver i)))
+      (if (map-has m p)
+        (if (equal (map-get m p) q) (direct-match-p base ver (fx+ i 1) n m) nil)
+        (direct-match-p base ver (fx+ i 1) n (map-put m p q))))))
+
+(def- make-id-perm ((i i64) (n i64) (dst (!vec i64))) -> (vec i64)
+  (if (fx>= i n) dst (make-id-perm (fx+ i 1) n (vec-set dst i i))))
+
+(def- build-around ((base (&vec str)) (i i64) (n i64) (m (!map str (list i64)))) -> (map str (list i64))
+  (if (fx>= i n)
+    m
+    (let* ((p (vec-ref base i))
+           (tri (fx/ i 3))
+           (prev (if (map-has m p) (map-get m p) nil)))
+      (build-around base (fx+ i 1) n (map-put m p (cons tri prev))))))
+
+(def- quad-turn-way ((q i64) (turn i64)) -> (list (pair i64 i64))
+  (let* ((b (fx* 3 q))
+         (r0 b) (r1 (fx+ b 1)) (r2 (fx+ b 2)) (r3 (fx+ b 5))
+         (ring (vec r0 r1 r2 r3)))
+    (cons (cons b (vec-ref ring turn))
+      (cons (cons (fx+ b 1) (vec-ref ring (fxand (fx+ 1 turn) 3)))
+        (cons (cons (fx+ b 2) (vec-ref ring (fxand (fx+ 2 turn) 3)))
+          (cons (cons (fx+ b 3) (vec-ref ring turn))
+            (cons (cons (fx+ b 4) (vec-ref ring (fxand (fx+ 2 turn) 3)))
+              (cons (cons (fx+ b 5) (vec-ref ring (fxand (fx+ 3 turn) 3))) nil))))))))
+
+(def- ways-for-q ((base (&vec str)) (ver (&vec str)) (n i64) (q i64) (acc (list (list (pair i64 i64)))))
+                  -> (list (list (pair i64 i64)))
+  (if (and (halves-p base n q) (halves-p ver n q))
+    (cons (quad-turn-way q 1) (cons (quad-turn-way q 3) acc))
+    acc))
+
+(def- ways-of ((base (&vec str)) (ver (&vec str)) (n i64) (t0 i64)) -> (list (list (pair i64 i64)))
+  (let* ((b (fx* 3 t0))
+         (idw (cons (cons b b) (cons (cons (fx+ b 1) (fx+ b 1)) (cons (cons (fx+ b 2) (fx+ b 2)) nil)))))
+    (->> nil
+      (ways-for-q base ver n (fx- t0 1))
+      (ways-for-q base ver n t0)
+      (cons idw))))
+
+(def- way-ok-p ((way (list (pair i64 i64))) (base (&vec str)) (ver (&vec str))
+                (went (&map str str)) (mine (&map i64 (list i64)))) -> bool
+  (if (null way)
+    t
+    (let* ((cd (car way))
+           (c (car cd))
+           (d (cdr cd))
+           (p (vec-ref base c))
+           (q (vec-ref ver d)))
+      (if (or (map-has mine (fx/ c 3))
+              (and (map-has went p) (not (equal (map-get went p) q))))
+        nil
+        (way-ok-p (cdr way) base ver went mine)))))
+
+(def- pick-way ((ws (list (list (pair i64 i64)))) (base (&vec str)) (ver (&vec str))
+                (went (&map str str)) (mine (&map i64 (list i64)))) -> (pair bool (list (pair i64 i64)))
+  (cond
+    ((null ws) (cons nil nil))
+    ((way-ok-p (car ws) base ver went mine) (cons t (car ws)))
+    (t (pick-way (cdr ws) base ver went mine))))
+
+(def- push-unseen-nbs ((nbs (list i64)) (mine (&map i64 (list i64))) (todo (list i64))) -> (list i64)
+  (if (null nbs)
+    todo
+    (let ((nb (car nbs)))
+      (push-unseen-nbs (cdr nbs) mine (if (map-has mine nb) todo (cons nb todo))))))
+
+(def- apply-way ((way (list (pair i64 i64))) (base (&vec str)) (ver (&vec str))
+                 (around (&map str (list i64)))
+                 (went (map str str)) (mine (map i64 (list i64))) (todo (list i64)))
+                 -> (tuple (map str str) (map i64 (list i64)) (list i64))
+  (if (null way)
+    (vec went mine todo)
+    (let* ((cd (car way))
+           (c (car cd))
+           (d (cdr cd))
+           (p (vec-ref base c))
+           (q (vec-ref ver d))
+           (tri (fx/ c 3))
+           (went1 (map-put went p q))
+           (prev (if (map-has mine tri) (map-get mine tri) nil))
+           (mine1 (map-put mine tri (cons d prev)))
+           (nbs (if (map-has around p) (map-get around p) nil))
+           (todo1 (push-unseen-nbs nbs mine1 todo)))
+      (apply-way (cdr way) base ver around went1 mine1 todo1))))
+
+(def- follow-loop ((base (&vec str)) (ver (&vec str)) (n i64) (around (&map str (list i64)))
+                   (first-way (list (pair i64 i64))) (is-first bool)
+                   (went (map str str)) (mine (map i64 (list i64))) (todo (list i64)))
+                   -> (pair bool (map i64 (list i64)))
+  (if (null todo)
+    (cons t mine)
+    (let ((t0 (car todo))
+          (rest (cdr todo)))
+      (if (map-has mine t0)
+        (follow-loop base ver n around first-way is-first went mine rest)
+        (let* ((cands (if is-first (cons first-way nil) (ways-of base ver n t0)))
+               (pw (pick-way cands base ver went mine)))
+          (if (not (car pw))
+            (cons nil mine)
+            (let ((ap (apply-way (cdr pw) base ver around went mine rest)))
+              (follow-loop base ver n around first-way nil (at ap 0) (at ap 1) (at ap 2)))))))))
+
+(def- try-ways ((base (&vec str)) (ver (&vec str)) (n i64) (around (&map str (list i64)))
+                (t0 i64) (ws (list (list (pair i64 i64)))))
+                -> (pair bool (map i64 (list i64)))
+  (if (null ws)
+    (cons nil (make-map))
+    (let ((fl (follow-loop base ver n around (car ws) t (make-map) (make-map) (cons t0 nil))))
+      (if (car fl) fl (try-ways base ver n around t0 (cdr ws))))))
+
+(def- merge-mine ((ks (list i64)) (mine (&map i64 (list i64))) (out (map i64 (list i64)))) -> (map i64 (list i64))
+  (if (null ks)
+    out
+    (let ((k (car ks)))
+      (merge-mine (cdr ks) mine (map-put out k (map-get mine k))))))
+
+(def- partners-outer ((base (&vec str)) (ver (&vec str)) (n i64) (around (&map str (list i64)))
+                      (t0 i64) (count i64) (out (map i64 (list i64)))) -> (pair bool (map i64 (list i64)))
+  (cond
+    ((fx>= t0 count) (cons t out))
+    ((map-has out t0) (partners-outer base ver n around (fx+ t0 1) count out))
+    (t
+     (let ((got (try-ways base ver n around t0 (ways-of base ver n t0))))
+       (if (not (car got))
+         (cons nil out)
+         (partners-outer base ver n around (fx+ t0 1) count
+           (merge-mine (map-keys (cdr got)) (cdr got) out)))))))
+
+(def- fill-tri-partners ((ds (list i64)) (j i64) (dst (!vec i64))) -> (!vec i64)
+  (if (null ds) dst (fill-tri-partners (cdr ds) (fx+ j 1) (vec-set dst j (car ds)))))
+
+(def- flatten-partners ((out (&map i64 (list i64))) (t0 i64) (count i64) (dst (!vec i64))) -> (vec i64)
+  (if (fx>= t0 count)
+    dst
+    (let ((ds (reverse (map-get out t0))))
+      (flatten-partners out (fx+ t0 1) count (fill-tri-partners ds (fx* t0 3) dst)))))
+
+(def- find-partners ((base (&vec str)) (ver (&vec str))) -> (pair bool (vec i64))
+  (let ((n (vec-len base)))
+    (cond
+      ((not (fx= n (vec-len ver))) (cons nil (vec)))
+      ((and (fx= (fx- n (fx* (fx/ n 3) 3)) 0) (direct-match-p base ver 0 n (make-map)))
+       (cons t (make-id-perm 0 n (vec-make n 0))))
+      (t
+       (let* ((count (fx/ n 3))
+              (around (build-around base 0 n (make-map)))
+              (res (partners-outer base ver n around 0 count (make-map))))
+         (if (car res)
+           (cons t (flatten-partners (cdr res) 0 count (vec-make n 0)))
+           (cons nil (vec))))))))
+
+;; --- Shape application ---
+
+(def- reorder-f64-3 ((src &f64-vec) (perm (&vec i64)) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
+  (if (fx>= i n)
+    dst
+    (let* ((s (fx* (vec-ref perm i) 3))
+           (d (fx* i 3))
+           ((d1 !f64-vec) (f64-vec-set dst d (f64-vec-ref src s)))
+           ((d2 !f64-vec) (f64-vec-set d1 (fx+ d 1) (f64-vec-ref src (fx+ s 1))))
+           ((d3 !f64-vec) (f64-vec-set d2 (fx+ d 2) (f64-vec-ref src (fx+ s 2)))))
+      (reorder-f64-3 src perm (fx+ i 1) n d3))))
+
+(def- moved-p ((a &f64-vec) (b &f64-vec) (i i64) (nc i64) (least f64)) -> bool
+  (if (fx>= i nc)
+    nil
+    (let* ((o (fx* i 3))
+           (dx (f64- (f64-vec-ref a o) (f64-vec-ref b o)))
+           (dy (f64- (f64-vec-ref a (fx+ o 1)) (f64-vec-ref b (fx+ o 1))))
+           (dz (f64- (f64-vec-ref a (fx+ o 2)) (f64-vec-ref b (fx+ o 2))))
+           (d (f64sqrt (f64+ (f64+ (f64* dx dx) (f64* dy dy)) (f64* dz dz)))))
+      (if (f64> d least) t (moved-p a b (fx+ i 1) nc least)))))
+
+(type ShapeDoc (tuple str JV str))
+(type MovedShape (tuple str f64-vec f64-vec))
+
+(def- mesh-names-loop ((meshes (&vec JV)) (i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n)
+    (reverse acc)
+    (let ((nm (jv-get-str (vec-ref meshes i) "name" (cat "mesh " (number-to-string i)))))
+      (mesh-names-loop meshes (fx+ i 1) n (cons nm acc)))))
+
+(def- str-list-eq ((a (list str)) (b (list str))) -> bool
+  (cond
+    ((and (null a) (null b)) t)
+    ((or (null a) (null b)) nil)
+    ((equal (car a) (car b)) (str-list-eq (cdr a) (cdr b)))
+    (t nil)))
+
+(def- check-unique-names ((vs (list ShapeDoc)) (seen (map str bool))) -> bool
+  (if (null vs)
+    t
+    (let ((nm (at (car vs) 0)))
+      (if (map-has seen nm) nil (check-unique-names (cdr vs) (map-put seen nm t))))))
+
+(def- check-version-parts ((vs (list ShapeDoc)) (want (list str))) -> (pair bool str)
+  (if (null vs)
+    (cons t "")
+    (let* ((v (car vs))
+           (got (mesh-names-loop (jv-get-or-vec (at v 1) "meshes") 0 (vec-len (jv-get-or-vec (at v 1) "meshes")) nil)))
+      (if (str-list-eq got want)
+        (check-version-parts (cdr vs) want)
+        (cons nil (cat (at v 0) ": not the same parts as the first model"))))))
+
+(def- inc-use ((u (map i64 i64)) (idx i64)) -> (map i64 i64)
+  (map-put u idx (fx+ (if (map-has u idx) (map-get u idx) 0) 1)))
+
+(def- count-attr-uses ((attrs JV) (ks (list str)) (u (map i64 i64))) -> (map i64 i64)
+  (if (null ks)
+    u
+    (count-attr-uses attrs (cdr ks) (inc-use u (jv-get-i64 attrs (car ks) -1)))))
+
+(def- count-prim-uses ((prims (&vec JV)) (j i64) (m i64) (u (map i64 i64))) -> (map i64 i64)
+  (if (fx>= j m)
+    u
+    (let* ((p (vec-ref prims j))
+           (attrs (jv-get-or-map p "attributes"))
+           (u1 (count-attr-uses attrs (jv-keys attrs) u))
+           (u2 (if (jv-has p "indices") (inc-use u1 (jv-get-i64 p "indices" -1)) u1)))
+      (count-prim-uses prims (fx+ j 1) m u2))))
+
+(def- count-mesh-uses ((meshes (&vec JV)) (i i64) (n i64) (u (map i64 i64))) -> (map i64 i64)
+  (if (fx>= i n)
+    u
+    (let ((prims (jv-get-or-vec (vec-ref meshes i) "primitives")))
+      (count-mesh-uses meshes (fx+ i 1) n (count-prim-uses prims 0 (vec-len prims) u)))))
+
+(def- private-acc ((accs (vec JV)) (uses (map i64 i64)) (idx i64)) -> (tuple (vec JV) (map i64 i64) i64)
+  (let ((cnt (if (map-has uses idx) (map-get uses idx) 0)))
+    (if (fx= cnt 1)
+      (vec accs uses idx)
+      (let* ((uses1 (map-put uses idx (fx- cnt 1)))
+             (ni (vec-len accs))
+             (clone (vec-ref accs idx))
+             (accs1 (jv-vec-push accs clone)))
+        (vec accs1 uses1 ni)))))
+
+(def- push-moved-keys ((ms (list MovedShape)) (c i64) (sb !strbuf)) -> str
+  (if (null ms)
+    (strbuf-to-str sb)
+    (let* ((m (car ms))
+           (o (fx* c 3))
+           (p (at m 1))
+           (n (at m 2))
+           ((s1 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! sb
+                            (f32-canon-bits (f64-vec-ref p o)))
+                            (f32-canon-bits (f64-vec-ref p (fx+ o 1))))
+                            (f32-canon-bits (f64-vec-ref p (fx+ o 2)))))
+           ((s2 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! s1
+                            (f32-canon-bits (f64-vec-ref n o)))
+                            (f32-canon-bits (f64-vec-ref n (fx+ o 1))))
+                            (f32-canon-bits (f64-vec-ref n (fx+ o 2))))))
+      (push-moved-keys (cdr ms) c s2))))
+
+(def- dedup-corners ((idx (&vec i64)) (moved (list MovedShape)) (c i64) (nc i64)
+                     (seen (map str i64)) (first (list i64)) (first-len i64) (order (!vec i64)))
+                     -> (tuple (list i64) i64 (vec i64))
+  (if (fx>= c nc)
+    (vec (reverse first) first-len order)
+    (let* ((vi (vec-ref idx c))
+           (key (push-moved-keys moved c (strbuf-push-u32! (strbuf-new 64) vi))))
+      (if (map-has seen key)
+        (dedup-corners idx moved (fx+ c 1) nc seen first first-len (vec-set order c (map-get seen key)))
+        (dedup-corners idx moved (fx+ c 1) nc
+          (map-put seen key first-len) (cons c first) (fx+ first-len 1) (vec-set order c first-len))))))
+
+(def- make-private-attrs ((ks (list str)) (attrs JV) (accs (vec JV)) (uses (map i64 i64)))
+                          -> (tuple JV (vec JV) (map i64 i64))
+  (if (null ks)
+    (vec attrs accs uses)
+    (let* ((k (car ks))
+           (pr (private-acc accs uses (jv-get-i64 attrs k -1))))
+      (make-private-attrs (cdr ks) (jv-put attrs k (at pr 2)) (at pr 0) (at pr 1)))))
+
+(def- gather-attr-bytes ((first (list i64)) (idx (&vec i64)) (old (&vec str)) (sb !strbuf)) -> str
+  (if (null first)
+    (strbuf-to-str sb)
+    (gather-attr-bytes (cdr first) idx old (strbuf-push-str! sb (vec-ref old (vec-ref idx (car first)))))))
+
+(def- rebuild-attrs ((ks (list str)) (attrs JV) (orig-doc JV) (orig-bin str)
+                     (first (list i64)) (first-len i64) (idx (&vec i64))
+                     (bvs (vec JV)) (accs (vec JV)) (base-len i64) (chunks (list str)) (app-len i64))
+                     -> (pair bool (tuple str (vec JV) (vec JV) (list str) i64))
+  (if (null ks)
+    (cons t (vec "" bvs accs chunks app-len))
+    (let* ((ai (jv-get-i64 attrs (car ks) -1))
+           (it (acc-items orig-doc orig-bin ai)))
+      (if (not (car it))
+        (cons nil (vec (car (cdr it)) bvs accs chunks app-len))
+        (let* ((raw (gather-attr-bytes first idx (cdr (cdr it)) (strbuf-new (fx* first-len 12))))
+               (bv-res (append-bv bvs base-len chunks app-len raw (gltf-array-buffer)))
+               (bvs1 (at bv-res 0))
+               (c1 (at bv-res 1))
+               (al1 (at bv-res 2))
+               (bvi (at bv-res 3))
+               (acc1 (jv-del (jv-put (jv-put (vec-ref accs ai) "bufferView" bvi) "count" first-len) "byteOffset"))
+               (accs1 (jv-arr-set accs ai acc1)))
+          (rebuild-attrs (cdr ks) attrs orig-doc orig-bin first first-len idx bvs1 accs1 base-len c1 al1))))))
+
+(def- pack-indices-loop ((order (&vec i64)) (i i64) (n i64) (u16 bool) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let* ((v (vec-ref order i))
+           ((s1 !strbuf) (if u16 (strbuf-push-u16! sb v) (strbuf-push-u32! sb v))))
+      (pack-indices-loop order (fx+ i 1) n u16 s1))))
+
+(def- fill-delta ((src &f64-vec) (base &f64-vec) (first (list i64)) (i i64) (dst !f64-vec)) -> f64-vec
+  (if (null first)
+    dst
+    (let* ((s (fx* (car first) 3))
+           (d (fx* i 3))
+           ((d1 !f64-vec) (f64-vec-set dst d (f64- (f64-vec-ref src s) (f64-vec-ref base s))))
+           ((d2 !f64-vec) (f64-vec-set d1 (fx+ d 1) (f64- (f64-vec-ref src (fx+ s 1)) (f64-vec-ref base (fx+ s 1)))))
+           ((d3 !f64-vec) (f64-vec-set d2 (fx+ d 2) (f64- (f64-vec-ref src (fx+ s 2)) (f64-vec-ref base (fx+ s 2))))))
+      (fill-delta src base (cdr first) (fx+ i 1) d3))))
+
+(def- build-targets ((moved (list MovedShape)) (base-pos &f64-vec) (base-nrm &f64-vec)
+                     (first (list i64)) (first-len i64)
+                     (bvs (vec JV)) (accs (vec JV)) (base-len i64) (chunks (list str)) (app-len i64)
+                     (tacc (list JV)) (nm-acc (list str)) (w-acc (list i64)))
+                     -> (tuple (vec JV) (vec JV) (list str) i64 (vec JV) (vec JV) (vec JV))
+  (if (null moved)
+    (vec bvs accs chunks app-len (list-jv-vec (reverse tacc)) (list-str-jv-vec (reverse nm-acc)) (list-i64-jv-vec (reverse w-acc)))
+    (let* ((ms (car moved))
+           (dp (fill-delta (at ms 1) base-pos first 0 (f64-vec-make (fx* first-len 3) 0.0)))
+           (dn (fill-delta (at ms 2) base-nrm first 0 (f64-vec-make (fx* first-len 3) 0.0)))
+           (rp (append-vectors bvs accs base-len chunks app-len dp first-len t))
+           (rn (append-vectors (at rp 0) (at rp 1) base-len (at rp 2) (at rp 3) dn first-len nil))
+           (tgt (jv-put (jv-put (jv-empty-map) "POSITION" (at rp 4)) "NORMAL" (at rn 4))))
+      (build-targets (cdr moved) base-pos base-nrm first first-len
+        (at rn 0) (at rn 1) base-len (at rn 2) (at rn 3)
+        (cons tgt tacc) (cons (at ms 0) nm-acc) (cons 0 w-acc)))))
+
+(def- list-jv-fill ((xs (list JV)) (i i64) (dst (!vec JV))) -> (vec JV)
+  (if (null xs) dst (list-jv-fill (cdr xs) (fx+ i 1) (vec-set dst i (car xs)))))
+
+(def- list-jv-vec ((xs (list JV))) -> (vec JV)
+  (list-jv-fill xs 0 (vec-make (length xs) (jv-empty-map))))
+
+(def- list-str-jv-fill ((xs (list str)) (i i64) (dst (!vec JV))) -> (vec JV)
+  (if (null xs) dst (list-str-jv-fill (cdr xs) (fx+ i 1) (vec-set dst i (jv-cast (car xs))))))
+
+(def- list-str-jv-vec ((xs (list str))) -> (vec JV)
+  (list-str-jv-fill xs 0 (vec-make (length xs) (jv-empty-map))))
+
+(def- list-i64-jv-fill ((xs (list i64)) (i i64) (dst (!vec JV))) -> (vec JV)
+  (if (null xs) dst (list-i64-jv-fill (cdr xs) (fx+ i 1) (vec-set dst i (jv-cast (car xs))))))
+
+(def- list-i64-jv-vec ((xs (list i64))) -> (vec JV)
+  (list-i64-jv-fill xs 0 (vec-make (length xs) (jv-empty-map))))
+
+(def- collect-moved ((vs (list ShapeDoc)) (k i64) (mname str) (base-cs CornerSet) (least f64) (acc (list MovedShape)))
+                     -> (pair bool (pair str (list MovedShape)))
+  (if (null vs)
+    (cons t (cons "" (reverse acc)))
+    (let* ((v (car vs))
+           (vname (at v 0))
+           (vdoc (at v 1))
+           (vbin (at v 2))
+           (op (one-part (vec-ref (jv-get-or-vec vdoc "meshes") k) mname)))
+      (if (not (car op))
+        (cons nil (cons (car (cdr op)) nil))
+        (let ((rc (read-corners vdoc vbin (cdr (cdr op)))))
+          (if (not (car rc))
+            (cons nil (cons (car (cdr rc)) nil))
+            (let* ((vcs (cdr (cdr rc)))
+                   (pr (find-partners (at base-cs 3) (at vcs 3))))
+              (if (not (car pr))
+                (cons nil (cons (cat vname ": the mesh of " mname " is not the same ("
+                                     (number-to-string (fx/ (at vcs 0) 3)) " triangles, was "
+                                     (number-to-string (fx/ (at base-cs 0) 3))
+                                     "), so its points have no partners") nil))
+                (let* ((perm (cdr pr))
+                       (nc (at base-cs 0))
+                       (rp (reorder-f64-3 (at vcs 1) perm 0 nc (f64-vec-make (fx* nc 3) 0.0)))
+                       (rn (reorder-f64-3 (at vcs 2) perm 0 nc (f64-vec-make (fx* nc 3) 0.0)))
+                       (acc1 (if (moved-p (at base-cs 1) rp 0 nc least)
+                               (cons (vec vname rp rn) acc)
+                               acc)))
+                  (collect-moved (cdr vs) k mname base-cs least acc1))))))))))
+
+(def- str-in-list ((s str) (xs (list str))) -> bool
+  (cond
+    ((null xs) nil)
+    ((equal s (car xs)) t)
+    (t (str-in-list s (cdr xs)))))
+
+(def- append-unique-names ((src (list MovedShape)) (dst (list str))) -> (list str)
+  (if (null src)
+    dst
+    (let ((nm (at (car src) 0)))
+      (append-unique-names (cdr src) (if (str-in-list nm dst) dst (append dst (cons nm nil)))))))
+
+(def- record-out ((order (list str)) (omap (map str (list str))) (mname str) (moved (list MovedShape)))
+                  -> (pair (list str) (map str (list str)))
+  (let* ((has (map-has omap mname))
+         (ord1 (if has order (append order (cons mname nil))))
+         (prev (if has (map-get omap mname) nil))
+         (nxt (append-unique-names moved prev)))
+    (cons ord1 (map-put omap mname nxt))))
+
+(def- name-used-any ((nm str) (order (list str)) (omap (&map str (list str)))) -> bool
+  (cond
+    ((null order) nil)
+    ((str-in-list nm (map-get omap (car order))) t)
+    (t (name-used-any nm (cdr order) omap))))
+
+(def- find-idle ((vs (list ShapeDoc)) (order (list str)) (omap (&map str (list str))) (acc (list str))) -> (list str)
+  (if (null vs)
+    (reverse acc)
+    (let ((nm (at (car vs) 0)))
+      (find-idle (cdr vs) order omap (if (name-used-any nm order omap) acc (cons nm acc))))))
+
+(def- join-strs ((xs (list str)) (sep str) (sb !strbuf) (first bool)) -> str
+  (if (null xs)
+    (strbuf-to-str sb)
+    (let* (((s1 !strbuf) (if first sb (strbuf-push-str! sb sep)))
+           ((s2 !strbuf) (strbuf-push-str! s1 (car xs))))
+      (join-strs (cdr xs) sep s2 nil))))
+
+(def- add-shapes-loop ((orig-doc JV) (orig-bin str) (vs (list ShapeDoc)) (least f64)
+                       (k i64) (nm i64)
+                       (meshes (vec JV)) (bvs (vec JV)) (accs (vec JV)) (uses (map i64 i64))
+                       (base-len i64) (chunks (list str)) (app-len i64)
+                       (out-ord (list str)) (out-map (map str (list str)))) -> (pair bool (tuple str (vec JV) (vec JV) (vec JV) (list str) i64 (list str) (map str (list str))))
+  (if (fx>= k nm)
+    (cons t (vec "" meshes bvs accs chunks app-len out-ord out-map))
+    (let* ((mesh (vec-ref meshes k))
+           (mname (jv-get-str mesh "name" (cat "mesh " (number-to-string k))))
+           (op (one-part mesh mname)))
+      (if (not (car op))
+        (cons nil (vec (car (cdr op)) meshes bvs accs chunks app-len out-ord out-map))
+        (let* ((prim0 (cdr (cdr op)))
+               (rc (read-corners orig-doc orig-bin prim0)))
+          (if (not (car rc))
+            (cons nil (vec (car (cdr rc)) meshes bvs accs chunks app-len out-ord out-map))
+            (let* ((base-cs (cdr (cdr rc)))
+                   (cm (collect-moved vs k mname base-cs least nil)))
+              (if (not (car cm))
+                (cons nil (vec (car (cdr cm)) meshes bvs accs chunks app-len out-ord out-map))
+                (let ((moved (cdr (cdr cm))))
+                  (cond
+                    ((null moved)
+                     (add-shapes-loop orig-doc orig-bin vs least (fx+ k 1) nm meshes bvs accs uses base-len chunks app-len out-ord out-map))
+                    ((and (jv-has prim0 "targets") (fx> (vec-len (jv-get-or-vec prim0 "targets")) 0))
+                     (cons nil (vec (cat mname ": has shapes already") meshes bvs accs chunks app-len out-ord out-map)))
+                    (t
+                     (let* ((idx (at base-cs 4))
+                            (nc (at base-cs 0))
+                            (dd (dedup-corners idx moved 0 nc (make-map) nil 0 (vec-make nc 0)))
+                            (first (at dd 0))
+                            (first-len (at dd 1))
+                            (order (at dd 2))
+                            (attrs0 (jv-get-or-map prim0 "attributes"))
+                            (aks (jv-keys attrs0))
+                            (mpa (make-private-attrs aks attrs0 accs uses))
+                            (attrs1 (at mpa 0))
+                            (accs1 (at mpa 1))
+                            (uses1 (at mpa 2))
+                            (pi-res (private-acc accs1 uses1 (jv-get-i64 prim0 "indices" -1)))
+                            (accs2 (at pi-res 0))
+                            (uses2 (at pi-res 1))
+                            (new-ii (at pi-res 2))
+                            (rb (rebuild-attrs aks attrs1 (jv-put orig-doc "accessors" accs2) orig-bin first first-len idx bvs accs2 base-len chunks app-len)))
+                       (if (not (car rb))
+                         (cons nil (vec (at (cdr rb) 0) meshes bvs accs chunks app-len out-ord out-map))
+                         (let* ((rbp (cdr rb))
+                                (bvs1 (at rbp 1))
+                                (accs3 (at rbp 2))
+                                (c1 (at rbp 3))
+                                (al1 (at rbp 4))
+                                (u16 (fx<= first-len 65535))
+                                (iraw (pack-indices-loop order 0 nc u16 (strbuf-new (fx* nc (if u16 2 4)))))
+                                (ibv (append-bv bvs1 base-len c1 al1 iraw (gltf-element-array-buffer)))
+                                (bvs2 (at ibv 0))
+                                (c2 (at ibv 1))
+                                (al2 (at ibv 2))
+                                (ibvi (at ibv 3))
+                                (iacc (jv-del (jv-put (jv-put (vec-ref accs3 new-ii) "bufferView" ibvi)
+                                                "componentType" (if u16 (gltf-ushort) (gltf-uint)))
+                                        "byteOffset"))
+                                (accs4 (jv-arr-set accs3 new-ii iacc))
+                                (bt (build-targets moved (at base-cs 1) (at base-cs 2) first first-len bvs2 accs4 base-len c2 al2 nil nil nil))
+                                (bvs3 (at bt 0))
+                                (accs5 (at bt 1))
+                                (c3 (at bt 2))
+                                (al3 (at bt 3))
+                                (prim1 (jv-put (jv-put (jv-put prim0 "attributes" attrs1) "indices" new-ii) "targets" (at bt 4)))
+                                (extras1 (jv-put (jv-get-or-map mesh "extras") "targetNames" (at bt 5)))
+                                (mesh1 (jv-put (jv-put (jv-put mesh "primitives" (vec (jv-cast prim1)))
+                                                 "weights" (at bt 6))
+                                         "extras" extras1))
+                                (meshes1 (jv-arr-set meshes k mesh1))
+                                (ro (record-out out-ord out-map mname moved)))
+                           (add-shapes-loop orig-doc orig-bin vs least (fx+ k 1) nm meshes1 bvs3 accs5 uses2
+                             base-len c3 al3 (car ro) (cdr ro))))))))))))))))
+
+(def- add-shapes ((doc JV) (bin str) (vs (list ShapeDoc)))
+                  -> (pair bool (tuple str JV str (list str) (map str (list str))))
+  (if (not (check-unique-names vs (make-map)))
+    (cons nil (vec "two shapes have one name" doc bin nil (make-map)))
+    (let* ((meshes0 (jv-get-or-vec doc "meshes"))
+           (nm (vec-len meshes0))
+           (mnames (mesh-names-loop meshes0 0 nm nil))
+           (cp (check-version-parts vs mnames)))
+      (if (not (car cp))
+        (cons nil (vec (cdr cp) doc bin nil (make-map)))
+        (let* ((uses0 (count-mesh-uses meshes0 0 nm (make-map)))
+               (bvs0 (jv-get-or-vec doc "bufferViews"))
+               (accs0 (jv-get-or-vec doc "accessors"))
+               (res (add-shapes-loop doc bin vs 1.0e-6 0 nm meshes0 bvs0 accs0 uses0 (len bin) nil 0 nil (make-map))))
+          (if (not (car res))
+            (cons nil (vec (at (cdr res) 0) doc bin nil (make-map)))
+            (let* ((p (cdr res))
+                   (out-ord (at p 6))
+                   (out-map (at p 7))
+                   (idle (find-idle vs out-ord out-map nil)))
+              (if (not (null idle))
+                (cons nil (vec (cat (join-strs idle ", " (strbuf-new 64) t) ": moves nothing") doc bin nil (make-map)))
+                (let* ((chunks (reverse (at p 4)))
+                       (app-len (at p 5))
+                       (full-bin (if (fx= app-len 0)
+                                   bin
+                                   (flatten-chunks-loop chunks (strbuf-push-str! (strbuf-new (fx+ (len bin) app-len)) bin))))
+                       (d1 (jv-put doc "meshes" (at p 1)))
+                       (d2 (jv-put d1 "bufferViews" (at p 2)))
+                       (d3 (jv-put d2 "accessors" (at p 3)))
+                       (d4 (if (and (jv-has d3 "buffers") (fx> (vec-len (jv-get-or-vec d3 "buffers")) 0))
+                             (let ((bufs (jv-get-or-vec d3 "buffers")))
+                               (jv-put d3 "buffers" (jv-arr-set bufs 0 (jv-put (vec-ref bufs 0) "byteLength" (len full-bin)))))
+                             d3)))
+                  (cons t (vec "" d4 full-bin out-ord out-map)))))))))))
+
+;; --- CLI ---
+
+(def- str-find-char ((s str) (ch i64) (i i64) (n i64)) -> i64
+  (cond
+    ((fx>= i n) -1)
+    ((fx= (byte s i) ch) i)
+    (t (str-find-char s ch (fx+ i 1) n))))
+
+(def- parse-shape-pairs ((xs (list str)) (acc (list (pair str str)))) -> (pair bool (list (pair str str)))
+  (if (null xs)
+    (cons t (reverse acc))
+    (let* ((s (car xs))
+           (eqi (str-find-char s 61 0 (len s))))
+      (if (or (fx<= eqi 0) (fx>= (fx+ eqi 1) (len s)))
+        (cons nil nil)
+        (parse-shape-pairs (cdr xs) (cons (cons (sub s 0 eqi) (sub s (fx+ eqi 1) (len s))) acc))))))
+
+(def- load-versions ((pairs (list (pair str str))) (acc (list ShapeDoc))) -> (pair bool (pair str (list ShapeDoc))) (!fs-ro !try)
+  (if (null pairs)
+    (cons t (cons "" (reverse acc)))
+    (let* ((pr (car pairs))
+           (rd (read-glb (cdr pr))))
+      (if (not (car rd))
+        (cons nil (cons (at (cdr rd) 0) nil))
+        (load-versions (cdr pairs) (cons (vec (car pr) (at (cdr rd) 1) (at (cdr rd) 2)) acc))))))
+
+(def- format-report ((order (list str)) (omap (&map str (list str))) (sb !strbuf) (first bool)) -> str
+  (if (null order)
+    (strbuf-to-str sb)
+    (let* ((part (car order))
+           (nms (map-get omap part))
+           ((s1 !strbuf) (if first sb (strbuf-push-str! sb "; ")))
+           ((s2 !strbuf) (strbuf-push-str! (strbuf-push-str! s1 part) ": "))
+           ((s3 !strbuf) (strbuf-push-str! s2 (join-strs nms ", " (strbuf-new 64) t))))
+      (format-report (cdr order) omap s3 nil))))
+
+(def- usage-line () -> str
+  "usage: glb_shapes.py BASE.glb OUT.glb NAME=VERSION.glb [NAME=VERSION.glb ...]\n")
+
+(def- has-help-flag ((xs (list str))) -> bool
+  (cond
+    ((null xs) nil)
+    ((or (equal (car xs) "-h") (equal (car xs) "--help")) t)
+    (t (has-help-flag (cdr xs)))))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !try)
+  (let* ((raw (sys-argv))
+         (args (if (null raw) nil (cdr raw))))
+    (cond
+      ((has-help-flag args)
+       (let ((_ (write-stdout (usage-line)))) 0))
+      ((fx< (length args) 3)
+       (let ((_ (write-stderr "glb_shapes: error: the following arguments are required: base, dst, NAME=VERSION.glb\n"))) 2))
+      (t
+       (let* ((base-path (car args))
+              (dst-path (car (cdr args)))
+              (pp (parse-shape-pairs (cdr (cdr args)) nil)))
+         (if (not (car pp))
+           (let ((_ (write-stderr "glb_shapes: error: each shape is NAME=VERSION.glb\n"))) 2)
+           (let ((rd (read-glb base-path)))
+             (if (not (car rd))
+               (let ((_ (write-stderr (cat "glb_shapes: " (at (cdr rd) 0) "\n")))) 1)
+               (let ((lvs (load-versions (cdr pp) nil)))
+                 (if (not (car lvs))
+                   (let ((_ (write-stderr (cat "glb_shapes: " (car (cdr lvs)) "\n")))) 1)
+                   (let ((res (add-shapes (at (cdr rd) 1) (at (cdr rd) 2) (cdr (cdr lvs)))))
+                     (if (not (car res))
+                       (let ((_ (write-stderr (cat "glb_shapes: " (at (cdr res) 0) "\n")))) 1)
+                       (let ((wr (write-glb dst-path (at (cdr res) 1) (at (cdr res) 2))))
+                         (if (not (car wr))
+                           (let ((_ (write-stderr (cat "glb_shapes: " (cdr wr) "\n")))) 1)
+                           (let ((_ (write-stdout (cat dst-path ": "
+                                                     (format-report (at (cdr res) 3) (at (cdr res) 4) (strbuf-new 64) t)
+                                                     "\n"))))
+                             0)))))))))))))))

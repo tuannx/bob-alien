@@ -1,0 +1,14 @@
+build/
+*.glb
+*.stl
+*.obj
+*.png
+*.gif
+*.y4m
+*.3mf
+*.step
+*.usdz
+*.usda
+*.svg
+*.o
+__pycache__/

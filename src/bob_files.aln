@@ -1,0 +1,1628 @@
+;;; bob_files.aln -- Extra CAD/3D/drawing export formats matching Bob v1.3 files.rt & export.rt:
+;;; 3MF, STEP (ISO 10303-21 AP214), PLY, OFF, AMF, COLLADA (DAE), X3D, VRML (WRL),
+;;; USDA, USDZ, SVG 3-view technical drawing, plus RFC 1951 DEFLATE, CRC32, ZIP, and PNG encoder.
+;;; Pure --caps none --strict-types module.
+
+(module bob_files
+  (export crc32 deflate-raw zip-archive encode-png
+          unit-mm mean-color check-solid
+          format-index-of write-format write-format-by-ext
+          export-3mf export-step export-ply export-off export-amf
+          export-dae export-x3d export-wrl export-usda export-usdz export-svg)
+
+  (import bob_base :as bb)
+  (import bob_math :as bm)
+  (import bob_codec :as bcd)
+  (import bob_mesh :as bms)
+  (import bob_csg_geom :as cg)
+  (import bob_export_core :as bex)
+
+  ;; --------------------------------------------------------------------------
+  ;; Section 1: CRC32, DEFLATE, ZIP & PNG Encoders (delegated to bob_codec)
+  ;; --------------------------------------------------------------------------
+
+  (def- fx->i64 ((x int)) -> i64
+    (if (fixnump x) x 0))
+
+  (def- i64-div3 ((x i64)) -> i64
+    (fx->i64 (/ x 3)))
+
+  (def crc32 ((data &u8-vec)) -> i64
+    (bcd/crc32 data))
+
+  (def deflate-raw ((data u8-vec)) -> u8-vec
+    (bcd/deflate-raw data))
+
+  (def zip-archive ((files str) (small bool)) -> str
+    (bcd/zip-archive files small))
+
+  (def encode-png ((w i64) (h i64) (channels i64) (px u8-vec)) -> str
+    (bb/u8-vec->str (bcd/encode-png w h channels px)))
+
+  ;; --------------------------------------------------------------------------
+  ;; Section 2: Shared Formatting, Colors, Units, Pivots & Solid Validation
+  ;; --------------------------------------------------------------------------
+
+  (def unit-mm ((unit str)) -> f64
+    (let* ((u (bb/str-lower (bb/str-trim unit)))
+           (n (len u))
+           (c0 (if (fx> n 0) (byte u 0) 0))
+           (c1 (if (fx> n 1) (byte u 1) 0))
+           (c2 (if (fx> n 2) (byte u 2) 0)))
+      (cond
+        ((or (fx= c0 117) (and (fx= c0 109) (fx= c1 105) (fx= c2 99))) 0.001)
+        ((and (fx= c0 109) (or (fx= c1 109) (fx= c1 105))) 1.0)
+        ((fx= c0 99) 10.0)
+        ((fx= c0 105) 25.4)
+        ((fx= c0 102) 304.8)
+        (t 1000.0))))
+
+  (def mean-color ((mt bms/Material)) -> bm/V3
+    (cond
+      ((fx< (len (bms/material-shader mt)) 0) (mean-color mt))
+      ((fx= (len (bms/material-shader mt)) 0) (bms/material-color mt))
+      (t
+       (bm/v3-scale (bm/v3-add (bms/material-color mt) (bms/material-color2 mt)) 0.5))))
+
+  (def- srgb4 ((x f64)) -> f64
+    (if (and (f64= x 0.0) (f64> x 1.0))
+      (srgb4 x)
+      (f64/ (bm/f64-round (f64* (bm/fclamp (bcd/lin-to-srgb x) 0.0 1.0) 1.0e4)) 1.0e4)))
+
+  (def- srgb3 ((c bm/V3)) -> bm/V3
+    (if (and (f64= (bm/v3-x c) 0.0) (f64> (bm/v3-x c) 1.0))
+      (srgb3 c)
+      (bm/v3 (srgb4 (bm/v3-x c)) (srgb4 (bm/v3-y c)) (srgb4 (bm/v3-z c)))))
+
+  (def- hex-upper ((n i64)) -> i64
+    (let ((v (fxand n 15))) (if (fx< v 10) (fx+ 48 v) (fx+ 55 v))))
+
+  (def- sb-push-hex2! ((sb !strbuf) (v i64)) -> !strbuf
+    (strbuf-push-byte! (strbuf-push-byte! sb (hex-upper (fxshr v 4))) (hex-upper v)))
+
+  (def- sb-push-channel-hex! ((sb !strbuf) (x f64)) -> !strbuf
+    (let* ((v (f64* (bm/fclamp (bcd/lin-to-srgb x) 0.0 1.0) 255.0))
+           (iv (bb/safe-f64->i64 (bm/f64-round v))))
+      (sb-push-hex2! sb iv)))
+
+  (def- sb-push-color-hex! ((sb !strbuf) (mt bms/Material)) -> !strbuf
+    (let ((c (mean-color mt)))
+      (sb-push-channel-hex! (sb-push-channel-hex! (sb-push-channel-hex! sb (bm/v3-x c)) (bm/v3-y c)) (bm/v3-z c))))
+
+  ;; XML attribute escaping (export.rt:409).
+  (def- sb-push-xml-loop ((sb !strbuf) (s str) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n)
+      sb
+      (let ((c (byte s i)))
+        (cond
+          ((fx= c 38) (sb-push-xml-loop (strbuf-push-str! sb "&amp;") s (fx+ i 1) n))
+          ((fx= c 60) (sb-push-xml-loop (strbuf-push-str! sb "&lt;") s (fx+ i 1) n))
+          ((fx= c 34) (sb-push-xml-loop (strbuf-push-str! sb "&quot;") s (fx+ i 1) n))
+          ((fx< c 32) (sb-push-xml-loop (strbuf-push-byte! sb 95) s (fx+ i 1) n))
+          (t (sb-push-xml-loop (strbuf-push-byte! sb c) s (fx+ i 1) n))))))
+
+  (def- sb-push-xml! ((sb !strbuf) (s str)) -> !strbuf
+    (sb-push-xml-loop sb s 0 (len s)))
+
+  ;; STEP string quoting with \X4\...\X0\ for non-ASCII UTF-8 (files.rt:100).
+  (def- utf8-decode-at ((s str) (i i64) (n i64)) -> (tuple i64 i64)
+    (let ((b0 (byte s i)))
+      (cond
+        ((fx< b0 128) (vec b0 1))
+        ((and (fx< b0 224) (fx< (fx+ i 1) n))
+         (vec (fxor (fxshl (fxand b0 31) 6) (fxand (byte s (fx+ i 1)) 63)) 2))
+        ((and (fx< b0 240) (fx< (fx+ i 2) n))
+         (vec (fxor (fxor (fxshl (fxand b0 15) 12) (fxshl (fxand (byte s (fx+ i 1)) 63) 6))
+                    (fxand (byte s (fx+ i 2)) 63)) 3))
+        ((fx< (fx+ i 3) n)
+         (vec (fxor (fxor (fxshl (fxand b0 7) 18) (fxshl (fxand (byte s (fx+ i 1)) 63) 12))
+                    (fxor (fxshl (fxand (byte s (fx+ i 2)) 63) 6) (fxand (byte s (fx+ i 3)) 63))) 4))
+        (t (vec 63 1)))))
+
+  (def- sb-push-step-loop ((sb !strbuf) (s str) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n)
+      sb
+      (let ((c (byte s i)))
+        (cond
+          ((and (fx>= c 32) (fx< c 127))
+           (cond
+             ((fx= c 39) (sb-push-step-loop (strbuf-push-str! sb "''") s (fx+ i 1) n))
+             ((fx= c 92) (sb-push-step-loop (strbuf-push-str! sb "\\\\") s (fx+ i 1) n))
+             (t (sb-push-step-loop (strbuf-push-byte! sb c) s (fx+ i 1) n))))
+          (t
+           (let* ((u (utf8-decode-at s i n))
+                  (cp (at u 0))
+                  (step (at u 1))
+                  ((s1 !strbuf) (strbuf-push-str! sb "\\X4\\"))
+                  ((s2 !strbuf) (sb-push-hex2! (sb-push-hex2! (sb-push-hex2! (sb-push-hex2! s1 (fxshr cp 24)) (fxshr cp 16)) (fxshr cp 8)) cp))
+                  ((s3 !strbuf) (strbuf-push-str! s2 "\\X0\\")))
+             (sb-push-step-loop s3 s (fx+ i step) n)))))))
+
+  (def- sb-push-step-str! ((sb !strbuf) (s str)) -> !strbuf
+    (strbuf-push-byte! (sb-push-step-loop (strbuf-push-byte! sb 39) s 0 (len s)) 39))
+
+  ;; Plain-decimal rounding matching Bob's Dot(x, fine, need-dot) (files.rt:119).
+  (def- trim-dot-zeros ((s str) (n i64)) -> i64
+    (if (and (fx> n 0) (fx= (byte s (fx- n 1)) 48))
+      (trim-dot-zeros s (fx- n 1))
+      n))
+
+  (def- fine-digits ((fine f64)) -> i64
+    (cond
+      ((f64< fine 500.0) 2)
+      ((f64< fine 5000.0) 3)
+      ((f64< fine 5.0e5) 4)
+      ((f64< fine 5.0e7) 6)
+      (t 9)))
+
+  (def- fmt-dot ((x f64) (fine f64) (need-dot bool)) -> str
+    (if (and (f64= x 0.0) (f64> x 1.0))
+      (fmt-dot x fine need-dot)
+      (let ((v (f64+ (f64/ (bm/f64-round (f64* x fine)) fine) 0.0)))
+        (cond
+          ((not (bb/f64-finite-p v)) (if need-dot "0." "0"))
+          ((f64= v 0.0) (if need-dot "0." "0"))
+          ((f64< (bm/fabs v) 1.0e14)
+           (let* ((d (fine-digits fine))
+                  (raw (bb/fmt-fixed v d))
+                  (n1 (trim-dot-zeros raw (len raw)))
+                  (ends-dot (and (fx> n1 0) (fx= (byte raw (fx- n1 1)) 46)))
+                  (n2 (if (and ends-dot (not need-dot)) (fx- n1 1) n1)))
+             (sub raw 0 n2)))
+          (t
+           (let ((s (bb/fmt-f64 v)))
+             (if (and need-dot (fx< (bb/str-find-from s "." 0) 0)) (cat s ".") s)))))))
+
+  (def- sb-push-dot! ((sb !strbuf) (x f64) (fine f64) (need-dot bool)) -> !strbuf
+    (if (and (f64= x 0.0) (f64> x 1.0))
+      (sb-push-dot! sb x fine need-dot)
+      (strbuf-push-str! sb (fmt-dot x fine need-dot))))
+
+  (def- sb-push-v3-sep! ((sb !strbuf) (p bm/V3) (fine f64) (need-dot bool) (sep i64)) -> !strbuf
+    (if (fx< sep 0)
+      (sb-push-v3-sep! sb p fine need-dot 32)
+      (sb-push-dot!
+        (strbuf-push-byte!
+          (sb-push-dot!
+            (strbuf-push-byte!
+              (sb-push-dot! sb (bm/v3-x p) fine need-dot)
+              sep)
+            (bm/v3-y p) fine need-dot)
+          sep)
+        (bm/v3-z p) fine need-dot)))
+
+  (def- tri-box-ni ((a bm/V3) (b bm/V3) (c bm/V3)) -> bm/Aabb
+    (if (and (f64= (bm/v3-x a) 0.0) (f64> (bm/v3-x a) 1.0))
+      (tri-box-ni a b c)
+      (cg/tri-box a b c)))
+
+  ;; Identifier sanitizer matching files.rt:344.
+  (def- is-ascii-alpha ((c i64)) -> bool
+    (or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122))))
+
+  (def- is-ascii-alnum ((c i64)) -> bool
+    (or (is-ascii-alpha c) (and (fx>= c 48) (fx<= c 57))))
+
+  (def- ident-build-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i n)
+      sb
+      (let* ((c (byte s i))
+             ((s1 !strbuf) (if (and (fx= (strbuf-len sb) 0) (not (is-ascii-alpha c)))
+                             (strbuf-push-byte! sb 112)
+                             sb)))
+        (ident-build-loop s (fx+ i 1) n (strbuf-push-byte! s1 (if (is-ascii-alnum c) c 95))))))
+
+  (def- parts-name-taken ((parts (&vec (pair str bms/Mesh))) (s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) nil)
+      ((equal (car (vec-ref parts i)) s) t)
+      (t (parts-name-taken parts s (fx+ i 1) n))))
+
+  (def- ident-dedup-loop ((parts (&vec (pair str bms/Mesh))) (n i64) (s str)) -> str
+    (if (parts-name-taken parts s 0 n)
+      (ident-dedup-loop parts n (cat s "_"))
+      s))
+
+  (def- part-ident ((name str) (part-idx i64) (parts (&vec (pair str bms/Mesh)))) -> str
+    (let ((s (strbuf-to-str (ident-build-loop name 0 (len name) (strbuf-new (fx+ (len name) 8))))))
+      (if (equal s name)
+        s
+        (ident-dedup-loop parts (vec-len parts) (cat s "_" (number-to-string part-idx))))))
+
+  (def- part-pivot-0 ((m bms/Mesh)) -> bm/V3
+    (let* ((pv (bms/mesh-pivot m))
+           (mode (match pv ((bb/Some p) (bms/pivot-mode p)) (bb/None 0)))
+           (at0 (match pv ((bb/Some p) (bms/pivot-at p)) (bb/None (bm/v3-zero)))))
+      (cond
+        ((fx= mode 1) at0)
+        ((or (fx= mode 0) (fx= mode 2)) (bm/v3-zero))
+        (t
+         (let* ((bb (bms/mesh-bbox m))
+                (c (bm/v3-lerp (bm/aabb-lo bb) (bm/aabb-hi bb) 0.5)))
+           (if (fx= mode 3) c (bm/v3 (bm/v3-x c) (bm/v3-y c) (bm/v3-z (bm/aabb-lo bb)))))))))
+
+  ;; Closed-solid check matching export.rt:455.
+  (def- shift-verts-loop ((vs (&vec bm/V3)) (o bm/V3) (i i64) (n i64) (out (!vec bm/V3))) -> (!vec bm/V3)
+    (if (fx>= i n)
+      out
+      (shift-verts-loop vs o (fx+ i 1) n (vec-set out i (bm/v3-sub (vec-ref vs i) o)))))
+
+  (def check-solid ((kind str) (name str) (m bms/Mesh)) -> str
+    (with-arena
+      (let* ((rp (bms/mesh-report m))
+             (tm (bms/tri-mesh m))
+             (vs (bms/trimesh-verts tm))
+             (ts (bms/trimesh-tris tm))
+             (nv (vec-len vs))
+             (o (if (fx> nv 0) (vec-ref vs 0) (bm/v3-zero)))
+             ((sv (!vec bm/V3)) (shift-verts-loop vs o 0 nv (vec-make nv (bm/v3-zero))))
+             (v (bms/tri-volume (bms/make-trimesh sv ts)))
+             (leaks (and (not (bms/report-watertight rp)) (fx> (bms/report-tris rp) 0))))
+        (cond
+          (leaks
+           (cat kind ": part '" name "' is not watertight ("
+                (number-to-string (bms/report-boundary-edges rp)) " open and "
+                (number-to-string (bms/report-nonmanifold-edges rp)) " non-manifold edges)"))
+          ((or (not (bb/f64-finite-p v)) (bm/f64<= v 0.0))
+           (cat kind ": part '" name "' is empty, flat or inside out"))
+          (t "")))))
+
+  (def- check-all-solids ((kind str) (parts (&vec (pair str bms/Mesh))) (i i64) (n i64)) -> str
+    (if (fx>= i n)
+      ""
+      (let* ((e (vec-ref parts i))
+             (why (check-solid kind (car e) (cdr e))))
+        (if (fx> (len why) 0) why (check-all-solids kind parts (fx+ i 1) n)))))
+
+  ;; --------------------------------------------------------------------------
+  ;; Section 3: Planar Face Grouping (files.rt:375-498)
+  ;; --------------------------------------------------------------------------
+
+  (struct Flats
+    (twin i64-vec)
+    (flat i64-vec)
+    (nrms (vec bm/V3)))
+
+  (def- tri-after ((s i64)) -> i64
+    (if (fx= (fxmod s 3) 2) (fx- s 2) (fx+ s 1)))
+
+  (def- tri-way ((pos (&vec bm/V3)) (idx &i64-vec) (s i64)) -> bm/V3
+    (bm/v3-sub (vec-ref pos (i64-vec-ref idx (tri-after s)))
+               (vec-ref pos (i64-vec-ref idx s))))
+
+  (def- tri-across ((pos (&vec bm/V3)) (idx &i64-vec) (s i64)) -> bm/V3
+    (bm/v3-cross (tri-way pos idx s) (tri-way pos idx (tri-after s))))
+
+  (def- flats-edge-keys ((idx &i64-vec) (s i64) (m i64) (ks !i64-vec)) -> !i64-vec
+    (if (fx>= s m)
+      ks
+      (let ((a (i64-vec-ref idx s))
+            (b (i64-vec-ref idx (tri-after s))))
+        (flats-edge-keys idx (fx+ s 1) m (i64-vec-set ks s (cg/upkey a b))))))
+
+  (def- flats-link-twins ((idx &i64-vec) (ks &i64-vec) (ord &i64-vec) (i i64) (m i64) (twin !i64-vec)) -> !i64-vec
+    (if (fx>= i m)
+      twin
+      (let* ((a (i64-vec-ref ord (fx- i 1)))
+             (b (i64-vec-ref ord i))
+             (ka (i64-vec-ref ks a))
+             (kb (i64-vec-ref ks b))
+             (more-after (and (fx< (fx+ i 1) m) (fx= (i64-vec-ref ks (i64-vec-ref ord (fx+ i 1))) ka)))
+             (more-before (and (fx>= i 2) (fx= (i64-vec-ref ks (i64-vec-ref ord (fx- i 2))) ka))))
+        (if (and (fx= kb ka)
+                 (not (fx= (i64-vec-ref idx a) (i64-vec-ref idx b)))
+                 (not more-after)
+                 (not more-before))
+          (let (((t1 !i64-vec) (i64-vec-set twin a b)))
+            (flats-link-twins idx ks ord (fx+ i 1) m (i64-vec-set t1 b a)))
+          (flats-link-twins idx ks ord (fx+ i 1) m twin)))))
+
+  (def- flats-area-keys ((pos (&vec bm/V3)) (idx &i64-vec) (t0 i64) (nt i64) (ks !f64-vec)) -> !f64-vec
+    (if (fx>= t0 nt)
+      ks
+      (let ((l2 (bm/v3-len2 (tri-across pos idx (fx* t0 3)))))
+        (flats-area-keys pos idx (fx+ t0 1) nt (f64-vec-set ks t0 (bm/f64-neg l2))))))
+
+  (def- flats-level-p ((pos (&vec bm/V3)) (idx &i64-vec) (flat &i64-vec)
+                       (s i64) (at-pt bm/V3) (along bm/V3) (tol f64)) -> bool
+    (cond
+      ((fx< s 0) (flats-level-p pos idx flat 0 at-pt along tol))
+      ((not (fx= (i64-vec-ref flat s) -1)) nil)
+      (t
+       (let* ((a (tri-across pos idx s))
+              (wide (f64> (bm/v3-len a) (f64* tol (bm/v3-len (tri-way pos idx s)))))
+              (c2 (vec-ref pos (i64-vec-ref idx (tri-after (tri-after s)))))
+              (dist (bm/fabs (bm/v3-dot (bm/v3-sub c2 at-pt) along))))
+         (and (bm/f64<= dist tol)
+              (not (and wide (bm/f64<= (bm/v3-dot a along) 0.0))))))))
+
+  ;; Flood-fill stack for one planar group, marking all 3 sides of each coplanar triangle.
+  (def- flats-flood ((pos (&vec bm/V3)) (idx &i64-vec) (twin &i64-vec)
+                     (at-pt bm/V3) (along bm/V3) (tol f64) (g i64)
+                     (stk (list i64)) (flat !i64-vec) (used-slot i64)) -> !i64-vec
+    (if (null stk)
+      flat
+      (let ((s (car stk))
+            (rest (cdr stk)))
+        (if (not (flats-level-p pos idx flat s at-pt along tol))
+          (flats-flood pos idx twin at-pt along tol g rest flat used-slot)
+          (let* ((s1 (tri-after s))
+                 (s2 (tri-after s1))
+                 ((f1 !i64-vec) (i64-vec-set flat s g))
+                 ((f2 !i64-vec) (i64-vec-set f1 s1 g))
+                 ((f3 !i64-vec) (i64-vec-set f2 s2 g))
+                 ((f4 !i64-vec) (i64-vec-set f3 used-slot 1))
+                 (b0 (i64-vec-ref twin s))
+                 (b1 (i64-vec-ref twin s1))
+                 (b2 (i64-vec-ref twin s2))
+                 (k0 (if (fx>= b0 0) (cons b0 rest) rest))
+                 (k1 (if (fx>= b1 0) (cons b1 k0) k0))
+                 (k2 (if (fx>= b2 0) (cons b2 k1) k1)))
+            (flats-flood pos idx twin at-pt along tol g k2 f4 used-slot))))))
+
+  (def- flats-group-loop ((pos (&vec bm/V3)) (idx &i64-vec) (twin i64-vec) (tord &i64-vec)
+                          (i i64) (nt i64) (tol f64) (g i64) (used-slot i64)
+                          (flat !i64-vec) (nrms (list bm/V3))) -> Flats
+    (if (fx>= i nt)
+      (make-flats twin flat (bb/list-to-vec (reverse nrms)))
+      (let* ((s (fx* (i64-vec-ref tord i) 3)))
+        (if (not (fx= (i64-vec-ref flat s) -1))
+          (flats-group-loop pos idx twin tord (fx+ i 1) nt tol g used-slot flat nrms)
+          (let* ((along (bm/v3-norm (tri-across pos idx s)))
+                 (at-pt (vec-ref pos (i64-vec-ref idx s)))
+                 ((f0 !i64-vec) (i64-vec-set flat used-slot 0))
+                 ((f1 !i64-vec) (flats-flood pos idx twin at-pt along tol g (cons s nil) f0 used-slot))
+                 (used (fx= (i64-vec-ref f1 used-slot) 1)))
+            (flats-group-loop pos idx twin tord (fx+ i 1) nt tol
+              (if used (fx+ g 1) g) used-slot f1
+              (if used (cons along nrms) nrms)))))))
+
+  (def- build-flats ((pos (vec bm/V3)) (idx &i64-vec)) -> Flats
+    (let* ((m (i64-vec-len idx))
+           (nt (i64-div3 m)))
+      (if (fx= nt 0)
+        (make-flats (i64-vec-make 0 0) (i64-vec-make 0 0) (vec))
+        (let* ((ks (flats-edge-keys idx 0 m (i64-vec-make m 0)))
+               (ord (cg/sort-order-i64 ks))
+               (twin (flats-link-twins idx ks ord 1 m (i64-vec-make m -1)))
+               (aks (flats-area-keys pos idx 0 nt (f64-vec-make nt 0.0)))
+               (tord (cg/sort-order-f64 aks))
+               (ext (bms/mesh-extent pos))
+               (tol (f64* (bm/v3-len (bm/aabb-size ext)) 2.0e-8))
+               ((flat0 !i64-vec) (i64-vec-make (fx+ m 1) -1)))
+          (flats-group-loop pos idx twin tord 0 nt tol 0 m flat0 nil)))))
+
+  (def- flat-rim-p ((fl Flats) (s i64)) -> bool
+    (let ((tw (i64-vec-ref (flats-twin fl) s)))
+      (if (fx< tw 0)
+        t
+        (not (fx= (i64-vec-ref (flats-flat fl) tw) (i64-vec-ref (flats-flat fl) s))))))
+
+  ;; --------------------------------------------------------------------------
+  ;; Section 4: STEP AP214 Writer (files.rt:500-748)
+  ;; --------------------------------------------------------------------------
+
+  (def- step-uf-root ((p &i64-vec) (x i64)) -> i64
+    (let ((px (i64-vec-ref p x))) (if (fx= px x) x (step-uf-root p px))))
+
+  (def- step-uf-unite ((p !i64-vec) (a i64) (b i64)) -> !i64-vec
+    (let ((ra (step-uf-root p a))
+          (rb (step-uf-root p b)))
+      (if (fx= ra rb) p (i64-vec-set p ra rb))))
+
+  (def- step-build-shells ((idx &i64-vec) (i i64) (m i64) (uf !i64-vec)) -> !i64-vec
+    (if (fx>= i m)
+      uf
+      (let* ((a (i64-vec-ref idx i))
+             (b (i64-vec-ref idx (fx+ i 1)))
+             (c (i64-vec-ref idx (fx+ i 2)))
+             ((u1 !i64-vec) (step-uf-unite uf a b)))
+        (step-build-shells idx (fx+ i 3) m (step-uf-unite u1 b c)))))
+
+  (def- step-flatten-pieces ((uf &i64-vec) (v i64) (nv i64) (out !i64-vec)) -> !i64-vec
+    (if (fx>= v nv)
+      out
+      (step-flatten-pieces uf (fx+ v 1) nv (i64-vec-set out v (step-uf-root uf v)))))
+
+  ;; STEP mutable state carried cleanly across a part's emission:
+  ;; tables !i64-vec layout (wide = max(m, nv, g)):
+  ;;   [0*w..1*w): made (vertex STEP id or shell STEP id)
+  ;;   [1*w..2*w): leave (rim count leaving vertex)
+  ;;   [2*w..3*w): edges (edge STEP id on twin rim, -1 once visited)
+  ;;   [3*w..4*w): first (first rim side of planar group g)
+  ;;   [4*w]:      base (current STEP entity counter)
+
+  (def- step-push-id-list! ((sb !strbuf) (xs (list i64)) (first bool)) -> !strbuf
+    (if (null xs)
+      sb
+      (step-push-id-list!
+        (strbuf-push-i64! (strbuf-push-str! sb (if first "#" ",#")) (car xs))
+        (cdr xs)
+        nil)))
+
+  (def- step-on-loop ((fl Flats) (s i64)) -> i64
+    (if (flat-rim-p fl s) s (step-on-loop fl (tri-after (i64-vec-ref (flats-twin fl) s)))))
+
+  (def- step-on ((fl Flats) (s i64)) -> i64
+    (step-on-loop fl (tri-after s)))
+
+  (def- step-bends-p ((pos (&vec bm/V3)) (idx &i64-vec) (tabs &i64-vec) (leave-off i64) (s i64) (t0 i64)) -> bool
+    (let* ((a (tri-way pos idx s))
+           (b (tri-way pos idx t0))
+           (v (i64-vec-ref idx t0)))
+      (or (not (fx= (i64-vec-ref tabs (fx+ leave-off v)) 2))
+          (bm/f64<= (bm/v3-dot a b) 0.0)
+          (f64> (bm/v3-len (bm/v3-cross a b)) (f64* (f64* 1.0e-6 (bm/v3-len a)) (bm/v3-len b))))))
+
+  (def- step-count-leave ((fl Flats) (idx &i64-vec) (s i64) (m i64) (leave-off i64) (tabs !i64-vec)) -> !i64-vec
+    (cond
+      ((fx>= s m) tabs)
+      ((flat-rim-p fl s)
+       (let* ((v (i64-vec-ref idx s))
+              (slot (fx+ leave-off v)))
+         (step-count-leave fl idx (fx+ s 1) m leave-off (i64-vec-set tabs slot (fx+ (i64-vec-ref tabs slot) 1)))))
+      (t (step-count-leave fl idx (fx+ s 1) m leave-off tabs))))
+
+  ;; STEP entity formatters (emitted as chunk list, flushed once into strbuf).
+  (def- step-fmt-vertex ((p bm/V3) (b1 i64) (b2 i64)) -> str
+    (if (fx< b1 0)
+      (step-fmt-vertex p 0 b2)
+      (let* (((sb0 !strbuf) (strbuf-new 96))
+             ((s1 !strbuf) (strbuf-push-str! (strbuf-push-i64! (strbuf-push-byte! sb0 35) b1) "=CARTESIAN_POINT('',("))
+             ((s2 !strbuf) (sb-push-v3-sep! s1 p 1.0e9 t 44))
+             ((s3 !strbuf) (strbuf-push-str! s2 "));\n#"))
+             ((s4 !strbuf) (strbuf-push-str! (strbuf-push-i64! s3 b2) "=VERTEX_POINT('',#"))
+             ((s5 !strbuf) (strbuf-push-str! (strbuf-push-i64! s4 b1) ");\n")))
+        (strbuf-to-str s5))))
+
+  (def- step-fmt-edge ((dir bm/V3) (a-pt i64) (va i64) (vb i64) (b1 i64)) -> str
+    (if (fx< b1 0)
+      (step-fmt-edge dir a-pt va vb 0)
+      (let* ((b2 (fx+ b1 1))
+             (b3 (fx+ b1 2))
+             (b4 (fx+ b1 3))
+             ((sb0 !strbuf) (strbuf-new 192))
+             ((s1 !strbuf) (strbuf-push-str! (strbuf-push-i64! (strbuf-push-byte! sb0 35) b1) "=DIRECTION('',("))
+             ((s2 !strbuf) (sb-push-v3-sep! s1 dir 1.0e9 t 44))
+             ((s3 !strbuf) (strbuf-push-str! (strbuf-push-i64! (strbuf-push-str! s2 "));\n#") b2) "=VECTOR('',#"))
+             ((s4 !strbuf) (strbuf-push-str! (strbuf-push-i64! s3 b1) ",1.);\n#"))
+             ((s5 !strbuf) (strbuf-push-str! (strbuf-push-i64! s4 b3) "=LINE('',#"))
+             ((s6 !strbuf) (strbuf-push-str! (strbuf-push-i64! (strbuf-push-str! (strbuf-push-i64! s5 a-pt) ",#") b2) ");\n#"))
+             ((s7 !strbuf) (strbuf-push-str! (strbuf-push-i64! s6 b4) "=EDGE_CURVE('',#"))
+             ((s8 !strbuf) (strbuf-push-str! (strbuf-push-i64! (strbuf-push-str! (strbuf-push-i64! (strbuf-push-str! (strbuf-push-i64! s7 va) ",#") vb) ",#") b3) ",.T.);\n")))
+        (strbuf-to-str s8))))
+
+  (def- step-fmt-oriented-edge ((b1 i64) (eid i64) (fwd bool)) -> str
+    (if (fx< b1 0)
+      (step-fmt-oriented-edge 0 eid fwd)
+      (let* (((sb0 !strbuf) (strbuf-new 64))
+             ((s1 !strbuf) (strbuf-push-str! (strbuf-push-i64! (strbuf-push-byte! sb0 35) b1) "=ORIENTED_EDGE('',*,*,#"))
+             ((s2 !strbuf) (strbuf-push-str! (strbuf-push-i64! s1 eid) (if fwd ",.T.);\n" ",.F.);\n"))))
+        (strbuf-to-str s2))))
+
+  (def- step-fmt-loop-bound ((b1 i64) (sides (list i64)) (outer bool)) -> str
+    (if (fx< b1 0)
+      (step-fmt-loop-bound 0 sides outer)
+      (let* ((b2 (fx+ b1 1))
+             ((sb0 !strbuf) (strbuf-new 128))
+             ((s1 !strbuf) (strbuf-push-str! (strbuf-push-i64! (strbuf-push-byte! sb0 35) b1) "=EDGE_LOOP('',("))
+             ((s2 !strbuf) (step-push-id-list! s1 sides t))
+             ((s3 !strbuf) (strbuf-push-str! (strbuf-push-i64! (strbuf-push-str! s2 "));\n#") b2)
+                             (if outer "=FACE_OUTER_BOUND('',#" "=FACE_BOUND('',#")))
+             ((s4 !strbuf) (strbuf-push-str! (strbuf-push-i64! s3 b1) ",.T.);\n")))
+        (strbuf-to-str s4))))
+
+  (def- step-fmt-plane-face ((nrm bm/V3) (pt-id i64) (bounds (list i64)) (b1 i64)) -> str
+    (if (fx< b1 0)
+      (step-fmt-plane-face nrm pt-id bounds 0)
+      (let* ((b2 (fx+ b1 1))
+             (b3 (fx+ b1 2))
+             (b4 (fx+ b1 3))
+             ((sb0 !strbuf) (strbuf-new 192))
+             ((s1 !strbuf) (strbuf-push-str! (strbuf-push-i64! (strbuf-push-byte! sb0 35) b1) "=DIRECTION('',("))
+             ((s2 !strbuf) (sb-push-v3-sep! s1 nrm 1.0e9 t 44))
+             ((s3 !strbuf) (strbuf-push-str! (strbuf-push-i64! (strbuf-push-str! s2 "));\n#") b2) "=AXIS2_PLACEMENT_3D('',#"))
+             ((s4 !strbuf) (strbuf-push-str! (strbuf-push-i64! (strbuf-push-str! (strbuf-push-i64! s3 pt-id) ",#") b1) ",$);\n#"))
+             ((s5 !strbuf) (strbuf-push-str! (strbuf-push-i64! s4 b3) "=PLANE('',#"))
+             ((s6 !strbuf) (strbuf-push-str! (strbuf-push-i64! s5 b2) ");\n#"))
+             ((s7 !strbuf) (strbuf-push-str! (strbuf-push-i64! s6 b4) "=ADVANCED_FACE('',("))
+             ((s8 !strbuf) (step-push-id-list! s7 bounds t))
+             ((s9 !strbuf) (strbuf-push-str! (strbuf-push-i64! (strbuf-push-str! s8 "),#") b3) ",.T.);\n")))
+        (strbuf-to-str s9))))
+
+  (def- step-fmt-shell ((b1 i64) (faces (list i64))) -> str
+    (let* (((sb0 !strbuf) (strbuf-new 128))
+           ((s1 !strbuf) (strbuf-push-str! (strbuf-push-i64! (strbuf-push-byte! sb0 35) b1) "=CLOSED_SHELL('',("))
+           ((s2 !strbuf) (step-push-id-list! s1 faces t))
+           ((s3 !strbuf) (strbuf-push-str! s2 "));\n")))
+      (strbuf-to-str s3)))
+
+  (def- step-fmt-hollow ((b1 i64) (shell-id i64)) -> str
+    (let* (((sb0 !strbuf) (strbuf-new 64))
+           ((s1 !strbuf) (strbuf-push-str! (strbuf-push-i64! (strbuf-push-byte! sb0 35) b1) "=ORIENTED_CLOSED_SHELL('',*,#"))
+           ((s2 !strbuf) (strbuf-push-str! (strbuf-push-i64! s1 shell-id) ",.T.);\n")))
+      (strbuf-to-str s2)))
+
+  (def- step-fmt-solid ((b1 i64) (name str) (shell-id i64) (voids (list i64))) -> str
+    (let* (((sb0 !strbuf) (strbuf-new 128))
+           ((s1 !strbuf) (strbuf-push-str! (strbuf-push-i64! (strbuf-push-byte! sb0 35) b1)
+                           (if (null voids) "=MANIFOLD_SOLID_BREP(" "=BREP_WITH_VOIDS(")))
+           ((s2 !strbuf) (strbuf-push-i64! (strbuf-push-str! (sb-push-step-str! s1 name) ",#") shell-id))
+           ((s3 !strbuf) (if (null voids)
+                           (strbuf-push-str! s2 ");\n")
+                           (strbuf-push-str! (step-push-id-list! (strbuf-push-str! s2 ",(") voids t) "));\n"))))
+      (strbuf-to-str s3)))
+
+  (def- step-fmt-styled ((b1 i64) (style-id i64) (solid-id i64)) -> str
+    (let* (((sb0 !strbuf) (strbuf-new 64))
+           ((s1 !strbuf) (strbuf-push-str! (strbuf-push-i64! (strbuf-push-byte! sb0 35) b1) "=STYLED_ITEM('',(#"))
+           ((s2 !strbuf) (strbuf-push-str! (strbuf-push-i64! (strbuf-push-str! (strbuf-push-i64! s1 style-id) "),#") solid-id) ");\n")))
+      (strbuf-to-str s2)))
+
+  ;; Walk straight rim segment to find bend endpoint and cross-product area sum.
+  (def- step-walk-seg-pure ((fl Flats) (pos (&vec bm/V3)) (idx &i64-vec) (tabs &i64-vec) (leave-off i64)
+                            (s i64) (sum bm/V3)) -> (tuple i64 i64 bm/V3)
+    (let* ((c (vec-ref pos (i64-vec-ref idx s)))
+           (w (tri-way pos idx s))
+           (nsum (bm/v3-add sum (bm/v3-cross c w)))
+           (nxt (step-on fl s)))
+      (if (step-bends-p pos idx tabs leave-off s nxt)
+        (vec nxt s nsum)
+        (step-walk-seg-pure fl pos idx tabs leave-off nxt nsum))))
+
+  (def- step-mark-seg ((fl Flats) (edges-off i64) (s i64) (last i64) (tabs !i64-vec)) -> !i64-vec
+    (let (((t1 !i64-vec) (i64-vec-set tabs (fx+ edges-off s) -1)))
+      (if (fx= s last)
+        t1
+        (step-mark-seg fl edges-off (step-on fl s) last t1))))
+
+  ;; Emit all outlines and faces for a part, returning (tuple final-base chunks-rev face-lists-by-piece).
+  ;; We store text chunks in (!vec (list str))? No, just thread (chunks (list str)) and (lots (!vec (list i64)))!
+  ;; To avoid nested ! in tuples, keep the main STEP outline/face loops tail-recursive returning (tuple i64 (list str) (vec (list i64)) i64-vec)!
+  (def- step-outline-loop ((fl Flats) (pos (&vec bm/V3)) (idx &i64-vec) (leave-off i64) (edges-off i64)
+                           (first-off i64) (from i64) (s i64) (g i64) (sum bm/V3)
+                           (sides-rev (list i64)) (base i64) (chunks (list str))
+                           (tabs !i64-vec) (lots (!vec (list i64)))
+                           (outer-s i64) (m i64)) -> (tuple i64 (list str) (vec (list i64)) i64-vec)
+    (let* ((e0 (i64-vec-ref tabs (fx+ edges-off s)))
+           (wr (step-walk-seg-pure fl pos idx tabs leave-off s sum))
+           (nxt (at wr 0))
+           (last (at wr 1))
+           (nsum (at wr 2))
+           ((t1 !i64-vec) (step-mark-seg fl edges-off s last tabs)))
+      (if (fx= e0 0)
+        ;; Emit start vertex if needed, end vertex if needed, then EDGE_CURVE, then ORIENTED_EDGE(.T.)
+        (let* ((va-idx (i64-vec-ref idx s))
+               (vb-idx (i64-vec-ref idx nxt))
+               (va0 (i64-vec-ref t1 va-idx))
+               (va (if (fx> va0 0) va0 (fx+ base 2)))
+               (c1 (if (fx> va0 0) chunks (cons (step-fmt-vertex (vec-ref pos va-idx) (fx+ base 1) va) chunks)))
+               (b1 (if (fx> va0 0) base va))
+               ((t2 !i64-vec) (if (fx> va0 0) t1 (i64-vec-set t1 va-idx va)))
+               (vb0 (i64-vec-ref t2 vb-idx))
+               (vb (if (fx> vb0 0) vb0 (fx+ b1 2)))
+               (c2 (if (fx> vb0 0) c1 (cons (step-fmt-vertex (vec-ref pos vb-idx) (fx+ b1 1) vb) c1)))
+               (b2 (if (fx> vb0 0) b1 vb))
+               ((t3 !i64-vec) (if (fx> vb0 0) t2 (i64-vec-set t2 vb-idx vb)))
+               (dir (bm/v3-norm (bm/v3-sub (vec-ref pos vb-idx) (vec-ref pos va-idx))))
+               (eid (fx+ b2 4))
+               (c3 (cons (step-fmt-edge dir (fx- va 1) va vb (fx+ b2 1)) c2))
+               (tw-last (i64-vec-ref (flats-twin fl) last))
+               ((t4 !i64-vec) (if (fx>= tw-last 0) (i64-vec-set t3 (fx+ edges-off tw-last) eid) t3))
+               (oe-id (fx+ eid 1))
+               (c4 (cons (step-fmt-oriented-edge oe-id eid t) c3))
+               (nsides (cons oe-id sides-rev)))
+          (if (fx= nxt from)
+            (let* (((t5 !i64-vec) (i64-vec-set t4 (fx+ first-off g) from))
+                   (outer (f64> (bm/v3-dot nsum (vec-ref (flats-nrms fl) g)) 0.0))
+                   (bound-id (fx+ oe-id 2))
+                   (c5 (cons (step-fmt-loop-bound (fx+ oe-id 1) (reverse nsides) outer) c4))
+                   ((l1 (!vec (list i64))) (vec-set lots g (cons bound-id (vec-ref lots g)))))
+              (step-outlines-scan fl pos idx leave-off edges-off first-off (fx+ outer-s 1) m bound-id c5 t5 l1))
+            (step-outline-loop fl pos idx leave-off edges-off first-off from nxt g nsum nsides oe-id c4 t4 lots outer-s m)))
+        ;; Reuse existing edge with .F.
+        (let* ((oe-id (fx+ base 1))
+               (c1 (cons (step-fmt-oriented-edge oe-id e0 nil) chunks))
+               (nsides (cons oe-id sides-rev)))
+          (if (fx= nxt from)
+            (let* (((t2 !i64-vec) (i64-vec-set t1 (fx+ first-off g) from))
+                   (outer (f64> (bm/v3-dot nsum (vec-ref (flats-nrms fl) g)) 0.0))
+                   (bound-id (fx+ oe-id 2))
+                   (c2 (cons (step-fmt-loop-bound (fx+ oe-id 1) (reverse nsides) outer) c1))
+                   ((l1 (!vec (list i64))) (vec-set lots g (cons bound-id (vec-ref lots g)))))
+              (step-outlines-scan fl pos idx leave-off edges-off first-off (fx+ outer-s 1) m bound-id c2 t2 l1))
+            (step-outline-loop fl pos idx leave-off edges-off first-off from nxt g nsum nsides oe-id c1 t1 lots outer-s m))))))
+
+  (def- step-outlines-scan ((fl Flats) (pos (&vec bm/V3)) (idx &i64-vec)
+                            (leave-off i64) (edges-off i64) (first-off i64)
+                            (s i64) (m i64) (base i64) (chunks (list str))
+                            (tabs !i64-vec) (lots (!vec (list i64)))) -> (tuple i64 (list str) (vec (list i64)) i64-vec)
+    (cond
+      ((fx>= s m) (vec base chunks lots tabs))
+      ((flat-rim-p fl s)
+       (let ((t0 (step-on fl s)))
+         (if (and (not (fx= (i64-vec-ref tabs (fx+ edges-off t0)) -1))
+                  (step-bends-p pos idx tabs leave-off s t0))
+           (step-outline-loop fl pos idx leave-off edges-off first-off t0 t0
+             (i64-vec-ref (flats-flat fl) t0) (bm/v3-zero) nil base chunks tabs lots s m)
+           (step-outlines-scan fl pos idx leave-off edges-off first-off (fx+ s 1) m base chunks tabs lots))))
+      (t
+       (step-outlines-scan fl pos idx leave-off edges-off first-off (fx+ s 1) m base chunks tabs lots))))
+
+  (def- step-emit-faces-loop ((fl Flats) (pos (&vec bm/V3)) (idx &i64-vec) (piece &i64-vec)
+                              (tabs &i64-vec) (first-off i64) (lots (&vec (list i64)))
+                              (i i64) (ng i64) (base i64) (chunks (list str))
+                              (pfaces (!vec (list i64)))) -> (tuple i64 (list str) (vec (list i64)))
+    (if (fx>= i ng)
+      (vec base chunks pfaces)
+      (let* ((s (i64-vec-ref tabs (fx+ first-off i)))
+             (v (i64-vec-ref idx s))
+             (pt-id (fx- (i64-vec-ref tabs v) 1))
+             (bounds (reverse (vec-ref lots i)))
+             (face-id (fx+ base 4))
+             (c1 (cons (step-fmt-plane-face (vec-ref (flats-nrms fl) i) pt-id bounds (fx+ base 1)) chunks))
+             (r (i64-vec-ref piece v))
+             ((pf1 (!vec (list i64))) (vec-set pfaces r (cons face-id (vec-ref pfaces r)))))
+        (step-emit-faces-loop fl pos idx piece tabs first-off lots (fx+ i 1) ng face-id c1 pf1))))
+
+  (def- f64-set-ni! ((arr !f64-vec) (i i64) (v f64)) -> !f64-vec
+    (if (fx< i 0) (f64-set-ni! arr 0 v) (f64-vec-set arr i v)))
+
+  ;; Per-piece AABB (lo, hi packed in 6*nv f64-vec) & signed 6*vol (nv f64-vec).
+  (def- step-init-pboxes ((bx !f64-vec) (i i64) (nv i64)) -> !f64-vec
+    (if (fx>= i nv)
+      bx
+      (let* ((o (fx* i 6))
+             ((b1 !f64-vec) (f64-set-ni! bx o 1.0e300))
+             ((b2 !f64-vec) (f64-set-ni! b1 (fx+ o 1) 1.0e300))
+             ((b3 !f64-vec) (f64-set-ni! b2 (fx+ o 2) 1.0e300))
+             ((b4 !f64-vec) (f64-set-ni! b3 (fx+ o 3) -1.0e300))
+             ((b5 !f64-vec) (f64-set-ni! b4 (fx+ o 4) -1.0e300))
+             ((b6 !f64-vec) (f64-set-ni! b5 (fx+ o 5) -1.0e300)))
+        (step-init-pboxes b6 (fx+ i 1) nv))))
+
+  (def- f64-min-ni! ((arr !f64-vec) (i i64) (v f64)) -> !f64-vec
+    (if (fx< i 0) (f64-min-ni! arr 0 v) (f64-vec-set arr i (bm/fmin (f64-vec-ref arr i) v))))
+
+  (def- f64-max-ni! ((arr !f64-vec) (i i64) (v f64)) -> !f64-vec
+    (if (fx< i 0) (f64-max-ni! arr 0 v) (f64-vec-set arr i (bm/fmax (f64-vec-ref arr i) v))))
+
+  (def- step-accum-pboxes ((pos (&vec bm/V3)) (idx &i64-vec) (piece &i64-vec) (s i64) (m i64)
+                           (bx !f64-vec)) -> f64-vec
+    (if (fx>= s m)
+      bx
+      (let* ((v (i64-vec-ref idx s))
+             (r (i64-vec-ref piece v))
+             (p (vec-ref pos v))
+             (o (fx* r 6))
+             ((b1 !f64-vec) (f64-min-ni! bx o (bm/v3-x p)))
+             ((b2 !f64-vec) (f64-min-ni! b1 (fx+ o 1) (bm/v3-y p)))
+             ((b3 !f64-vec) (f64-min-ni! b2 (fx+ o 2) (bm/v3-z p)))
+             ((b4 !f64-vec) (f64-max-ni! b3 (fx+ o 3) (bm/v3-x p)))
+             ((b5 !f64-vec) (f64-max-ni! b4 (fx+ o 4) (bm/v3-y p)))
+             ((b6 !f64-vec) (f64-max-ni! b5 (fx+ o 5) (bm/v3-z p))))
+        (step-accum-pboxes pos idx piece (fx+ s 1) m b6))))
+
+  (def- step-accum-vol ((pos (&vec bm/V3)) (idx &i64-vec) (piece &i64-vec) (s i64) (m i64)
+                        (vol !f64-vec)) -> !f64-vec
+    (if (fx>= s m)
+      vol
+      (let* ((v (i64-vec-ref idx s))
+             (r (i64-vec-ref piece v))
+             (p (vec-ref pos v))
+             ((v1 !f64-vec) (f64-vec-set vol r (f64+ (f64-vec-ref vol r) (bm/v3-dot p (tri-across pos idx s))))))
+        (step-accum-vol pos idx piece (fx+ s 3) m v1))))
+
+  (def- step-box-holds ((bx &f64-vec) (o i64) (r i64)) -> bool
+    (let ((oo (fx* o 6))
+          (ro (fx* r 6)))
+      (and (bm/f64<= (f64-vec-ref bx oo) (f64-vec-ref bx ro))
+           (bm/f64<= (f64-vec-ref bx (fx+ oo 1)) (f64-vec-ref bx (fx+ ro 1)))
+           (bm/f64<= (f64-vec-ref bx (fx+ oo 2)) (f64-vec-ref bx (fx+ ro 2)))
+           (bm/f64>= (f64-vec-ref bx (fx+ oo 3)) (f64-vec-ref bx (fx+ ro 3)))
+           (bm/f64>= (f64-vec-ref bx (fx+ oo 4)) (f64-vec-ref bx (fx+ ro 4)))
+           (bm/f64>= (f64-vec-ref bx (fx+ oo 5)) (f64-vec-ref bx (fx+ ro 5))))))
+
+  (def- step-emit-shells ((pfaces (&vec (list i64))) (r i64) (nv i64) (base i64) (chunks (list str))
+                          (shell-ids !i64-vec) (roots (list i64))) -> (tuple i64 (list str) i64-vec (vec i64))
+    (if (fx>= r nv)
+      (vec base chunks shell-ids (bb/list-to-vec (reverse roots)))
+      (let ((fs (vec-ref pfaces r)))
+        (if (null fs)
+          (step-emit-shells pfaces (fx+ r 1) nv base chunks shell-ids roots)
+          (let ((sid (fx+ base 1)))
+            (step-emit-shells pfaces (fx+ r 1) nv sid
+              (cons (step-fmt-shell sid (reverse fs)) chunks)
+              (i64-vec-set shell-ids r sid) (cons r roots)))))))
+
+  (def- step-find-outer-shell ((roots (&vec i64)) (bx &f64-vec) (vol &f64-vec) (r i64)
+                               (j i64) (nr i64) (best i64) (best-v f64)) -> i64
+    (if (fx>= j nr)
+      best
+      (let* ((o (vec-ref roots j))
+             (v (f64-vec-ref vol o)))
+        (if (and (f64> v 0.0)
+                 (or (fx< best 0) (f64< v best-v))
+                 (step-box-holds bx o r))
+          (step-find-outer-shell roots bx vol r (fx+ j 1) nr o v)
+          (step-find-outer-shell roots bx vol r (fx+ j 1) nr best best-v)))))
+
+  (def- step-assign-voids ((roots (&vec i64)) (bx &f64-vec) (shell-ids &i64-vec) (i i64) (nr i64)
+                           (base i64) (chunks (list str)) (vol !f64-vec) (voids (!vec (list i64)))) -> (tuple i64 (list str) f64-vec (vec (list i64)))
+    (if (fx>= i nr)
+      (vec base chunks vol voids)
+      (let ((r (vec-ref roots i)))
+        (if (f64> (f64-vec-ref vol r) 0.0)
+          (step-assign-voids roots bx shell-ids (fx+ i 1) nr base chunks vol voids)
+          (let ((to (step-find-outer-shell roots bx vol r 0 nr -1 1.0e300)))
+            (if (fx< to 0)
+              (step-assign-voids roots bx shell-ids (fx+ i 1) nr base chunks vol voids)
+              (let* ((hid (fx+ base 1))
+                     (c1 (cons (step-fmt-hollow hid (i64-vec-ref shell-ids r)) chunks))
+                     ((v1 !f64-vec) (f64-vec-set vol r 0.0))
+                     ((vd1 (!vec (list i64))) (vec-set voids to (cons hid (vec-ref voids to)))))
+                (step-assign-voids roots bx shell-ids (fx+ i 1) nr hid c1 v1 vd1))))))))
+
+  (def- step-emit-solids ((roots (&vec i64)) (vol &f64-vec) (shell-ids &i64-vec) (voids (&vec (list i64)))
+                          (name str) (style-id i64) (i i64) (nr i64) (base i64) (chunks (list str))
+                          (la !strbuf) (lb !strbuf)) -> (tuple i64 (list str) str str)
+    (if (fx>= i nr)
+      (vec base chunks (strbuf-to-str la) (strbuf-to-str lb))
+      (let ((r (vec-ref roots i)))
+        (if (f64= (f64-vec-ref vol r) 0.0)
+          (step-emit-solids roots vol shell-ids voids name style-id (fx+ i 1) nr base chunks la lb)
+          (let* ((solid-id (fx+ base 1))
+                 (styled-id (fx+ base 2))
+                 (c1 (cons (step-fmt-solid solid-id name (i64-vec-ref shell-ids r) (reverse (vec-ref voids r))) chunks))
+                 (c2 (cons (step-fmt-styled styled-id style-id solid-id) c1))
+                 ((la1 !strbuf) (strbuf-push-i64! (strbuf-push-str! la ",#") solid-id))
+                 ((lb1 !strbuf) (strbuf-push-i64!
+                                  (strbuf-push-str! lb (if (fx= (strbuf-len lb) 0) "#" ",#"))
+                                  styled-id)))
+            (step-emit-solids roots vol shell-ids voids name style-id (fx+ i 1) nr styled-id c2 la1 lb1))))))
+
+  (def- step-scale-pos ((vs (&vec bm/V3)) (s f64) (i i64) (n i64) (out (!vec bm/V3))) -> (!vec bm/V3)
+    (if (fx>= i n) out (step-scale-pos vs s (fx+ i 1) n (vec-set out i (bm/v3-scale (vec-ref vs i) s)))))
+
+  (def- step-push-chunks! ((sb !strbuf) (xs (list str))) -> !strbuf
+    (if (null xs) sb (step-push-chunks! (strbuf-push-str! sb (car xs)) (cdr xs))))
+
+  (def- sb-step-ent! ((sb !strbuf) (id i64) (body str)) -> !strbuf
+    (if (fx< id 0) (sb-step-ent! sb 0 body) (strbuf-push-str! (strbuf-push-i64! (strbuf-push-byte! sb 35) id) body)))
+
+  (def- sb-step-ref! ((sb !strbuf) (id i64) (body str) (ref i64) (tail str)) -> !strbuf
+    (if (fx< id 0) (sb-step-ref! sb 0 body ref tail) (strbuf-push-str! (strbuf-push-i64! (sb-step-ent! sb id body) ref) tail)))
+
+  (def- step-fmt-style ((b i64) (mt bms/Material)) -> str
+    (let* ((c (srgb3 (mean-color mt)))
+           ((sb0 !strbuf) (sb-step-ent! (strbuf-new 320) (fx+ b 1) "=COLOUR_RGB('',"))
+           ((s1 !strbuf) (strbuf-push-str! (sb-push-v3-sep! sb0 c 1.0e9 t 44) ");\n"))
+           ((s2 !strbuf) (sb-step-ref! s1 (fx+ b 2) "=FILL_AREA_STYLE_COLOUR('',#" (fx+ b 1) ");\n"))
+           ((s3 !strbuf) (sb-step-ref! s2 (fx+ b 3) "=FILL_AREA_STYLE('',(#" (fx+ b 2) "));\n"))
+           ((s4 !strbuf) (sb-step-ref! s3 (fx+ b 4) "=SURFACE_STYLE_FILL_AREA(#" (fx+ b 3) ");\n"))
+           ((s5 !strbuf) (sb-step-ref! s4 (fx+ b 5) "=SURFACE_SIDE_STYLE('',(#" (fx+ b 4) "));\n"))
+           ((s6 !strbuf) (sb-step-ref! s5 (fx+ b 6) "=SURFACE_STYLE_USAGE(.BOTH.,#" (fx+ b 5) ");\n"))
+           ((s7 !strbuf) (sb-step-ref! s6 (fx+ b 7) "=PRESENTATION_STYLE_ASSIGNMENT((#" (fx+ b 6) "));\n")))
+      (strbuf-to-str s7)))
+
+  (def- step-fmt-product ((b i64) (name str) (la str) (lb str) (multi bool) (part-idx i64)) -> str
+    (let* (((s1 !strbuf) (sb-step-ent! (strbuf-new 640) (fx+ b 1) "=PRODUCT("))
+           ((s2 !strbuf) (sb-push-step-str! (strbuf-push-byte! (sb-push-step-str! s1 name) 44) name))
+           ((s3 !strbuf) (sb-step-ref! (strbuf-push-str! s2 ",'',(#3));\n") (fx+ b 2) "=PRODUCT_DEFINITION_FORMATION('','',#" (fx+ b 1) ");\n"))
+           ((s4 !strbuf) (sb-step-ref! s3 (fx+ b 3) "=PRODUCT_DEFINITION('design','',#" (fx+ b 2) ",#4);\n"))
+           ((s5 !strbuf) (sb-step-ref! s4 (fx+ b 4) "=PRODUCT_DEFINITION_SHAPE('','',#" (fx+ b 3) ");\n"))
+           ((s6 !strbuf) (strbuf-push-str! (strbuf-push-str! (sb-step-ent! s5 (fx+ b 5) "=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#13") la) "),#9);\n"))
+           ((s7 !strbuf) (strbuf-push-str! (strbuf-push-i64! (strbuf-push-str! (strbuf-push-i64! (sb-step-ent! s6 (fx+ b 6) "=SHAPE_DEFINITION_REPRESENTATION(#") (fx+ b 4)) ",#") (fx+ b 5)) ");\n"))
+           ((s8 !strbuf) (sb-step-ref! s7 (fx+ b 7) "=PRODUCT_RELATED_PRODUCT_CATEGORY('part','',(#" (fx+ b 1) "));\n"))
+           ((s9 !strbuf) (strbuf-push-str! (strbuf-push-str! (sb-step-ent! s8 (fx+ b 8) "=MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION('',(") lb) "),#9);\n")))
+      (if (not multi)
+        (strbuf-to-str s9)
+        (let* (((s10 !strbuf) (strbuf-push-str! (strbuf-push-i64! (sb-step-ent! s9 (fx+ b 9) "=NEXT_ASSEMBLY_USAGE_OCCURRENCE('") part-idx) "',"))
+               ((s11 !strbuf) (sb-push-step-str! s10 name))
+               ((s12 !strbuf) (strbuf-push-str! (strbuf-push-i64! (strbuf-push-str! s11 ",'',#16,#") (fx+ b 3)) ",$);\n"))
+               ((s13 !strbuf) (sb-step-ref! s12 (fx+ b 10) "=PRODUCT_DEFINITION_SHAPE('','',#" (fx+ b 9) ");\n"))
+               ((s14 !strbuf) (sb-step-ent! s13 (fx+ b 11) "=ITEM_DEFINED_TRANSFORMATION('','',#13,#13);\n"))
+               ((s15 !strbuf) (sb-step-ref! s14 (fx+ b 12) "=(REPRESENTATION_RELATIONSHIP('','',#" (fx+ b 5) ",#18)REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#"))
+               ((s16 !strbuf) (strbuf-push-str! (strbuf-push-i64! s15 (fx+ b 11)) ")SHAPE_REPRESENTATION_RELATIONSHIP());\n"))
+               ((s17 !strbuf) (strbuf-push-str! (strbuf-push-i64! (sb-step-ref! s16 (fx+ b 13) "=CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#" (fx+ b 12) ",#") (fx+ b 10)) ");\n")))
+          (strbuf-to-str s17)))))
+
+  (def- step-parts-loop ((parts (&vec (pair str bms/Mesh))) (mm f64) (multi bool)
+                         (i i64) (np i64) (base i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i np)
+      sb
+      (let* ((entry (vec-ref parts i))
+             (name (car entry))
+             (m (cdr entry))
+             (tm (bms/tri-mesh m))
+             (raw-vs (bms/trimesh-verts tm))
+             (idx (bms/trimesh-tris tm))
+             (nv (vec-len raw-vs))
+             (mi (i64-vec-len idx))
+             (pos (step-scale-pos raw-vs mm 0 nv (vec-make nv (bm/v3-zero))))
+             ((sb1 !strbuf) (strbuf-push-str! sb (step-fmt-style base (bms/mesh-mat m))))
+             (b-style (fx+ base 7))
+             (fl (build-flats pos idx))
+             (ng (vec-len (flats-nrms fl)))
+             (wide (let ((w0 (if (fx> mi nv) mi nv))) (if (fx> w0 ng) w0 ng)))
+             (uf (step-build-shells idx 0 mi (bms/iota-i64 nv)))
+             (piece (step-flatten-pieces uf 0 nv (i64-vec-make nv 0)))
+             (leave-off wide)
+             (edges-off (fx* wide 2))
+             (first-off (fx* wide 3))
+             ((tabs0 !i64-vec) (step-count-leave fl idx 0 mi leave-off (i64-vec-make (fx* wide 4) 0)))
+             (ol (step-outlines-scan fl pos idx leave-off edges-off first-off 0 mi b-style nil tabs0 (vec-make ng nil)))
+             (ef (step-emit-faces-loop fl pos idx piece (at ol 3) first-off (at ol 2) 0 ng (at ol 0) (at ol 1) (vec-make nv nil)))
+             (pbx (step-accum-pboxes pos idx piece 0 mi (step-init-pboxes (f64-vec-make (fx* nv 6) 0.0) 0 nv)))
+             ((vol0 !f64-vec) (step-accum-vol pos idx piece 0 mi (f64-vec-make nv 0.0)))
+             (sh (step-emit-shells (at ef 2) 0 nv (at ef 0) (at ef 1) (i64-vec-make nv 0) nil))
+             (vd (step-assign-voids (at sh 3) pbx (at sh 2) 0 (vec-len (at sh 3)) (at sh 0) (at sh 1) vol0 (vec-make nv nil)))
+             (so (step-emit-solids (at sh 3) (at vd 2) (at sh 2) (at vd 3) name b-style 0 (vec-len (at sh 3)) (at vd 0) (at vd 1) (strbuf-new 64) (strbuf-new 64)))
+             (b-end (at so 0))
+             ((sb2 !strbuf) (step-push-chunks! sb1 (reverse (at so 1))))
+             ((sb3 !strbuf) (strbuf-push-str! sb2 (step-fmt-product b-end name (at so 2) (at so 3) multi i))))
+        (step-parts-loop parts mm multi (fx+ i 1) np (fx+ b-end 13) sb3))))
+
+  (def export-step ((parts (vec (pair str bms/Mesh))) (unit str)) -> (bb/Res str str)
+    (let ((why (check-all-solids "STEP" parts 0 (vec-len parts))))
+      (if (fx> (len why) 0)
+        (bb/Err why)
+        (with-arena
+          (let* ((np (vec-len parts))
+                 (multi (fx>= np 2))
+                 (mm (unit-mm unit))
+                 (hdr "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION((''),'2;1');\nFILE_NAME('','1980-01-01T00:00:00',(''),(''),'bob','bob','');\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));\nENDSEC;\nDATA;\n#1=APPLICATION_CONTEXT('');\n#2=APPLICATION_PROTOCOL_DEFINITION('international standard','automotive_design',2000,#1);\n#3=PRODUCT_CONTEXT('',#1,'mechanical');\n#4=PRODUCT_DEFINITION_CONTEXT('part definition',#1,'design');\n#5=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));\n#6=(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.));\n#7=(NAMED_UNIT(*)SI_UNIT($,.STERADIAN.)SOLID_ANGLE_UNIT());\n#8=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-5),#5,'','');\n#9=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#8))GLOBAL_UNIT_ASSIGNED_CONTEXT((#5,#6,#7))REPRESENTATION_CONTEXT('',''));\n#10=CARTESIAN_POINT('',(0.,0.,0.));\n#11=DIRECTION('',(0.,0.,1.));\n#12=DIRECTION('',(1.,0.,0.));\n#13=AXIS2_PLACEMENT_3D('',#10,#11,#12);\n")
+                 (asm "#14=PRODUCT('assembly','assembly','',(#3));\n#15=PRODUCT_DEFINITION_FORMATION('','',#14);\n#16=PRODUCT_DEFINITION('design','',#15,#4);\n#17=PRODUCT_DEFINITION_SHAPE('','',#16);\n#18=SHAPE_REPRESENTATION('',(#13),#9);\n#19=SHAPE_DEFINITION_REPRESENTATION(#17,#18);\n#20=PRODUCT_RELATED_PRODUCT_CATEGORY('part','',(#14));\n")
+                 ((sb0 !strbuf) (strbuf-push-str! (strbuf-new 4096) hdr))
+                 ((sb1 !strbuf) (if multi (strbuf-push-str! sb0 asm) sb0))
+                 ((sb2 !strbuf) (step-parts-loop parts mm multi 0 np 20 sb1))
+                 ((sb3 !strbuf) (strbuf-push-str! sb2 "ENDSEC;\nEND-ISO-10303-21;\n")))
+            (bb/Ok (strbuf-to-str sb3)))))))
+
+  ;; --------------------------------------------------------------------------
+  ;; Section 5: SVG 3-View Technical Drawing (files.rt:750-902)
+  ;; --------------------------------------------------------------------------
+
+  (def- svg-turned ((v bm/V3) (side i64)) -> bm/V3
+    (cond
+      ((fx= side 0) (bm/v3 (bm/v3-x v) (bm/v3-z v) (bm/f64-neg (bm/v3-y v))))
+      ((fx= side 1) (bm/v3 (bm/v3-y v) (bm/v3-z v) (bm/v3-x v)))
+      (t v)))
+
+  (def- svg-seen-near ((pos (&vec bm/V3)) (idx &i64-vec) (near &i64-vec) (p bm/V3) (k i64) (nn i64)) -> bool
+    (if (fx>= k nn)
+      t
+      (let* ((ti (fx* (i64-vec-ref near k) 3))
+             (a (vec-ref pos (i64-vec-ref idx ti)))
+             (b (vec-ref pos (i64-vec-ref idx (fx+ ti 1))))
+             (c (vec-ref pos (i64-vec-ref idx (fx+ ti 2))))
+             (n (bm/v3-cross (bm/v3-sub b a) (bm/v3-sub c a)))
+             (nz (bm/v3-z n)))
+        (if (and (f64> (bm/fabs nz) 1.0e-9)
+                 (f64> (f64/ (bm/v3-dot (bm/v3-sub a p) n) nz) 0.0)
+                 (cg/point-in-tri p a b c (bm/v3 0.0 0.0 nz)))
+          nil
+          (svg-seen-near pos idx near p (fx+ k 1) nn)))))
+
+  (def- svg-seen ((pos (&vec bm/V3)) (idx &i64-vec) (g cg/Grid) (a bm/V3) (way bm/V3) (off bm/V3)
+                  (t0 f64) (work i64)) -> (tuple bool i64)
+    (if (fx> work 134217728)
+      (vec t work)
+      (let* ((p (bm/v3-add (bm/v3-add a (bm/v3-scale way t0)) off))
+             (near (cg/grid-candidates g p (bm/v3 (bm/v3-x p) (bm/v3-y p) 1.0e3) 0.0))
+             (nn (i64-vec-len near))
+             (nwork (fx+ work nn)))
+        (vec (svg-seen-near pos idx near p 0 nn) nwork))))
+
+  (def- svg-bisect ((pos (&vec bm/V3)) (idx &i64-vec) (g cg/Grid) (a bm/V3) (way bm/V3) (off bm/V3)
+                    (now bool) (to f64) (step f64) (work i64)) -> (tuple f64 i64)
+    (if (bm/f64<= step 1.0e-4)
+      (vec to work)
+      (let* ((sr (svg-seen pos idx g a way off to work))
+             (nto (if (equal (at sr 0) now) (f64+ to step) (f64- to step))))
+        (svg-bisect pos idx g a way off now nto (f64* step 0.5) (at sr 1)))))
+
+  (def- sb-push-svg-seg! ((sb !strbuf) (p bm/V3) (q bm/V3)) -> !strbuf
+    (sb-push-dot!
+      (strbuf-push-byte!
+        (sb-push-dot!
+          (strbuf-push-byte!
+            (sb-push-dot!
+              (strbuf-push-byte!
+                (sb-push-dot! (strbuf-push-byte! sb 77) (bm/v3-x p) 100.0 nil)
+                32)
+              (bm/f64-neg (bm/v3-y p)) 100.0 nil)
+            76)
+          (bm/v3-x q) 100.0 nil)
+        32)
+      (bm/f64-neg (bm/v3-y q)) 100.0 nil))
+
+  (def- svg-line-loop ((pos (&vec bm/V3)) (idx &i64-vec) (g cg/Grid) (a bm/V3) (way bm/V3) (off bm/V3)
+                       (t0 f64) (n f64) (from f64) (now bool) (work i64)
+                       (hid (list str)) (vis (list str))) -> (tuple i64 (list str) (list str))
+    (if (f64> t0 n)
+      (vec work hid vis)
+      (let* ((sr (if (f64< t0 n)
+                   (svg-seen pos idx g a way off (f64/ (f64+ t0 0.5) n) work)
+                   (vec (not now) work)))
+             (see (at sr 0))
+             (w1 (at sr 1)))
+        (if (equal see now)
+          (svg-line-loop pos idx g a way off (f64+ t0 1.0) n from now w1 hid vis)
+          (let* ((br (if (and (f64> t0 0.0) (f64< t0 n))
+                       (svg-bisect pos idx g a way off now (f64/ t0 n) (f64/ 0.25 n) w1)
+                       (vec (f64/ t0 n) w1)))
+                 (to (at br 0))
+                 (w2 (at br 1)))
+            (if (f64> to from)
+              (let* ((p (bm/v3-add a (bm/v3-scale way from)))
+                     (q (bm/v3-add a (bm/v3-scale way to)))
+                     (seg (strbuf-to-str (sb-push-svg-seg! (strbuf-new 48) p q))))
+                (svg-line-loop pos idx g a way off (f64+ t0 1.0) n to see w2
+                  (if now hid (cons seg hid))
+                  (if now (cons seg vis) vis)))
+              (svg-line-loop pos idx g a way off (f64+ t0 1.0) n to see w2 hid vis)))))))
+
+  (def- svg-turn-verts ((pos (&vec bm/V3)) (lo bm/V3) (k f64) (side i64) (i i64) (nv i64) (out (!vec bm/V3))) -> (!vec bm/V3)
+    (if (fx>= i nv)
+      out
+      (svg-turn-verts pos lo k side (fx+ i 1) nv
+        (vec-set out i (svg-turned (bm/v3-scale (bm/v3-sub (vec-ref pos i) lo) k) side)))))
+
+  (def- svg-tri-boxes ((vpos (&vec bm/V3)) (idx &i64-vec) (t0 i64) (nt i64) (out (!vec bm/Aabb))) -> (!vec bm/Aabb)
+    (if (fx>= t0 nt)
+      out
+      (let* ((o (fx* t0 3))
+             (a (vec-ref vpos (i64-vec-ref idx o)))
+             (b (vec-ref vpos (i64-vec-ref idx (fx+ o 1))))
+             (c (vec-ref vpos (i64-vec-ref idx (fx+ o 2)))))
+        (svg-tri-boxes vpos idx (fx+ t0 1) nt (vec-set out t0 (tri-box-ni a b c))))))
+
+  (def- svg-view-sides ((fl Flats) (pos (&vec bm/V3)) (vpos (&vec bm/V3)) (idx &i64-vec) (g cg/Grid)
+                        (k f64) (side i64) (s i64) (m i64) (work i64)
+                        (hid (list str)) (vis (list str))) -> (tuple i64 (list str) (list str))
+    (if (fx>= s m)
+      (vec work hid vis)
+      (let ((tw (i64-vec-ref (flats-twin fl) s)))
+        (if (and (or (fx< tw 0) (fx>= tw s)) (flat-rim-p fl s))
+          (let* ((n (svg-turned (vec-ref (flats-nrms fl) (i64-vec-ref (flats-flat fl) s)) side))
+                 (o (if (fx>= tw 0) (svg-turned (vec-ref (flats-nrms fl) (i64-vec-ref (flats-flat fl) tw)) side) (bm/v3-zero)))
+                 (show (or (f64< (bm/v3-dot n o) 0.8)
+                           (not (equal (f64> (bm/v3-z n) 1.0e-6) (f64> (bm/v3-z o) 1.0e-6))))))
+            (if (not show)
+              (svg-view-sides fl pos vpos idx g k side (fx+ s 1) m work hid vis)
+              (let* ((a (vec-ref vpos (i64-vec-ref idx s)))
+                     (way (svg-turned (bm/v3-scale (tri-way pos idx s) k) side))
+                     (off (bm/v3-scale (bm/v3-add (bm/v3-add n o) (bm/v3 0.0 0.0 1.0)) 0.01))
+                     (nsteps (f64-ceil (f64* (bm/v3-len (bm/v3 (bm/v3-x way) (bm/v3-y way) 0.0)) 2.0)))
+                     (lr (svg-line-loop vpos idx g a way off 0.0 nsteps 0.0 nil work hid vis)))
+                (svg-view-sides fl pos vpos idx g k side (fx+ s 1) m (at lr 0) (at lr 1) (at lr 2)))))
+          (svg-view-sides fl pos vpos idx g k side (fx+ s 1) m work hid vis)))))
+
+  (def- svg-combine-count ((parts (&vec (pair str bms/Mesh))) (i i64) (np i64) (nv i64) (ni i64)) -> (tuple i64 i64)
+    (if (fx>= i np)
+      (vec nv ni)
+      (let ((tm (bms/tri-mesh (cdr (vec-ref parts i)))))
+        (svg-combine-count parts (fx+ i 1) np
+          (fx+ nv (vec-len (bms/trimesh-verts tm)))
+          (fx+ ni (i64-vec-len (bms/trimesh-tris tm)))))))
+
+  (def- svg-copy-pos ((dst (!vec bm/V3)) (src (&vec bm/V3)) (off i64) (j i64) (n i64)) -> (!vec bm/V3)
+    (if (fx>= j n) dst (svg-copy-pos (vec-set dst (fx+ off j) (vec-ref src j)) src off (fx+ j 1) n)))
+
+  (def- svg-copy-idx ((dst !i64-vec) (src &i64-vec) (off i64) (vbase i64) (j i64) (n i64)) -> !i64-vec
+    (if (fx>= j n) dst (svg-copy-idx (i64-vec-set dst (fx+ off j) (fx+ (i64-vec-ref src j) vbase)) src off vbase (fx+ j 1) n)))
+
+  (def- svg-combine-fill ((parts (&vec (pair str bms/Mesh))) (i i64) (np i64) (voff i64) (ioff i64)
+                          (pos (!vec bm/V3)) (idx !i64-vec)) -> (tuple (vec bm/V3) i64-vec)
+    (if (fx>= i np)
+      (vec pos idx)
+      (let* ((tm (bms/tri-mesh (cdr (vec-ref parts i))))
+             (vs (bms/trimesh-verts tm))
+             (ts (bms/trimesh-tris tm))
+             (nv (vec-len vs))
+             (ni (i64-vec-len ts))
+             ((p1 (!vec bm/V3)) (svg-copy-pos pos vs voff 0 nv))
+             ((i1 !i64-vec) (svg-copy-idx idx ts ioff voff 0 ni)))
+        (svg-combine-fill parts (fx+ i 1) np (fx+ voff nv) (fx+ ioff ni) p1 i1))))
+
+  (def- svg-push-measure! ((sb !strbuf) (val f64) (k f64) (unit str) (ax f64) (ay f64) (az f64)) -> !strbuf
+    (let* ((len-mm (f64* val k))
+           ((s1 !strbuf) (sb-push-dot! (strbuf-push-str! sb "<g transform=\"translate(") ax 100.0 nil))
+           ((s2 !strbuf) (sb-push-dot! (strbuf-push-byte! s1 32) ay 100.0 nil))
+           ((s3 !strbuf) (sb-push-dot! (strbuf-push-str! s2 ") rotate(") az 100.0 nil))
+           ((s4 !strbuf) (sb-push-dot! (strbuf-push-str! s3 ")\"><path class=\"d\" d=\"M0 0H") len-mm 100.0 nil))
+           ((s5 !strbuf) (sb-push-dot! (strbuf-push-str! s4 "\"/><text x=\"") (f64* len-mm 0.5) 100.0 nil))
+           ((s6 !strbuf) (sb-push-dot! (strbuf-push-str! s5 "\" y=\"-1\">") val 1000.0 nil))
+           ((s7 !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-push-byte! s6 32) unit) "</text></g>\n")))
+      s7))
+
+  (def- svg-views-loop ((fl Flats) (pos (&vec bm/V3)) (idx &i64-vec) (lo bm/V3) (k f64)
+                        (sy f64) (x f64) (y f64) (side i64) (work i64) (sb !strbuf)) -> (tuple i64 str)
+    (if (fx>= side 3)
+      (vec work (strbuf-to-str sb))
+      (let* ((nv (vec-len pos))
+             (m (i64-vec-len idx))
+             (nt (i64-div3 m))
+             ((vpos (!vec bm/V3)) (svg-turn-verts pos lo k side 0 nv (vec-make nv (bm/v3-zero))))
+             ((bxs (!vec bm/Aabb)) (svg-tri-boxes vpos idx 0 nt (vec-make nt (bm/aabb-empty))))
+             (g (cg/grid-new bxs))
+             (vr (svg-view-sides fl pos vpos idx g k side 0 m work nil nil))
+             (tx (if (fx= side 1) x 25.0))
+             (ty (if (fx= side 2) (f64+ sy 10.0) (f64- y 10.0)))
+             ((s1 !strbuf) (sb-push-dot! (strbuf-push-str! sb "<g transform=\"translate(") tx 100.0 nil))
+             ((s2 !strbuf) (sb-push-dot! (strbuf-push-byte! s1 32) ty 100.0 nil))
+             ((s3 !strbuf) (step-push-chunks! (strbuf-push-str! s2 ")\"><path class=\"h\" d=\"") (reverse (at vr 1))))
+             ((s4 !strbuf) (step-push-chunks! (strbuf-push-str! s3 "\"/>\n<path d=\"") (reverse (at vr 2))))
+             ((s5 !strbuf) (strbuf-push-str! s4 "\"/></g>\n")))
+        (svg-views-loop fl pos idx lo k sy x y (fx+ side 1) (at vr 0) s5))))
+
+  (def- all-parts-empty-p ((parts (&vec (pair str bms/Mesh))) (i i64) (np i64)) -> bool
+    (cond
+      ((fx>= i np) t)
+      ((fx> (vec-len (bms/mesh-faces (cdr (vec-ref parts i)))) 0) nil)
+      (t (all-parts-empty-p parts (fx+ i 1) np))))
+
+  (def export-svg ((parts (vec (pair str bms/Mesh))) (unit str)) -> (bb/Res str str)
+    (if (all-parts-empty-p parts 0 (vec-len parts))
+      (bb/Err "nothing to draw")
+      (with-arena
+        (let* ((np (vec-len parts))
+               (cnts (svg-combine-count parts 0 np 0 0))
+               (nv (at cnts 0))
+               (ni (at cnts 1))
+               (comb (svg-combine-fill parts 0 np 0 0 (vec-make nv (bm/v3-zero)) (i64-vec-make ni 0)))
+               (pos (at comb 0))
+               (idx (at comb 1))
+               (fl (build-flats pos idx))
+               (ext (bms/mesh-extent pos))
+               (lo (bm/aabb-lo ext))
+               (size (bm/aabb-size ext))
+               (k (f64/ 120.0 (bm/fmax (bm/v3-x size) (bm/fmax (bm/v3-y size) (bm/v3-z size)))))
+               (sc (bm/v3-scale size k))
+               (x (f64+ (bm/v3-x sc) 35.0))
+               (y (f64+ (f64+ (bm/v3-y sc) (bm/v3-z sc)) 35.0))
+               (w-mm (f64+ (f64+ x (bm/v3-y sc)) 15.0))
+               (h-mm (f64+ y 15.0))
+               ((sb0 !strbuf) (strbuf-new 4096))
+               ((s1 !strbuf) (sb-push-dot! (strbuf-push-str! sb0 "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"") w-mm 100.0 nil))
+               ((s2 !strbuf) (sb-push-dot! (strbuf-push-str! s1 "mm\" height=\"") h-mm 100.0 nil))
+               ((s3 !strbuf) (sb-push-dot! (strbuf-push-str! s2 "mm\" viewBox=\"0 0 ") w-mm 100.0 nil))
+               ((s4 !strbuf) (sb-push-dot! (strbuf-push-byte! s3 32) h-mm 100.0 nil))
+               ((s5 !strbuf) (strbuf-push-str! s4 "\" style=\"background:#fff\"><style>path{fill:none;stroke:#000;stroke-width:.35}.h{stroke-width:.18;stroke-dasharray:1.2 1}.d{stroke-width:.13;marker-start:url(#a);marker-end:url(#a)}text{font:3.5px sans-serif;text-anchor:middle}</style><marker id=\"a\" refX=\"18\" refY=\"6\" markerWidth=\"18\" markerHeight=\"12\" orient=\"auto-start-reverse\"><path d=\"M0 0L18 6L0 12z\" style=\"fill:#000;stroke:none\"/></marker>\n"))
+               (vr (svg-views-loop fl pos idx lo k (bm/v3-y sc) x y 0 0 s5))
+               (work (at vr 0))
+               ((s6 !strbuf) (strbuf-push-str! (strbuf-new (fx+ (len (at vr 1)) 512)) (at vr 1)))
+               ((s7 !strbuf) (svg-push-measure! s6 (bm/v3-x size) k unit 25.0 y 0.0))
+               ((s8 !strbuf) (svg-push-measure! s7 (bm/v3-y size) k unit x y 0.0))
+               ((s9 !strbuf) (svg-push-measure! s8 (bm/v3-z size) k unit 15.0 (f64- y 10.0) -90.0))
+               (out (strbuf-to-str (strbuf-push-str! s9 "</svg>\n"))))
+          (if (fx> (let ((ol (len out)) (w8 (fxshl work 3))) (if (fx> ol w8) ol w8)) 1073741824)
+            (bb/Err "too large for this format")
+            (bb/Ok out))))))
+
+  ;; --------------------------------------------------------------------------
+  ;; Section 6: 3MF, PLY, OFF, AMF, COLLADA (DAE), X3D, VRML, USDA, USDZ
+  ;; --------------------------------------------------------------------------
+
+  ;; 3MF (lines.txt line 4).
+  (def- mf3-mats-loop ((parts (&vec (pair str bms/Mesh))) (i i64) (np i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i np)
+      sb
+      (let* ((mt (bms/mesh-mat (cdr (vec-ref parts i))))
+             ((s1 !strbuf) (sb-push-xml! (strbuf-push-str! sb "<base name=\"") (bms/material-name mt)))
+             ((s2 !strbuf) (sb-push-color-hex! (strbuf-push-str! s1 "\" displaycolor=\"#") mt)))
+        (mf3-mats-loop parts (fx+ i 1) np (strbuf-push-str! s2 "\"/>")))))
+
+  (def- mf3-verts-loop ((vs (&vec bm/V3)) (mm f64) (j i64) (nv i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= j nv)
+      sb
+      (let* ((p (bm/v3-scale (vec-ref vs j) mm))
+             ((s1 !strbuf) (sb-push-dot! (strbuf-push-str! sb "<vertex x=\"") (bm/v3-x p) 1.0e6 nil))
+             ((s2 !strbuf) (sb-push-dot! (strbuf-push-str! s1 "\" y=\"") (bm/v3-y p) 1.0e6 nil))
+             ((s3 !strbuf) (sb-push-dot! (strbuf-push-str! s2 "\" z=\"") (bm/v3-z p) 1.0e6 nil)))
+        (mf3-verts-loop vs mm (fx+ j 1) nv (strbuf-push-str! s3 "\"/>")))))
+
+  (def- mf3-tris-loop ((ts &i64-vec) (j i64) (ni i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= j ni)
+      sb
+      (let* (((s1 !strbuf) (strbuf-push-i64! (strbuf-push-str! sb "<triangle v1=\"") (i64-vec-ref ts j)))
+             ((s2 !strbuf) (strbuf-push-i64! (strbuf-push-str! s1 "\" v2=\"") (i64-vec-ref ts (fx+ j 1))))
+             ((s3 !strbuf) (strbuf-push-i64! (strbuf-push-str! s2 "\" v3=\"") (i64-vec-ref ts (fx+ j 2)))))
+        (mf3-tris-loop ts (fx+ j 3) ni (strbuf-push-str! s3 "\"/>")))))
+
+  (def- mf3-objs-loop ((parts (&vec (pair str bms/Mesh))) (mm f64) (i i64) (np i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i np)
+      sb
+      (let* ((e (vec-ref parts i))
+             (tm (bms/tri-mesh (cdr e)))
+             (vs (bms/trimesh-verts tm))
+             (ts (bms/trimesh-tris tm))
+             ((s1 !strbuf) (strbuf-push-i64! (strbuf-push-str! sb "<object id=\"") (fx+ i 2)))
+             ((s2 !strbuf) (sb-push-xml! (strbuf-push-str! s1 "\" name=\"") (car e)))
+             ((s3 !strbuf) (strbuf-push-i64! (strbuf-push-str! s2 "\" pid=\"1\" pindex=\"") i))
+             ((s4 !strbuf) (mf3-verts-loop vs mm 0 (vec-len vs) (strbuf-push-str! s3 "\"><mesh><vertices>")))
+             ((s5 !strbuf) (mf3-tris-loop ts 0 (i64-vec-len ts) (strbuf-push-str! s4 "</vertices><triangles>")))
+             ((s6 !strbuf) (strbuf-push-str! s5 "</triangles></mesh></object>")))
+        (mf3-objs-loop parts mm (fx+ i 1) np s6))))
+
+  (def- mf3-build-loop ((i i64) (np i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i np)
+      sb
+      (mf3-build-loop (fx+ i 1) np
+        (strbuf-push-str! (strbuf-push-i64! (strbuf-push-str! sb "<item objectid=\"") (fx+ i 2)) "\"/>"))))
+
+  (def export-3mf ((parts (vec (pair str bms/Mesh))) (unit str)) -> (bb/Res str str)
+    (let ((np (vec-len parts)))
+      (if (fx= np 0)
+        (bb/Err "3MF: no parts to write")
+        (let ((why (check-all-solids "3MF" parts 0 np)))
+          (if (fx> (len why) 0)
+            (bb/Err why)
+            (with-arena
+              (let* ((mm (unit-mm unit))
+                     ((sb0 !strbuf) (strbuf-new 4096))
+                     ((s1 !strbuf) (strbuf-push-str! sb0 "[Content_Types].xml"))
+                     ((s2 !strbuf) (strbuf-push-str! (strbuf-push-byte! s1 1)
+                                     "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"model\" ContentType=\"application/vnd.ms-package.3dmanufacturing-3dmodel+xml\"/></Types>"))
+                     ((s3 !strbuf) (strbuf-push-str! (strbuf-push-byte! s2 1) "_rels/.rels"))
+                     ((s4 !strbuf) (strbuf-push-str! (strbuf-push-byte! s3 1)
+                                     "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"m\" Target=\"/3D/3dmodel.model\" Type=\"http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel\"/></Relationships>"))
+                     ((s5 !strbuf) (strbuf-push-str! (strbuf-push-byte! s4 1) "3D/3dmodel.model"))
+                     ((s6 !strbuf) (strbuf-push-str! (strbuf-push-byte! s5 1)
+                                     "<?xml version=\"1.0\" encoding=\"UTF-8\"?><model unit=\"millimeter\" xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\"><resources><basematerials id=\"1\">"))
+                     ((s7 !strbuf) (mf3-mats-loop parts 0 np s6))
+                     ((s8 !strbuf) (mf3-objs-loop parts mm 0 np (strbuf-push-str! s7 "</basematerials>")))
+                     ((s9 !strbuf) (mf3-build-loop 0 np (strbuf-push-str! s8 "</resources><build>")))
+                     (bundle (strbuf-to-str (strbuf-push-str! s9 "</build></model>"))))
+                (bb/Ok (zip-archive bundle t)))))))))
+
+  ;; PLY and OFF (files.txt lines 17-18).
+  (def- ply-verts-loop ((vs (&vec bm/V3)) (rgb bm/V3) (with-rgb bool) (j i64) (nv i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= j nv)
+      sb
+      (let* (((s1 !strbuf) (sb-push-v3-sep! sb (vec-ref vs j) 1.0e9 nil 32))
+             ((s2 !strbuf) (if with-rgb (sb-push-v3-sep! (strbuf-push-byte! s1 32) rgb 1.0e9 nil 32) s1)))
+        (ply-verts-loop vs rgb with-rgb (fx+ j 1) nv (strbuf-push-byte! s2 10)))))
+
+  (def- ply-parts-verts ((parts (&vec (pair str bms/Mesh))) (with-rgb bool) (i i64) (np i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i np)
+      sb
+      (let* ((m (cdr (vec-ref parts i)))
+             (tm (bms/tri-mesh m))
+             (c (bm/v3-scale (srgb3 (mean-color (bms/mesh-mat m))) 255.0))
+             (rgb (bm/v3 (bm/f64-round (bm/v3-x c)) (bm/f64-round (bm/v3-y c)) (bm/f64-round (bm/v3-z c))))
+             (vs (bms/trimesh-verts tm)))
+        (ply-parts-verts parts with-rgb (fx+ i 1) np (ply-verts-loop vs rgb with-rgb 0 (vec-len vs) sb)))))
+
+  (def- ply-tris-loop ((ts &i64-vec) (base i64) (j i64) (ni i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= j ni)
+      sb
+      (let* (((s1 !strbuf) (strbuf-push-i64! (strbuf-push-str! sb "3 ") (fx+ (i64-vec-ref ts j) base)))
+             ((s2 !strbuf) (strbuf-push-i64! (strbuf-push-byte! s1 32) (fx+ (i64-vec-ref ts (fx+ j 1)) base)))
+             ((s3 !strbuf) (strbuf-push-i64! (strbuf-push-byte! s2 32) (fx+ (i64-vec-ref ts (fx+ j 2)) base))))
+        (ply-tris-loop ts base (fx+ j 3) ni (strbuf-push-byte! s3 10)))))
+
+  (def- ply-parts-tris ((parts (&vec (pair str bms/Mesh))) (i i64) (np i64) (base i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i np)
+      sb
+      (let* ((tm (bms/tri-mesh (cdr (vec-ref parts i))))
+             (nv (vec-len (bms/trimesh-verts tm)))
+             (ts (bms/trimesh-tris tm)))
+        (ply-parts-tris parts (fx+ i 1) np (fx+ base nv) (ply-tris-loop ts base 0 (i64-vec-len ts) sb)))))
+
+  (def export-ply ((parts (vec (pair str bms/Mesh)))) -> (bb/Res str str)
+    (with-arena
+      (let* ((np (vec-len parts))
+             (cnts (svg-combine-count parts 0 np 0 0))
+             (nv (at cnts 0))
+             (nt (i64-div3 (at cnts 1)))
+             ((sb0 !strbuf) (strbuf-new 4096))
+             ((s1 !strbuf) (strbuf-push-i64! (strbuf-push-str! sb0 "ply\nformat ascii 1.0\ncomment bob\nelement vertex ") nv))
+             ((s2 !strbuf) (strbuf-push-i64! (strbuf-push-str! s1 "\nproperty double x\nproperty double y\nproperty double z\nproperty uchar red\nproperty uchar green\nproperty uchar blue\nelement face ") nt))
+             ((s3 !strbuf) (strbuf-push-str! s2 "\nproperty list uchar uint vertex_indices\nend_header\n"))
+             ((s4 !strbuf) (ply-parts-verts parts t 0 np s3))
+             ((s5 !strbuf) (ply-parts-tris parts 0 np 0 s4)))
+        (bb/Ok (strbuf-to-str s5)))))
+
+  (def export-off ((parts (vec (pair str bms/Mesh)))) -> (bb/Res str str)
+    (with-arena
+      (let* ((np (vec-len parts))
+             (cnts (svg-combine-count parts 0 np 0 0))
+             (nv (at cnts 0))
+             (nt (i64-div3 (at cnts 1)))
+             ((sb0 !strbuf) (strbuf-new 4096))
+             ((s1 !strbuf) (strbuf-push-i64! (strbuf-push-str! sb0 "OFF\n") nv))
+             ((s2 !strbuf) (strbuf-push-i64! (strbuf-push-byte! s1 32) nt))
+             ((s3 !strbuf) (strbuf-push-str! s2 " 0\n"))
+             ((s4 !strbuf) (ply-parts-verts parts nil 0 np s3))
+             ((s5 !strbuf) (ply-parts-tris parts 0 np 0 s4)))
+        (bb/Ok (strbuf-to-str s5)))))
+
+  ;; AMF (files.txt line 19).
+  (def- amf-mats-loop ((parts (&vec (pair str bms/Mesh))) (i i64) (np i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i np)
+      sb
+      (let* ((e (vec-ref parts i))
+             (c (srgb3 (mean-color (bms/mesh-mat (cdr e)))))
+             ((s1 !strbuf) (strbuf-push-i64! (strbuf-push-str! sb "<material id=\"") (fx+ i 1)))
+             ((s2 !strbuf) (sb-push-xml! (strbuf-push-str! s1 "\"><metadata type=\"name\">") (car e)))
+             ((s3 !strbuf) (sb-push-dot! (strbuf-push-str! s2 "</metadata><color><r>") (bm/v3-x c) 1.0e6 nil))
+             ((s4 !strbuf) (sb-push-dot! (strbuf-push-str! s3 "</r><g>") (bm/v3-y c) 1.0e6 nil))
+             ((s5 !strbuf) (sb-push-dot! (strbuf-push-str! s4 "</g><b>") (bm/v3-z c) 1.0e6 nil)))
+        (amf-mats-loop parts (fx+ i 1) np (strbuf-push-str! s5 "</b></color></material>\n")))))
+
+  (def- amf-verts-loop ((vs (&vec bm/V3)) (mm f64) (j i64) (nv i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= j nv)
+      sb
+      (let* ((p (bm/v3-scale (vec-ref vs j) mm))
+             ((s1 !strbuf) (sb-push-dot! (strbuf-push-str! sb "<vertex><coordinates><x>") (bm/v3-x p) 1.0e6 nil))
+             ((s2 !strbuf) (sb-push-dot! (strbuf-push-str! s1 "</x><y>") (bm/v3-y p) 1.0e6 nil))
+             ((s3 !strbuf) (sb-push-dot! (strbuf-push-str! s2 "</y><z>") (bm/v3-z p) 1.0e6 nil)))
+        (amf-verts-loop vs mm (fx+ j 1) nv (strbuf-push-str! s3 "</z></coordinates></vertex>\n")))))
+
+  (def- amf-tris-loop ((ts &i64-vec) (j i64) (ni i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= j ni)
+      sb
+      (let* (((s1 !strbuf) (strbuf-push-i64! (strbuf-push-str! sb "<triangle><v1>") (i64-vec-ref ts j)))
+             ((s2 !strbuf) (strbuf-push-i64! (strbuf-push-str! s1 "</v1><v2>") (i64-vec-ref ts (fx+ j 1))))
+             ((s3 !strbuf) (strbuf-push-i64! (strbuf-push-str! s2 "</v2><v3>") (i64-vec-ref ts (fx+ j 2)))))
+        (amf-tris-loop ts (fx+ j 3) ni (strbuf-push-str! s3 "</v3></triangle>\n")))))
+
+  (def- amf-objs-loop ((parts (&vec (pair str bms/Mesh))) (mm f64) (i i64) (np i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i np)
+      sb
+      (let* ((e (vec-ref parts i))
+             (tm (bms/tri-mesh (cdr e)))
+             (vs (bms/trimesh-verts tm))
+             (ts (bms/trimesh-tris tm))
+             ((s1 !strbuf) (strbuf-push-i64! (strbuf-push-str! sb "<object id=\"") i))
+             ((s2 !strbuf) (sb-push-xml! (strbuf-push-str! s1 "\"><metadata type=\"name\">") (car e)))
+             ((s3 !strbuf) (amf-verts-loop vs mm 0 (vec-len vs) (strbuf-push-str! s2 "</metadata><mesh><vertices>\n")))
+             ((s4 !strbuf) (strbuf-push-i64! (strbuf-push-str! s3 "</vertices><volume materialid=\"") (fx+ i 1)))
+             ((s5 !strbuf) (amf-tris-loop ts 0 (i64-vec-len ts) (strbuf-push-str! s4 "\">\n")))
+             ((s6 !strbuf) (strbuf-push-str! s5 "</volume></mesh></object>\n")))
+        (amf-objs-loop parts mm (fx+ i 1) np s6))))
+
+  (def export-amf ((parts (vec (pair str bms/Mesh))) (unit str)) -> (bb/Res str str)
+    (let ((why (check-all-solids "AMF" parts 0 (vec-len parts))))
+      (if (fx> (len why) 0)
+        (bb/Err why)
+        (with-arena
+          (let* ((np (vec-len parts))
+                 (mm (unit-mm unit))
+                 ((sb0 !strbuf) (strbuf-push-str! (strbuf-new 4096) "<?xml version=\"1.0\"?>\n<amf unit=\"millimeter\" version=\"1.1\">\n"))
+                 ((s1 !strbuf) (amf-mats-loop parts 0 np sb0))
+                 ((s2 !strbuf) (amf-objs-loop parts mm 0 np s1)))
+            (bb/Ok (strbuf-to-str (strbuf-push-str! s2 "</amf>\n"))))))))
+
+  ;; Shared Y-up meters shaded helpers (kind = 1 in files.rt: COLLADA, X3D, VRML, USDA, USDZ).
+  (def- place-yup-m ((p bm/V3) (mid bm/V3) (sz f64)) -> bm/V3
+    (bm/v3-scale (bex/yup (bm/v3-sub p mid)) sz))
+
+  (def- mat-see ((mt bms/Material)) -> bm/V3
+    (bm/v3 (bms/material-metallic mt)
+           (bms/material-roughness mt)
+           (f64* (bms/material-alpha mt) (f64- 1.0 (f64* 0.8 (bms/material-transmission mt))))))
+
+  (def- push-yup-pos-space! ((pos (&vec bm/V3)) (mid bm/V3) (sz f64) (j i64) (n i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= j n)
+      sb
+      (push-yup-pos-space! pos mid sz (fx+ j 1) n
+        (strbuf-push-byte! (sb-push-v3-sep! sb (place-yup-m (vec-ref pos j) mid sz) 1.0e9 nil 32) 32))))
+
+  (def- push-yup-nrm-space! ((nrm (&vec bm/V3)) (j i64) (n i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= j n)
+      sb
+      (push-yup-nrm-space! nrm (fx+ j 1) n
+        (strbuf-push-byte! (sb-push-v3-sep! sb (bex/yup (vec-ref nrm j)) 1.0e4 nil 32) 32))))
+
+  (def- push-idx-space! ((idx (&vec i64)) (j i64) (n i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= j n)
+      sb
+      (push-idx-space! idx (fx+ j 1) n
+        (strbuf-push-byte! (strbuf-push-i64! sb (vec-ref idx j)) 32))))
+
+  ;; COLLADA / DAE (files.txt line 20).
+  (def- dae-effects-loop ((parts (&vec (pair str bms/Mesh))) (i i64) (np i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i np)
+      sb
+      (let* ((mt (bms/mesh-mat (cdr (vec-ref parts i))))
+             (em (bm/v3-scale (bms/material-emissive mt) (bms/material-emission-strength mt)))
+             (c (srgb3 (mean-color mt)))
+             (see (mat-see mt))
+             ((s1 !strbuf) (strbuf-push-i64! (strbuf-push-str! sb "<effect id=\"e") i))
+             ((s2 !strbuf) (sb-push-v3-sep! (strbuf-push-str! s1 "\"><profile_COMMON><technique sid=\"t\"><lambert><emission><color>") em 1.0e9 nil 32))
+             ((s3 !strbuf) (sb-push-v3-sep! (strbuf-push-str! s2 " 1</color></emission><diffuse><color>") c 1.0e9 nil 32))
+             ((s4 !strbuf) (sb-push-dot! (strbuf-push-str! s3 " 1</color></diffuse><transparent opaque=\"A_ONE\"><color>1 1 1 1</color></transparent><transparency><float>") (bm/v3-z see) 1.0e9 nil)))
+        (dae-effects-loop parts (fx+ i 1) np (strbuf-push-str! s4 "</float></transparency></lambert></technique></profile_COMMON></effect>\n")))))
+
+  (def- dae-mats-loop ((i i64) (np i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i np)
+      sb
+      (let* (((s1 !strbuf) (strbuf-push-i64! (strbuf-push-str! sb "<material id=\"m") i))
+             ((s2 !strbuf) (strbuf-push-i64! (strbuf-push-str! s1 "\"><instance_effect url=\"#e") i)))
+        (dae-mats-loop (fx+ i 1) np (strbuf-push-str! s2 "\"/></material>\n")))))
+
+  (def- dae-geoms-loop ((parts (&vec (pair str bms/Mesh))) (sz f64) (i i64) (np i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i np)
+      sb
+      (let* ((e (vec-ref parts i))
+             (m (cdr e))
+             (mid (part-pivot-0 m))
+             (sh (bex/weld-shaded (bex/shade m)))
+             (pos (bex/shaded-pos sh))
+             (nrm (bex/shaded-nrm sh))
+             (idx (bex/shaded-idx sh))
+             (nv (vec-len pos))
+             (nt (i64-div3 (vec-len idx)))
+             ((s1 !strbuf) (strbuf-push-i64! (strbuf-push-str! sb "<geometry id=\"g") i))
+             ((s2 !strbuf) (sb-push-xml! (strbuf-push-str! s1 "\" name=\"") (car e)))
+             ((s3 !strbuf) (strbuf-push-i64! (strbuf-push-str! s2 "\"><mesh>\n<source id=\"p") i))
+             ((s4 !strbuf) (strbuf-push-i64! (strbuf-push-str! s3 "\"><float_array id=\"pa") i))
+             ((s5 !strbuf) (strbuf-push-i64! (strbuf-push-str! s4 "\" count=\"") (fx* nv 3)))
+             ((s6 !strbuf) (push-yup-pos-space! pos mid sz 0 nv (strbuf-push-str! s5 "\">")))
+             ((s7 !strbuf) (strbuf-push-i64! (strbuf-push-str! s6 "</float_array><technique_common><accessor source=\"#pa") i))
+             ((s8 !strbuf) (strbuf-push-i64! (strbuf-push-str! s7 "\" count=\"") nv))
+             ((s9 !strbuf) (strbuf-push-i64! (strbuf-push-str! s8 "\" stride=\"3\"><param name=\"X\" type=\"float\"/><param name=\"Y\" type=\"float\"/><param name=\"Z\" type=\"float\"/></accessor></technique_common></source>\n<source id=\"n") i))
+             ((s10 !strbuf) (strbuf-push-i64! (strbuf-push-str! s9 "\"><float_array id=\"na") i))
+             ((s11 !strbuf) (strbuf-push-i64! (strbuf-push-str! s10 "\" count=\"") (fx* nv 3)))
+             ((s12 !strbuf) (push-yup-nrm-space! nrm 0 nv (strbuf-push-str! s11 "\">")))
+             ((s13 !strbuf) (strbuf-push-i64! (strbuf-push-str! s12 "</float_array><technique_common><accessor source=\"#na") i))
+             ((s14 !strbuf) (strbuf-push-i64! (strbuf-push-str! s13 "\" count=\"") nv))
+             ((s15 !strbuf) (strbuf-push-i64! (strbuf-push-str! s14 "\" stride=\"3\"><param name=\"X\" type=\"float\"/><param name=\"Y\" type=\"float\"/><param name=\"Z\" type=\"float\"/></accessor></technique_common></source>\n<vertices id=\"v") i))
+             ((s16 !strbuf) (strbuf-push-i64! (strbuf-push-str! s15 "\"><input semantic=\"POSITION\" source=\"#p") i))
+             ((s17 !strbuf) (strbuf-push-i64! (strbuf-push-str! s16 "\"/><input semantic=\"NORMAL\" source=\"#n") i))
+             ((s18 !strbuf) (strbuf-push-i64! (strbuf-push-str! s17 "\"/></vertices><triangles count=\"") nt))
+             ((s19 !strbuf) (strbuf-push-i64! (strbuf-push-str! s18 "\" material=\"m\"><input semantic=\"VERTEX\" source=\"#v") i))
+             ((s20 !strbuf) (push-idx-space! idx 0 (vec-len idx) (strbuf-push-str! s19 "\" offset=\"0\"/><p>"))))
+        (dae-geoms-loop parts sz (fx+ i 1) np (strbuf-push-str! s20 "</p></triangles></mesh></geometry>\n")))))
+
+  (def- dae-nodes-loop ((parts (&vec (pair str bms/Mesh))) (sz f64) (i i64) (np i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i np)
+      sb
+      (let* ((e (vec-ref parts i))
+             (nm (car e))
+             (pv (bm/v3-scale (bex/yup (part-pivot-0 (cdr e))) sz))
+             (id (part-ident nm i parts))
+             ((s1 !strbuf) (strbuf-push-str! (strbuf-push-str! sb "<node id=\"") id))
+             ((s2 !strbuf) (sb-push-xml! (strbuf-push-str! s1 "\" name=\"") nm))
+             ((s3 !strbuf) (sb-push-v3-sep! (strbuf-push-str! s2 "\"><translate>") pv 1.0e9 nil 32))
+             ((s4 !strbuf) (strbuf-push-i64! (strbuf-push-str! s3 "</translate><instance_geometry url=\"#g") i))
+             ((s5 !strbuf) (strbuf-push-i64! (strbuf-push-str! s4 "\"><bind_material><technique_common><instance_material symbol=\"m\" target=\"#m") i)))
+        (dae-nodes-loop parts sz (fx+ i 1) np (strbuf-push-str! s5 "\"/></technique_common></bind_material></instance_geometry></node>\n")))))
+
+  (def export-dae ((parts (vec (pair str bms/Mesh))) (unit str)) -> (bb/Res str str)
+    (with-arena
+      (let* ((np (vec-len parts))
+             (sz (f64* (unit-mm unit) 0.001))
+             ((sb0 !strbuf) (strbuf-push-str! (strbuf-new 4096)
+                              "<?xml version=\"1.0\"?>\n<COLLADA xmlns=\"http://www.collada.org/2005/11/COLLADASchema\" version=\"1.4.1\"><asset><created>1980-01-01T00:00:00Z</created><modified>1980-01-01T00:00:00Z</modified><unit name=\"meter\" meter=\"1\"/><up_axis>Y_UP</up_axis></asset>\n<library_effects>"))
+             ((s1 !strbuf) (dae-effects-loop parts 0 np sb0))
+             ((s2 !strbuf) (dae-mats-loop 0 np (strbuf-push-str! s1 "</library_effects>\n<library_materials>")))
+             ((s3 !strbuf) (dae-geoms-loop parts sz 0 np (strbuf-push-str! s2 "</library_materials>\n<library_geometries>")))
+             ((s4 !strbuf) (dae-nodes-loop parts sz 0 np (strbuf-push-str! s3 "</library_geometries>\n<library_visual_scenes><visual_scene id=\"s\">"))))
+        (bb/Ok (strbuf-to-str (strbuf-push-str! s4 "</visual_scene></library_visual_scenes><scene><instance_visual_scene url=\"#s\"/></scene></COLLADA>\n"))))))
+
+  ;; X3D (files.txt line 21).
+  (def- x3d-parts-loop ((parts (&vec (pair str bms/Mesh))) (sz f64) (i i64) (np i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i np)
+      sb
+      (let* ((e (vec-ref parts i))
+             (nm (car e))
+             (m (cdr e))
+             (mid (part-pivot-0 m))
+             (sh (bex/weld-shaded (bex/shade m)))
+             (pos (bex/shaded-pos sh))
+             (nrm (bex/shaded-nrm sh))
+             (idx (bex/shaded-idx sh))
+             (mt (bms/mesh-mat m))
+             (c (srgb3 (mean-color mt)))
+             (em (bm/v3-scale (bms/material-emissive mt) (bms/material-emission-strength mt)))
+             (u (bm/v3-sub (bm/v3-splat 1.0) (mat-see mt)))
+             (pv (bm/v3-scale (bex/yup mid) sz))
+             ((s1 !strbuf) (strbuf-push-str! (strbuf-push-str! sb "<Transform DEF=\"") (part-ident nm i parts)))
+             ((s2 !strbuf) (sb-push-v3-sep! (strbuf-push-str! s1 "\" translation=\"") pv 1.0e9 nil 32))
+             ((s3 !strbuf) (sb-push-v3-sep! (strbuf-push-str! s2 "\"><Shape><Appearance><Material diffuseColor=\"") c 1.0e9 nil 32))
+             ((s4 !strbuf) (sb-push-v3-sep! (strbuf-push-str! s3 "\" emissiveColor=\"") em 1.0e9 nil 32))
+             ((s5 !strbuf) (sb-push-dot! (strbuf-push-str! s4 "\" transparency=\"") (bm/v3-z u) 1.0e9 nil))
+             ((s6 !strbuf) (sb-push-dot! (strbuf-push-str! s5 "\" shininess=\"") (bm/v3-y u) 1.0e9 nil))
+             ((s7 !strbuf) (push-idx-space! idx 0 (vec-len idx) (strbuf-push-str! s6 "\"/></Appearance>\n<IndexedTriangleSet index=\"")))
+             ((s8 !strbuf) (push-yup-pos-space! pos mid sz 0 (vec-len pos) (strbuf-push-str! s7 "\">\n<Coordinate point=\"")))
+             ((s9 !strbuf) (push-yup-nrm-space! nrm 0 (vec-len nrm) (strbuf-push-str! s8 "\"/>\n<Normal vector=\""))))
+        (x3d-parts-loop parts sz (fx+ i 1) np (strbuf-push-str! s9 "\"/></IndexedTriangleSet></Shape></Transform>\n")))))
+
+  (def export-x3d ((parts (vec (pair str bms/Mesh))) (unit str)) -> (bb/Res str str)
+    (with-arena
+      (let* ((np (vec-len parts))
+             (sz (f64* (unit-mm unit) 0.001))
+             ((sb0 !strbuf) (strbuf-push-str! (strbuf-new 4096) "<?xml version=\"1.0\"?>\n<X3D profile=\"Interchange\" version=\"3.3\"><Scene>\n"))
+             ((s1 !strbuf) (x3d-parts-loop parts sz 0 np sb0)))
+        (bb/Ok (strbuf-to-str (strbuf-push-str! s1 "</Scene></X3D>\n"))))))
+
+  ;; VRML 2.0 / WRL (files.txt line 22).
+  (def- push-yup-pos-comma! ((pos (&vec bm/V3)) (mid bm/V3) (sz f64) (j i64) (n i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= j n)
+      sb
+      (push-yup-pos-comma! pos mid sz (fx+ j 1) n
+        (strbuf-push-byte! (sb-push-v3-sep! sb (place-yup-m (vec-ref pos j) mid sz) 1.0e9 nil 32) 44))))
+
+  (def- push-yup-nrm-comma! ((nrm (&vec bm/V3)) (j i64) (n i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= j n)
+      sb
+      (push-yup-nrm-comma! nrm (fx+ j 1) n
+        (strbuf-push-byte! (sb-push-v3-sep! sb (bex/yup (vec-ref nrm j)) 1.0e4 nil 32) 44))))
+
+  (def- push-wrl-idx! ((idx (&vec i64)) (j i64) (n i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= j n)
+      sb
+      (let* (((s1 !strbuf) (strbuf-push-i64! sb (vec-ref idx j)))
+             ((s2 !strbuf) (strbuf-push-i64! (strbuf-push-byte! s1 32) (vec-ref idx (fx+ j 1))))
+             ((s3 !strbuf) (strbuf-push-i64! (strbuf-push-byte! s2 32) (vec-ref idx (fx+ j 2)))))
+        (push-wrl-idx! idx (fx+ j 3) n (strbuf-push-str! s3 " -1,")))))
+
+  (def- wrl-parts-loop ((parts (&vec (pair str bms/Mesh))) (sz f64) (i i64) (np i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i np)
+      sb
+      (let* ((e (vec-ref parts i))
+             (nm (car e))
+             (m (cdr e))
+             (mid (part-pivot-0 m))
+             (sh (bex/weld-shaded (bex/shade m)))
+             (pos (bex/shaded-pos sh))
+             (nrm (bex/shaded-nrm sh))
+             (idx (bex/shaded-idx sh))
+             (mt (bms/mesh-mat m))
+             (c (srgb3 (mean-color mt)))
+             (em (bm/v3-scale (bms/material-emissive mt) (bms/material-emission-strength mt)))
+             (u (bm/v3-sub (bm/v3-splat 1.0) (mat-see mt)))
+             (pv (bm/v3-scale (bex/yup mid) sz))
+             ((s1 !strbuf) (strbuf-push-str! (strbuf-push-str! sb "DEF ") (part-ident nm i parts)))
+             ((s2 !strbuf) (sb-push-v3-sep! (strbuf-push-str! s1 " Transform{translation ") pv 1.0e9 nil 32))
+             ((s3 !strbuf) (sb-push-v3-sep! (strbuf-push-str! s2 " children Shape{appearance Appearance{material Material{diffuseColor ") c 1.0e9 nil 32))
+             ((s4 !strbuf) (sb-push-v3-sep! (strbuf-push-str! s3 " emissiveColor ") em 1.0e9 nil 32))
+             ((s5 !strbuf) (sb-push-dot! (strbuf-push-str! s4 " transparency ") (bm/v3-z u) 1.0e9 nil))
+             ((s6 !strbuf) (sb-push-dot! (strbuf-push-str! s5 " shininess ") (bm/v3-y u) 1.0e9 nil))
+             ((s7 !strbuf) (push-yup-pos-comma! pos mid sz 0 (vec-len pos) (strbuf-push-str! s6 "}}\ngeometry IndexedFaceSet{coord Coordinate{point[")))
+             ((s8 !strbuf) (push-yup-nrm-comma! nrm 0 (vec-len nrm) (strbuf-push-str! s7 "]}\nnormal Normal{vector[")))
+             ((s9 !strbuf) (push-wrl-idx! idx 0 (vec-len idx) (strbuf-push-str! s8 "]}\ncoordIndex["))))
+        (wrl-parts-loop parts sz (fx+ i 1) np (strbuf-push-str! s9 "]}}}\n")))))
+
+  (def export-wrl ((parts (vec (pair str bms/Mesh))) (unit str)) -> (bb/Res str str)
+    (with-arena
+      (let* ((np (vec-len parts))
+             (sz (f64* (unit-mm unit) 0.001))
+             ((sb0 !strbuf) (strbuf-push-str! (strbuf-new 4096) "#VRML V2.0 utf8\n"))
+             ((s1 !strbuf) (wrl-parts-loop parts sz 0 np sb0)))
+        (bb/Ok (strbuf-to-str s1)))))
+
+  ;; USDA & USDZ (files.txt line 23).
+  (def- push-usda-pts! ((pos (&vec bm/V3)) (mid bm/V3) (sz f64) (j i64) (n i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= j n)
+      sb
+      (let* (((s1 !strbuf) (strbuf-push-str! sb (if (fx= j 0) "(" ",(")))
+             ((s2 !strbuf) (sb-push-v3-sep! s1 (place-yup-m (vec-ref pos j) mid sz) 1.0e9 nil 44)))
+        (push-usda-pts! pos mid sz (fx+ j 1) n (strbuf-push-byte! s2 41)))))
+
+  (def- push-usda-nrms! ((nrm (&vec bm/V3)) (j i64) (n i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= j n)
+      sb
+      (let* (((s1 !strbuf) (strbuf-push-str! sb (if (fx= j 0) "(" ",(")))
+             ((s2 !strbuf) (sb-push-v3-sep! s1 (bex/yup (vec-ref nrm j)) 1.0e4 nil 44)))
+        (push-usda-nrms! nrm (fx+ j 1) n (strbuf-push-byte! s2 41)))))
+
+  (def- push-usda-counts! ((j i64) (nt i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= j nt)
+      sb
+      (push-usda-counts! (fx+ j 1) nt (strbuf-push-str! sb (if (fx= j 0) "3" ",3")))))
+
+  (def- push-usda-idx! ((idx (&vec i64)) (j i64) (n i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= j n)
+      sb
+      (let* (((s1 !strbuf) (strbuf-push-i64! (if (fx= j 0) sb (strbuf-push-byte! sb 44)) (vec-ref idx j)))
+             ((s2 !strbuf) (strbuf-push-i64! (strbuf-push-byte! s1 44) (vec-ref idx (fx+ j 1))))
+             ((s3 !strbuf) (strbuf-push-i64! (strbuf-push-byte! s2 44) (vec-ref idx (fx+ j 2)))))
+        (push-usda-idx! idx (fx+ j 3) n s3))))
+
+  (def- usda-parts-loop ((parts (&vec (pair str bms/Mesh))) (sz f64) (i i64) (np i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i np)
+      sb
+      (let* ((e (vec-ref parts i))
+             (nm (car e))
+             (m (cdr e))
+             (mid (part-pivot-0 m))
+             (sh (bex/weld-shaded (bex/shade m)))
+             (pos (bex/shaded-pos sh))
+             (nrm (bex/shaded-nrm sh))
+             (idx (bex/shaded-idx sh))
+             (ext (bms/mesh-extent pos))
+             (pa (place-yup-m (bm/aabb-lo ext) mid sz))
+             (pb (place-yup-m (bm/aabb-hi ext) mid sz))
+             (elo (bm/v3-min pa pb))
+             (ehi (bm/v3-max pa pb))
+             (mt (bms/mesh-mat m))
+             (lin-c (mean-color mt))
+             (em (bm/v3-scale (bms/material-emissive mt) (bms/material-emission-strength mt)))
+             (see (mat-see mt))
+             (pv (bm/v3-scale (bex/yup mid) sz))
+             (id (part-ident nm i parts))
+             ((s1 !strbuf) (strbuf-push-str! (strbuf-push-str! sb "def Xform \"") id))
+             ((s2 !strbuf) (bb/sb-push-json-str! (strbuf-push-str! s1 "\"(displayName=") nm t))
+             ((s3 !strbuf) (sb-push-v3-sep! (strbuf-push-str! s2 "){\ndouble3 xformOp:translate=(") pv 1.0e9 nil 44))
+             ((s4 !strbuf) (strbuf-push-str! (strbuf-push-str! s3 ")\nuniform token[] xformOpOrder=[\"xformOp:translate\"]\ndef Mesh \"") id))
+             ((s5 !strbuf) (strbuf-push-str! (strbuf-push-str! s4 "\"(prepend apiSchemas=[\"MaterialBindingAPI\"]){\nuniform token subdivisionScheme=\"none\"\nrel material:binding=</model/") id))
+             ((s6 !strbuf) (sb-push-v3-sep! (strbuf-push-str! s5 "/look>\nfloat3[] extent=[(") elo 1.0e9 nil 44))
+             ((s7 !strbuf) (sb-push-v3-sep! (strbuf-push-str! s6 "),(") ehi 1.0e9 nil 44))
+             ((s8 !strbuf) (push-usda-pts! pos mid sz 0 (vec-len pos) (strbuf-push-str! s7 ")]\npoint3f[] points=[")))
+             ((s9 !strbuf) (push-usda-nrms! nrm 0 (vec-len nrm) (strbuf-push-str! s8 "]\nnormal3f[] normals=[")))
+             ((s10 !strbuf) (push-usda-counts! 0 (i64-div3 (vec-len idx)) (strbuf-push-str! s9 "](interpolation=\"vertex\")\nint[] faceVertexCounts=[")))
+             ((s11 !strbuf) (push-usda-idx! idx 0 (vec-len idx) (strbuf-push-str! s10 "]\nint[] faceVertexIndices=[")))
+             ((s12 !strbuf) (strbuf-push-str! (strbuf-push-str! s11 "]\n}\ndef Material \"look\"{\ntoken outputs:surface.connect=</model/") id))
+             ((s13 !strbuf) (sb-push-v3-sep! (strbuf-push-str! s12 "/look/s.outputs:surface>\ndef Shader \"s\"{\nuniform token info:id=\"UsdPreviewSurface\"\ncolor3f inputs:diffuseColor=(") lin-c 1.0e9 nil 44))
+             ((s14 !strbuf) (sb-push-v3-sep! (strbuf-push-str! s13 ")\ncolor3f inputs:emissiveColor=(") em 1.0e9 nil 44))
+             ((s15 !strbuf) (sb-push-dot! (strbuf-push-str! s14 ")\nfloat inputs:metallic=") (bm/v3-x see) 1.0e9 nil))
+             ((s16 !strbuf) (sb-push-dot! (strbuf-push-str! s15 "\nfloat inputs:roughness=") (bm/v3-y see) 1.0e9 nil))
+             ((s17 !strbuf) (sb-push-dot! (strbuf-push-str! s16 "\nfloat inputs:opacity=") (bm/v3-z see) 1.0e9 nil)))
+        (usda-parts-loop parts sz (fx+ i 1) np (strbuf-push-str! s17 "\ntoken outputs:surface\n}\n}\n}\n")))))
+
+  (def- build-usda ((parts (vec (pair str bms/Mesh))) (unit str)) -> str
+    (with-arena
+      (let* ((np (vec-len parts))
+             (sz (f64* (unit-mm unit) 0.001))
+             ((sb0 !strbuf) (strbuf-push-str! (strbuf-new 4096)
+                              "#usda 1.0\n(\ndefaultPrim=\"model\"\nmetersPerUnit=1\nupAxis=\"Y\"\n)\ndef Xform \"model\"(kind=\"component\"){\n"))
+             ((s1 !strbuf) (usda-parts-loop parts sz 0 np sb0)))
+        (strbuf-to-str (strbuf-push-str! s1 "}\n")))))
+
+  (def export-usda ((parts (vec (pair str bms/Mesh))) (unit str)) -> (bb/Res str str)
+    (bb/Ok (build-usda parts unit)))
+
+  (def export-usdz ((parts (vec (pair str bms/Mesh))) (unit str)) -> (bb/Res str str)
+    (with-arena
+      (let* ((usda (build-usda parts unit))
+             ((sb0 !strbuf) (strbuf-new (fx+ (len usda) 16)))
+             ((s1 !strbuf) (strbuf-push-str! (strbuf-push-byte! (strbuf-push-str! sb0 "model.usda") 1) usda)))
+        (bb/Ok (zip-archive (strbuf-to-str s1) nil)))))
+
+  ;; --------------------------------------------------------------------------
+  ;; Section 7: Format Index & Unified Dispatcher (files.rt:906, cli.rt:83)
+  ;; --------------------------------------------------------------------------
+
+  ;; Matches cli.rt::WRITES: "stl obj glb 3mf step stp ply off amf dae x3d wrl usda usdz svg" (0..14).
+  (def format-index-of ((ext str)) -> i64
+    (let ((e (bb/str-lower (bb/str-trim ext))))
+      (cond
+        ((equal e "stl") 0)
+        ((equal e "obj") 1)
+        ((equal e "glb") 2)
+        ((equal e "3mf") 3)
+        ((equal e "step") 4)
+        ((equal e "stp") 5)
+        ((equal e "ply") 6)
+        ((equal e "off") 7)
+        ((equal e "amf") 8)
+        ((equal e "dae") 9)
+        ((equal e "x3d") 10)
+        ((equal e "wrl") 11)
+        ((equal e "usda") 12)
+        ((equal e "usdz") 13)
+        ((equal e "svg") 14)
+        (t -1))))
+
+  (def write-format ((to i64) (parts (vec (pair str bms/Mesh))) (unit str)) -> (bb/Res str str)
+    (cond
+      ((fx= to 3) (export-3mf parts unit))
+      ((or (fx= to 4) (fx= to 5)) (export-step parts unit))
+      ((fx= to 6) (export-ply parts))
+      ((fx= to 7) (export-off parts))
+      ((fx= to 8) (export-amf parts unit))
+      ((fx= to 9) (export-dae parts unit))
+      ((fx= to 10) (export-x3d parts unit))
+      ((fx= to 11) (export-wrl parts unit))
+      ((fx= to 12) (export-usda parts unit))
+      ((fx= to 13) (export-usdz parts unit))
+      ((fx= to 14) (export-svg parts unit))
+      (t (bb/Err "unsupported export format"))))
+
+  (def write-format-by-ext ((ext str) (parts (vec (pair str bms/Mesh))) (unit str)) -> (bb/Res str str)
+    (write-format (format-index-of ext) parts unit)))

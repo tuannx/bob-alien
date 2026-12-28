@@ -1,0 +1,6 @@
+;;; bob_main.aln -- Native CLI entrypoint for bob-alien.
+
+(import bob_cli :as cli)
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !try)
+  (cli/run-cli))

@@ -1,0 +1,924 @@
+;;; totex.aln -- Convert PNG, JPEG, WebP, PNM, or TIFF images into Radiance .hdr (RGBE RLE) textures.
+;;; Pure-Alien port of tools/totex.py (zero Python/Pillow dependencies; reuses Alien stdlib image codecs).
+;;; Core decoding/resampling/RGBE/RLE logic is pure; IO capabilities (!io !fs !fs-ro !try) live only at CLI boundary.
+
+(import result :as res)
+(import image :as img)
+(import image_codec :as ic)
+(import png_decode :as png)
+(import jpeg :as jpg)
+(import webp :as wp)
+(import media_exif :as exif)
+(import bob_base :as bb)
+(import bob_math :as bm)
+(import bob_codec :as bcd)
+
+;; --------------------------------------------------------------------------
+;; Numeric & IEEE-754 helpers
+;; --------------------------------------------------------------------------
+
+(def usage-text () -> str
+  (cat "Converts a photo (JPEG, PNG, WebP, PNM, TIFF) into the Radiance .hdr texture Bob reads\n"
+       "for mat(texture=, rough_tex=, bump_tex=, clearcoat_tex=).\n\n"
+       "    bob-totex in.jpg out.hdr [--max 1024] [--linear]\n"))
+
+;; Round x to nearest integer using IEEE-754 round-half-to-even (matching Python round()).
+(def round-half-even-i64 ((x f64)) -> i64
+  (let* ((neg (f64< x 0.0))
+         (ax (if neg (bb/f64-neg x) x))
+         (fl (f64-floor ax))
+         (frac (f64- ax fl))
+         (fi (bb/safe-f64->i64 fl))
+         (ri (cond
+               ((f64< frac 0.5) fi)
+               ((f64> frac 0.5) (fx+ fi 1))
+               ((fx= (fxand fi 1) 0) fi)
+               (t (fx+ fi 1)))))
+    (if neg (fx- 0 ri) ri)))
+
+(def clamp-i64 ((x i64) (lo i64) (hi i64)) -> i64
+  (cond
+    ((fx< x lo) lo)
+    ((fx> x hi) hi)
+    (t x)))
+
+(def clamp-u8 ((x i64)) -> i64
+  (clamp-i64 x 0 255))
+
+(def i64-max ((a i64) (b i64)) -> i64
+  (if (fx> a b) a b))
+
+(def i64-min ((a i64) (b i64)) -> i64
+  (if (fx< a b) a b))
+
+(def i64-div ((a i64) (b i64)) -> i64
+  (if (fx= b 0)
+    0
+    (let ((q (/ a b)))
+      (if (fixnump q) q 0))))
+
+;; Exact IEEE-754 frexp for positive finite x: returns (values mantissa exp) with 0.5 <= m < 1.0.
+(def frexp-down ((x f64) (e i64)) -> (tuple f64 i64)
+  (if (not (f64< x 1.0))
+    (frexp-down (f64* x 0.5) (fx+ e 1))
+    (vec x e)))
+
+(def frexp-up ((x f64) (e i64)) -> (tuple f64 i64)
+  (if (f64< x 0.5)
+    (frexp-up (f64* x 2.0) (fx- e 1))
+    (vec x e)))
+
+(def frexp-pos ((x f64)) -> (tuple f64 i64)
+  (cond
+    ((not (f64> x 0.0)) (vec 0.0 0))
+    ((not (f64< x 1.0)) (frexp-down x 0))
+    ((f64< x 0.5) (frexp-up x 0))
+    (t (vec x 0))))
+
+;; Decode IEEE-754 binary32 bits (stored in low 32 bits of i64) to f64.
+(def pow2-i64 ((e i64) (acc f64)) -> f64
+  (cond
+    ((fx= e 0) acc)
+    ((fx> e 0) (pow2-i64 (fx- e 1) (f64* acc 2.0)))
+    (t (pow2-i64 (fx+ e 1) (f64* acc 0.5)))))
+
+(def u32-bits->f64 ((bits i64)) -> f64
+  (let* ((sign (fxand (fxshr bits 31) 1))
+         (exp (fxand (fxshr bits 23) 255))
+         (frac (fxand bits 8388607)))
+    (cond
+      ((fx= exp 255) 0.0)
+      ((and (fx= exp 0) (fx= frac 0)) 0.0)
+      ((fx= exp 0)
+       (let ((mag (f64* (f64 frac) (pow2-i64 -149 1.0))))
+         (if (fx= sign 1) (bb/f64-neg mag) mag)))
+      (t
+       (let ((mag (f64* (f64 (fx+ 8388608 frac)) (pow2-i64 (fx- exp 150) 1.0))))
+         (if (fx= sign 1) (bb/f64-neg mag) mag))))))
+
+;; Sign-extend low 32 bits of an i64 to signed 32-bit integer.
+(def u32->i32 ((v i64)) -> i64
+  (let ((u (fxand v 4294967295)))
+    (if (fx>= u 2147483648) (fx- u 4294967296) u)))
+
+;; --------------------------------------------------------------------------
+;; Binary reading helpers
+;; --------------------------------------------------------------------------
+
+(def rd-u16 ((s str) (pos i64) (is-le bool)) -> i64
+  (let ((b0 (byte s pos))
+        (b1 (byte s (fx+ pos 1))))
+    (if is-le
+      (fxor b0 (fxshl b1 8))
+      (fxor (fxshl b0 8) b1))))
+
+(def rd-u32 ((s str) (pos i64) (is-le bool)) -> i64
+  (let ((b0 (byte s pos))
+        (b1 (byte s (fx+ pos 1)))
+        (b2 (byte s (fx+ pos 2)))
+        (b3 (byte s (fx+ pos 3))))
+    (if is-le
+      (fxor (fxor b0 (fxshl b1 8)) (fxor (fxshl b2 16) (fxshl b3 24)))
+      (fxor (fxor (fxshl b0 24) (fxshl b1 16)) (fxor (fxshl b2 8) b3)))))
+
+(def rd-uv-u16 ((uv &u8-vec) (pos i64) (is-le bool)) -> i64
+  (let ((b0 (u8-vec-ref uv pos))
+        (b1 (u8-vec-ref uv (fx+ pos 1))))
+    (if is-le
+      (fxor b0 (fxshl b1 8))
+      (fxor (fxshl b0 8) b1))))
+
+(def rd-uv-u32 ((uv &u8-vec) (pos i64) (is-le bool)) -> i64
+  (let ((b0 (u8-vec-ref uv pos))
+        (b1 (u8-vec-ref uv (fx+ pos 1)))
+        (b2 (u8-vec-ref uv (fx+ pos 2)))
+        (b3 (u8-vec-ref uv (fx+ pos 3))))
+    (if is-le
+      (fxor (fxor b0 (fxshl b1 8)) (fxor (fxshl b2 16) (fxshl b3 24)))
+      (fxor (fxor (fxshl b0 24) (fxshl b1 16)) (fxor (fxshl b2 8) b3)))))
+
+;; --------------------------------------------------------------------------
+;; Image -> 8-bit RGB u8-vec (matching tools/totex.py::rgb8 for 8/16-bit data)
+;; --------------------------------------------------------------------------
+
+(def struct-rgb ((w i64) (h i64) (px u8-vec)) -> (tuple i64 i64 u8-vec)
+  (vec w h px))
+
+(def cmyk-to-rgb-ch ((c i64) (k i64)) -> i64
+  (i64-div (fx* (fx- 255 c) (fx- 255 k)) 255))
+
+(def img-sample8 ((im img/Image) (idx i64) (is16 bool)) -> i64
+  (if is16
+    ;; Alien stores 16-bit samples big-endian, so byte 0 is exactly v >> 8.
+    (img/image-byte-at im (fx* idx 2))
+    (img/image-byte-at im idx)))
+
+(def img-to-rgb8-loop ((im img/Image) (ch i64) (is16 bool) (cs sym) (px i64) (npix i64) (dst !u8-vec)) -> u8-vec
+  (if (fx>= px npix)
+    dst
+    (let* ((base (fx* px ch))
+           (di (fx* px 3)))
+      (cond
+        ((or (eq cs 'gray) (fx= ch 1))
+         (let* ((v (img-sample8 im base is16))
+                ((d1 !u8-vec) (u8-vec-set dst di v))
+                ((d2 !u8-vec) (u8-vec-set d1 (fx+ di 1) v))
+                ((d3 !u8-vec) (u8-vec-set d2 (fx+ di 2) v)))
+           (img-to-rgb8-loop im ch is16 cs (fx+ px 1) npix d3)))
+        ((or (eq cs 'gray-alpha) (fx= ch 2))
+         (let* ((v (img-sample8 im base is16))
+                ((d1 !u8-vec) (u8-vec-set dst di v))
+                ((d2 !u8-vec) (u8-vec-set d1 (fx+ di 1) v))
+                ((d3 !u8-vec) (u8-vec-set d2 (fx+ di 2) v)))
+           (img-to-rgb8-loop im ch is16 cs (fx+ px 1) npix d3)))
+        ((eq cs 'cmyk)
+         (let* ((c (img-sample8 im base is16))
+                (m (img-sample8 im (fx+ base 1) is16))
+                (y (img-sample8 im (fx+ base 2) is16))
+                (k (img-sample8 im (fx+ base 3) is16))
+                ((d1 !u8-vec) (u8-vec-set dst di (cmyk-to-rgb-ch c k)))
+                ((d2 !u8-vec) (u8-vec-set d1 (fx+ di 1) (cmyk-to-rgb-ch m k)))
+                ((d3 !u8-vec) (u8-vec-set d2 (fx+ di 2) (cmyk-to-rgb-ch y k))))
+           (img-to-rgb8-loop im ch is16 cs (fx+ px 1) npix d3)))
+        (t
+         (let* ((r (img-sample8 im base is16))
+                (g (img-sample8 im (fx+ base 1) is16))
+                (b (img-sample8 im (fx+ base 2) is16))
+                ((d1 !u8-vec) (u8-vec-set dst di r))
+                ((d2 !u8-vec) (u8-vec-set d1 (fx+ di 1) g))
+                ((d3 !u8-vec) (u8-vec-set d2 (fx+ di 2) b)))
+           (img-to-rgb8-loop im ch is16 cs (fx+ px 1) npix d3)))))))
+
+(def img-to-rgb8 ((im img/Image)) -> (tuple i64 i64 u8-vec)
+  (let* ((w (img/image-width im))
+         (h (img/image-height im))
+         (ch (img/image-channels im))
+         (is16 (fx= (img/image-depth im) 16))
+         (cs (img/image-colorspace im))
+         (npix (fx* w h)))
+    (if (and (fx= ch 3) (not is16) (eq cs 'rgb) (fx= (img/image-chunk-rows im) 0))
+      (struct-rgb w h (img/image-bytes im))
+      (struct-rgb w h (img-to-rgb8-loop im ch is16 cs 0 npix (u8-vec-make (fx* npix 3) 0))))))
+
+;; --------------------------------------------------------------------------
+;; Pure-Alien TIFF decoder (uncompressed, PackBits, Deflate; 8/16/32u/32i/32f)
+;; --------------------------------------------------------------------------
+
+(struct TiffMeta
+  (is-le bool)
+  (w i64)
+  (h i64)
+  (bps i64)
+  (comp i64)
+  (photo i64)
+  (orient i64)
+  (spp i64)
+  (rows-per-strip i64)
+  (planar i64)
+  (predictor i64)
+  (sfmt i64)
+  (strip-offs i64-vec)
+  (strip-cnts i64-vec)
+  (colormap i64-vec))
+
+(def tiff-type-size ((typ i64)) -> i64
+  (cond
+    ((or (fx= typ 1) (fx= typ 2) (fx= typ 6) (fx= typ 7)) 1)
+    ((or (fx= typ 3) (fx= typ 8)) 2)
+    ((or (fx= typ 4) (fx= typ 9) (fx= typ 11)) 4)
+    ((or (fx= typ 5) (fx= typ 10) (fx= typ 12)) 8)
+    (t 0)))
+
+(def tiff-read-entry-val ((s str) (pos i64) (typ i64) (is-le bool)) -> i64
+  (cond
+    ((fx= typ 1) (byte s pos))
+    ((fx= typ 3) (rd-u16 s pos is-le))
+    ((fx= typ 4) (rd-u32 s pos is-le))
+    (t 0)))
+
+(def tiff-read-vals-loop ((s str) (base i64) (typ i64) (tsize i64) (is-le bool)
+                          (i i64) (cnt i64) (dst !i64-vec)) -> i64-vec
+  (if (fx>= i cnt)
+    dst
+    (let* ((v (tiff-read-entry-val s (fx+ base (fx* i tsize)) typ is-le))
+           ((d1 !i64-vec) (i64-vec-set dst i v)))
+      (tiff-read-vals-loop s base typ tsize is-le (fx+ i 1) cnt d1))))
+
+(def tiff-read-tag-vals ((s str) (epos i64) (is-le bool)) -> i64-vec
+  (let* ((n (len s))
+         (typ (rd-u16 s (fx+ epos 2) is-le))
+         (cnt (rd-u32 s (fx+ epos 4) is-le))
+         (tsize (tiff-type-size typ))
+         (total (fx* cnt tsize)))
+    (if (or (fx<= cnt 0) (fx<= tsize 0) (fx> cnt 262144))
+      (i64-vec-make 0 0)
+      (let ((base (if (fx<= total 4) (fx+ epos 8) (rd-u32 s (fx+ epos 8) is-le))))
+        (if (or (fx< base 0) (fx> (fx+ base total) n))
+          (i64-vec-make 0 0)
+          (tiff-read-vals-loop s base typ tsize is-le 0 cnt (i64-vec-make cnt 0)))))))
+
+(def i64v-first ((v i64-vec) (dflt i64)) -> i64
+  (if (fx> (i64-vec-len v) 0) (i64-vec-ref v 0) dflt))
+
+(def tiff-parse-ifd ((s str) (pos i64) (rem i64) (m TiffMeta)) -> TiffMeta
+  (let ((n (len s)))
+    (if (or (fx<= rem 0) (fx< pos 0) (fx> (fx+ pos 12) n))
+      m
+      (let* ((is-le (tiffmeta-is-le m))
+             (tag (rd-u16 s pos is-le))
+             (vals (tiff-read-tag-vals s pos is-le))
+             (nm
+               (cond
+                 ((fx= tag 256)
+                  (make-tiffmeta is-le (i64v-first vals (tiffmeta-w m)) (tiffmeta-h m) (tiffmeta-bps m)
+                                 (tiffmeta-comp m) (tiffmeta-photo m) (tiffmeta-orient m) (tiffmeta-spp m)
+                                 (tiffmeta-rows-per-strip m) (tiffmeta-planar m) (tiffmeta-predictor m)
+                                 (tiffmeta-sfmt m) (tiffmeta-strip-offs m) (tiffmeta-strip-cnts m) (tiffmeta-colormap m)))
+                 ((fx= tag 257)
+                  (make-tiffmeta is-le (tiffmeta-w m) (i64v-first vals (tiffmeta-h m)) (tiffmeta-bps m)
+                                 (tiffmeta-comp m) (tiffmeta-photo m) (tiffmeta-orient m) (tiffmeta-spp m)
+                                 (tiffmeta-rows-per-strip m) (tiffmeta-planar m) (tiffmeta-predictor m)
+                                 (tiffmeta-sfmt m) (tiffmeta-strip-offs m) (tiffmeta-strip-cnts m) (tiffmeta-colormap m)))
+                 ((fx= tag 258)
+                  (make-tiffmeta is-le (tiffmeta-w m) (tiffmeta-h m) (i64v-first vals (tiffmeta-bps m))
+                                 (tiffmeta-comp m) (tiffmeta-photo m) (tiffmeta-orient m) (tiffmeta-spp m)
+                                 (tiffmeta-rows-per-strip m) (tiffmeta-planar m) (tiffmeta-predictor m)
+                                 (tiffmeta-sfmt m) (tiffmeta-strip-offs m) (tiffmeta-strip-cnts m) (tiffmeta-colormap m)))
+                 ((fx= tag 259)
+                  (make-tiffmeta is-le (tiffmeta-w m) (tiffmeta-h m) (tiffmeta-bps m)
+                                 (i64v-first vals (tiffmeta-comp m)) (tiffmeta-photo m) (tiffmeta-orient m) (tiffmeta-spp m)
+                                 (tiffmeta-rows-per-strip m) (tiffmeta-planar m) (tiffmeta-predictor m)
+                                 (tiffmeta-sfmt m) (tiffmeta-strip-offs m) (tiffmeta-strip-cnts m) (tiffmeta-colormap m)))
+                 ((fx= tag 262)
+                  (make-tiffmeta is-le (tiffmeta-w m) (tiffmeta-h m) (tiffmeta-bps m)
+                                 (tiffmeta-comp m) (i64v-first vals (tiffmeta-photo m)) (tiffmeta-orient m) (tiffmeta-spp m)
+                                 (tiffmeta-rows-per-strip m) (tiffmeta-planar m) (tiffmeta-predictor m)
+                                 (tiffmeta-sfmt m) (tiffmeta-strip-offs m) (tiffmeta-strip-cnts m) (tiffmeta-colormap m)))
+                 ((fx= tag 273)
+                  (make-tiffmeta is-le (tiffmeta-w m) (tiffmeta-h m) (tiffmeta-bps m)
+                                 (tiffmeta-comp m) (tiffmeta-photo m) (tiffmeta-orient m) (tiffmeta-spp m)
+                                 (tiffmeta-rows-per-strip m) (tiffmeta-planar m) (tiffmeta-predictor m)
+                                 (tiffmeta-sfmt m) vals (tiffmeta-strip-cnts m) (tiffmeta-colormap m)))
+                 ((fx= tag 274)
+                  (make-tiffmeta is-le (tiffmeta-w m) (tiffmeta-h m) (tiffmeta-bps m)
+                                 (tiffmeta-comp m) (tiffmeta-photo m) (i64v-first vals 1) (tiffmeta-spp m)
+                                 (tiffmeta-rows-per-strip m) (tiffmeta-planar m) (tiffmeta-predictor m)
+                                 (tiffmeta-sfmt m) (tiffmeta-strip-offs m) (tiffmeta-strip-cnts m) (tiffmeta-colormap m)))
+                 ((fx= tag 277)
+                  (make-tiffmeta is-le (tiffmeta-w m) (tiffmeta-h m) (tiffmeta-bps m)
+                                 (tiffmeta-comp m) (tiffmeta-photo m) (tiffmeta-orient m) (i64v-first vals 1)
+                                 (tiffmeta-rows-per-strip m) (tiffmeta-planar m) (tiffmeta-predictor m)
+                                 (tiffmeta-sfmt m) (tiffmeta-strip-offs m) (tiffmeta-strip-cnts m) (tiffmeta-colormap m)))
+                 ((fx= tag 278)
+                  (make-tiffmeta is-le (tiffmeta-w m) (tiffmeta-h m) (tiffmeta-bps m)
+                                 (tiffmeta-comp m) (tiffmeta-photo m) (tiffmeta-orient m) (tiffmeta-spp m)
+                                 (i64v-first vals (tiffmeta-rows-per-strip m)) (tiffmeta-planar m) (tiffmeta-predictor m)
+                                 (tiffmeta-sfmt m) (tiffmeta-strip-offs m) (tiffmeta-strip-cnts m) (tiffmeta-colormap m)))
+                 ((fx= tag 279)
+                  (make-tiffmeta is-le (tiffmeta-w m) (tiffmeta-h m) (tiffmeta-bps m)
+                                 (tiffmeta-comp m) (tiffmeta-photo m) (tiffmeta-orient m) (tiffmeta-spp m)
+                                 (tiffmeta-rows-per-strip m) (tiffmeta-planar m) (tiffmeta-predictor m)
+                                 (tiffmeta-sfmt m) (tiffmeta-strip-offs m) vals (tiffmeta-colormap m)))
+                 ((fx= tag 284)
+                  (make-tiffmeta is-le (tiffmeta-w m) (tiffmeta-h m) (tiffmeta-bps m)
+                                 (tiffmeta-comp m) (tiffmeta-photo m) (tiffmeta-orient m) (tiffmeta-spp m)
+                                 (tiffmeta-rows-per-strip m) (i64v-first vals 1) (tiffmeta-predictor m)
+                                 (tiffmeta-sfmt m) (tiffmeta-strip-offs m) (tiffmeta-strip-cnts m) (tiffmeta-colormap m)))
+                 ((fx= tag 317)
+                  (make-tiffmeta is-le (tiffmeta-w m) (tiffmeta-h m) (tiffmeta-bps m)
+                                 (tiffmeta-comp m) (tiffmeta-photo m) (tiffmeta-orient m) (tiffmeta-spp m)
+                                 (tiffmeta-rows-per-strip m) (tiffmeta-planar m) (i64v-first vals 1)
+                                 (tiffmeta-sfmt m) (tiffmeta-strip-offs m) (tiffmeta-strip-cnts m) (tiffmeta-colormap m)))
+                 ((fx= tag 320)
+                  (make-tiffmeta is-le (tiffmeta-w m) (tiffmeta-h m) (tiffmeta-bps m)
+                                 (tiffmeta-comp m) (tiffmeta-photo m) (tiffmeta-orient m) (tiffmeta-spp m)
+                                 (tiffmeta-rows-per-strip m) (tiffmeta-planar m) (tiffmeta-predictor m)
+                                 (tiffmeta-sfmt m) (tiffmeta-strip-offs m) (tiffmeta-strip-cnts m) vals))
+                 ((fx= tag 339)
+                  (make-tiffmeta is-le (tiffmeta-w m) (tiffmeta-h m) (tiffmeta-bps m)
+                                 (tiffmeta-comp m) (tiffmeta-photo m) (tiffmeta-orient m) (tiffmeta-spp m)
+                                 (tiffmeta-rows-per-strip m) (tiffmeta-planar m) (tiffmeta-predictor m)
+                                 (i64v-first vals 1) (tiffmeta-strip-offs m) (tiffmeta-strip-cnts m) (tiffmeta-colormap m)))
+                 (t m))))
+        (tiff-parse-ifd s (fx+ pos 12) (fx- rem 1) nm)))))
+
+;; PackBits decompression into dst[di..d-end), returning updated !u8-vec.
+(def packbits-lit ((src str) (si i64) (s-end i64) (cnt i64) (dst !u8-vec) (di i64) (d-end i64)) -> !u8-vec
+  (if (or (fx<= cnt 0) (fx>= si s-end) (fx>= di d-end))
+    dst
+    (let (((d1 !u8-vec) (u8-vec-set dst di (byte src si))))
+      (packbits-lit src (fx+ si 1) s-end (fx- cnt 1) d1 (fx+ di 1) d-end))))
+
+(def packbits-run ((val i64) (cnt i64) (dst !u8-vec) (di i64) (d-end i64)) -> !u8-vec
+  (if (or (fx<= cnt 0) (fx>= di d-end))
+    dst
+    (let (((d1 !u8-vec) (u8-vec-set dst di val)))
+      (packbits-run val (fx- cnt 1) d1 (fx+ di 1) d-end))))
+
+(def packbits-loop ((src str) (si i64) (s-end i64) (dst !u8-vec) (di i64) (d-end i64)) -> !u8-vec
+  (if (or (fx>= si s-end) (fx>= di d-end))
+    dst
+    (let* ((raw (byte src si))
+           (hdr (if (fx>= raw 128) (fx- raw 256) raw)))
+      (cond
+        ((fx= hdr -128)
+         (packbits-loop src (fx+ si 1) s-end dst di d-end))
+        ((fx>= hdr 0)
+         (let* ((k0 (fx+ hdr 1))
+                (k (i64-min k0 (i64-min (fx- s-end (fx+ si 1)) (fx- d-end di))))
+                ((d1 !u8-vec) (packbits-lit src (fx+ si 1) s-end k dst di d-end)))
+           (packbits-loop src (fx+ (fx+ si 1) k) s-end d1 (fx+ di k) d-end)))
+        (t
+         (if (fx>= (fx+ si 1) s-end)
+           dst
+           (let* ((val (byte src (fx+ si 1)))
+                  (k0 (fx+ (fx- 0 hdr) 1))
+                  (k (i64-min k0 (fx- d-end di)))
+                  ((d1 !u8-vec) (packbits-run val k dst di d-end)))
+             (packbits-loop src (fx+ si 2) s-end d1 (fx+ di k) d-end))))))))
+
+(def copy-raw-strip ((src str) (si i64) (cnt i64) (dst !u8-vec) (di i64) (d-end i64)) -> !u8-vec
+  (if (or (fx<= cnt 0) (fx>= di d-end) (fx>= si (len src)))
+    dst
+    (let (((d1 !u8-vec) (u8-vec-set dst di (byte src si))))
+      (copy-raw-strip src (fx+ si 1) (fx- cnt 1) d1 (fx+ di 1) d-end))))
+
+(def copy-uv-strip ((src &u8-vec) (si i64) (sn i64) (dst !u8-vec) (di i64) (d-end i64)) -> !u8-vec
+  (if (or (fx>= si sn) (fx>= di d-end))
+    dst
+    (let (((d1 !u8-vec) (u8-vec-set dst di (u8-vec-ref src si))))
+      (copy-uv-strip src (fx+ si 1) sn d1 (fx+ di 1) d-end))))
+
+(def tiff-decode-strips ((s str) (offs i64-vec) (cnts i64-vec) (comp i64)
+                         (strip-bytes i64) (i i64) (nstrips i64) (dst !u8-vec) (di i64) (d-end i64)) -> (res/Result u8-vec str)
+  (if (fx>= i nstrips)
+    (res/Ok dst)
+    (let* ((off (i64-vec-ref offs i))
+           (cnt (if (fx< i (i64-vec-len cnts)) (i64-vec-ref cnts i) (fx- (len s) off)))
+           (s-end (i64-min (len s) (fx+ off cnt)))
+           (s-lim (i64-min d-end (fx+ di strip-bytes))))
+      (cond
+        ((or (fx< off 0) (fx> off (len s)))
+         (res/Err "totex: invalid TIFF strip offset"))
+        ((fx= comp 1)
+         (let* ((n (i64-min (fx- s-end off) (fx- s-lim di)))
+                ((d1 !u8-vec) (copy-raw-strip s off n dst di s-lim)))
+           (tiff-decode-strips s offs cnts comp strip-bytes (fx+ i 1) nstrips d1 (fx+ di n) d-end)))
+        ((fx= comp 32773)
+         (let (((d1 !u8-vec) (packbits-loop s off s-end dst di s-lim)))
+           (tiff-decode-strips s offs cnts comp strip-bytes (fx+ i 1) nstrips d1 s-lim d-end)))
+        ((or (fx= comp 8) (fx= comp 32946))
+         (let ((chunk (bb/str->u8-vec (sub s off s-end))))
+           (match (bcd/inflate-zlib chunk (fx- s-lim di))
+             (bb/None (res/Err "totex: TIFF deflate failed"))
+             ((bb/Some inflated)
+              (let* ((in-len (u8-vec-len inflated))
+                     (n (i64-min in-len (fx- s-lim di)))
+                     ((d1 !u8-vec) (copy-uv-strip inflated 0 n dst di s-lim)))
+                (tiff-decode-strips s offs cnts comp strip-bytes (fx+ i 1) nstrips d1 (fx+ di n) d-end))))))
+        (t (res/Err (cat "totex: unsupported TIFF compression " (number-to-string comp))))))))
+
+;; Undo TIFF Predictor=2 (horizontal differencing) for 8-bit samples.
+(def tiff-unpred8-row ((buf !u8-vec) (base i64) (spp i64) (x i64) (row-bytes i64)) -> !u8-vec
+  (if (fx>= x row-bytes)
+    buf
+    (let* ((p (u8-vec-ref buf (fx- (fx+ base x) spp)))
+           (c (u8-vec-ref buf (fx+ base x)))
+           ((b1 !u8-vec) (u8-vec-set buf (fx+ base x) (fxand (fx+ p c) 255))))
+      (tiff-unpred8-row b1 base spp (fx+ x 1) row-bytes))))
+
+(def tiff-unpred8-all ((buf !u8-vec) (w i64) (h i64) (spp i64) (y i64)) -> u8-vec
+  (if (fx>= y h)
+    buf
+    (let* ((rb (fx* w spp))
+           ((b1 !u8-vec) (tiff-unpred8-row buf (fx* y rb) spp spp rb)))
+      (tiff-unpred8-all b1 w h spp (fx+ y 1)))))
+
+;; Find peak signed 32-bit int value (default 0).
+(def tiff-max-i32 ((raw &u8-vec) (is-le bool) (i i64) (n i64) (hi i64)) -> i64
+  (if (fx>= i n)
+    hi
+    (let ((v (u32->i32 (rd-uv-u32 raw (fx* i 4) is-le))))
+      (tiff-max-i32 raw is-le (fx+ i 1) n (if (fx> v hi) v hi)))))
+
+;; Find peak float32 value (default 0.0).
+(def tiff-max-f32 ((raw &u8-vec) (is-le bool) (i i64) (n i64) (hi f64)) -> f64
+  (if (fx>= i n)
+    hi
+    (let ((v (u32-bits->f64 (rd-uv-u32 raw (fx* i 4) is-le))))
+      (tiff-max-f32 raw is-le (fx+ i 1) n (if (f64> v hi) v hi)))))
+
+(def tiff-pack-i32-loop ((raw &u8-vec) (is-le bool) (hi i64) (px i64) (npix i64) (dst !u8-vec)) -> u8-vec
+  (if (fx>= px npix)
+    dst
+    (let* ((v (u32->i32 (rd-uv-u32 raw (fx* px 4) is-le)))
+           (b (cond
+                ((fx<= v 0) 0)
+                ((fx> hi 65535) (clamp-u8 (i64-div (fx* v 255) hi)))
+                (t (clamp-u8 (fxshr v 8)))))
+           (di (fx* px 3))
+           ((d1 !u8-vec) (u8-vec-set dst di b))
+           ((d2 !u8-vec) (u8-vec-set d1 (fx+ di 1) b))
+           ((d3 !u8-vec) (u8-vec-set d2 (fx+ di 2) b)))
+      (tiff-pack-i32-loop raw is-le hi (fx+ px 1) npix d3))))
+
+(def tiff-pack-f32-loop ((raw &u8-vec) (is-le bool) (scale f64) (px i64) (npix i64) (dst !u8-vec)) -> u8-vec
+  (if (fx>= px npix)
+    dst
+    (let* ((v (u32-bits->f64 (rd-uv-u32 raw (fx* px 4) is-le)))
+           (b (clamp-u8 (round-half-even-i64 (f64* v scale))))
+           (di (fx* px 3))
+           ((d1 !u8-vec) (u8-vec-set dst di b))
+           ((d2 !u8-vec) (u8-vec-set d1 (fx+ di 1) b))
+           ((d3 !u8-vec) (u8-vec-set d2 (fx+ di 2) b)))
+      (tiff-pack-f32-loop raw is-le scale (fx+ px 1) npix d3))))
+
+(def tiff-pack-u8-u16-loop ((raw &u8-vec) (m TiffMeta) (px i64) (npix i64) (dst !u8-vec)) -> u8-vec
+  (if (fx>= px npix)
+    dst
+    (let* ((is-le (tiffmeta-is-le m))
+           (bps (tiffmeta-bps m))
+           (spp (tiffmeta-spp m))
+           (photo (tiffmeta-photo m))
+           (bpc (if (fx= bps 16) 2 1))
+           (base (fx* px (fx* spp bpc)))
+           (hi-off
+             (if (and (fx= bps 16) is-le)
+               1
+               0))
+           (di (fx* px 3)))
+      (cond
+        ((fx= photo 3)
+         (let* ((idx (u8-vec-ref raw (fx+ base hi-off)))
+                (cmap (tiffmeta-colormap m))
+                (cn (i64-div (i64-vec-len cmap) 3))
+                (r (if (fx< idx cn) (fxshr (i64-vec-ref cmap idx) 8) 0))
+                (g (if (fx< idx cn) (fxshr (i64-vec-ref cmap (fx+ cn idx)) 8) 0))
+                (b (if (fx< idx cn) (fxshr (i64-vec-ref cmap (fx+ (fx* 2 cn) idx)) 8) 0))
+                ((d1 !u8-vec) (u8-vec-set dst di (clamp-u8 r)))
+                ((d2 !u8-vec) (u8-vec-set d1 (fx+ di 1) (clamp-u8 g)))
+                ((d3 !u8-vec) (u8-vec-set d2 (fx+ di 2) (clamp-u8 b))))
+           (tiff-pack-u8-u16-loop raw m (fx+ px 1) npix d3)))
+        ((fx>= spp 3)
+         (let* ((r (u8-vec-ref raw (fx+ base hi-off)))
+                (g (u8-vec-ref raw (fx+ (fx+ base bpc) hi-off)))
+                (b (u8-vec-ref raw (fx+ (fx+ base (fx* 2 bpc)) hi-off)))
+                ((d1 !u8-vec) (u8-vec-set dst di r))
+                ((d2 !u8-vec) (u8-vec-set d1 (fx+ di 1) g))
+                ((d3 !u8-vec) (u8-vec-set d2 (fx+ di 2) b)))
+           (tiff-pack-u8-u16-loop raw m (fx+ px 1) npix d3)))
+        (t
+         (let* ((v0 (u8-vec-ref raw (fx+ base hi-off)))
+                (v (if (fx= photo 0) (fx- 255 v0) v0))
+                ((d1 !u8-vec) (u8-vec-set dst di v))
+                ((d2 !u8-vec) (u8-vec-set d1 (fx+ di 1) v))
+                ((d3 !u8-vec) (u8-vec-set d2 (fx+ di 2) v)))
+           (tiff-pack-u8-u16-loop raw m (fx+ px 1) npix d3)))))))
+
+(def decode-tiff ((s str)) -> (res/Result (tuple i64 i64 u8-vec) str)
+  (let ((n (len s)))
+    (if (fx< n 8)
+      (res/Err "totex: truncated TIFF header")
+      (let* ((b0 (byte s 0))
+             (b1 (byte s 1))
+             (is-le (and (fx= b0 73) (fx= b1 73)))
+             (is-be (and (fx= b0 77) (fx= b1 77))))
+        (if (or (and (not is-le) (not is-be)) (not (fx= (rd-u16 s 2 is-le) 42)))
+          (res/Err "totex: invalid TIFF magic")
+          (let ((ifd (rd-u32 s 4 is-le)))
+            (if (or (fx< ifd 8) (fx> (fx+ ifd 2) n))
+              (res/Err "totex: invalid TIFF IFD offset")
+              (let* ((cnt (rd-u16 s ifd is-le))
+                     (m0 (make-tiffmeta is-le 0 0 8 1 1 1 1 0 1 1 1
+                                        (i64-vec-make 0 0) (i64-vec-make 0 0) (i64-vec-make 0 0)))
+                     (m (tiff-parse-ifd s (fx+ ifd 2) cnt m0))
+                     (w (tiffmeta-w m))
+                     (h (tiffmeta-h m))
+                     (bps (tiffmeta-bps m))
+                     (spp (tiffmeta-spp m))
+                     (sfmt (tiffmeta-sfmt m))
+                     (offs (tiffmeta-strip-offs m)))
+                (cond
+                  ((or (fx<= w 0) (fx<= h 0) (fx> w 131072) (fx> h 131072) (fx= (i64-vec-len offs) 0))
+                   (res/Err "totex: invalid TIFF dimensions or strips"))
+                  ((not (fx= (tiffmeta-planar m) 1))
+                   (res/Err "totex: planar TIFF not supported"))
+                  ((not (or (fx= bps 8) (fx= bps 16) (fx= bps 32)))
+                   (res/Err (cat "totex: unsupported TIFF bit depth " (number-to-string bps))))
+                  (t
+                   (let* ((bpc (fxshr bps 3))
+                          (row-bytes (fx* w (fx* spp bpc)))
+                          (raw-bytes (fx* h row-bytes))
+                          (rps0 (tiffmeta-rows-per-strip m))
+                          (rps (if (or (fx<= rps0 0) (fx> rps0 h)) h rps0))
+                          (strip-bytes (fx* rps row-bytes)))
+                     (match (tiff-decode-strips s offs (tiffmeta-strip-cnts m) (tiffmeta-comp m)
+                                                strip-bytes 0 (i64-vec-len offs) (u8-vec-make raw-bytes 0) 0 raw-bytes)
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok raw0)
+                        (let* ((raw (if (and (fx= (tiffmeta-predictor m) 2) (fx= bps 8))
+                                      (let* ((rn (u8-vec-len raw0))
+                                             ((mut !u8-vec) (copy-uv-strip raw0 0 rn (u8-vec-make rn 0) 0 rn)))
+                                        (tiff-unpred8-all mut w h spp 0))
+                                      raw0))
+                               (npix (fx* w h))
+                               (rgb (cond
+                                      ((and (fx= bps 32) (fx= sfmt 2))
+                                       (let ((hi (tiff-max-i32 raw is-le 0 npix 0)))
+                                         (tiff-pack-i32-loop raw is-le hi 0 npix (u8-vec-make (fx* npix 3) 0))))
+                                      ((and (fx= bps 32) (fx= sfmt 3))
+                                       (let* ((hi (tiff-max-f32 raw is-le 0 npix 0.0))
+                                              (scale (if (f64> hi 1.0) (f64/ 255.0 hi) 255.0)))
+                                         (tiff-pack-f32-loop raw is-le scale 0 npix (u8-vec-make (fx* npix 3) 0))))
+                                      (t
+                                       (tiff-pack-u8-u16-loop raw m 0 npix (u8-vec-make (fx* npix 3) 0)))))
+                               (ori (tiffmeta-orient m)))
+                          (if (and (fx> ori 1) (fx<= ori 8))
+                            (match (img/image-make-cs w h 3 8 'rgb rgb)
+                              ((res/Err e) (res/Err e))
+                              ((res/Ok im0)
+                               (let ((im1 (img/image-apply-orientation im0 ori)))
+                                 (res/Ok (struct-rgb (img/image-width im1) (img/image-height im1) (img/image-bytes im1))))))
+                            (res/Ok (struct-rgb w h rgb)))))))))))))))))
+
+;; --------------------------------------------------------------------------
+;; Unified image decoder dispatch (PNG, JPEG, WebP, PNM, TIFF)
+;; --------------------------------------------------------------------------
+
+(def decode-any-image ((data str)) -> (res/Result (tuple i64 i64 u8-vec) str)
+  (let* ((n (len data))
+         (lim (img/image-limits-i64 131072 131072 268435456 1073741824)))
+    (cond
+      ;; PNG magic: \x89PNG\r\n\x1a\n
+      ((and (fx>= n 8) (fx= (byte data 0) 137) (fx= (byte data 1) 80)
+            (fx= (byte data 2) 78) (fx= (byte data 3) 71))
+       (match (png/png-decode-opts data lim)
+         ((res/Err e) (res/Err (cat "totex: PNG decode failed: " e)))
+         ((res/Ok dec)
+          (let* ((im0 (png/pngdecoded-image dec))
+                 (ori (match (exif/exif-png-orientation data)
+                        ((res/Ok v) v)
+                        ((res/Err _) 1)))
+                 (im1 (if (and (fx> ori 1) (fx<= ori 8)) (img/image-apply-orientation im0 ori) im0)))
+            (res/Ok (img-to-rgb8 im1))))))
+      ;; JPEG magic: FF D8
+      ((and (fx>= n 2) (fx= (byte data 0) 255) (fx= (byte data 1) 216))
+       (match (jpg/jpeg-decode-opts data (jpg/jpeg-opts lim t))
+         ((res/Err e) (res/Err (cat "totex: JPEG decode failed: " e)))
+         ((res/Ok dec)
+          (res/Ok (img-to-rgb8 (jpg/jpegdecoded-image dec))))))
+      ;; WebP magic: RIFF....WEBP
+      ((and (fx>= n 12) (fx= (byte data 0) 82) (fx= (byte data 1) 73)
+            (fx= (byte data 2) 70) (fx= (byte data 3) 70)
+            (fx= (byte data 8) 87) (fx= (byte data 9) 69)
+            (fx= (byte data 10) 66) (fx= (byte data 11) 80))
+       (let ((wlim (ic/codec-limits-webp 65535 65535 33554432 134217728 67108864 4096 1048576)))
+         (match (wp/webp-decode-opts data wlim)
+           ((res/Err e) (res/Err (cat "totex: WebP decode failed: " e)))
+           ((res/Ok im0)
+            (let* ((ori (match (exif/exif-webp-orientation-opts data wlim 4096)
+                          ((res/Ok v) v)
+                          ((res/Err _) 1)))
+                   (im1 (if (and (fx> ori 1) (fx<= ori 8)) (img/image-apply-orientation im0 ori) im0)))
+              (res/Ok (img-to-rgb8 im1)))))))
+      ;; TIFF magic: II*\0 or MM\0*
+      ((and (fx>= n 4)
+            (or (and (fx= (byte data 0) 73) (fx= (byte data 1) 73) (fx= (byte data 2) 42) (fx= (byte data 3) 0))
+                (and (fx= (byte data 0) 77) (fx= (byte data 1) 77) (fx= (byte data 2) 0) (fx= (byte data 3) 42))))
+       (decode-tiff data))
+      ;; Netpbm (P2/P3/P5/P6)
+      ((and (fx>= n 2) (fx= (byte data 0) 80))
+       (match (img/pnm-decode-opts data lim)
+         ((res/Err e) (res/Err (cat "totex: PNM decode failed: " e)))
+         ((res/Ok im0) (res/Ok (img-to-rgb8 im0)))))
+      (t (res/Err "totex: unsupported image format (expected PNG, JPEG, WebP, TIFF, or PNM)")))))
+
+;; --------------------------------------------------------------------------
+;; Separable Lanczos-3 resampler (matching Pillow Image.LANCZOS)
+;; --------------------------------------------------------------------------
+
+(def sinc-f64 ((x f64)) -> f64
+  (let ((ax (bb/f64-abs x)))
+    (if (f64< ax 1.0e-12)
+      1.0
+      (let ((px (f64* (bm/pi) x)))
+        (f64/ (bm/m-sin px) px)))))
+
+(def lanczos3 ((t0 f64)) -> f64
+  (let ((at (bb/f64-abs t0)))
+    (if (not (f64< at 3.0))
+      0.0
+      (f64* (sinc-f64 t0) (sinc-f64 (f64/ t0 3.0))))))
+
+(def lanczos-accum-tap ((src &u8-vec) (base i64) (stride i64) (ch i64) (x i64) (xmax i64)
+                        (center f64) (inv-fs f64) (acc f64) (wsum f64)) -> (tuple f64 f64)
+  (if (fx>= x xmax)
+    (vec acc wsum)
+    (let* ((w (lanczos3 (f64* (f64- (f64+ (f64 x) 0.5) center) inv-fs)))
+           (s (f64 (u8-vec-ref src (fx+ base (fx+ (fx* x stride) ch))))))
+      (lanczos-accum-tap src base stride ch (fx+ x 1) xmax center inv-fs
+                         (f64+ acc (f64* s w)) (f64+ wsum w)))))
+
+(def lanczos-row-x ((src &u8-vec) (sw i64) (dw i64) (scale f64) (inv-fs f64) (support f64)
+                    (y i64) (dx i64) (dst !u8-vec)) -> !u8-vec
+  (if (fx>= dx dw)
+    dst
+    (let* ((center (f64* (f64+ (f64 dx) 0.5) scale))
+           (xmin (i64-max 0 (bb/safe-f64->i64-floor (f64+ (f64- center support) 0.5))))
+           (xmax (i64-min sw (bb/safe-f64->i64-floor (f64+ (f64+ center support) 0.5))))
+           (sbase (fx* (fx* y sw) 3))
+           (dbase (fx* (fx+ (fx* y dw) dx) 3))
+           (r0 (lanczos-accum-tap src sbase 3 0 xmin xmax center inv-fs 0.0 0.0))
+           (r1 (lanczos-accum-tap src sbase 3 1 xmin xmax center inv-fs 0.0 0.0))
+           (r2 (lanczos-accum-tap src sbase 3 2 xmin xmax center inv-fs 0.0 0.0))
+           (w0 (at r0 1))
+           (vr (if (f64> (bb/f64-abs w0) 1.0e-12) (clamp-u8 (round-half-even-i64 (f64/ (at r0 0) w0))) 0))
+           (vg (if (f64> (bb/f64-abs w0) 1.0e-12) (clamp-u8 (round-half-even-i64 (f64/ (at r1 0) w0))) 0))
+           (vb (if (f64> (bb/f64-abs w0) 1.0e-12) (clamp-u8 (round-half-even-i64 (f64/ (at r2 0) w0))) 0))
+           ((d1 !u8-vec) (u8-vec-set dst dbase vr))
+           ((d2 !u8-vec) (u8-vec-set d1 (fx+ dbase 1) vg))
+           ((d3 !u8-vec) (u8-vec-set d2 (fx+ dbase 2) vb)))
+      (lanczos-row-x src sw dw scale inv-fs support y (fx+ dx 1) d3))))
+
+(def lanczos-pass-x ((src &u8-vec) (sw i64) (sh i64) (dw i64) (y i64) (dst !u8-vec)) -> u8-vec
+  (if (fx>= y sh)
+    dst
+    (let* ((scale (f64/ (f64 sw) (f64 dw)))
+           (fs (if (f64< scale 1.0) 1.0 scale))
+           ((d1 !u8-vec) (lanczos-row-x src sw dw scale (f64/ 1.0 fs) (f64* 3.0 fs) y 0 dst)))
+      (lanczos-pass-x src sw sh dw (fx+ y 1) d1))))
+
+(def lanczos-row-y ((src &u8-vec) (dw i64) (sh i64) (dh i64) (scale f64) (inv-fs f64) (support f64)
+                    (dy i64) (dx i64) (dst !u8-vec)) -> !u8-vec
+  (if (fx>= dx dw)
+    dst
+    (let* ((center (f64* (f64+ (f64 dy) 0.5) scale))
+           (ymin (i64-max 0 (bb/safe-f64->i64-floor (f64+ (f64- center support) 0.5))))
+           (ymax (i64-min sh (bb/safe-f64->i64-floor (f64+ (f64+ center support) 0.5))))
+           (sbase (fx* dx 3))
+           (stride (fx* dw 3))
+           (dbase (fx* (fx+ (fx* dy dw) dx) 3))
+           (r0 (lanczos-accum-tap src sbase stride 0 ymin ymax center inv-fs 0.0 0.0))
+           (r1 (lanczos-accum-tap src sbase stride 1 ymin ymax center inv-fs 0.0 0.0))
+           (r2 (lanczos-accum-tap src sbase stride 2 ymin ymax center inv-fs 0.0 0.0))
+           (w0 (at r0 1))
+           (vr (if (f64> (bb/f64-abs w0) 1.0e-12) (clamp-u8 (round-half-even-i64 (f64/ (at r0 0) w0))) 0))
+           (vg (if (f64> (bb/f64-abs w0) 1.0e-12) (clamp-u8 (round-half-even-i64 (f64/ (at r1 0) w0))) 0))
+           (vb (if (f64> (bb/f64-abs w0) 1.0e-12) (clamp-u8 (round-half-even-i64 (f64/ (at r2 0) w0))) 0))
+           ((d1 !u8-vec) (u8-vec-set dst dbase vr))
+           ((d2 !u8-vec) (u8-vec-set d1 (fx+ dbase 1) vg))
+           ((d3 !u8-vec) (u8-vec-set d2 (fx+ dbase 2) vb)))
+      (lanczos-row-y src dw sh dh scale inv-fs support dy (fx+ dx 1) d3))))
+
+(def lanczos-pass-y ((src &u8-vec) (dw i64) (sh i64) (dh i64) (dy i64) (dst !u8-vec)) -> u8-vec
+  (if (fx>= dy dh)
+    dst
+    (let* ((scale (f64/ (f64 sh) (f64 dh)))
+           (fs (if (f64< scale 1.0) 1.0 scale))
+           ((d1 !u8-vec) (lanczos-row-y src dw sh dh scale (f64/ 1.0 fs) (f64* 3.0 fs) dy 0 dst)))
+      (lanczos-pass-y src dw sh dh (fx+ dy 1) d1))))
+
+(def resize-lanczos ((src u8-vec) (sw i64) (sh i64) (dw i64) (dh i64)) -> u8-vec
+  (let* ((mid (if (fx= sw dw) src (lanczos-pass-x src sw sh dw 0 (u8-vec-make (fx* (fx* dw sh) 3) 0)))))
+    (if (fx= sh dh) mid (lanczos-pass-y mid dw sh dh 0 (u8-vec-make (fx* (fx* dw dh) 3) 0)))))
+
+;; --------------------------------------------------------------------------
+;; Radiance RGBE LUT + exact RLE encoder (matching tools/totex.py::rle / rgbe_rows)
+;; --------------------------------------------------------------------------
+
+(def make-lut-loop ((linear bool) (v i64) (dst !f64-vec)) -> f64-vec
+  (if (fx>= v 256)
+    dst
+    (let* ((x (f64/ (f64 v) 255.0))
+           (val
+             (cond
+               (linear x)
+               ((fx<= v 10) (f64/ x 12.92))
+               (t (bm/m-pow (f64/ (f64+ x 0.055) 1.055) 2.4))))
+           ((d1 !f64-vec) (f64-vec-set dst v val)))
+      (make-lut-loop linear (fx+ v 1) d1))))
+
+(def make-exp-lut-loop ((lut &f64-vec) (v i64) (exps !i64-vec) (scales !f64-vec)) -> (pair i64-vec f64-vec)
+  (if (fx>= v 256)
+    (cons exps scales)
+    (let* ((m (f64-vec-ref lut v))
+           (fe (frexp-pos m))
+           (frac (at fe 0))
+           (e (fx+ (at fe 1) 128))
+           (sc (f64/ (f64* frac 256.0) m))
+           ((e1 !i64-vec) (i64-vec-set exps v e))
+           ((s1 !f64-vec) (f64-vec-set scales v sc)))
+      (make-exp-lut-loop lut (fx+ v 1) e1 s1))))
+
+(def run-len-at ((row &u8-vec) (pos i64) (n i64) (val i64) (cnt i64)) -> i64
+  (if (or (fx>= pos n) (fx>= cnt 127) (not (fx= (u8-vec-ref row pos) val)))
+    cnt
+    (run-len-at row (fx+ pos 1) n val (fx+ cnt 1))))
+
+(def find-next-run ((row &u8-vec) (pos i64) (lim i64)) -> i64
+  (cond
+    ((fx>= pos lim) lim)
+    ((fx>= (run-len-at row (fx+ pos 1) lim (u8-vec-ref row pos) 1) 4) pos)
+    (t (find-next-run row (fx+ pos 1) lim))))
+
+(def push-literals ((sb !strbuf) (row &u8-vec) (pos i64) (end i64)) -> !strbuf
+  (if (fx>= pos end)
+    sb
+    (let* ((n (i64-min 128 (fx- end pos)))
+           ((s1 !strbuf) (strbuf-push-byte! sb n))
+           ((s2 !strbuf) (push-lit-bytes s1 row pos (fx+ pos n))))
+      (push-literals s2 row (fx+ pos n) end))))
+
+(def push-lit-bytes ((sb !strbuf) (row &u8-vec) (i i64) (end i64)) -> !strbuf
+  (if (fx>= i end)
+    sb
+    (push-lit-bytes (strbuf-push-byte! sb (u8-vec-ref row i)) row (fx+ i 1) end)))
+
+(def rle-row ((sb !strbuf) (row &u8-vec) (pos i64) (w i64)) -> !strbuf
+  (if (fx>= pos w)
+    sb
+    (let ((rlen (run-len-at row (fx+ pos 1) w (u8-vec-ref row pos) 1)))
+      (if (fx>= rlen 4)
+        (let* (((s1 !strbuf) (strbuf-push-byte! sb (fx+ 128 rlen)))
+               ((s2 !strbuf) (strbuf-push-byte! s1 (u8-vec-ref row pos))))
+          (rle-row s2 row (fx+ pos rlen) w))
+        (let* ((stop (find-next-run row pos w))
+               ((s1 !strbuf) (push-literals sb row pos stop)))
+          (rle-row s1 row stop w))))))
+
+(def fill-scanline-rgbe ((rgb &u8-vec) (lut &f64-vec) (exps &i64-vec) (scales &f64-vec)
+                         (base i64) (x i64) (w i64)
+                         (cr !u8-vec) (cg !u8-vec) (cb !u8-vec) (ce !u8-vec)) -> (tuple u8-vec u8-vec u8-vec u8-vec)
+  (if (fx>= x w)
+    (vec cr cg cb ce)
+    (let* ((pi (fx+ base (fx* x 3)))
+           (r (u8-vec-ref rgb pi))
+           (g (u8-vec-ref rgb (fx+ pi 1)))
+           (b (u8-vec-ref rgb (fx+ pi 2)))
+           (peak (i64-max (i64-max r g) b)))
+      (if (fx= peak 0)
+        (let* (((r1 !u8-vec) (u8-vec-set cr x 0))
+               ((g1 !u8-vec) (u8-vec-set cg x 0))
+               ((b1 !u8-vec) (u8-vec-set cb x 0))
+               ((e1 !u8-vec) (u8-vec-set ce x 0)))
+          (fill-scanline-rgbe rgb lut exps scales base (fx+ x 1) w r1 g1 b1 e1))
+        (let* ((sc (f64-vec-ref scales peak))
+               (e (i64-vec-ref exps peak))
+               (er (i64-min 255 (bb/safe-f64->i64 (f64* (f64-vec-ref lut r) sc))))
+               (eg (i64-min 255 (bb/safe-f64->i64 (f64* (f64-vec-ref lut g) sc))))
+               (eb (i64-min 255 (bb/safe-f64->i64 (f64* (f64-vec-ref lut b) sc))))
+               ((r1 !u8-vec) (u8-vec-set cr x er))
+               ((g1 !u8-vec) (u8-vec-set cg x eg))
+               ((b1 !u8-vec) (u8-vec-set cb x eb))
+               ((e1 !u8-vec) (u8-vec-set ce x e)))
+          (fill-scanline-rgbe rgb lut exps scales base (fx+ x 1) w r1 g1 b1 e1))))))
+
+(def encode-hdr-rows ((sb !strbuf) (rgb &u8-vec) (lut &f64-vec) (exps &i64-vec) (scales &f64-vec)
+                      (w i64) (h i64) (y i64)) -> str
+  (if (fx>= y h)
+    (strbuf-to-str sb)
+    (let* ((chans (fill-scanline-rgbe rgb lut exps scales (fx* (fx* y w) 3) 0 w
+                                      (u8-vec-make w 0) (u8-vec-make w 0)
+                                      (u8-vec-make w 0) (u8-vec-make w 0)))
+           ((s1 !strbuf) (strbuf-push-byte! sb 2))
+           ((s2 !strbuf) (strbuf-push-byte! s1 2))
+           ((s3 !strbuf) (strbuf-push-byte! s2 (fxand (fxshr w 8) 255)))
+           ((s4 !strbuf) (strbuf-push-byte! s3 (fxand w 255)))
+           ((s5 !strbuf) (rle-row s4 (at chans 0) 0 w))
+           ((s6 !strbuf) (rle-row s5 (at chans 1) 0 w))
+           ((s7 !strbuf) (rle-row s6 (at chans 2) 0 w))
+           ((s8 !strbuf) (rle-row s7 (at chans 3) 0 w)))
+      (encode-hdr-rows s8 rgb lut exps scales w h (fx+ y 1)))))
+
+(def convert-to-hdr ((data str) (cap i64) (linear bool)) -> (res/Result str str)
+  (match (decode-any-image data)
+    ((res/Err e) (res/Err e))
+    ((res/Ok decoded)
+     (let* ((w0 (at decoded 0))
+            (h0 (at decoded 1))
+            (px0 (at decoded 2))
+            (m0 (i64-max w0 h0))
+            (s (f64/ (f64 cap) (f64 m0)))
+            (r1 (if (f64< s 1.0)
+                  (let* ((nw (i64-max 8 (round-half-even-i64 (f64* (f64 w0) s))))
+                         (nh (i64-max 8 (round-half-even-i64 (f64* (f64 h0) s)))))
+                    (struct-rgb nw nh (resize-lanczos px0 w0 h0 nw nh)))
+                  decoded))
+            (w1 (at r1 0))
+            (h1 (at r1 1)))
+       (if (fx> w1 32767)
+         (res/Err (cat "totex: the image is " (number-to-string w1)
+                       " pixels wide; a Radiance scanline holds at most 32767. Lower --max."))
+         (let* ((r2 (if (or (fx< w1 8) (fx< h1 2))
+                      (let* ((nw (i64-max 8 w1))
+                             (nh (i64-max 2 h1)))
+                        (struct-rgb nw nh (resize-lanczos (at r1 2) w1 h1 nw nh)))
+                      r1))
+                (w (at r2 0))
+                (h (at r2 1))
+                (px (at r2 2))
+                (lut (make-lut-loop linear 0 (f64-vec-make 256 0.0)))
+                (es (make-exp-lut-loop lut 1 (i64-vec-make 256 0) (f64-vec-make 256 0.0)))
+                (hdr (cat "#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y "
+                          (number-to-string h) " +X " (number-to-string w) "\n"))
+                ((sb0 !strbuf) (strbuf-push-str! (strbuf-new (fx+ 64 (fx* (fx* w h) 2))) hdr)))
+           (res/Ok (encode-hdr-rows sb0 px lut (car es) (cdr es) w h 0))))))))
+
+;; --------------------------------------------------------------------------
+;; CLI boundary (!io !fs !fs-ro !try)
+;; --------------------------------------------------------------------------
+
+(def write-stderr ((s str)) -> i64 !io
+  (sys-fd-write-bytes 2 s 0 (len s)))
+
+(def try-read-file ((path str)) -> (bb/Res str str) (!fs-ro !try)
+  (let ((tr (xa-try (lambda () -> str (read-file path)))))
+    (if (eq (at tr 0) 'ok)
+      (bb/Ok (at tr 1))
+      (bb/Err (cat "totex: cannot read " path)))))
+
+(def try-write-bytes ((path str) (data str)) -> (bb/Res bool str) (!fs !try)
+  (let ((tr (xa-try (lambda () -> bool (bytes-write-file data path 420)))))
+    (if (eq (at tr 0) 'ok)
+      (if (at tr 1) (bb/Ok t) (bb/Err (cat "totex: cannot write " path)))
+      (bb/Err (cat "totex: cannot write " path)))))
+
+(def parse-flags ((args (vec str)) (i i64) (n i64) (cap i64) (linear bool)) -> (res/Result (pair i64 bool) str)
+  (if (fx>= i n)
+    (res/Ok (cons cap linear))
+    (let ((a (vec-ref args i)))
+      (cond
+        ((equal a "--linear")
+         (parse-flags args (fx+ i 1) n cap t))
+        ((equal a "--max")
+         (if (fx>= (fx+ i 1) n)
+           (res/Err "totex: --max requires an integer argument")
+           (match (bb/parse-i64 (vec-ref args (fx+ i 1)))
+             (bb/None (res/Err "totex: invalid --max value"))
+             ((bb/Some v)
+              (if (fx<= v 0)
+                (res/Err "totex: --max must be positive")
+                (parse-flags args (fx+ i 2) n v linear))))))
+        (t (parse-flags args (fx+ i 1) n cap linear))))))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !try)
+  (let* ((raw-args (sys-argv))
+         (tail (if (null raw-args) nil (cdr raw-args)))
+         (args (bb/list-to-vec tail))
+         (n (vec-len args)))
+    (if (fx< n 2)
+      (let ((_ (write-stderr (usage-text)))) 1)
+      (let ((src (vec-ref args 0))
+            (dst (vec-ref args 1)))
+        (match (parse-flags args 2 n 1024 nil)
+          ((res/Err e) (let ((_ (write-stderr (cat e "\n")))) 1))
+          ((res/Ok flags)
+           (match (try-read-file src)
+             ((bb/Err e) (let ((_ (write-stderr (cat e "\n")))) 1))
+             ((bb/Ok data)
+              (match (convert-to-hdr data (car flags) (cdr flags))
+                ((res/Err e) (let ((_ (write-stderr (cat e "\n")))) 1))
+                ((res/Ok out)
+                 (match (try-write-bytes dst out)
+                   ((bb/Err e) (let ((_ (write-stderr (cat e "\n")))) 1))
+                   ((bb/Ok _) 0))))))))))))

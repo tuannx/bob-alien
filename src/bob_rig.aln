@@ -1,0 +1,1766 @@
+;;; bob_rig.aln -- Skeletons, FK/IK posing, heat-diffusion skinning, animation paths, springs, and rigid motion.
+;;; Pure --caps none --strict-types module matching Bob v1.3 rig.rt and anim.rt.
+;;; Decoupled from lang::Value (Bind holds Rig directly).
+
+(module bob_rig
+  (export rig-root rig-most
+          Quat make-quat quat-p quat-w quat-v quat-with-w quat-with-v
+          quat-one quat-mul quat-inv quat-turn quat-unit quat-taking
+          quat-about quat-euler quat-between quat-toward quat-half quat-eq
+          Motion make-motion motion-p motion-q motion-by
+          motion-none motion-moved
+          Bone make-bone bone-p
+          bone-head bone-tail bone-up bone-q bone-mv bone-on bone-motion bone-half
+          bone-with-head bone-with-tail bone-with-up bone-with-q bone-with-mv bone-with-on
+          bone-with-motion bone-with-half
+          bone-make bone-hinge
+          Rig make-rig rig-p rig-names rig-like rig-bones
+          rig-with-names rig-with-like rig-with-bones
+          rig-empty rig-find rig-name rig-get rig-set-bone rig-set rig-base
+          rig-toward rig-shift rig-alias rig-settle rig-settle-rig rig-posed
+          rig-put rig-limb rig-aim rig-reach
+          Share make-share share-p
+          share-b0 share-b1 share-b2 share-b3 share-w0 share-w1 share-w2 share-w3
+          share-none share-take share-even share-slot share-halve
+          Rest make-rest rest-p rest-pos rest-nrm rest-own-b rest-own-h rest-hot rest-s
+          rest-bent
+          Bind make-bind bind-p bind-key bind-rest bind-rig bind-mark
+          mix-v3 mark-verts rig-key rig-alike weights bend rebind
+          shape
+          Place make-place place-p place-q place-by placed
+          Path make-path path-p path-pts path-ds path-len path-closed
+          path-spline path-new path-point path-place
+          anim-once move-count move-name move-secs move-stride kind-of
+          moved stand
+          Spring make-spring spring-p spring-hz spring-damp spring-sag spring-radius spring-bend spring-slide
+          Tip make-tip tip-p tip-does tip-was tip-off tip-v tip-pace tip-zero
+          Swing make-swing swing-p swing-line swing-clip swing-step swing-b
+          spring-swing
+          Moved make-moved moved-p moved-q moved-s moved-by
+          moved-of moved-same motion
+          skeleton-preset-src anim-script)
+
+  (import bob_base :as bb)
+  (import bob_math :as bm)
+  (import bob_mesh :as bms)
+
+  ;; --------------------------------------------------------------------------
+  ;; Constants & string word helpers (matching text.rt::which / nth)
+  ;; --------------------------------------------------------------------------
+
+  (def rig-root () -> i64 -1)
+  (def rig-most () -> i64 120)
+
+  (def- skip-spaces ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (fx= (byte s i) 32))
+      (skip-spaces s (fx+ i 1) n)
+      i))
+
+  (def- skip-word ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (not (fx= (byte s i) 32)))
+      (skip-word s (fx+ i 1) n)
+      i))
+
+  (def- which-loop ((w str) (wl i64) (list-s str) (n i64) (i i64) (idx i64)) -> i64
+    (let ((a (skip-spaces list-s i n)))
+      (if (fx>= a n)
+        -1
+        (let ((b (skip-word list-s a n)))
+          (if (and (fx= (fx- b a) wl) (string-eq-at list-s a w))
+            idx
+            (which-loop w wl list-s n b (fx+ idx 1)))))))
+
+  (def- which-word ((w str) (list-s str)) -> i64
+    (let ((wl (len w)))
+      (if (or (fx= wl 0) (bb/str-has w " "))
+        -1
+        (which-loop w wl list-s (len list-s) 0 0))))
+
+  (def- nth-loop ((s str) (n i64) (i i64) (k i64)) -> str
+    (let ((a (skip-spaces s i n)))
+      (if (fx>= a n)
+        ""
+        (let ((b (skip-word s a n)))
+          (if (fx= k 0)
+            (sub s a b)
+            (nth-loop s n b (fx- k 1)))))))
+
+  (def- nth-word ((s str) (k i64)) -> str
+    (if (fx< k 0) "" (nth-loop s (len s) 0 k)))
+
+  (def- swap-l-to-r ((w str)) -> str
+    (let* ((n (len w))
+           ((sb !strbuf) (strbuf-new n)))
+      (strbuf-to-str (strbuf-push-byte! (strbuf-push-str! sb (sub w 0 (fx- n 1))) 114))))
+
+  (def- join-str4 ((a str) (b str) (c str) (d str)) -> str
+    (let (((sb !strbuf) (strbuf-new (fx+ (fx+ (len a) (len b)) (fx+ (len c) (len d))))))
+      (strbuf-to-str (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb a) b) c) d))))
+
+  ;; --------------------------------------------------------------------------
+  ;; Quat & Motion (rig.rt:16-110)
+  ;; --------------------------------------------------------------------------
+
+  (struct Quat (w f64) (v bm/V3))
+
+  (struct Motion (q Quat) (by bm/V3))
+
+  (def quat-one () -> Quat
+    (make-quat 1.0 (bm/v3-zero)))
+
+  (def quat-mul ((a Quat) (o Quat)) -> Quat
+    (let* ((aw (quat-w a)) (av (quat-v a))
+           (ow (quat-w o)) (ov (quat-v o)))
+      (make-quat
+        (f64- (f64* aw ow) (bm/v3-dot av ov))
+        (bm/v3-add (bm/v3-add (bm/v3-scale ov aw) (bm/v3-scale av ow)) (bm/v3-cross av ov)))))
+
+  (def quat-inv ((a Quat)) -> Quat
+    (make-quat (quat-w a) (bm/v3-neg (quat-v a))))
+
+  (def quat-turn ((a Quat) (p bm/V3)) -> bm/V3
+    (let* ((av (quat-v a))
+           (c (bm/v3-scale (bm/v3-cross av p) 2.0)))
+      (bm/v3-add (bm/v3-add p (bm/v3-scale c (quat-w a))) (bm/v3-cross av c))))
+
+  (def quat-unit ((a Quat)) -> Quat
+    (let* ((w (quat-w a))
+           (v (quat-v a))
+           (l (f64/ 1.0 (f64sqrt (f64+ (f64* w w) (bm/v3-len2 v))))))
+      (make-quat (f64* w l) (bm/v3-scale v l))))
+
+  (def quat-taking ((a Quat) (p bm/V3) (to bm/V3)) -> Motion
+    (make-motion a (bm/v3-sub to (quat-turn a p))))
+
+  (def quat-about ((axis bm/V3) (ang f64)) -> Quat
+    (let ((h (f64* (bm/deg ang) 0.5)))
+      (make-quat (bm/m-cos h) (bm/v3-scale axis (bm/m-sin h)))))
+
+  (def- atan2-ni ((y f64) (x f64)) -> f64
+    (if (and (f64= y 0.0) (f64> y 1.0)) (atan2-ni y x) (bm/m-atan2 y x)))
+
+  (def- asin-ni ((x f64)) -> f64
+    (if (and (f64= x 0.0) (f64> x 1.0)) (asin-ni x) (bm/m-asin x)))
+
+  (def quat-euler ((r bm/V3)) -> Quat
+    (if (and (f64= (bm/v3-x r) 0.0) (f64> (bm/v3-x r) 1.0))
+      (quat-euler r)
+      (quat-mul
+        (quat-mul (quat-about (bm/v3 0.0 0.0 1.0) (bm/v3-z r))
+                  (quat-about (bm/v3 0.0 1.0 0.0) (bm/v3-y r)))
+        (quat-about (bm/v3 1.0 0.0 0.0) (bm/v3-x r)))))
+
+  (def quat-between ((a0 bm/V3) (b0 bm/V3)) -> Quat
+    (if (and (f64= (bm/v3-x a0) 0.0) (f64> (bm/v3-x a0) 1.0))
+      (quat-between a0 b0)
+      (let* ((a (bm/v3-norm a0))
+             (b (bm/v3-norm b0))
+             (w (f64+ (bm/v3-dot a b) 1.0)))
+        (if (f64< w 1.0e-9)
+          (make-quat 0.0 (bm/perp a))
+          (quat-unit (make-quat w (bm/v3-cross a b)))))))
+
+  (def quat-toward ((a Quat) (o Quat) (k0 f64)) -> Quat
+    (let* ((dot (f64+ (f64* (quat-w a) (quat-w o)) (bm/v3-dot (quat-v a) (quat-v o))))
+           (k (if (f64< dot 0.0) (bm/f64-neg k0) k0))
+           (j (f64- 1.0 (bm/fabs k))))
+      (quat-unit
+        (make-quat
+          (f64+ (f64* (quat-w a) j) (f64* (quat-w o) k))
+          (bm/v3-add (bm/v3-scale (quat-v a) j) (bm/v3-scale (quat-v o) k))))))
+
+  (def quat-half ((a Quat)) -> Quat
+    (let ((s (if (f64< (quat-w a) 0.0) -1.0 1.0)))
+      (quat-unit (make-quat (f64+ (f64* (quat-w a) s) 1.0) (bm/v3-scale (quat-v a) s)))))
+
+  (def quat-eq ((a Quat) (b Quat)) -> bool
+    (if (and (f64= (quat-w a) 0.0) (f64> (quat-w a) 1.0))
+      (quat-eq a b)
+      (let ((va (quat-v a)) (vb (quat-v b)))
+        (and (f64= (quat-w a) (quat-w b))
+             (f64= (bm/v3-x va) (bm/v3-x vb))
+             (f64= (bm/v3-y va) (bm/v3-y vb))
+             (f64= (bm/v3-z va) (bm/v3-z vb))))))
+
+  (def motion-none () -> Motion
+    (make-motion (quat-one) (bm/v3-zero)))
+
+  (def motion-moved ((m Motion) (p bm/V3)) -> bm/V3
+    (bm/v3-add (quat-turn (motion-q m) p) (motion-by m)))
+
+  ;; --------------------------------------------------------------------------
+  ;; Bone & Rig (rig.rt:115-345)
+  ;; --------------------------------------------------------------------------
+
+  (struct Bone
+    (head bm/V3)
+    (tail bm/V3)
+    (up i64)
+    (q Quat)
+    (mv bm/V3)
+    (on bool)
+    (motion Motion)
+    (half Motion))
+
+  (def bone-make ((head bm/V3) (tail bm/V3) (up i64)) -> Bone
+    (make-bone head tail up (quat-one) (bm/v3-zero) t (motion-none) (motion-none)))
+
+  (def bone-hinge ((b Bone)) -> bm/V3
+    (let* ((d (bm/v3-norm (bm/v3-sub (bone-tail b) (bone-head b))))
+           (a (bm/v3-cross d (bm/v3 0.0 -1.0 0.0))))
+      (if (f64> (bm/v3-len a) 0.2)
+        (bm/v3-norm a)
+        (bm/v3-norm (bm/v3-cross d (bm/v3 0.0 0.0 1.0))))))
+
+  (struct Rig
+    (names str)
+    (like i64)
+    (bones (vec Bone)))
+
+  (def rig-empty () -> Rig
+    (make-rig "" 0 (vec)))
+
+  (def rig-find ((r Rig) (w str) (other bool)) -> (bb/Opt i64)
+    (let* ((q (if (and other (bb/str-ends-with w "_l")) (swap-l-to-r w) w))
+           (k (which-word q (rig-names r))))
+      (if (fx>= k 0) (bb/Some k) (bb/None))))
+
+  (def rig-name ((r Rig) (i i64)) -> str
+    (nth-word (rig-names r) i))
+
+  (def rig-get ((r Rig) (i i64)) -> Bone
+    (vec-ref (rig-bones r) i))
+
+  (def- copy-bones-fill ((dst (!vec Bone)) (src (&vec Bone)) (i i64) (n i64)) -> (!vec Bone)
+    (if (fx>= i n)
+      dst
+      (copy-bones-fill (vec-set dst i (vec-ref src i)) src (fx+ i 1) n)))
+
+  (def rig-set-bone ((r Rig) (i i64) (b Bone)) -> Rig
+    (if (fx< i 0)
+      (rig-set-bone r 0 b)
+      (let* ((bs (rig-bones r))
+             (n (vec-len bs))
+             ((out (!vec Bone)) (vec-make n b))
+             ((c1 (!vec Bone)) (copy-bones-fill out bs 0 n))
+             ((c2 (!vec Bone)) (vec-set c1 i b)))
+        (rig-with-bones r c2))))
+
+  (def rig-set ((r Rig) (i i64) (head bm/V3) (tail bm/V3) (up i64)) -> Rig
+    (let* ((b (bone-make head tail up))
+           (bs (rig-bones r))
+           (n (vec-len bs)))
+      (if (fx< i n)
+        (rig-set-bone r i b)
+        (let* (((out (!vec Bone)) (vec-make (fx+ n 1) b))
+               ((c1 (!vec Bone)) (copy-bones-fill out bs 0 n)))
+          (rig-with-bones r (vec-set c1 n b))))))
+
+  (def rig-base ((r Rig)) -> i64
+    (let ((bs (rig-bones r)))
+      (if (and (equal (rig-name r 0) "root")
+               (fx> (vec-len bs) 0)
+               (f64= (bm/v3-len (bone-head (vec-ref bs 0))) 0.0))
+        0
+        (rig-root))))
+
+  (def- settle-bones-loop ((bs (!vec Bone)) (i i64) (n i64) (bad (bb/Opt i64))) -> (tuple (vec Bone) (bb/Opt i64))
+    (if (fx>= i n)
+      (vec bs bad)
+      (let* ((b (vec-ref bs i))
+             (up (bone-up b))
+             (m (if (fx< up 0) (motion-none) (bone-motion (vec-ref bs up))))
+             (head (bone-head b))
+             (j (motion-moved m (bm/v3-add head (bone-mv b))))
+             (mot (quat-taking (quat-mul (motion-q m) (bone-q b)) head j))
+             (hlf (quat-taking (quat-mul (motion-q m) (quat-half (bone-q b))) head j))
+             (b1 (bone-with-half (bone-with-motion b mot) hlf))
+             (l (bm/v3-len (bm/v3-sub (bone-tail b) head)))
+             (ok-l (and (f64> l 1.0e-12) (bb/f64-finite-p l)))
+             (bad1 (if (and (not ok-l) (bb/opt-is-none bad)) (bb/Some i) bad))
+             ((bs1 (!vec Bone)) (vec-set bs i b1)))
+        (settle-bones-loop bs1 (fx+ i 1) n bad1))))
+
+  (def rig-settle ((r Rig)) -> (tuple Rig (bb/Opt i64))
+    (let* ((bs (rig-bones r))
+           (n (vec-len bs)))
+      (if (fx= n 0)
+        (vec r (bb/None))
+        (let* (((out (!vec Bone)) (vec-make n (vec-ref bs 0)))
+               ((c1 (!vec Bone)) (copy-bones-fill out bs 0 n))
+               (sr (settle-bones-loop c1 0 n (bb/None))))
+          (vec (rig-with-bones r (at sr 0)) (at sr 1))))))
+
+  (def rig-settle-rig ((r Rig)) -> Rig
+    (at (rig-settle r) 0))
+
+  (def- rig-toward-loop ((a (&vec Bone)) (o (&vec Bone)) (k f64) (i i64) (n i64) (out (!vec Bone))) -> (!vec Bone)
+    (if (fx>= i n)
+      out
+      (let* ((ba (vec-ref a i))
+             (bo (vec-ref o i))
+             (b1 (bone-with-mv (bone-with-q ba (quat-toward (bone-q ba) (bone-q bo) k))
+                   (bm/v3-lerp (bone-mv ba) (bone-mv bo) k))))
+        (rig-toward-loop a o k (fx+ i 1) n (vec-set out i b1)))))
+
+  (def rig-toward ((r Rig) (o Rig) (k f64)) -> Rig
+    (let* ((ba (rig-bones r))
+           (bo (rig-bones o))
+           (n (if (fx< (vec-len ba) (vec-len bo)) (vec-len ba) (vec-len bo))))
+      (if (fx= n 0)
+        (rig-settle-rig r)
+        (let* (((out (!vec Bone)) (vec-make (vec-len ba) (vec-ref ba 0)))
+               ((c1 (!vec Bone)) (copy-bones-fill out ba 0 (vec-len ba)))
+               ((c2 (!vec Bone)) (rig-toward-loop ba bo k 0 n c1)))
+          (rig-settle-rig (rig-with-bones r c2))))))
+
+  (def- rig-shift-loop ((bs (&vec Bone)) (up i64) (p bm/V3) (i i64) (n i64) (out (!vec Bone))) -> (!vec Bone)
+    (if (fx>= i n)
+      out
+      (let* ((b (vec-ref bs i))
+             (b1 (if (fx= (bone-up b) up) (bone-with-mv b (bm/v3-add (bone-mv b) p)) b)))
+        (rig-shift-loop bs up p (fx+ i 1) n (vec-set out i b1)))))
+
+  (def rig-shift ((r Rig) (p bm/V3)) -> Rig
+    (let* ((bs (rig-bones r))
+           (n (vec-len bs)))
+      (if (fx= n 0)
+        r
+        (let* ((up (rig-base r))
+               ((out (!vec Bone)) (vec-make n (vec-ref bs 0))))
+          (rig-with-bones r (rig-shift-loop bs up p 0 n out))))))
+
+  (def- alias-table ((kind i64)) -> str
+    (cond
+      ((fx= kind 0) "hips spine chest neck head shoulder arm forearm hand thigh shin foot toes")
+      ((fx= kind 1) "Hips Spine Chest Neck Head Shoulder UpperArm LowerArm Hand UpperLeg LowerLeg Foot Toes")
+      ((fx= kind 2) "Hips Spine Spine1 Neck Head Shoulder Arm ForeArm Hand UpLeg Leg Foot ToeBase")
+      (t "pelvis spine_01 spine_02 neck_01 head clavicle upperarm lowerarm hand thigh calf foot ball")))
+
+  (def rig-alias ((r Rig) (i i64)) -> str
+    (let* ((n (rig-name r i))
+           (nl (len n))
+           (sfx (if (fx>= nl 2) (sub n (fx- nl 2) nl) ""))
+           (side (which-word sfx "_l _r"))
+           (has-side (and (fx>= side 0) (fx< side 2)))
+           (stem (if has-side (sub n 0 (fx- nl 2)) n))
+           (k (which-word stem (alias-table 0)))
+           (like (rig-like r)))
+      (if (or (fx< k 0) (fx= like 0))
+        n
+        (let* ((w (nth-word (alias-table (fxmod like 4)) k))
+               (sidx (if has-side side 2))
+               (pfx (if (fx= like 2) "mixamorig:" ""))
+               (l
+                 (cond
+                   ((fx= like 3) "")
+                   ((fx= sidx 0) "Left")
+                   ((fx= sidx 1) "Right")
+                   (t "")))
+               (rs (if (fx= like 3)
+                     (cond ((fx= sidx 0) "_l") ((fx= sidx 1) "_r") (t ""))
+                     "")))
+          (join-str4 pfx l w rs)))))
+
+  (def rig-posed ((r Rig) (i i64) (along f64)) -> bm/V3
+    (let ((b (rig-get r i)))
+      (motion-moved (bone-motion b) (bm/v3-lerp (bone-head b) (bone-tail b) along))))
+
+  (def- v3-eq ((a bm/V3) (b bm/V3)) -> bool
+    (and (f64= (bm/v3-x a) (bm/v3-x b))
+         (f64= (bm/v3-y a) (bm/v3-y b))
+         (f64= (bm/v3-z a) (bm/v3-z b))))
+
+  (def- rig-put-check-last ((bs (&vec Bone)) (i i64) (old-tail bm/V3) (j i64) (n i64)) -> bool
+    (if (fx>= j n)
+      t
+      (let ((b (vec-ref bs j)))
+        (if (and (fx= (bone-up b) i) (v3-eq (bone-head b) old-tail))
+          nil
+          (rig-put-check-last bs i old-tail (fx+ j 1) n)))))
+
+  (def- rig-put-fill ((bs (&vec Bone)) (i i64) (old-up i64) (old-head bm/V3) (old-tail bm/V3)
+                      (p bm/V3) (is-last bool) (j i64) (n i64) (out (!vec Bone))) -> (!vec Bone)
+    (if (fx>= j n)
+      out
+      (let* ((b (vec-ref bs j))
+             (b1 (cond
+                   ((fx= j i)
+                    (let ((nt (if is-last (bm/v3-add old-tail (bm/v3-sub p old-head)) old-tail)))
+                      (bone-with-tail (bone-with-head b p) nt)))
+                   ((and (fx= j old-up) (v3-eq (bone-tail b) old-head))
+                    (bone-with-tail b p))
+                   (t b))))
+        (rig-put-fill bs i old-up old-head old-tail p is-last (fx+ j 1) n (vec-set out j b1)))))
+
+  (def rig-put ((r Rig) (i i64) (p bm/V3)) -> Rig
+    (let* ((bs (rig-bones r))
+           (n (vec-len bs))
+           (old (vec-ref bs i))
+           (oh (bone-head old))
+           (ot (bone-tail old))
+           (ou (bone-up old))
+           (is-last (rig-put-check-last bs i ot 0 n))
+           ((out (!vec Bone)) (vec-make n old)))
+      (rig-with-bones r (rig-put-fill bs i ou oh ot p is-last 0 n out))))
+
+  (def rig-limb ((r Rig) (i i64)) -> f64
+    (let* ((bs (rig-bones r))
+           (n (vec-len bs))
+           (b (vec-ref bs i))
+           (u1 (bone-up b)))
+      (if (or (fx< u1 0) (fx>= u1 n))
+        0.0
+        (let* ((k (vec-ref bs u1))
+               (u2 (bone-up k)))
+          (if (or (fx< u2 0) (fx>= u2 n))
+            0.0
+            (let ((h (vec-ref bs u2)))
+              (f64+ (bm/v3-len (bm/v3-sub (bone-head b) (bone-head k)))
+                    (bm/v3-len (bm/v3-sub (bone-head k) (bone-head h))))))))))
+
+  (def rig-aim ((r Rig) (i i64) (to bm/V3) (slide bool)) -> Rig
+    (if (fx< i 0)
+      (rig-aim r 0 to slide)
+      (let* ((h (rig-posed r i 0.0))
+             (t0 (rig-posed r i 1.0))
+             (b (rig-get r i))
+             (up (bone-up b))
+             (q (quat-inv (if (fx< up 0) (quat-one) (motion-q (bone-motion (rig-get r up))))))
+             (b1 (if slide
+                   (bone-with-mv b (bm/v3-add (bone-mv b) (quat-turn q (bm/v3-sub to t0))))
+                   (bone-with-q b (quat-mul q (quat-mul (quat-between (bm/v3-sub t0 h) (bm/v3-sub to h))
+                                                        (motion-q (bone-motion b))))))))
+        (rig-set-bone r i b1))))
+
+  (def- across ((p bm/V3) (u bm/V3)) -> bm/V3
+    (bm/v3-sub p (bm/v3-scale u (bm/v3-dot p u))))
+
+  (def rig-reach ((r Rig) (i i64) (to bm/V3) (pole bm/V3) (turn bm/V3)) -> (tuple Rig (bb/Opt f64))
+    (if (fx< i 0)
+      (rig-reach r 0 to pole turn)
+      (let* ((bs (rig-bones r))
+             (n (vec-len bs))
+             (bi (vec-ref bs i))
+             (b (bone-up bi)))
+        (if (or (fx< b 0) (fx>= b n))
+          (vec r (bb/None))
+          (let ((a (bone-up (vec-ref bs b))))
+            (if (or (fx< a 0) (fx>= a n))
+              (vec r (bb/None))
+              (let* ((up (bone-up (vec-ref bs a)))
+                     (pa (rig-posed r a 0.0))
+                     (ab (bm/v3-sub (rig-posed r b 0.0) pa))
+                     (ac (bm/v3-sub (rig-posed r i 0.0) pa))
+                     (bc (bm/v3-sub ac ab))
+                     (l1 (bm/v3-len ab))
+                     (l2 (bm/v3-len bc))
+                     (v (bm/v3-sub to pa))
+                     (vlen (bm/v3-len v))
+                     (d (bm/fclamp vlen (f64+ (f64* (bm/fabs (f64- l1 l2)) 1.0001) 1.0e-9)
+                          (f64* (f64+ l1 l2) 0.9999)))
+                     (u (bm/v3-norm v))
+                     (s0 (across (if (bb/f64-finite-p (bm/v3-x pole)) pole (across ab (bm/v3-norm ac))) u))
+                     (s (if (f64< (bm/v3-len s0) (f64* l1 0.001))
+                          (across (bm/v3 0.0 -1.0 1.0e-9) u)
+                          s0))
+                     (x (f64/ (f64+ (f64- (f64* l1 l1) (f64* l2 l2)) (f64* d d)) (f64* 2.0 d)))
+                     (mid (bm/v3-add (bm/v3-scale u x)
+                            (bm/v3-scale (bm/v3-norm s) (f64sqrt (bm/fmax (f64- (f64* l1 l1) (f64* x x)) 0.0)))))
+                     (qa (quat-mul (quat-between ab mid) (motion-q (bone-motion (vec-ref bs a)))))
+                     (qb (quat-mul (quat-between bc (bm/v3-sub (bm/v3-scale u d) mid))
+                           (motion-q (bone-motion (vec-ref bs b)))))
+                     (new-qa (if (fx< up 0)
+                               qa
+                               (quat-mul (quat-inv (motion-q (bone-motion (vec-ref bs up)))) qa)))
+                     (new-qb (quat-mul (quat-inv qa) qb))
+                     (r1 (rig-set-bone r a (bone-with-q (vec-ref bs a) new-qa)))
+                     (r2 (rig-set-bone r1 b (bone-with-q (rig-get r1 b) new-qb)))
+                     (r3 (if (bb/f64-finite-p (bm/v3-x turn))
+                           (rig-set-bone r2 i (bone-with-q (rig-get r2 i) (quat-mul (quat-inv qb) (quat-euler turn))))
+                           r2)))
+                (vec r3 (bb/Some (f64- vlen (f64+ l1 l2)))))))))))
+
+  ;; --------------------------------------------------------------------------
+  ;; Share, Rest, Bind, hashing (rig.rt:346-526)
+  ;; --------------------------------------------------------------------------
+
+  (struct Share
+    (b0 i64) (b1 i64) (b2 i64) (b3 i64)
+    (w0 f64) (w1 f64) (w2 f64) (w3 f64))
+
+  (def share-none () -> Share
+    (make-share 0 0 0 0 0.0 0.0 0.0 0.0))
+
+  (def share-take ((s Share) (b i64) (w f64)) -> Share
+    (if (fx< b 0)
+      (share-take s 0 w)
+      (let* ((b0 (share-b0 s)) (b1 (share-b1 s)) (b2 (share-b2 s))
+             (w0 (share-w0 s)) (w1 (share-w1 s)) (w2 (share-w2 s)) (w3 (share-w3 s)))
+        (cond
+          ((f64> w w0) (make-share b b0 b1 b2 w w0 w1 w2))
+          ((f64> w w1) (make-share b0 b b1 b2 w0 w w1 w2))
+          ((f64> w w2) (make-share b0 b1 b b2 w0 w1 w w2))
+          ((f64> w w3) (make-share b0 b1 b2 b w0 w1 w2 w))
+          (t s)))))
+
+  (def share-even ((s Share) (cut f64)) -> Share
+    (let* ((w0 (bm/fmax (f64- (share-w0 s) cut) 0.0))
+           (w1 (bm/fmax (f64- (share-w1 s) cut) 0.0))
+           (w2 (bm/fmax (f64- (share-w2 s) cut) 0.0))
+           (w3 (bm/fmax (f64- (share-w3 s) cut) 0.0))
+           (sum (f64+ (f64+ w0 w1) (f64+ w2 w3))))
+      (make-share (share-b0 s) (share-b1 s) (share-b2 s) (share-b3 s)
+        (f64/ w0 sum) (f64/ w1 sum) (f64/ w2 sum) (f64/ w3 sum))))
+
+  (def share-slot ((s Share) (b i64)) -> i64
+    (cond
+      ((and (fx= (share-b0 s) b) (f64> (share-w0 s) 0.0)) 0)
+      ((and (fx= (share-b1 s) b) (f64> (share-w1 s) 0.0)) 1)
+      ((and (fx= (share-b2 s) b) (f64> (share-w2 s) 0.0)) 2)
+      ((and (fx= (share-b3 s) b) (f64> (share-w3 s) 0.0)) 3)
+      (t 4)))
+
+  (def- share-w-at ((s Share) (z i64)) -> f64
+    (cond ((fx= z 0) (share-w0 s)) ((fx= z 1) (share-w1 s)) ((fx= z 2) (share-w2 s)) (t (share-w3 s))))
+
+  (def- share-set-slot ((s Share) (z i64) (nb i64) (nw f64)) -> Share
+    (cond
+      ((fx< z 0) (share-set-slot s 0 nb nw))
+      ((fx= z 0) (make-share nb (share-b1 s) (share-b2 s) (share-b3 s) nw (share-w1 s) (share-w2 s) (share-w3 s)))
+      ((fx= z 1) (make-share (share-b0 s) nb (share-b2 s) (share-b3 s) (share-w0 s) nw (share-w2 s) (share-w3 s)))
+      ((fx= z 2) (make-share (share-b0 s) (share-b1 s) nb (share-b3 s) (share-w0 s) (share-w1 s) nw (share-w3 s)))
+      (t (make-share (share-b0 s) (share-b1 s) (share-b2 s) nb (share-w0 s) (share-w1 s) (share-w2 s) nw))))
+
+  (def- share-set-w ((s Share) (z i64) (nw f64)) -> Share
+    (cond
+      ((fx< z 0) (share-set-w s 0 nw))
+      ((fx= z 0) (make-share (share-b0 s) (share-b1 s) (share-b2 s) (share-b3 s) nw (share-w1 s) (share-w2 s) (share-w3 s)))
+      ((fx= z 1) (make-share (share-b0 s) (share-b1 s) (share-b2 s) (share-b3 s) (share-w0 s) nw (share-w2 s) (share-w3 s)))
+      ((fx= z 2) (make-share (share-b0 s) (share-b1 s) (share-b2 s) (share-b3 s) (share-w0 s) (share-w1 s) nw (share-w3 s)))
+      (t (make-share (share-b0 s) (share-b1 s) (share-b2 s) (share-b3 s) (share-w0 s) (share-w1 s) (share-w2 s) nw))))
+
+  (def- share-halve-loop ((s Share) (bs (&vec Bone)) (i i64) (n i64)) -> Share
+    (if (fx>= i n)
+      (share-take
+        (share-take
+          (share-take
+            (share-take (share-none) (share-b0 s) (share-w0 s))
+            (share-b1 s) (share-w1 s))
+          (share-b2 s) (share-w2 s))
+        (share-b3 s) (share-w3 s))
+      (let* ((j (share-slot s i))
+             (up (bone-up (vec-ref bs i)))
+             (k (if (fx< up 0) 4 (share-slot s up))))
+        (if (and (fx< j 4) (fx< k 4))
+          (let* ((wj (share-w-at s j))
+                 (wk (share-w-at s k))
+                 (lo (if (bm/f64<= wj wk) j k))
+                 (hi (if (bm/f64<= wj wk) k j))
+                 (w (share-w-at s lo))
+                 (hb (let ((x (fx+ i n))) (if (fx< x 255) x 255)))
+                 (s1 (share-set-w s hi (f64- (share-w-at s hi) w)))
+                 (s2 (share-set-slot s1 lo hb (f64* w 2.0))))
+            (share-halve-loop s2 bs (fx+ i 1) n))
+          (share-halve-loop s bs (fx+ i 1) n)))))
+
+  (def share-halve ((s Share) (r Rig)) -> Share
+    (let ((bs (rig-bones r)))
+      (share-halve-loop s bs 0 (vec-len bs))))
+
+  (struct Rest
+    (pos bm/V3)
+    (nrm bm/V3)
+    (own-b i64)
+    (own-h f64)
+    (hot bool)
+    (s Share))
+
+  (struct Bind
+    (key int)
+    (rest (vec Rest))
+    (rig Rig)
+    (mark int))
+
+  (def- mix-f64 ((h int) (x f64)) -> int
+    (let ((h1 (u64* (u64-xor h (f64->bits x)) 11400714819323198485)))
+      (u64-xor h1 (u64-shr h1 29))))
+
+  (def mix-v3 ((h int) (p bm/V3)) -> int
+    (mix-f64 (mix-f64 (mix-f64 h (bm/v3-x p)) (bm/v3-y p)) (bm/v3-z p)))
+
+  (def- mark-verts-loop ((vs (&vec bm/V3)) (i i64) (n i64) (h int)) -> int
+    (if (fx>= i n)
+      h
+      (mark-verts-loop vs (fx+ i 1) n (mix-v3 h (vec-ref vs i)))))
+
+  (def mark-verts ((vs (vec bm/V3)) (h int)) -> int
+    (mark-verts-loop vs 0 (vec-len vs) h))
+
+  (def- rig-key-loop ((bs (&vec Bone)) (i i64) (n i64) (posed bool) (h int)) -> int
+    (if (fx>= i n)
+      h
+      (let* ((b (vec-ref bs i))
+             (u0
+               (cond
+                 ((fx< (bone-up b) 0) 255)
+                 ((fx< (bone-up b) 255) (bone-up b))
+                 (t 255)))
+             (u-val (f64+ (f64 u0) (if (and (bone-on b) (not posed)) 0.5 0.0)))
+             (h1 (mix-v3 (mix-v3 (mix-v3 h (bone-head b)) (bone-tail b)) (bm/v3-splat u-val)))
+             (h2 (if posed
+                   (mix-v3 (mix-v3 (mix-v3 h1 (quat-v (bone-q b))) (bm/v3-splat (quat-w (bone-q b)))) (bone-mv b))
+                   h1)))
+        (rig-key-loop bs (fx+ i 1) n posed h2))))
+
+  (def rig-key ((r Rig) (h int) (posed bool)) -> int
+    (let ((bs (rig-bones r)))
+      (rig-key-loop bs 0 (vec-len bs) posed h)))
+
+  (def rig-alike ((a Rig) (b Rig)) -> bool
+    (equal (rig-names a) (rig-names b)))
+
+  ;; --------------------------------------------------------------------------
+  ;; Heat-diffusion skinning (rig.rt:423-765)
+  ;; --------------------------------------------------------------------------
+
+  (def- nearest-seg ((p bm/V3) (a bm/V3) (d bm/V3) (l f64)) -> (tuple bm/V3 f64)
+    (let* ((t0 (f64/ (bm/v3-dot (bm/v3-sub p a) d) (bm/fmax (bm/v3-len2 d) 1.0e-30)))
+           (u (bm/fclamp t0 0.0 1.0)))
+      (vec (bm/v3-add a (bm/v3-scale d u)) (bm/fabs (f64* (f64- t0 u) l)))))
+
+  (struct BoneSeg (bone i64) (a bm/V3) (d bm/V3) (len f64))
+
+  (def- build-segments-loop ((r Rig) (bs (&vec Bone)) (face i64) (i i64) (all i64)
+                             (acc (list BoneSeg))) -> (vec BoneSeg)
+    (if (and (fx>= i all) (or (not (fx= i all)) (fx< face 0)))
+      (bb/list-to-vec (reverse acc))
+      (let* ((j (if (fx< i all) (fxshr i 1) face))
+             (b (vec-ref bs j))
+             (a0 (bone-head b))
+             (d0 (bm/v3-sub (bone-tail b) a0))
+             (sr (cond
+                   ((fx= i all)
+                    (vec j a0 (bm/v3 0.0 (f64* (bm/v3-z d0) -0.7) (f64* (bm/v3-z d0) -0.3))))
+                   ((fx= (fxand i 1) 1)
+                    (let ((up (bone-up b)))
+                      (if (fx< up 0)
+                        (vec up a0 d0)
+                        (let* ((u (vec-ref bs up))
+                               (k (bm/v3-sub (bone-tail u) (bone-head u)))
+                               (nr (at (nearest-seg a0 (bone-head u) k (bm/v3-len k)) 0))
+                               (d1 (bm/v3-sub a0 nr)))
+                          (vec up (bm/v3-sub a0 d1) d1)))))
+                   (t (vec j a0 d0))))
+             (bn (at sr 0))
+             (sa (at sr 1))
+             (sd (at sr 2))
+             (keep (and (fx>= bn 0) (bone-on (vec-ref bs bn)) (bone-on b))))
+        (build-segments-loop r bs face (fx+ i 1) all
+          (if keep (cons (make-boneseg bn sa sd (bm/v3-len sd)) acc) acc)))))
+
+  (def- pack-segs-b ((segs (&vec BoneSeg)) (i i64) (ns i64) (out !i64-vec)) -> !i64-vec
+    (if (fx>= i ns)
+      out
+      (let* ((bn (boneseg-bone (vec-ref segs i)))
+             (bc (if (fx< bn 255) bn 255)))
+        (pack-segs-b segs (fx+ i 1) ns (i64-vec-set out i bc)))))
+
+  (def- f64-set-ni! ((arr !f64-vec) (i i64) (v f64)) -> !f64-vec
+    (if (fx< i 0) (f64-set-ni! arr 0 v) (f64-vec-set arr i v)))
+
+  (def- pack-seg-one ((sg BoneSeg) (o i64) (out !f64-vec)) -> !f64-vec
+    (if (fx< o 0)
+      (pack-seg-one sg 0 out)
+      (let* ((sa (boneseg-a sg)) (sd (boneseg-d sg))
+             (dx (bm/v3-x sd)) (dy (bm/v3-y sd)) (dz (bm/v3-z sd))
+             (dl2 (f64+ (f64+ (f64* dx dx) (f64* dy dy)) (f64* dz dz)))
+             (inv-dl2 (f64/ 1.0 (if (f64> dl2 1.0e-30) dl2 1.0e-30)))
+             ((o0 !f64-vec) (f64-set-ni! out o (bm/v3-x sa)))
+             ((o1 !f64-vec) (f64-set-ni! o0 (fx+ o 1) (bm/v3-y sa)))
+             ((o2 !f64-vec) (f64-set-ni! o1 (fx+ o 2) (bm/v3-z sa)))
+             ((o3 !f64-vec) (f64-set-ni! o2 (fx+ o 3) dx))
+             ((o4 !f64-vec) (f64-set-ni! o3 (fx+ o 4) dy))
+             ((o5 !f64-vec) (f64-set-ni! o4 (fx+ o 5) dz))
+             ((o6 !f64-vec) (f64-set-ni! o5 (fx+ o 6) inv-dl2)))
+        (f64-set-ni! o6 (fx+ o 7) (f64* (boneseg-len sg) 0.01)))))
+
+  (def- pack-segs-f ((segs (&vec BoneSeg)) (i i64) (ns i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i ns)
+      out
+      (pack-segs-f segs (fx+ i 1) ns (pack-seg-one (vec-ref segs i) (fxshl i 3) out))))
+
+  ;; Zero-alloc scalarized bone-segment proximity search writing (best-b bits, best-d2) into 2-slot tmp.
+  (def- owned-seg-eval ((px f64) (py f64) (pz f64) (nx f64) (ny f64) (nz f64)
+                        (seg-b &i64-vec) (seg-f &f64-vec) (i i64) (ns i64)
+                        (best-b i64) (best-c f64) (best-d2 f64) (tmp !f64-vec)
+                        (ex f64) (ey f64) (ez f64) (ext f64)) -> !f64-vec
+    (let* ((e2 (f64+ (f64+ (f64* ex ex) (f64* ey ey)) (f64* ez ez)))
+           (nd (f64+ (f64+ (f64* nx ex) (f64* ny ey)) (f64* nz ez)))
+           (cost (if (f64> nd 0.0)
+                   (f64+ (f64+ (f64sqrt e2) nd) ext)
+                   (f64+ (f64sqrt e2) ext))))
+      (if (f64< cost best-c)
+        (owned-seg-loop px py pz nx ny nz seg-b seg-f (fx+ i 1) ns (i64-vec-ref seg-b i) cost e2 tmp)
+        (owned-seg-loop px py pz nx ny nz seg-b seg-f (fx+ i 1) ns best-b best-c best-d2 tmp))))
+
+  (def- owned-seg-loop ((px f64) (py f64) (pz f64) (nx f64) (ny f64) (nz f64)
+                        (seg-b &i64-vec) (seg-f &f64-vec) (i i64) (ns i64)
+                        (best-b i64) (best-c f64) (best-d2 f64) (tmp !f64-vec)) -> !f64-vec
+    (if (fx>= i ns)
+      (f64-vec-set (f64-vec-set tmp 0 (bits->f64 best-b)) 1 best-d2)
+      (let* ((o (fxshl i 3))
+             (ax (f64-vec-ref seg-f o))
+             (ay (f64-vec-ref seg-f (fx+ o 1)))
+             (az (f64-vec-ref seg-f (fx+ o 2)))
+             (dx (f64-vec-ref seg-f (fx+ o 3)))
+             (dy (f64-vec-ref seg-f (fx+ o 4)))
+             (dz (f64-vec-ref seg-f (fx+ o 5)))
+             (inv-dl2 (f64-vec-ref seg-f (fx+ o 6)))
+             (len01 (f64-vec-ref seg-f (fx+ o 7)))
+             (t0 (f64* (f64+ (f64+ (f64* (f64- px ax) dx) (f64* (f64- py ay) dy)) (f64* (f64- pz az) dz)) inv-dl2)))
+        (cond
+          ((f64< t0 0.0)
+           (owned-seg-eval px py pz nx ny nz seg-b seg-f i ns best-b best-c best-d2 tmp
+             (f64- ax px) (f64- ay py) (f64- az pz) (f64* (f64- 0.0 t0) len01)))
+          ((f64> t0 1.0)
+           (owned-seg-eval px py pz nx ny nz seg-b seg-f i ns best-b best-c best-d2 tmp
+             (f64- (f64+ ax dx) px) (f64- (f64+ ay dy) py) (f64- (f64+ az dz) pz) (f64* (f64- t0 1.0) len01)))
+          (t
+           (owned-seg-eval px py pz nx ny nz seg-b seg-f i ns best-b best-c best-d2 tmp
+             (f64- (f64+ ax (f64* dx t0)) px) (f64- (f64+ ay (f64* dy t0)) py) (f64- (f64+ az (f64* dz t0)) pz) 0.0))))))
+
+  ;; Scalarized face area-vector into 3-slot !f64-vec scratch (zero V3 alloc per face/corner).
+  (def- face-area-into! ((vs (&vec bm/V3)) (f (&vec i64)) (p0x f64) (p0y f64) (p0z f64) (j i64) (k i64)
+                         (ax f64) (ay f64) (az f64) (ex f64) (ey f64) (ez f64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= j k)
+      (f64-vec-set (f64-vec-set (f64-vec-set out 0 ax) 1 ay) 2 az)
+      (let* ((q (vec-ref vs (vec-ref f j)))
+             (dx (f64- (bm/v3-x q) p0x))
+             (dy (f64- (bm/v3-y q) p0y))
+             (dz (f64- (bm/v3-z q) p0z)))
+        (face-area-into! vs f p0x p0y p0z (fx+ j 1) k
+          (f64+ ax (f64- (f64* ey dz) (f64* ez dy)))
+          (f64+ ay (f64- (f64* ez dx) (f64* ex dz)))
+          (f64+ az (f64- (f64* ex dy) (f64* ey dx)))
+          dx dy dz out))))
+
+  (def- accum-nrm-deg-inner ((fs (&vec (vec i64))) (vs (&vec bm/V3)) (fi i64) (nf i64)
+                             (f (&vec i64)) (j i64) (k i64) (last i64) (fax f64) (fay f64) (faz f64)
+                             (vol f64) (fa-tmp !f64-vec) (nrms !f64-vec) (deg !i64-vec))
+    -> (tuple f64 f64-vec i64-vec)
+    (cond
+      ((fx< j k)
+       (let* ((vi (vec-ref f j))
+              (v3 (fx* vi 3))
+              ((n1 !f64-vec) (f64-vec-set nrms v3 (f64+ (f64-vec-ref nrms v3) fax)))
+              ((n2 !f64-vec) (f64-vec-set n1 (fx+ v3 1) (f64+ (f64-vec-ref n1 (fx+ v3 1)) fay)))
+              ((n3 !f64-vec) (f64-vec-set n2 (fx+ v3 2) (f64+ (f64-vec-ref n2 (fx+ v3 2)) faz)))
+              (slot (fx+ last 1))
+              (d0 (i64-vec-ref deg slot))
+              ((d1 !i64-vec) (i64-vec-set deg slot (fx+ d0 1))))
+         (accum-nrm-deg-inner fs vs fi nf f (fx+ j 1) k vi fax fay faz vol fa-tmp n3 d1)))
+      ((fx>= fi nf) (vec vol nrms deg))
+      (t
+       (let* ((nf0 (vec-ref fs fi))
+              (nk (vec-len nf0)))
+         (if (fx= nk 0)
+           (accum-nrm-deg-inner fs vs (fx+ fi 1) nf nf0 0 0 0 0.0 0.0 0.0 vol fa-tmp nrms deg)
+           (let* ((p0 (vec-ref vs (vec-ref nf0 0)))
+                  (p0x (bm/v3-x p0)) (p0y (bm/v3-y p0)) (p0z (bm/v3-z p0))
+                  ((ft !f64-vec) (face-area-into! vs nf0 p0x p0y p0z 0 nk 0.0 0.0 0.0 0.0 0.0 0.0 fa-tmp))
+                  (ax (f64-vec-ref ft 0)) (ay (f64-vec-ref ft 1)) (az (f64-vec-ref ft 2))
+                  (dv (f64+ (f64+ (f64* p0x ax) (f64* p0y ay)) (f64* p0z az))))
+             (accum-nrm-deg-inner fs vs (fx+ fi 1) nf nf0 0 nk (vec-ref nf0 (fx- nk 1))
+               ax ay az (f64+ vol dv) ft nrms deg)))))))
+
+  (def- prefix-sum-i64 ((arr !i64-vec) (i i64) (nv i64)) -> !i64-vec
+    (if (fx>= i nv)
+      arr
+      (let* ((i1 (fx+ i 1))
+             (s (fx+ (i64-vec-ref arr i1) (i64-vec-ref arr i))))
+        (prefix-sum-i64 (i64-vec-set arr i1 s) i1 nv))))
+
+  (def- copy-i64-arr ((dst !i64-vec) (src &i64-vec) (i i64) (n i64)) -> !i64-vec
+    (if (fx>= i n)
+      dst
+      (copy-i64-arr (i64-vec-set dst i (i64-vec-ref src i)) src (fx+ i 1) n)))
+
+  ;; CSR neighbor scatter: pack = [cursor (nv+1) | nbr-idx (nc)].
+  (def- fill-nbrs-inner ((fs (&vec (vec i64))) (fi i64) (nf i64) (f (&vec i64))
+                         (j i64) (k i64) (last i64) (nbr-off i64) (pack !i64-vec)) -> !i64-vec
+    (cond
+      ((fx< j k)
+       (let* ((vi (vec-ref f j))
+              (pos (i64-vec-ref pack last))
+              ((p1 !i64-vec) (i64-vec-set pack last (fx+ pos 1)))
+              ((p2 !i64-vec) (i64-vec-set p1 (fx+ nbr-off pos) vi)))
+         (fill-nbrs-inner fs fi nf f (fx+ j 1) k vi nbr-off p2)))
+      ((fx>= fi nf) pack)
+      (t
+       (let* ((nf0 (vec-ref fs fi))
+              (nk (vec-len nf0)))
+         (if (fx= nk 0)
+           (fill-nbrs-inner fs (fx+ fi 1) nf nf0 0 0 0 nbr-off pack)
+           (fill-nbrs-inner fs (fx+ fi 1) nf nf0 0 nk (vec-ref nf0 (fx- nk 1)) nbr-off pack))))))
+
+  (def- fill-nbr-weights ((vs (&vec bm/V3)) (from &i64-vec) (pack &i64-vec) (nbr-off i64)
+                          (vi i64) (nv i64) (e i64) (end i64) (out !f64-vec)) -> !f64-vec
+    (cond
+      ((fx< e end)
+       (let* ((j (i64-vec-ref pack (fx+ nbr-off e)))
+              (p (vec-ref vs (fx- vi 1)))
+              (q (vec-ref vs j))
+              (dx (f64- (bm/v3-x p) (bm/v3-x q)))
+              (dy (f64- (bm/v3-y p) (bm/v3-y q)))
+              (dz (f64- (bm/v3-z p) (bm/v3-z q)))
+              (d2 (f64+ (f64+ (f64* dx dx) (f64* dy dy)) (f64* dz dz)))
+              (w (f64/ 1.0 (f64+ d2 1.0e-18))))
+         (fill-nbr-weights vs from pack nbr-off vi nv (fx+ e 1) end (f64-vec-set out e w))))
+      ((fx>= vi nv) out)
+      (t
+       (let ((s0 (i64-vec-ref from vi))
+             (s1 (i64-vec-ref from (fx+ vi 1))))
+         (fill-nbr-weights vs from pack nbr-off (fx+ vi 1) nv s0 s1 out)))))
+
+  (def- init-rest-owned ((vs (&vec bm/V3)) (nrms &f64-vec) (seg-b &i64-vec) (seg-f &f64-vec) (ns i64) (flip f64)
+                         (i i64) (nv i64) (tmp !f64-vec) (own-b !i64-vec) (own-h !f64-vec)
+                         (sh-b !i64-vec) (sh-w !f64-vec))
+    -> (tuple i64-vec f64-vec i64-vec f64-vec)
+    (if (fx>= i nv)
+      (vec own-b own-h sh-b sh-w)
+      (let* ((p (vec-ref vs i))
+             (i3 (fx* i 3))
+             (n0x (f64-vec-ref nrms i3))
+             (n0y (f64-vec-ref nrms (fx+ i3 1)))
+             (n0z (f64-vec-ref nrms (fx+ i3 2)))
+             (nl (f64sqrt (f64+ (f64+ (f64* n0x n0x) (f64* n0y n0y)) (f64* n0z n0z))))
+             (sc (if (f64> nl 1.0e-300) (f64/ flip nl) 0.0))
+             (nx (if (f64> nl 1.0e-300) (f64* n0x sc) 0.0))
+             (ny (if (f64> nl 1.0e-300) (f64* n0y sc) 0.0))
+             (nz (if (f64> nl 1.0e-300) (f64* n0z sc) flip))
+             ((t1 !f64-vec) (owned-seg-loop (bm/v3-x p) (bm/v3-y p) (bm/v3-z p) nx ny nz seg-b seg-f 0 ns 0 1.0e300 1.0 tmp))
+             (b (f64->bits (f64-vec-ref t1 0)))
+             (d2 (f64-vec-ref t1 1))
+             (i4 (fxshl i 2))
+             ((ob1 !i64-vec) (i64-vec-set own-b i b))
+             ((oh1 !f64-vec) (f64-vec-set own-h i d2))
+             ((sb1 !i64-vec) (i64-vec-set sh-b i4 b))
+             ((sw1 !f64-vec) (f64-vec-set sh-w i4 1.0)))
+        (init-rest-owned vs nrms seg-b seg-f ns flip (fx+ i 1) nv t1 ob1 oh1 sb1 sw1))))
+
+  ;; Islands pass (rig.rt:674-712).
+  (def- islands-best-loop ((own-b &i64-vec) (own-h &f64-vec) (i i64) (nv i64) (best !f64-vec)) -> !f64-vec
+    (if (fx>= i nv)
+      best
+      (let* ((b (i64-vec-ref own-b i))
+             (h (f64-vec-ref own-h i))
+             (cur (f64-vec-ref best b)))
+        (islands-best-loop own-b own-h (fx+ i 1) nv
+          (if (f64< h cur) (f64-vec-set best b h) best)))))
+
+  ;; Islands BFS & heat pass (rig.rt:674-712) using flat sh-b/sh-w.
+  (def- islands-loop ((own-b &i64-vec) (best &f64-vec) (from &i64-vec) (pack &i64-vec) (nbr-off i64)
+                      (i i64) (nv i64) (hot !u8-vec) (qarr !i64-vec) (own-h !f64-vec)
+                      (sh-b !i64-vec) (sh-w !f64-vec)) -> (tuple u8-vec f64-vec i64-vec f64-vec)
+    (cond
+      ((fx>= i nv) (vec hot own-h sh-b sh-w))
+      ((fx= (u8-vec-ref hot i) 1)
+       (islands-loop own-b best from pack nbr-off (fx+ i 1) nv hot qarr own-h sh-b sh-w))
+      (t
+       (let* ((own (i64-vec-ref own-b i))
+              (d0 (f64-vec-ref own-h i))
+              ((h1 !u8-vec) (u8-vec-set hot i 1))
+              ((q1 !i64-vec) (i64-vec-set qarr 0 i)))
+         (islands-bfs-run own-b best from pack nbr-off i nv own 0 1 0 0 d0 h1 q1 own-h sh-b sh-w)))))
+
+  (def- islands-bfs-run ((own-b &i64-vec) (best &f64-vec) (from &i64-vec) (pack &i64-vec) (nbr-off i64)
+                         (i i64) (nv i64) (own i64) (k i64) (qlen i64) (e i64) (end i64) (min-d f64)
+                         (hot !u8-vec) (qarr !i64-vec) (own-h !f64-vec)
+                         (sh-b !i64-vec) (sh-w !f64-vec))
+    -> (tuple u8-vec f64-vec i64-vec f64-vec)
+    (cond
+      ((fx< e end)
+       (let ((j (i64-vec-ref pack (fx+ nbr-off e))))
+         (if (and (fx= (u8-vec-ref hot j) 0) (fx= (i64-vec-ref own-b j) own))
+           (let* (((h1 !u8-vec) (u8-vec-set hot j 1))
+                  ((q1 !i64-vec) (i64-vec-set qarr qlen j))
+                  (d1 (bm/fmin min-d (f64-vec-ref own-h j))))
+             (islands-bfs-run own-b best from pack nbr-off i nv own k (fx+ qlen 1) (fx+ e 1) end d1 h1 q1 own-h sh-b sh-w))
+           (islands-bfs-run own-b best from pack nbr-off i nv own k qlen (fx+ e 1) end min-d hot qarr own-h sh-b sh-w))))
+      ((fx< k qlen)
+       (let* ((u (i64-vec-ref qarr k))
+              (s0 (i64-vec-ref from u))
+              (s1 (i64-vec-ref from (fx+ u 1))))
+         (islands-bfs-run own-b best from pack nbr-off i nv own (fx+ k 1) qlen s0 s1 min-d hot qarr own-h sh-b sh-w)))
+      (t
+       (let* ((far (f64> min-d (f64* (f64-vec-ref best own) 2.0)))
+              (heat (if far 0.0005 0.5)))
+         (islands-apply-run own-b best from pack nbr-off i nv 0 qlen heat far hot qarr own-h sh-b sh-w)))))
+
+  (def- islands-apply-run ((own-b &i64-vec) (best &f64-vec) (from &i64-vec) (pack &i64-vec) (nbr-off i64)
+                           (i i64) (nv i64) (k i64) (qlen i64) (heat f64) (far bool)
+                           (hot !u8-vec) (qarr !i64-vec) (own-h !f64-vec)
+                           (sh-b !i64-vec) (sh-w !f64-vec))
+    -> (tuple u8-vec f64-vec i64-vec f64-vec)
+    (if (fx>= k qlen)
+      (islands-loop own-b best from pack nbr-off (fx+ i 1) nv hot qarr own-h sh-b sh-w)
+      (let* ((j (i64-vec-ref qarr k))
+             (deg (f64 (fx- (i64-vec-ref from (fx+ j 1)) (i64-vec-ref from j))))
+             (nh (f64/ (f64* deg heat) (f64+ (f64-vec-ref own-h j) 1.0e-18)))
+             ((oh1 !f64-vec) (f64-vec-set own-h j nh))
+             (j4 (fxshl j 2))
+             ((sb1 !i64-vec) (if far (i64-vec-set sh-b j4 0) sh-b))
+             ((sw1 !f64-vec) (if far (f64-vec-set sh-w j4 0.0) sh-w)))
+        (islands-apply-run own-b best from pack nbr-off i nv (fx+ k 1) qlen heat far hot qarr oh1 sb1 sw1))))
+
+  ;; Context for zero-allocation Gauss-Seidel heat diffusion.
+  (struct DiffCtx
+    (own-b i64-vec)
+    (own-h f64-vec)
+    (from i64-vec)
+    (pack i64-vec)
+    (nbr-off i64)
+    (nbr-w f64-vec)
+    (nv i64))
+
+  (def- mark-nbrs-hot ((pack &i64-vec) (nbr-off i64) (e i64) (end i64) (hot !u8-vec)) -> !u8-vec
+    (if (fx>= e end)
+      hot
+      (let ((j (i64-vec-ref pack (fx+ nbr-off e))))
+        (mark-nbrs-hot pack nbr-off (fx+ e 1) end (u8-vec-set hot j 1)))))
+
+  ;; Extract top-4 (b0..b3, w0..w3) in unboxed registers while zeroing heat[b]=0.0 in place (ZERO allocations).
+  (def- diffuse-collect-mask ((dc DiffCtx) (round i64) (i1 i64) (k i64) (s0 i64) (s1 i64)
+                              (stage i64) (mask i64) (base i64) (bit i64) (limit i64) (m1 i64) (m2 i64)
+                              (b0 i64) (b1 i64) (b2 i64) (b3 i64)
+                              (w0 f64) (w1 f64) (w2 f64) (w3 f64)
+                              (hot !u8-vec) (sh-b !i64-vec) (sh-w !f64-vec) (heat !f64-vec))
+    -> (tuple i64-vec f64-vec)
+    (cond
+      ((or (fx= mask 0) (fx>= bit limit))
+       (cond
+         ((and (fx= stage 0) (not (fx= m1 0)))
+          (diffuse-collect-mask dc round i1 k s0 s1 1 m1 48 0 48 0 m2 b0 b1 b2 b3 w0 w1 w2 w3 hot sh-b sh-w heat))
+         ((and (fx<= stage 1) (not (fx= m2 0)))
+          (diffuse-collect-mask dc round i1 k s0 s1 2 m2 96 0 32 0 0 b0 b1 b2 b3 w0 w1 w2 w3 hot sh-b sh-w heat))
+         (t
+          (let* ((sum (f64+ (f64+ w0 w1) (f64+ w2 w3)))
+                 (inv-s (f64/ 1.0 sum))
+                 (fw0 (f64* w0 inv-s)) (fw1 (f64* w1 inv-s)) (fw2 (f64* w2 inv-s)) (fw3 (f64* w3 inv-s))
+                 (k4 (fxshl k 2))
+                 (old-b0 (i64-vec-ref sh-b k4))
+                 (old-w0 (f64-vec-ref sh-w k4))
+                 (dw (f64- fw0 old-w0))
+                 (moved (or (f64> dw 0.001)
+                            (f64< dw -0.001)
+                            (not (fx= b0 old-b0))))
+                 ((sb1 !i64-vec) (i64-vec-set sh-b k4 b0))
+                 ((sb2 !i64-vec) (i64-vec-set sb1 (fx+ k4 1) b1))
+                 ((sb3 !i64-vec) (i64-vec-set sb2 (fx+ k4 2) b2))
+                 ((sb4 !i64-vec) (i64-vec-set sb3 (fx+ k4 3) b3))
+                 ((sw1 !f64-vec) (f64-vec-set sh-w k4 fw0))
+                 ((sw2 !f64-vec) (f64-vec-set sw1 (fx+ k4 1) fw1))
+                 ((sw3 !f64-vec) (f64-vec-set sw2 (fx+ k4 2) fw2))
+                 ((sw4 !f64-vec) (f64-vec-set sw3 (fx+ k4 3) fw3))
+                 ((hot1 !u8-vec) (u8-vec-set hot k 0))
+                 ((hot2 !u8-vec) (if moved (mark-nbrs-hot (diffctx-pack dc) (diffctx-nbr-off dc) s0 s1 hot1) hot1)))
+            (diffuse-sweep dc round i1 nil hot2 sb4 sw4 heat)))))
+      ((fx= (fxand mask 255) 0)
+       (diffuse-collect-mask dc round i1 k s0 s1 stage (fxshr mask 8) base (fx+ bit 8) limit m1 m2
+         b0 b1 b2 b3 w0 w1 w2 w3 hot sh-b sh-w heat))
+      ((fx= (fxand mask 1) 0)
+       (diffuse-collect-mask dc round i1 k s0 s1 stage (fxshr mask 1) base (fx+ bit 1) limit m1 m2
+         b0 b1 b2 b3 w0 w1 w2 w3 hot sh-b sh-w heat))
+      (t
+       (let* ((b (fx+ base bit))
+              (h (f64-vec-ref heat b))
+              ((ht1 !f64-vec) (f64-vec-set heat b 0.0)))
+         (cond
+           ((f64> h w0)
+            (diffuse-collect-mask dc round i1 k s0 s1 stage (fxshr mask 1) base (fx+ bit 1) limit m1 m2
+              b b0 b1 b2 h w0 w1 w2 hot sh-b sh-w ht1))
+           ((f64> h w1)
+            (diffuse-collect-mask dc round i1 k s0 s1 stage (fxshr mask 1) base (fx+ bit 1) limit m1 m2
+              b0 b b1 b2 w0 h w1 w2 hot sh-b sh-w ht1))
+           ((f64> h w2)
+            (diffuse-collect-mask dc round i1 k s0 s1 stage (fxshr mask 1) base (fx+ bit 1) limit m1 m2
+              b0 b1 b b2 w0 w1 h w2 hot sh-b sh-w ht1))
+           ((f64> h w3)
+            (diffuse-collect-mask dc round i1 k s0 s1 stage (fxshr mask 1) base (fx+ bit 1) limit m1 m2
+              b0 b1 b2 b w0 w1 w2 h hot sh-b sh-w ht1))
+           (t
+            (diffuse-collect-mask dc round i1 k s0 s1 stage (fxshr mask 1) base (fx+ bit 1) limit m1 m2
+              b0 b1 b2 b3 w0 w1 w2 w3 hot sh-b sh-w ht1)))))))
+
+  (def- diffuse-accum ((dc DiffCtx) (round i64) (i1 i64) (k i64) (s0 i64) (s1 i64) (e i64)
+                       (m0 i64) (m1 i64) (m2 i64)
+                       (hot !u8-vec) (sh-b !i64-vec) (sh-w !f64-vec) (heat !f64-vec))
+    -> (tuple i64-vec f64-vec)
+    (if (fx< e s1)
+      (let* ((j (i64-vec-ref (diffctx-pack dc) (fx+ (diffctx-nbr-off dc) e)))
+             (a (f64-vec-ref (diffctx-nbr-w dc) e))
+             (j4 (fxshl j 2))
+             (w0 (f64-vec-ref sh-w j4))
+             (b0 (fxand (i64-vec-ref sh-b j4) 127))
+             ((h1 !f64-vec) (if (f64> w0 0.0) (f64-vec-set heat b0 (f64+ (f64-vec-ref heat b0) (f64* w0 a))) heat))
+             (m0a (if (and (f64> w0 0.0) (fx< b0 48)) (fxor m0 (fxshl 1 b0)) m0))
+             (m1a (if (and (f64> w0 0.0) (fx>= b0 48) (fx< b0 96)) (fxor m1 (fxshl 1 (fx- b0 48))) m1))
+             (m2a (if (and (f64> w0 0.0) (fx>= b0 96)) (fxor m2 (fxshl 1 (fx- b0 96))) m2))
+             (w1 (f64-vec-ref sh-w (fx+ j4 1)))
+             (b1 (fxand (i64-vec-ref sh-b (fx+ j4 1)) 127))
+             ((h2 !f64-vec) (if (f64> w1 0.0) (f64-vec-set h1 b1 (f64+ (f64-vec-ref h1 b1) (f64* w1 a))) h1))
+             (m0b (if (and (f64> w1 0.0) (fx< b1 48)) (fxor m0a (fxshl 1 b1)) m0a))
+             (m1b (if (and (f64> w1 0.0) (fx>= b1 48) (fx< b1 96)) (fxor m1a (fxshl 1 (fx- b1 48))) m1a))
+             (m2b (if (and (f64> w1 0.0) (fx>= b1 96)) (fxor m2a (fxshl 1 (fx- b1 96))) m2a))
+             (w2 (f64-vec-ref sh-w (fx+ j4 2)))
+             (b2 (fxand (i64-vec-ref sh-b (fx+ j4 2)) 127))
+             ((h3 !f64-vec) (if (f64> w2 0.0) (f64-vec-set h2 b2 (f64+ (f64-vec-ref h2 b2) (f64* w2 a))) h2))
+             (m0c (if (and (f64> w2 0.0) (fx< b2 48)) (fxor m0b (fxshl 1 b2)) m0b))
+             (m1c (if (and (f64> w2 0.0) (fx>= b2 48) (fx< b2 96)) (fxor m1b (fxshl 1 (fx- b2 48))) m1b))
+             (m2c (if (and (f64> w2 0.0) (fx>= b2 96)) (fxor m2b (fxshl 1 (fx- b2 96))) m2b))
+             (w3 (f64-vec-ref sh-w (fx+ j4 3)))
+             (b3 (fxand (i64-vec-ref sh-b (fx+ j4 3)) 127))
+             ((h4 !f64-vec) (if (f64> w3 0.0) (f64-vec-set h3 b3 (f64+ (f64-vec-ref h3 b3) (f64* w3 a))) h3))
+             (m0d (if (and (f64> w3 0.0) (fx< b3 48)) (fxor m0c (fxshl 1 b3)) m0c))
+             (m1d (if (and (f64> w3 0.0) (fx>= b3 48) (fx< b3 96)) (fxor m1c (fxshl 1 (fx- b3 48))) m1c))
+             (m2d (if (and (f64> w3 0.0) (fx>= b3 96)) (fxor m2c (fxshl 1 (fx- b3 96))) m2c)))
+        (diffuse-accum dc round i1 k s0 s1 (fx+ e 1) m0d m1d m2d hot sh-b sh-w h4))
+      (diffuse-collect-mask dc round i1 k s0 s1 0 m0 0 0 48 m1 m2 0 0 0 0 0.0 0.0 0.0 0.0 hot sh-b sh-w heat)))
+
+  ;; Full 400-round zero-allocation Gauss-Seidel heat diffusion loop (mutating hot, sh-b, sh-w, heat in place).
+  (def- diffuse-sweep ((dc DiffCtx) (round i64) (i i64) (calm bool)
+                       (hot !u8-vec) (sh-b !i64-vec) (sh-w !f64-vec) (heat !f64-vec))
+    -> (tuple i64-vec f64-vec)
+    (let ((nv (diffctx-nv dc)))
+      (cond
+        ((fx>= round 400) (vec sh-b sh-w))
+        ((fx<= i 0)
+         (if calm
+           (vec sh-b sh-w)
+           (diffuse-sweep dc (fx+ round 1) nv t hot sh-b sh-w heat)))
+        (t
+         (let* ((i1 (fx- i 1))
+                (k (if (fx= (fxand round 1) 0) i1 (fx- (fx- nv 1) i1))))
+           (if (fx= (u8-vec-ref hot k) 0)
+             (diffuse-sweep dc round i1 calm hot sh-b sh-w heat)
+             (let* ((ob (fxand (i64-vec-ref (diffctx-own-b dc) k) 127))
+                    (oh (f64-vec-ref (diffctx-own-h dc) k))
+                    (from (diffctx-from dc))
+                    (s0 (i64-vec-ref from k))
+                    (s1 (i64-vec-ref from (fx+ k 1)))
+                    ((ht0 !f64-vec) (f64-vec-set heat ob oh))
+                    (m0-init (if (fx< ob 48) (fxshl 1 ob) 0))
+                    (m1-init (if (and (fx>= ob 48) (fx< ob 96)) (fxshl 1 (fx- ob 48)) 0))
+                    (m2-init (if (fx>= ob 96) (fxshl 1 (fx- ob 96)) 0)))
+               (diffuse-accum dc round i1 k s0 s1 s0 m0-init m1-init m2-init hot sh-b sh-w ht0))))))))
+
+  (def- copy-u8-arr ((dst !u8-vec) (src &u8-vec) (i i64) (n i64)) -> !u8-vec
+    (if (fx>= i n) dst (copy-u8-arr (u8-vec-set dst i (u8-vec-ref src i)) src (fx+ i 1) n)))
+
+  (def- copy-f64-arr ((dst !f64-vec) (src &f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) dst (copy-f64-arr (f64-vec-set dst i (f64-vec-ref src i)) src (fx+ i 1) n)))
+
+  (def- finalize-rest-loop ((vs (&vec bm/V3)) (nrms &f64-vec) (own-b &i64-vec) (own-h &f64-vec)
+                            (sh-b &i64-vec) (sh-w &f64-vec) (flip f64) (rig Rig) (i i64) (nv i64)
+                            (out (!vec Rest))) -> (!vec Rest)
+    (if (fx>= i nv)
+      out
+      (let* ((i4 (fxshl i 2))
+             (s0 (make-share
+                   (i64-vec-ref sh-b i4) (i64-vec-ref sh-b (fx+ i4 1))
+                   (i64-vec-ref sh-b (fx+ i4 2)) (i64-vec-ref sh-b (fx+ i4 3))
+                   (f64-vec-ref sh-w i4) (f64-vec-ref sh-w (fx+ i4 1))
+                   (f64-vec-ref sh-w (fx+ i4 2)) (f64-vec-ref sh-w (fx+ i4 3))))
+             (s1 (share-halve (share-even s0 0.01) rig))
+             (i3 (fx* i 3))
+             (n (bm/v3-scale (bm/v3-norm (bm/v3 (f64-vec-ref nrms i3) (f64-vec-ref nrms (fx+ i3 1)) (f64-vec-ref nrms (fx+ i3 2)))) flip))
+             (r (make-rest (vec-ref vs i) n (i64-vec-ref own-b i) (f64-vec-ref own-h i) nil s1)))
+        (finalize-rest-loop vs nrms own-b own-h sh-b sh-w flip rig (fx+ i 1) nv (vec-set out i r)))))
+
+  (def weights ((m bms/Mesh) (rig Rig)) -> (vec Rest)
+    (with-arena
+      (let* ((vs (bms/mesh-verts m))
+             (fs (bms/mesh-faces m))
+             (nv (vec-len vs))
+             (nf (vec-len fs))
+             (nb (vec-len (rig-bones rig))))
+        (if (or (fx= nv 0) (fx= nb 0))
+          (vec)
+          (let* (((nrm0 !f64-vec) (f64-vec-make (fx* nv 3) 0.0))
+                 (nd (accum-nrm-deg-inner fs vs 0 nf (vec) 0 0 0 0.0 0.0 0.0 0.0 (f64-vec-make 3 0.0) nrm0 (i64-vec-make (fx+ nv 1) 0)))
+                 (vol (at nd 0))
+                 (nrms (at nd 1))
+                 (deg0 (at nd 2))
+                 (from (prefix-sum-i64 (copy-i64-arr (i64-vec-make (fx+ nv 1) 0) deg0 0 (fx+ nv 1)) 0 nv))
+                 (nc (i64-vec-ref from nv))
+                 (nbr-off (fx+ nv 1))
+                 ((pack0 !i64-vec) (copy-i64-arr (i64-vec-make (fx+ nbr-off nc) 0) from 0 nbr-off))
+                 (pack (fill-nbrs-inner fs 0 nf (vec) 0 0 0 nbr-off pack0))
+                 (nbr-w (fill-nbr-weights vs from pack nbr-off 0 nv 0 0 (f64-vec-make nc 0.0)))
+                 (face-id (bb/opt-unwrap-or (rig-find rig "head" nil) (rig-root)))
+                 (segs (build-segments-loop rig (rig-bones rig) face-id 0 (fx* nb 2) nil))
+                 (ns (vec-len segs))
+                 (seg-b (pack-segs-b segs 0 ns (i64-vec-make ns 0)))
+                 (seg-f (pack-segs-f segs 0 ns (f64-vec-make (fxshl ns 3) 0.0)))
+                 (flip (if (f64< vol 0.0) -4.0 4.0))
+                 (nv4 (fxshl nv 2))
+                 (ow (init-rest-owned vs nrms seg-b seg-f ns flip 0 nv (f64-vec-make 2 0.0)
+                       (i64-vec-make nv 0) (f64-vec-make nv 0.0)
+                       (i64-vec-make nv4 0) (f64-vec-make nv4 0.0)))
+                 (own-b (at ow 0))
+                 (own-h0 (at ow 1))
+                 (sh-b0 (at ow 2))
+                 (sh-w0 (at ow 3))
+                 (best (islands-best-loop own-b own-h0 0 nv (f64-vec-make nb 1.0e300)))
+                 ((oh-copy !f64-vec) (copy-f64-arr (f64-vec-make nv 0.0) own-h0 0 nv))
+                 ((sb-copy !i64-vec) (copy-i64-arr (i64-vec-make nv4 0) sh-b0 0 nv4))
+                 ((sw-copy !f64-vec) (copy-f64-arr (f64-vec-make nv4 0.0) sh-w0 0 nv4))
+                 (isl (islands-loop own-b best from pack nbr-off 0 nv
+                        (u8-vec-make nv 0) (i64-vec-make nv 0) oh-copy sb-copy sw-copy))
+                 (hot-ro (at isl 0))
+                 (own-h (at isl 1))
+                 (sh-b1 (at isl 2))
+                 (sh-w1 (at isl 3))
+                 ((hot-mut !u8-vec) (copy-u8-arr (u8-vec-make nv 0) hot-ro 0 nv))
+                 ((sb-mut !i64-vec) (copy-i64-arr (i64-vec-make nv4 0) sh-b1 0 nv4))
+                 ((sw-mut !f64-vec) (copy-f64-arr (f64-vec-make nv4 0.0) sh-w1 0 nv4))
+                 (dc (make-diffctx own-b own-h from pack nbr-off nbr-w nv))
+                 (sh-final (diffuse-sweep dc 0 nv t hot-mut sb-mut sw-mut (f64-vec-make 128 0.0)))
+                 (dummy-r (make-rest (bm/v3-zero) (bm/v3-zero) 0 0.0 nil (share-none)))
+                 ((out (!vec Rest)) (vec-make nv dummy-r)))
+            (finalize-rest-loop vs nrms own-b own-h (at sh-final 0) (at sh-final 1) flip rig 0 nv out))))))
+
+  (def- bent-one-slot ((p bm/V3) (bs (&vec Bone)) (n i64) (b i64) (w f64) (o bm/V3)) -> bm/V3
+    (if (f64> w 0.0)
+      (let ((t0 (if (fx< b n) (bone-motion (vec-ref bs b)) (bone-half (vec-ref bs (fx- b n))))))
+        (bm/v3-add o (bm/v3-scale (bm/v3-sub (motion-moved t0 p) p) w)))
+      o))
+
+  (def rest-bent ((r Rest) (rig Rig)) -> bm/V3
+    (let* ((bs (rig-bones rig))
+           (n (vec-len bs))
+           (p (rest-pos r))
+           (s (rest-s r))
+           (o1 (bent-one-slot p bs n (share-b0 s) (share-w0 s) p))
+           (o2 (bent-one-slot p bs n (share-b1 s) (share-w1 s) o1))
+           (o3 (bent-one-slot p bs n (share-b2 s) (share-w2 s) o2)))
+      (bent-one-slot p bs n (share-b3 s) (share-w3 s) o3)))
+
+  (def- fill-bone-mat-one ((bm-arr !f64-vec) (off i64) (m Motion)) -> !f64-vec
+    (let* ((q (motion-q m))
+           (qw (quat-w q))
+           (qv (quat-v q))
+           (vx (bm/v3-x qv)) (vy (bm/v3-y qv)) (vz (bm/v3-z qv))
+           (by (motion-by m))
+           (d00 (f64* -2.0 (f64+ (f64* vy vy) (f64* vz vz))))
+           (m01 (f64* 2.0 (f64- (f64* vx vy) (f64* qw vz))))
+           (m02 (f64* 2.0 (f64+ (f64* vx vz) (f64* qw vy))))
+           (m10 (f64* 2.0 (f64+ (f64* vx vy) (f64* qw vz))))
+           (d11 (f64* -2.0 (f64+ (f64* vx vx) (f64* vz vz))))
+           (m12 (f64* 2.0 (f64- (f64* vy vz) (f64* qw vx))))
+           (m20 (f64* 2.0 (f64- (f64* vx vz) (f64* qw vy))))
+           (m21 (f64* 2.0 (f64+ (f64* vy vz) (f64* qw vx))))
+           (d22 (f64* -2.0 (f64+ (f64* vx vx) (f64* vy vy))))
+           ((a1 !f64-vec) (f64-vec-set bm-arr off d00))
+           ((a2 !f64-vec) (f64-vec-set a1 (fx+ off 1) m01))
+           ((a3 !f64-vec) (f64-vec-set a2 (fx+ off 2) m02))
+           ((a4 !f64-vec) (f64-vec-set a3 (fx+ off 3) (bm/v3-x by)))
+           ((a5 !f64-vec) (f64-vec-set a4 (fx+ off 4) m10))
+           ((a6 !f64-vec) (f64-vec-set a5 (fx+ off 5) d11))
+           ((a7 !f64-vec) (f64-vec-set a6 (fx+ off 6) m12))
+           ((a8 !f64-vec) (f64-vec-set a7 (fx+ off 7) (bm/v3-y by)))
+           ((a9 !f64-vec) (f64-vec-set a8 (fx+ off 8) m20))
+           ((a10 !f64-vec) (f64-vec-set a9 (fx+ off 9) m21))
+           ((a11 !f64-vec) (f64-vec-set a10 (fx+ off 10) d22)))
+      (f64-vec-set a11 (fx+ off 11) (bm/v3-z by))))
+
+  (def- fill-bone-mats-loop ((bs (&vec Bone)) (i i64) (n i64) (bm-arr !f64-vec)) -> !f64-vec
+    (if (fx>= i n)
+      bm-arr
+      (let* ((bn (vec-ref bs i))
+             ((a1 !f64-vec) (fill-bone-mat-one bm-arr (fx* i 12) (bone-motion bn)))
+             ((a2 !f64-vec) (fill-bone-mat-one a1 (fx* (fx+ i n) 12) (bone-half bn))))
+        (fill-bone-mats-loop bs (fx+ i 1) n a2))))
+
+  (def- mat-dx ((bm-arr &f64-vec) (b i64) (w f64) (px f64) (py f64) (pz f64)) -> f64
+    (if (f64> w 0.0)
+      (let ((o (fx* b 12)))
+        (f64* w (f64+ (f64+ (f64* (f64-vec-ref bm-arr o) px) (f64* (f64-vec-ref bm-arr (fx+ o 1)) py))
+                      (f64+ (f64* (f64-vec-ref bm-arr (fx+ o 2)) pz) (f64-vec-ref bm-arr (fx+ o 3))))))
+      0.0))
+
+  (def- mat-dy ((bm-arr &f64-vec) (b i64) (w f64) (px f64) (py f64) (pz f64)) -> f64
+    (if (f64> w 0.0)
+      (let ((o (fx+ (fx* b 12) 4)))
+        (f64* w (f64+ (f64+ (f64* (f64-vec-ref bm-arr o) px) (f64* (f64-vec-ref bm-arr (fx+ o 1)) py))
+                      (f64+ (f64* (f64-vec-ref bm-arr (fx+ o 2)) pz) (f64-vec-ref bm-arr (fx+ o 3))))))
+      0.0))
+
+  (def- mat-dz ((bm-arr &f64-vec) (b i64) (w f64) (px f64) (py f64) (pz f64)) -> f64
+    (if (f64> w 0.0)
+      (let ((o (fx+ (fx* b 12) 8)))
+        (f64* w (f64+ (f64+ (f64* (f64-vec-ref bm-arr o) px) (f64* (f64-vec-ref bm-arr (fx+ o 1)) py))
+                      (f64+ (f64* (f64-vec-ref bm-arr (fx+ o 2)) pz) (f64-vec-ref bm-arr (fx+ o 3))))))
+      0.0))
+
+  (def- bend-verts-mats-loop ((rest (&vec Rest)) (bm-arr &f64-vec) (i i64) (n i64) (out (!vec bm/V3))) -> (!vec bm/V3)
+    (if (fx>= i n)
+      out
+      (let* ((r (vec-ref rest i))
+             (p (rest-pos r))
+             (px (bm/v3-x p)) (py (bm/v3-y p)) (pz (bm/v3-z p))
+             (s (rest-s r))
+             (b0 (share-b0 s)) (b1 (share-b1 s)) (b2 (share-b2 s)) (b3 (share-b3 s))
+             (w0 (share-w0 s)) (w1 (share-w1 s)) (w2 (share-w2 s)) (w3 (share-w3 s))
+             (nx (f64+ px (f64+ (f64+ (mat-dx bm-arr b0 w0 px py pz) (mat-dx bm-arr b1 w1 px py pz))
+                                (f64+ (mat-dx bm-arr b2 w2 px py pz) (mat-dx bm-arr b3 w3 px py pz)))))
+             (ny (f64+ py (f64+ (f64+ (mat-dy bm-arr b0 w0 px py pz) (mat-dy bm-arr b1 w1 px py pz))
+                                (f64+ (mat-dy bm-arr b2 w2 px py pz) (mat-dy bm-arr b3 w3 px py pz)))))
+             (nz (f64+ pz (f64+ (f64+ (mat-dz bm-arr b0 w0 px py pz) (mat-dz bm-arr b1 w1 px py pz))
+                                (f64+ (mat-dz bm-arr b2 w2 px py pz) (mat-dz bm-arr b3 w3 px py pz))))))
+        (bend-verts-mats-loop rest bm-arr (fx+ i 1) n (vec-set out i (bm/v3 nx ny nz))))))
+
+  (def- rig-all-on-loop ((bs (&vec Bone)) (i i64) (n i64) (out (!vec Bone))) -> (!vec Bone)
+    (if (fx>= i n)
+      out
+      (rig-all-on-loop bs (fx+ i 1) n (vec-set out i (bone-with-on (vec-ref bs i) t)))))
+
+  (def bend ((m bms/Mesh) (key int) (rest (vec Rest)) (pose Rig)) -> (tuple bms/Mesh Bind)
+    (let* ((nv (vec-len (bms/mesh-verts m)))
+           (nr (vec-len rest))
+           (k (if (fx< nv nr) nv nr))
+           (bs (rig-bones pose))
+           (nb (vec-len bs))
+           (nvs (if (or (fx= k 0) (fx= nb 0))
+                  (bms/mesh-verts m)
+                  (let* ((mats (fill-bone-mats-loop bs 0 nb (f64-vec-make (fx* nb 24) 0.0)))
+                         ((out (!vec bm/V3)) (vec-make nv (bm/v3-zero))))
+                    (bend-verts-mats-loop rest mats 0 k out))))
+           (pose1 (if (fx= nb 0)
+                    pose
+                    (let (((out (!vec Bone)) (vec-make nb (vec-ref bs 0))))
+                      (rig-with-bones pose (rig-all-on-loop bs 0 nb out)))))
+           (m1 (bms/mesh-with-verts m nvs))
+           (b (make-bind key rest pose1 (mark-verts nvs 0))))
+      (vec m1 b)))
+
+  (def- rebind-rest-loop ((vs (&vec bm/V3)) (brest (&vec Rest)) (from &i64-vec) (last-r i64)
+                          (i i64) (n i64) (out (!vec Rest))) -> (!vec Rest)
+    (if (fx>= i n)
+      out
+      (let* ((fi0 (i64-vec-ref from i))
+             (fi (if (fx< fi0 last-r) fi0 last-r))
+             (r0 (vec-ref brest fi))
+             (r1 (make-rest (vec-ref vs i) (rest-nrm r0) (rest-own-b r0) (rest-own-h r0) (rest-hot r0) (rest-s r0))))
+        (rebind-rest-loop vs brest from last-r (fx+ i 1) n (vec-set out i r1)))))
+
+  (def rebind ((m bms/Mesh) (b Bind) (from i64-vec)) -> (tuple bms/Mesh Bind)
+    (let* ((vs (bms/mesh-verts m))
+           (brest (bind-rest b))
+           (nf (i64-vec-len from))
+           (nv (vec-len vs))
+           (n (if (fx< nf nv) nf nv))
+           (nbr (vec-len brest)))
+      (if (or (fx= n 0) (fx= nbr 0))
+        (vec m b)
+        (let* (((out (!vec Rest)) (vec-make n (vec-ref brest 0)))
+               (rest (rebind-rest-loop vs brest from (fx- nbr 1) 0 n out)))
+          (bend m (bind-key b) rest (bind-rig b))))))
+
+  ;; --------------------------------------------------------------------------
+  ;; Animation easing, Place, Path, MOVES, moved, stand (anim.rt:1-174)
+  ;; --------------------------------------------------------------------------
+
+  (def- bounce-val ((x f64)) -> f64
+    (let* ((d0 (f64- (f64* x 2.75) 0.0))
+           (b0 (bm/fmin 1.0 (f64+ (f64* d0 d0) 0.0)))
+           (d1 (f64- (f64* x 2.75) 1.5))
+           (b1 (bm/fmin b0 (f64+ (f64* d1 d1) 0.75)))
+           (d2 (f64- (f64* x 2.75) 2.25))
+           (b2 (bm/fmin b1 (f64+ (f64* d2 d2) 0.9375)))
+           (d3 (f64- (f64* x 2.75) 2.625)))
+      (bm/fmin b2 (f64+ (f64* d3 d3) 0.984375))))
+
+  (def shape ((name str) (x0 f64)) -> (bb/Opt f64)
+    (let* ((x (bm/fclamp x0 0.0 1.0))
+           (y (f64- 1.0 x)))
+      (cond
+        ((equal name "smooth") (bb/Some (f64* (f64* x x) (f64- 3.0 (f64* x 2.0)))))
+        ((equal name "linear") (bb/Some x))
+        ((equal name "hold") (bb/Some (f64-floor x)))
+        ((equal name "in") (bb/Some (f64* x x)))
+        ((equal name "out") (bb/Some (f64- 1.0 (f64* y y))))
+        ((equal name "spring") (bb/Some (f64- 1.0 (f64* (f64* (f64* y y) y) (bm/m-cos (f64* x 14.0))))))
+        ((equal name "bounce") (bb/Some (bounce-val x)))
+        (t (bb/None)))))
+
+  (struct Place (q Quat) (by bm/V3))
+
+  (def placed ((f Place) (p bm/V3)) -> bm/V3
+    (bm/v3-add (quat-turn (place-q f) p) (place-by f)))
+
+  ;; Centripetal Catmull-Rom spline (delegated to bob_math).
+  (def path-spline ((p (vec bm/V3)) (n i64) (closed bool)) -> (vec bm/V3)
+    (bm/spline p n closed))
+
+  (struct Path
+    (pts (vec bm/V3))
+    (ds f64-vec)
+    (len f64)
+    (closed bool))
+
+  (def- copy-v3-slice ((dst (!vec bm/V3)) (src (&vec bm/V3)) (i i64) (n i64)) -> (!vec bm/V3)
+    (if (fx>= i n) dst (copy-v3-slice (vec-set dst i (vec-ref src i)) src (fx+ i 1) n)))
+
+  (def- path-dedup-loop ((c (&vec bm/V3)) (i i64) (nc i64) (has-prev bool) (prev bm/V3)
+                         (acc-len f64) (pts-acc (list bm/V3)) (ds-acc (list f64)))
+    -> (tuple (list bm/V3) (list f64) f64)
+    (if (fx>= i nc)
+      (vec (reverse pts-acc) (reverse ds-acc) acc-len)
+      (let* ((q (vec-ref c i))
+             (d (if has-prev (bm/v3-len (bm/v3-sub q prev)) 1.0)))
+        (if (f64> d 0.0)
+          (let ((nl (if has-prev (f64+ acc-len d) 0.0)))
+            (path-dedup-loop c (fx+ i 1) nc t q nl (cons q pts-acc) (cons nl ds-acc)))
+          (path-dedup-loop c (fx+ i 1) nc has-prev prev acc-len pts-acc ds-acc)))))
+
+  (def- list-to-f64-fill ((out !f64-vec) (xs (list f64)) (i i64)) -> !f64-vec
+    (if (null xs) out (list-to-f64-fill (f64-vec-set out i (car xs)) (cdr xs) (fx+ i 1))))
+
+  (def- list-to-f64-vec ((xs (list f64))) -> f64-vec
+    (if (null xs) (f64-vec-make 0 0.0) (list-to-f64-fill (f64-vec-make (length xs) 0.0) xs 0)))
+
+  (def path-new ((points (vec bm/V3))) -> (bb/Opt Path)
+    (let ((np (vec-len points)))
+      (if (fx= np 0)
+        (bb/Some (make-path (vec) (f64-vec-make 0 0.0) 0.0 nil))
+        (let* ((closed (and (fx> np 3)
+                            (f64< (bm/v3-len (bm/v3-sub (vec-ref points 0) (vec-ref points (fx- np 1)))) 1.0e-6)))
+               (c0 (if closed
+                     (let (((out (!vec bm/V3)) (vec-make (fx- np 1) (bm/v3-zero))))
+                       (copy-v3-slice out points 0 (fx- np 1)))
+                     points))
+               (c1 (path-spline c0 16 closed))
+               (c2 (if closed
+                     (let* ((nc1 (vec-len c1))
+                            ((out (!vec bm/V3)) (vec-make (fx+ nc1 1) (bm/v3-zero)))
+                            ((c3 (!vec bm/V3)) (copy-v3-slice out c1 0 nc1)))
+                       (vec-set c3 nc1 (vec-ref points 0)))
+                     c1))
+               (dr (path-dedup-loop c2 0 (vec-len c2) nil (bm/v3-zero) 0.0 nil nil))
+               (pts (bb/list-to-vec (at dr 0)))
+               (ds (list-to-f64-vec (at dr 1)))
+               (plen (at dr 2)))
+          (if (and (fx> (vec-len pts) 1) (bb/f64-finite-p plen))
+            (bb/Some (make-path pts ds plen closed))
+            (bb/None))))))
+
+  (def- path-bsearch ((ds &f64-vec) (d f64) (lo i64) (hi i64)) -> i64
+    (if (fx<= (fx- hi lo) 1)
+      lo
+      (let ((mid (fxshr (fx+ lo hi) 1)))
+        (if (bm/f64<= (f64-vec-ref ds mid) d)
+          (path-bsearch ds d mid hi)
+          (path-bsearch ds d lo mid)))))
+
+  (def path-point ((pa Path) (d0 f64)) -> bm/V3
+    (let* ((plen (path-len pa))
+           (d (if (path-closed pa) (f64- d0 (f64* (f64-floor (f64/ d0 plen)) plen)) d0))
+           (ds (path-ds pa))
+           (pts (path-pts pa))
+           (lo (path-bsearch ds d 0 (fx- (vec-len pts) 1)))
+           (hi (fx+ lo 1))
+           (a (f64-vec-ref ds lo))
+           (b (f64-vec-ref ds hi)))
+      (bm/v3-lerp (vec-ref pts lo) (vec-ref pts hi) (f64/ (f64- d a) (f64- b a)))))
+
+  (def- path-heading ((pa Path) (d f64)) -> (tuple f64 f64)
+    (if (and (f64= d 0.0) (f64> d 1.0))
+      (path-heading pa d)
+      (let* ((h (f64* (path-len pa) 0.005))
+             (v (bm/v3-norm (bm/v3-sub (path-point pa (f64+ d h)) (path-point pa (f64- d h))))))
+        (vec (f64* (asin-ni (bm/fclamp (bm/v3-z v) -1.0 1.0)) (bm/rad2deg))
+             (f64* (atan2-ni (bm/v3-x v) (bm/f64-neg (bm/v3-y v))) (bm/rad2deg))))))
+
+  (def- wrapped-deg ((a f64)) -> f64
+    (f64- a (f64* (bm/f64-round (f64/ a 360.0)) 360.0)))
+
+  (def path-place ((pa Path) (d f64) (bank f64) (level bool)) -> Place
+    (if (fx= (vec-len (path-pts pa)) 0)
+      (make-place (quat-one) (bm/v3 0.0 (bm/f64-neg d) 0.0))
+      (let* ((hd (path-heading pa d))
+             (up (at hd 0))
+             (turn (at hd 1))
+             (h (f64* (path-len pa) 0.02))
+             (t-hi (at (path-heading pa (f64+ d h)) 1))
+             (t-lo (at (path-heading pa (f64- d h)) 1))
+             (bend (f64/ (f64* (wrapped-deg (f64- t-hi t-lo)) (bm/deg2rad)) (f64* h 2.0)))
+             (lean (f64* (bm/m-atan (f64/ (f64* (f64* bank bank) bend) 9.81)) (bm/rad2deg)))
+             (q (quat-mul (quat-euler (bm/v3 (if level 0.0 (bm/f64-neg up)) 0.0 turn))
+                          (quat-euler (bm/v3 0.0 lean 0.0)))))
+        (make-place q (path-point pa d)))))
+
+  ;; Ready-made motion table (anim.rt:125-132).
+  (def anim-once () -> i64 5)
+  (def move-count () -> i64 9)
+
+  (def move-name ((k i64)) -> str
+    (cond
+      ((fx= k 0) "walk")
+      ((fx= k 1) "run")
+      ((fx= k 2) "idle")
+      ((fx= k 3) "flap")
+      ((fx= k 4) "glide")
+      ((fx= k 5) "jump")
+      ((fx= k 6) "turn")
+      ((fx= k 7) "wave")
+      ((fx= k 8) "attack")
+      (t "")))
+
+  (def move-secs ((k i64)) -> f64
+    (cond
+      ((fx= k 0) 1.1)
+      ((fx= k 1) 0.7)
+      ((fx= k 2) 4.0)
+      ((fx= k 3) 0.5)
+      ((fx= k 4) 2.0)
+      ((fx= k 5) 1.3)
+      ((fx= k 6) 1.0)
+      ((fx= k 7) 2.0)
+      ((fx= k 8) 1.0)
+      (t 1.0)))
+
+  (def move-stride ((k i64)) -> f64
+    (cond
+      ((fx= k 0) 1.25)
+      ((fx= k 1) 2.4)
+      ((fx= k 2) 0.0)
+      ((fx= k 3) 2.5)
+      ((fx= k 4) 5.0)
+      (t 0.0)))
+
+  (def- kind-of-loop ((w str) (k i64)) -> (bb/Opt i64)
+    (cond
+      ((fx>= k 9) (bb/None))
+      ((bb/str-starts-with w (move-name k)) (bb/Some k))
+      (t (kind-of-loop w (fx+ k 1)))))
+
+  (def kind-of ((w str)) -> (bb/Opt i64)
+    (kind-of-loop w 0))
+
+  (def- moved-rig-loop ((bs (&vec Bone)) (f Place) (i i64) (n i64) (out (!vec Bone))) -> (!vec Bone)
+    (if (fx>= i n)
+      out
+      (let* ((b (vec-ref bs i))
+             (b1 (if (fx< (bone-up b) 0)
+                   (bone-with-q
+                     (bone-with-mv b (bm/v3-sub (placed f (bm/v3-add (bone-head b) (bone-mv b))) (bone-head b)))
+                     (quat-mul (place-q f) (bone-q b)))
+                   b)))
+        (moved-rig-loop bs f (fx+ i 1) n (vec-set out i b1)))))
+
+  (def moved ((r Rig) (f Place)) -> Rig
+    (let* ((bs (rig-bones r))
+           (n (vec-len bs)))
+      (if (fx= n 0)
+        r
+        (let (((out (!vec Bone)) (vec-make n (vec-ref bs 0))))
+          (rig-settle-rig (rig-with-bones r (moved-rig-loop bs f 0 n out)))))))
+
+  (def- foot-name ((k i64)) -> str
+    (let ((m (fxmod k 4)))
+      (cond ((fx= m 0) "foot_l") ((fx= m 1) "foot_r") ((fx= m 2) "hand_l") (t "hand_r"))))
+
+  (def- toes-name ((k i64)) -> str
+    (let ((m (fxmod k 4)))
+      (cond ((fx= m 0) "toes_l") ((fx= m 1) "toes_r") (t ""))))
+
+  (def stand ((r Rig) (k i64) (four bool) (up f64) (tip f64) (yaw f64) (size f64) (f Place)) -> Rig
+    (match (rig-find r (foot-name k) nil)
+      (bb/None r)
+      ((bb/Some i)
+       (let* ((b (rig-get r i))
+              (bh (bone-head b))
+              (bt (bone-tail b))
+              (back (if (f64< tip 0.0)
+                      (f64* (f64- (bm/v3-y bt) (bm/v3-y bh)) 0.4)
+                      (f64- (bm/v3-y bh) (bm/v3-y bt))))
+              (s (bm/m-sin (bm/deg tip)))
+              (c (bm/m-cos (bm/deg tip)))
+              (to (bm/v3 (bm/v3-x bh)
+                    (f64- (f64- (f64+ (bm/v3-y bh) (f64* back c)) (f64* (bm/v3-z bh) s)) back)
+                    (f64+ (f64+ (f64* back s) (f64* (bm/v3-z bh) c)) (f64* up size))))
+              (q (quat-mul (place-q f) (quat-euler (bm/v3 0.0 0.0 yaw))))
+              (d (quat-turn q (bm/v3 0.0 -1.0 0.0)))
+              (inf (f64/ 1.0 0.0))
+              (pole (if four
+                      (bm/v3-splat inf)
+                      (quat-turn q (bm/v3 (f64/ (f64* (bm/v3-x bh) 0.9) size) -1.0 0.0))))
+              (turn (bm/v3 tip 0.0 (f64* (atan2-ni (bm/v3-x d) (bm/f64-neg (bm/v3-y d))) (bm/rad2deg))))
+              (r1 (at (rig-reach r i (bm/v3-add (quat-turn q to) (place-by f)) pole turn) 0))
+              (tn (toes-name k))
+              (r2 (if (fx= (len tn) 0)
+                    r1
+                    (match (rig-find r1 tn nil)
+                      (bb/None r1)
+                      ((bb/Some ti)
+                       (let* ((tb (rig-get r1 ti))
+                              (ang (f64* (bm/fmax tip 0.0) (if (f64> up 0.0) -0.5 -1.0))))
+                         (rig-set-bone r1 ti (bone-with-q tb (quat-mul (bone-q tb) (quat-euler (bm/v3 ang 0.0 0.0)))))))))))
+         (rig-settle-rig r2)))))
+
+  ;; --------------------------------------------------------------------------
+  ;; Spring / Tip / Swing secondary motion (anim.rt:175-273)
+  ;; --------------------------------------------------------------------------
+
+  (struct Spring
+    (hz f64)
+    (damp f64)
+    (sag bm/V3)
+    (radius f64)
+    (bend f64)
+    (slide bool))
+
+  (struct Tip
+    (does i64)
+    (was bm/V3)
+    (off bm/V3)
+    (v bm/V3)
+    (pace bm/V3))
+
+  (def tip-zero () -> Tip
+    (make-tip 0 (bm/v3-zero) (bm/v3-zero) (bm/v3-zero) (bm/v3-zero)))
+
+  (struct Swing
+    (line i64)
+    (clip i64)
+    (step i64)
+    (b (vec Tip)))
+
+  (def- spring-collide-loop ((r Rig) (tips (&vec Tip)) (o i64) (nt i64) (rad f64) (x bm/V3)) -> bm/V3
+    (if (fx>= o nt)
+      x
+      (let ((tb (vec-ref tips o)))
+        (if (fx= (tip-does tb) 2)
+          (let* ((p (rig-posed r o 0.0))
+                 (l (bm/v3-sub (rig-posed r o 1.0) p))
+                 (u (bm/fclamp (f64/ (bm/v3-dot (bm/v3-sub x p) l) (bm/v3-len2 l)) 0.0 1.0))
+                 (near (bm/v3-add p (bm/v3-scale l u)))
+                 (d (bm/v3-sub x near))
+                 (x1 (if (f64< (bm/v3-len d) rad)
+                       (bm/v3-add near (bm/v3-scale (bm/v3-norm d) rad))
+                       x)))
+            (spring-collide-loop r tips (fx+ o 1) nt rad x1))
+          (spring-collide-loop r tips (fx+ o 1) nt rad x)))))
+
+  (def- copy-tips-arr ((dst (!vec Tip)) (src (&vec Tip)) (i i64) (n i64)) -> (!vec Tip)
+    (if (fx>= i n) dst (copy-tips-arr (vec-set dst i (vec-ref src i)) src (fx+ i 1) n)))
+
+  (def- spring-swing-loop ((sp Spring) (r Rig) (tips (!vec Tip)) (step i64) (h f64)
+                           (jump bool) (last bool) (a f64) (wd f64) (e f64) (c f64) (sn f64)
+                           (i i64) (nb i64)) -> (tuple Rig (vec Tip))
+    (if (fx>= i nb)
+      (vec r tips)
+      (let* ((tip0 (vec-ref tips i))
+             (up (bone-up (rig-get r i)))
+             (inherit (and (not (fx= (tip-does tip0) 1))
+                           (fx>= up 0)
+                           (fx= (tip-does (vec-ref tips up)) 1)))
+             (active (or (fx= (tip-does tip0) 1) inherit)))
+        (if (not active)
+          (spring-swing-loop sp r tips step h jump last a wd e c sn (fx+ i 1) nb)
+          (let* ((tip1 (if inherit
+                         (make-tip 1 (tip-was tip0) (tip-off tip0) (tip-v tip0) (tip-pace tip0))
+                         tip0))
+                 ((tips1 (!vec Tip)) (if inherit (vec-set tips i tip1) tips))
+                 (head (rig-posed r i 0.0))
+                 (to (rig-posed r i 1.0))
+                 (pace (if (and (fx> step 0) (not jump) (f64> h 0.0))
+                         (bm/v3-scale (bm/v3-sub to (tip-was tip1)) (f64/ 1.0 h))
+                         (tip-pace tip1)))
+                 (v (if (fx= step 1) (bm/v3-zero) (bm/v3-sub (tip-v tip1) pace)))
+                 (sag (spring-sag sp))
+                 (y (bm/v3-sub (tip-off tip1) sag))
+                 (q (bm/v3-scale (bm/v3-add v (bm/v3-scale y a)) (f64/ 1.0 wd)))
+                 (y1 (bm/v3-scale (bm/v3-add (bm/v3-scale y c) (bm/v3-scale q sn)) e))
+                 (nv (bm/v3-add (bm/v3-sub (bm/v3-scale (bm/v3-sub (bm/v3-scale q c) (bm/v3-scale y sn)) (f64* e wd))
+                                           (bm/v3-scale y1 a))
+                                pace))
+                 (x0 (bm/v3-add (bm/v3-add to y1) sag))
+                 (x1 (spring-collide-loop r tips1 0 nb (spring-radius sp) x0))
+                 (blen (bm/v3-len (bm/v3-sub to head)))
+                 (x2 (if (not (spring-slide sp))
+                       (bm/v3-add head (bm/v3-scale (bm/v3-norm (bm/v3-sub x1 head)) blen))
+                       x1))
+                 (tip2 (make-tip 1 to (bm/v3-sub x2 to) nv pace))
+                 ((tips2 (!vec Tip)) (if last tips1 (vec-set tips1 i tip2)))
+                 (x3 (if (not (spring-slide sp))
+                       (let* ((n (bm/v3-norm (bm/v3-sub to head)))
+                              (d (bm/v3-norm (bm/v3-sub x2 head)))
+                              (dn (bm/v3-dot d n))
+                              (side (bm/v3-sub d (bm/v3-scale n dn)))
+                              (f (atan2-ni (bm/v3-len side) dn))
+                              (fb (f64/ f (spring-bend sp)))
+                              (f1 (f64/ f (f64sqrt (f64+ 1.0 (f64* fb fb))))))
+                         (bm/v3-add head
+                           (bm/v3-scale (bm/v3-add (bm/v3-scale n (bm/m-cos f1))
+                                                   (bm/v3-scale (bm/v3-norm side) (bm/m-sin f1)))
+                                        blen)))
+                       x2))
+                 (r1 (rig-settle-rig (rig-aim r i x3 (spring-slide sp)))))
+            (spring-swing-loop sp r1 tips2 step h jump last a wd e c sn (fx+ i 1) nb))))))
+
+  (def spring-swing ((sp Spring) (r Rig) (sw Swing) (h f64) (jump bool) (last bool)) -> (tuple Rig Swing)
+    (let* ((nb (vec-len (rig-bones r)))
+           (w (f64* (spring-hz sp) (bm/tau)))
+           (dp (spring-damp sp))
+           (a (f64* dp w))
+           (wd (f64* w (f64sqrt (f64- 1.0 (f64* dp dp)))))
+           (e (bm/m-exp (f64* (bm/f64-neg a) h)))
+           (c (bm/m-cos (f64* wd h)))
+           (sn (bm/m-sin (f64* wd h)))
+           (tb (swing-b sw))
+           (nt (vec-len tb)))
+      (if (or (fx= nb 0) (fx< nt nb))
+        (vec r sw)
+        (let* (((tips0 (!vec Tip)) (copy-tips-arr (vec-make nt (tip-zero)) tb 0 nt))
+               (sr (spring-swing-loop sp r tips0 (swing-step sw) h jump last a wd e c sn 0 nb))
+               (nstep (if last (swing-step sw) (fx+ (swing-step sw) 1))))
+          (vec (at sr 0) (make-swing (swing-line sw) (swing-clip sw) nstep (at sr 1)))))))
+
+  ;; --------------------------------------------------------------------------
+  ;; Rigid-plus-scale motion detection (anim.rt:275-357)
+  ;; --------------------------------------------------------------------------
+
+  (struct Moved
+    (q Quat)
+    (s bm/V3)
+    (by bm/V3))
+
+  (def moved-of ((m Moved) (p bm/V3)) -> bm/V3
+    (bm/v3-add (quat-turn (moved-q m) (bm/v3-hadamard p (moved-s m))) (moved-by m)))
+
+  (def moved-same ((a Moved) (b Moved)) -> bool
+    (and (quat-eq (moved-q a) (moved-q b))
+         (v3-eq (moved-s a) (moved-s b))
+         (v3-eq (moved-by a) (moved-by b))))
+
+  (def- farthest-loop ((rest (&vec bm/V3)) (a bm/V3) (k i64) (e bm/V3) (i i64) (n i64)
+                       (best-i i64) (best-w f64)) -> (tuple i64 f64)
+    (if (fx>= i n)
+      (vec best-i best-w)
+      (let* ((d (bm/v3-sub (vec-ref rest i) a))
+             (w (cond
+                  ((fx= k 0) (bm/v3-len d))
+                  ((fx= k 1) (bm/v3-len (bm/v3-cross d e)))
+                  (t (bm/fabs (bm/v3-dot d e))))))
+        (if (f64> w (f64* best-w 1.000001))
+          (farthest-loop rest a k e (fx+ i 1) n i w)
+          (farthest-loop rest a k e (fx+ i 1) n best-i best-w)))))
+
+  (def- mixed3 ((f0 bm/V3) (f1 bm/V3) (f2 bm/V3) (x f64) (y f64) (z f64)) -> bm/V3
+    (bm/v3-add (bm/v3-add (bm/v3-scale f0 x) (bm/v3-scale f1 y)) (bm/v3-scale f2 z)))
+
+  (def- quat-of-basis ((x bm/V3) (y bm/V3) (z bm/V3)) -> Quat
+    (if (and (f64= (bm/v3-x x) 0.0) (f64> (bm/v3-x x) 1.0))
+      (quat-of-basis x y z)
+      (let* ((m00 (bm/v3-x x)) (m01 (bm/v3-x y)) (m02 (bm/v3-x z))
+             (m10 (bm/v3-y x)) (m11 (bm/v3-y y)) (m12 (bm/v3-y z))
+             (m20 (bm/v3-z x)) (m21 (bm/v3-z y)) (m22 (bm/v3-z z))
+             (tr (f64+ (f64+ m00 m11) m22))
+             (raw (cond
+                    ((f64> tr 0.0)
+                     (let ((s (f64* (f64sqrt (f64+ tr 1.0)) 2.0)))
+                       (vec (f64/ (f64- m21 m12) s) (f64/ (f64- m02 m20) s) (f64/ (f64- m10 m01) s) (f64* 0.25 s))))
+                    ((and (f64> m00 m11) (f64> m00 m22))
+                     (let ((s (f64* (f64sqrt (f64- (f64- (f64+ 1.0 m00) m11) m22)) 2.0)))
+                       (vec (f64* 0.25 s) (f64/ (f64+ m01 m10) s) (f64/ (f64+ m02 m20) s) (f64/ (f64- m21 m12) s))))
+                    ((f64> m11 m22)
+                     (let ((s (f64* (f64sqrt (f64- (f64- (f64+ 1.0 m11) m00) m22)) 2.0)))
+                       (vec (f64/ (f64+ m01 m10) s) (f64* 0.25 s) (f64/ (f64+ m12 m21) s) (f64/ (f64- m02 m20) s))))
+                    (t
+                     (let ((s (f64* (f64sqrt (f64- (f64- (f64+ 1.0 m22) m00) m11)) 2.0)))
+                       (vec (f64/ (f64+ m02 m20) s) (f64/ (f64+ m12 m21) s) (f64* 0.25 s) (f64/ (f64- m10 m01) s))))))
+             (qx (at raw 0)) (qy (at raw 1)) (qz (at raw 2)) (qw (at raw 3))
+             (l (f64sqrt (f64+ (f64+ (f64+ (f64* qx qx) (f64* qy qy)) (f64* qz qz)) (f64* qw qw)))))
+        (if (f64> l 0.0)
+          (make-quat (f64/ qw l) (bm/v3 (f64/ qx l) (f64/ qy l) (f64/ qz l)))
+          (quat-one)))))
+
+  (def- motion-verify-loop ((m Moved) (rest (&vec bm/V3)) (now (&vec bm/V3)) (tol f64) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((bm/f64<= (bm/v3-len (bm/v3-sub (moved-of m (vec-ref rest i)) (vec-ref now i))) tol)
+       (motion-verify-loop m rest now tol (fx+ i 1) n))
+      (t nil)))
+
+  (def- v3-len-ni ((a bm/V3)) -> f64
+    (if (and (f64= (bm/v3-x a) 0.0) (f64> (bm/v3-x a) 1.0)) (v3-len-ni a) (bm/v3-len a)))
+
+  (def- v3-norm-ni ((a bm/V3)) -> bm/V3
+    (if (and (f64= (bm/v3-x a) 0.0) (f64> (bm/v3-x a) 1.0)) (v3-norm-ni a) (bm/v3-norm a)))
+
+  (def- v3-scale-ni ((a bm/V3) (s f64)) -> bm/V3
+    (if (and (f64= s 0.0) (f64> s 1.0)) (v3-scale-ni a s) (bm/v3-scale a s)))
+
+  (def- v3-cross-ni ((a bm/V3) (b bm/V3)) -> bm/V3
+    (if (and (f64= (bm/v3-x a) 0.0) (f64> (bm/v3-x a) 1.0)) (v3-cross-ni a b) (bm/v3-cross a b)))
+
+  (def motion ((rest (vec bm/V3)) (now (vec bm/V3))) -> (bb/Opt Moved)
+    (let ((n (vec-len rest)))
+      (if (or (fx= n 0) (not (fx= n (vec-len now))))
+        (bb/None)
+        (let* ((a (vec-ref rest 0))
+               (fa (vec-ref now 0))
+               (r0 (farthest-loop rest a 0 a 0 n 0 0.0))
+               (i (at r0 0)) (size (at r0 1))
+               (c (bm/v3-sub (vec-ref rest i) a))
+               (r1 (farthest-loop rest a 1 (v3-norm-ni c) 0 n 0 0.0))
+               (j (at r1 0)) (far (at r1 1)))
+          (if (not (f64> far (f64* size 1.0e-6)))
+            (bb/None)
+            (let* ((e1 (bm/v3-sub (vec-ref rest j) a))
+                   (normal (v3-cross-ni c e1))
+                   (r2 (farthest-loop rest a 2 (v3-norm-ni normal) 0 n 0 0.0))
+                   (k (at r2 0)) (deep (at r2 1))
+                   (f0 (bm/v3-sub (vec-ref now i) fa))
+                   (f1 (bm/v3-sub (vec-ref now j) fa))
+                   (flat (not (f64> deep (f64* size 1.0e-6))))
+                   (e2 (if flat normal (bm/v3-sub (vec-ref rest k) a)))
+                   (f2 (if flat (v3-scale-ni (v3-cross-ni f0 f1) (f64/ size (v3-len-ni f0))) (bm/v3-sub (vec-ref now k) fa)))
+                   (vol (f64/ 1.0 (bm/v3-dot e2 normal)))
+                   (g0 (v3-scale-ni (v3-cross-ni e1 e2) vol))
+                   (g1 (v3-scale-ni (v3-cross-ni e2 c) vol))
+                   (g2 (v3-scale-ni normal vol))
+                   (x (mixed3 f0 f1 f2 (bm/v3-x g0) (bm/v3-x g1) (bm/v3-x g2)))
+                   (y (mixed3 f0 f1 f2 (bm/v3-y g0) (bm/v3-y g1) (bm/v3-y g2)))
+                   (z (mixed3 f0 f1 f2 (bm/v3-z g0) (bm/v3-z g1) (bm/v3-z g2)))
+                   (sx (v3-len-ni x)) (sy (v3-len-ni y))
+                   (sz0 (v3-len-ni z))
+                   (sz (if (f64< (bm/v3-dot (v3-cross-ni x y) z) 0.0) (bm/f64-neg sz0) sz0))
+                   (s (bm/v3 sx sy sz))
+                   (q (quat-of-basis (v3-scale-ni x (f64/ 1.0 sx)) (v3-scale-ni y (f64/ 1.0 sy)) (v3-scale-ni z (f64/ 1.0 sz))))
+                   (m (make-moved q s (bm/v3-sub fa (quat-turn q (bm/v3-hadamard a s))))))
+              (if (motion-verify-loop m rest now (f64* (v3-len-ni f0) 1.0e-5) 0 n)
+                (bb/Some m)
+                (bb/None))))))))
+
+  ;; --------------------------------------------------------------------------
+  ;; Built-in skeleton preset definitions (lines.txt:1-3) & gait script (anim.txt)
+  ;; --------------------------------------------------------------------------
+
+  ;; 0=biped, 1=bird, 2=quadruped (Bob-Pipe list syntax matching ref/bob/src/lines.txt).
+  (def skeleton-preset-src ((kind i64)) -> str
+    (cond
+      ((fx= kind 0)
+       "[('hips',(0,0,.5),(0,0,.575)),('spine',0,(0,0,.67),'hips'),('chest',0,(0,0,.8),'spine'),('neck',(0,.012,.815),(0,0,.872),'chest'),('head',0,(0,-.012,1),'neck'),('shoulder_l',(.02,0,.805),(.105,0,.818),'chest'),('arm_l',0,(.225,.004,.676),'shoulder_l'),('forearm_l',0,(.313,-.01,.559),'arm_l'),('hand_l',0,(.34,-.018,.514),'forearm_l'),('fingers_l',0,(.366,-.024,.468),'hand_l'),('thigh_l',(.05,0,.525),(.052,-.004,.285),'hips'),('shin_l',0,(.054,.006,.045),'thigh_l'),('foot_l',0,(.056,-.075,.014),'shin_l'),('toes_l',0,(.057,-.11,.012),'foot_l')]")
+      ((fx= kind 1)
+       "[('body',(0,.08,0),(0,-.08,.01)),('neck',0,(0,-.13,.035),'body'),('head',0,(0,-.2,.04),'neck'),('tail',(0,.08,0),(0,.24,0),'body'),('wing_l',(.03,-.05,.02),(.16,-.07,.022),'body'),('forewing_l',0,(.32,-.05,.022),'wing_l'),('wingtip_l',0,(.5,.01,.02),'forewing_l'),('thigh_l',(.025,.03,-.02),(.028,.02,-.065),'body'),('shin_l',0,(.028,.045,-.105),'thigh_l'),('foot_l',0,(.028,0,-.125),'shin_l')]")
+      ((fx= kind 2)
+       "[('hips',(0,.46,.82),(0,.26,.84)),('spine',0,(0,-.1,.82),'hips'),('chest',0,(0,-.44,.84),'spine'),('neck',0,(0,-.68,1.1),'chest'),('head',0,(0,-.98,1.04),'neck'),('tail',(0,.47,.84),(0,.68,.76),'hips'),('tail2',0,(0,.82,.56),'tail'),('arm_l',(.1,-.42,.68),(.1,-.34,.46),'chest'),('forearm_l',0,(.1,-.37,.2),'arm_l'),('hand_l',0,(.1,-.38,.05),'forearm_l'),('thigh_l',(.1,.4,.74),(.1,.3,.46),'hips'),('shin_l',0,(.1,.48,.24),'thigh_l'),('foot_l',0,(.1,.45,.05),'shin_l')]")
+      (t "")))
+
+  ;; Built-in procedural cycle script matching ref/bob/src/anim.txt verbatim.
+  (def anim-script () -> str
+    "def _ft(n,g,u=n%1,q=max(u-g[0],0)/max(1-g[0],1e-9))=[g[4]*sin(rad(180*q)),keys(u,[(0,-g[2]),(.1,0),(.55*g[0],0),(g[0],g[3]),(.05*g[0]+.95,-g[2])]),0,g[1]*(g[0]/2-u+ease(q))]\ndef _go(g,w=2*rad(180)*_n,v=w-rad(180)*g[0],k=_s*g[8],c=k*cos(w),m=k*cos(v),b=_s*cos(2*v),l=g[11],A=_s*g[9]*cos(w),p=bone(_r,'arm_l'),q=bone(_r,'forearm_l'),H=deg(atan2(q[0]-p[0],p[2]-q[2]))-13,M=(m*g[7]*_L,0,(b*g[6]-g[5])*_L))=[pose(_r,hips=(0,-m,-2*c),spine=(0,m,1.5*c),chest=(0,0,2*c),neck=(-b/2,0,-c),tail=(0,0,6*m),move=M),0,_ft(_n,g),_ft(_n+.5,g),_ft(_n-g[12],g),_ft(_n+.5-g[12],g)] if bone(_r,'hand_l')[2]<_L else [pose(_r,[x for d,z in (('_l',1),('_r',-1)) for x in [('shoulder'+d,(0,4*z,0)),('arm'+d,(A*z,0,0)),('arm'+d,(0,H*z,0)),('forearm'+d,(A*z/2-g[10],0,0)),('hand'+d,(-8,0,0)),('fingers'+d,(0,22*z,0))]],hips=(3*l,-3.5*m,-6*c),spine=(l,3*m,5*c),chest=(2*l+b/2,2*m,8*c),neck=(-3*l-b/2,-m,-4*c),head=(-2*l,0,-4*c),move=M),0,_ft(_n,g),_ft(_n+.5,g)]\ndef _walk()=_go([.6,1.25,20,48,.045,.05,.02,.027,1,27,24,1,.75])\ndef _run()=_go([.36,2.4,6,52,.26,.06,-.04,.01,1.5,38,88,4,.5])\ndef _idle(_n=_n,_s=_s)=_go([1,0,0,0,0,.016,.008,.05,.5,4,12,0,0])\ndef _b(d,k)=k*sin(rad(360*_n-d))\ndef _flap(k=_s)=[pose(_r,[x for d,z in (('_l',1),('_r',-1)) for x in [('wing'+d,(_b(0,9*k),-z*(36*k*cos(rad(360*_n))+6),z*4*(_b(10,k)-k))),('forewing'+d,(_b(20,4*k),z*(9-_b(25,17*k)),z*5*(k-_b(20,k)))),('wingtip'+d,(_b(50,7*k),z*(8-_b(50,24*k)),z*11*(k-_b(40,k)))),('thigh'+d,(-60,0,0))]],body=(_b(30,2*k),0,0),neck=(_b(30,-1.5*k),0,0),tail=(_b(100,7*k),0,0),move=(0,0,_b(15,-.016*k*_L))),0]\ndef _glide()=_flap(.08*_s)\ndef _jump(c=_s*keys(_n,[(0,0),(.22,1),(.36,0),(.62,.15),(.76,.7),(1,0)]),e=_s*keys(_n,[(0,0),(.22,-45),(.42,125),(.64,60),(.78,-10),(1,0)]),f=[_s*keys(_n,[(.34,0),(.5,.46,'out'),(.66,0,'in')]),_s*keys(_n,[(.24,0),(.35,50),(.5,30),(.64,-6),(.7,0)]),0,0])=[pose(_idle(0,1)[0],hips=28*c,spine=12*c,chest=8*c,neck=-24*c,arm_l=e,arm_r=e,forearm_l=25*c,forearm_r=25*c,move=(0,.12*_L*c,_s*_L*keys(_n,[(0,0),(.22,-.3),(.34,.04,'in'),(.5,.4,'out'),(.66,.02,'in'),(.76,-.2,'out'),(1,0)]))),0,f,f]\ndef _turn(b=_s*keys(_n,[(.05,0),(.35,1),(.9,0)]))=[pose(_idle(0,1)[0],chest=(0,0,10*b),head=(0,0,22*b),move=(0,0,-.03*_L*b)),90*_s*keys(_n,[(.08,0),(.85,1)])]+[[keys(_n,[(a,0),(a+.2,.09),(a+.4,0)]),0,90*_s*keys(_n,[(a,0),(a+.4,1)]),0] for a in (.1,.45)]\ndef _wave(a=_s*keys(_n,[(0,0),(.22,1),(.8,1),(1,0)]),w=a*sin(rad(1080*_n)))=[pose(_idle(0,1)[0],chest=(0,-3*a,0),head=(0,-6*a,-6*a),arm_r=(0,72*a,0),forearm_r=(0,78*a+20*w,0),hand_r=(0,10*w,0)),0,[0,0,0,0],[0,0,0,0]]\ndef _attack(a=_s*keys(_n,[(0,0),(.28,-1),(.36,-1.1),(.52,1,'in'),(.64,1.15,'out'),(1,0)]),g=_s*keys(_n,[(.32,0),(.48,1),(.68,1),(.95,0)]))=_cut([pose(_idle(0,1)[0],hips=(5*g,0,14*a),spine=(6*g,0,9*a),chest=(5*g-3*a,0,20*a),head=(-10*g,0,-34*a),shoulder_r=(0,12*max(0,-a),0),arm_l=-25*g+12*a,forearm_l=(35*abs(a),0,0),move=(0,-.17*_L*g,-.05*_L*max(g,-a/2))),0,[keys(_n,[(.3,0),(.38,.08),(.47,0),(.7,0),(.82,.07),(.95,0)]),0,0,.42*g],[0,24*g,0,0]])\ndef _cut(o,p=o[0],s=bone(p,'arm_r'),h=bone(p,'hand_r'),e=bone(_r,'arm_r'),f=bone(_r,'forearm_r'),k=bone(_r,'hand_r'),l=sqrt(sum([(f[i]-e[i])**2 for i in (0,1,2)]))+sqrt(sum([(f[i]-k[i])**2 for i in (0,1,2)])),z=max(l,1e-9),r=[(h[i]-s[i])/z for i in (0,1,2)],d=lerp(r,keys(_n,[(0,r),(.12,(-.55,-.35,-.1)),(.28,(-.85,0,.4)),(.36,(-.86,.06,.45)),(.44,(-.5,-.85,.15),'in'),(.54,(.5,-.72,-.38),'linear'),(.66,(.58,-.62,-.5),'out'),(.84,(-.05,-.62,-.6)),(1,r)]),_s))=[pose(reach(p,'hand_r',(s[0]+z*d[0],s[1]+z*d[1],s[2]+z*d[2]),bend=(-.6,.5,-.7)),hand_r=(_s*keys(_n,[(.1,0),(.3,50),(.36,40),(.52,100,'in'),(.66,115,'out'),(1,0)]),0,_s*keys(_n,[(0,0),(.1,-50),(.4,-55),(.52,-25),(.8,-25),(1,0)]))),o[1],o[2],o[3]] if l else o\n"))

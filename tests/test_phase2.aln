@@ -1,0 +1,258 @@
+;;; test_phase2.aln -- Pure Alien unit tests for Phase 2 modules of bob-alien.
+;;; Covers bob_csg_geom, bob_csg, bob_ops_mod, and bob_ops_extra.
+
+(import bob_base :as bb)
+(import bob_math :as bm)
+(import bob_mesh :as bms)
+(import bob_ops_prim :as bop)
+(import bob_csg_geom :as cg)
+(import bob_csg :as csg)
+(import bob_ops_mod :as bmod)
+(import bob_ops_extra :as bex2)
+
+(def- abs-f ((x f64)) -> f64
+  (if (f64< x 0.0) (f64- 0.0 x) x))
+
+(def- near-f ((a f64) (b f64) (tol f64)) -> bool
+  (let ((d (abs-f (f64- a b))))
+    (or (f64< d tol) (f64= d tol))))
+
+(def- check-b ((counts (pair i64 i64)) (label str) (ok bool)) -> (pair i64 i64) !io
+  (if ok
+    (cons (fx+ (car counts) 1) (cdr counts))
+    (let ((_ (write-stdout (cat "FAIL: " label "\n"))))
+      (cons (car counts) (fx+ (cdr counts) 1)))))
+
+(def- all-z-near ((pts (vec bm/V3)) (i i64) (n i64) (z f64) (tol f64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((near-f (bm/v3-z (vec-ref pts i)) z tol) (all-z-near pts (fx+ i 1) n z tol))
+    (t nil)))
+
+(def- test-csg-geom ((c (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((k (cg/pkey 17 42))
+         (c1 (check-b c "csg_geom pkey roundtrip" (and (fx= (cg/pkey-hi k) 17) (fx= (cg/pkey-lo k) 42))))
+         (c2 (check-b c1 "csg_geom upkey symmetric" (fx= (cg/upkey 5 12) (cg/upkey 12 5))))
+         (c3 (check-b c2 "csg_geom boxes-overlap"
+               (and (cg/boxes-overlap (bm/v3 0.0 0.0 0.0) (bm/v3 1.0 1.0 1.0) (bm/v3 0.5 0.5 0.5) (bm/v3 2.0 2.0 2.0) 0.0)
+                    (not (cg/boxes-overlap (bm/v3 0.0 0.0 0.0) (bm/v3 1.0 1.0 1.0) (bm/v3 2.0 0.0 0.0) (bm/v3 3.0 1.0 1.0) 0.0)))))
+         (sq (vec (bm/v2 0.0 0.0) (bm/v2 2.0 0.0) (bm/v2 2.0 2.0) (bm/v2 0.0 2.0)))
+         (c4 (check-b c3 "csg_geom area2 square" (near-f (cg/area2 sq) 4.0 1.0e-9)))
+         (c5 (check-b c4 "csg_geom seg-cross"
+               (and (cg/seg-cross (bm/v2 0.0 0.0) (bm/v2 2.0 2.0) (bm/v2 0.0 2.0) (bm/v2 2.0 0.0))
+                    (not (cg/seg-cross (bm/v2 0.0 0.0) (bm/v2 2.0 0.0) (bm/v2 0.0 1.0) (bm/v2 2.0 1.0))))))
+         (c6 (check-b c5 "csg_geom pt-in-loop"
+               (and (cg/pt-in-loop (bm/v2 1.0 1.0) sq) (not (cg/pt-in-loop (bm/v2 3.0 1.0) sq)))))
+         (outer (vec (bm/v3 -1.0 -1.0 0.0) (bm/v3 1.0 -1.0 0.0) (bm/v3 1.0 1.0 0.0) (bm/v3 -1.0 1.0 0.0)))
+         (inner (vec (bm/v3 -0.5 -0.5 0.0) (bm/v3 -0.5 0.5 0.0) (bm/v3 0.5 0.5 0.0) (bm/v3 0.5 -0.5 0.0)))
+         (c7 (match (cg/triangulate-loops (vec outer inner) (bm/v3 0.0 0.0 1.0) 1.0e-7)
+               ((bb/Some tris) (check-b c6 "csg_geom triangulate-loops with hole" (and (fx>= (vec-len tris) 4) (fx<= (vec-len tris) 8))))
+               (bb/None (check-b c6 "csg_geom triangulate-loops with hole" nil))))
+         (bx (bop/make-box 2.0 2.0 2.0))
+         (rg (cg/raygrid-new bx (bm/v3 -2.0 -2.0 -2.0) (bm/v3 2.0 2.0 2.0)))
+         (c8 (check-b c7 "csg_geom raygrid inside/outside"
+               (and (cg/raygrid-inside rg (bm/v3 0.1 0.2 -0.3))
+                    (not (cg/raygrid-inside rg (bm/v3 1.5 0.0 0.0))))))
+         (c9 (check-b c8 "csg_geom tri-list and pierced"
+               (and (fx= (vec-len (cg/tri-list bx)) 12) (not (cg/pierced bx)))))
+         (c10 (check-b c9 "csg_geom cleanup preserves box"
+                (let ((cl (cg/cleanup bx)))
+                  (and (bms/mesh-is-watertight cl) (near-f (bms/mesh-volume cl) 8.0 1.0e-6))))))
+    c10))
+
+(def- test-csg-bool ((c (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((a (bop/make-box 1.0 1.0 1.0))
+         (b (bop/op-move (bop/make-box 1.0 1.0 1.0) (bm/v3 0.5 0.0 0.0)))
+         (u (csg/boolean a b (csg/OpUnion)))
+         (ur (bms/mesh-report u))
+         (c1 (check-b c "csg union overlapping boxes"
+               (and (bms/report-watertight ur)
+                    (fx= (bms/report-shells ur) 1)
+                    (fx= (bms/report-genus ur) 0)
+                    (near-f (bms/report-volume ur) 1.5 1.0e-4))))
+         (d (csg/boolean a b (csg/OpDiff)))
+         (dr (bms/mesh-report d))
+         (c2 (check-b c1 "csg diff overlapping boxes"
+               (and (bms/report-watertight dr)
+                    (fx= (bms/report-shells dr) 1)
+                    (near-f (bms/report-volume dr) 0.5 1.0e-4))))
+         (it (csg/boolean a b (csg/OpInter)))
+         (ir (bms/mesh-report it))
+         (c3 (check-b c2 "csg intersect overlapping boxes"
+               (and (bms/report-watertight ir)
+                    (fx= (bms/report-shells ir) 1)
+                    (near-f (bms/report-volume ir) 0.5 1.0e-4))))
+         (plate (bop/make-box 2.0 2.0 1.0))
+         (hole (bop/make-cyl 0.4 2.0 24))
+         (drilled (csg/boolean plate hole (csg/OpDiff)))
+         (hr (bms/mesh-report drilled))
+         (c4 (check-b c3 "csg through-hole genus 1"
+               (and (bms/report-watertight hr)
+                    (fx= (bms/report-shells hr) 1)
+                    (fx= (bms/report-genus hr) 1)
+                    (f64< (bms/report-volume hr) 3.6)
+                    (f64> (bms/report-volume hr) 3.4))))
+         (b3 (bop/op-move (bop/make-box 1.0 1.0 1.0) (bm/v3 1.0 0.0 0.0)))
+         (ua (csg/union-all (vec a b b3)))
+         (uar (bms/mesh-report ua))
+         (c5 (check-b c4 "csg union-all 3 overlapping boxes"
+               (and (bms/report-watertight uar)
+                    (fx= (bms/report-shells uar) 1)
+                    (near-f (bms/report-volume uar) 2.0 1.0e-4))))
+         (h1 (bop/op-move (bop/make-cyl 0.25 2.0 24) (bm/v3 -0.5 0.0 0.0)))
+         (h2 (bop/op-move (bop/make-cyl 0.25 2.0 24) (bm/v3 0.5 0.0 0.0)))
+         (step (csg/make-csgstep (csg/OpDiff) (vec h1 h2) 1))
+         (c6 (match (csg/at-once plate (vec step))
+               ((bb/Some res)
+                (let ((rr (bms/mesh-report res)))
+                  (check-b c5 "csg at-once batch 2-hole cut"
+                    (and (bms/report-watertight rr)
+                         (fx= (bms/report-shells rr) 1)
+                         (fx= (bms/report-genus rr) 2)))))
+               (bb/None (check-b c5 "csg at-once batch 2-hole cut" t))))
+         (c7 (match (csg/bisect a (bm/v3 0.0 0.0 1.0) 0.2)
+               ((bb/Some cut-m)
+                (let ((cr (bms/mesh-report cut-m)))
+                  (check-b c6 "csg bisect box z=0.2"
+                    (and (bms/report-watertight cr)
+                         (fx= (bms/report-shells cr) 1)
+                         (near-f (bms/report-volume cr) 0.7 1.0e-4)))))
+               (bb/None (check-b c6 "csg bisect box z=0.2" nil)))))
+    c7))
+
+(def- test-ops-mod ((c (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((bx (bop/make-box 2.0 1.2 0.5))
+         (c1 (check-b c "ops_mod select-edges counts"
+               (and (fx= (vec-len (bmod/select-edges bx "top_rim")) 4)
+                    (fx= (vec-len (bmod/select-edges bx "vertical")) 4)
+                    (fx= (vec-len (bmod/select-edges bx "all")) 12))))
+         (bv (bmod/bevel (bop/make-box 1.0 1.0 1.0) "all" 0.08 1))
+         (bvr (bms/mesh-report bv))
+         (c2 (check-b c1 "ops_mod bevel all"
+               (and (bms/report-watertight bvr)
+                    (fx= (bms/report-shells bvr) 1)
+                    (near-f (bms/report-volume bvr) 0.96433 1.0e-3))))
+         (bvt (bmod/bevel bx "top_rim" 0.1 2))
+         (c3 (check-b c2 "ops_mod bevel top_rim segs=2"
+               (and (bms/mesh-is-watertight bvt) (f64< (bms/mesh-volume bvt) 1.2))))
+         (c4 (match (bmod/shell bx 0.08 t)
+               ((bb/Some sh)
+                (let ((sr (bms/mesh-report sh)))
+                  (check-b c3 "ops_mod shell open_top=true"
+                    (and (bms/report-watertight sr)
+                         (fx= (bms/report-shells sr) 1)
+                         (near-f (bms/report-volume sr) 0.39629 1.0e-3)))))
+               (bb/None (check-b c3 "ops_mod shell open_top=true" nil))))
+         (c5 (match (bmod/shell bx 0.08 nil)
+               ((bb/Some sh)
+                (let ((sr (bms/mesh-report sh)))
+                  (check-b c4 "ops_mod shell open_top=false"
+                    (and (bms/report-watertight sr) (fx= (bms/report-shells sr) 2)))))
+               (bb/None (check-b c4 "ops_mod shell open_top=false" nil))))
+         (off (bmod/offset-inward (bop/make-box 1.0 1.0 1.0) -0.1))
+         (c6 (check-b c5 "ops_mod offset-inward outward expansion"
+               (and (at off 1)
+                    (bms/mesh-is-watertight (at off 0))
+                    (near-f (bms/mesh-volume (at off 0)) 1.728 1.0e-3))))
+         (sb (bmod/subsurf (bop/make-box 1.0 1.0 1.0) 2 0.0))
+         (sbr (bms/mesh-report sb))
+         (c7 (check-b c6 "ops_mod subsurf level 2"
+               (and (bms/report-watertight sbr)
+                    (fx= (bms/report-shells sbr) 1)
+                    (fx= (bms/report-faces sbr) 96))))
+         (c8 (match (bmod/inset-faces (bop/make-box 2.0 2.0 1.0) "top" 0.2 -0.15)
+               ((bb/Ok ins)
+                (let ((ir (bms/mesh-report ins)))
+                  (check-b c7 "ops_mod inset-faces top"
+                    (and (bms/report-watertight ir) (near-f (bms/report-volume ir) 3.512 1.0e-3)))))
+               ((bb/Err _) (check-b c7 "ops_mod inset-faces top" nil))))
+         (tw (bmod/deform (bop/make-box 1.0 1.0 3.0) 1 2 90.0 0.5 6 (vec)))
+         (c9 (check-b c8 "ops_mod deform twist"
+               (and (bms/mesh-is-watertight tw) (f64> (bms/mesh-volume tw) 2.5))))
+         (sec (bmod/section (bop/make-pipe 1.0 0.5 2.0 48) 0.0))
+         (c10 (check-b c9 "ops_mod section pipe loops=2"
+                (and (fx= (at sec 1) 2) (f64> (at sec 0) 2.2) (f64< (at sec 0) 2.5))))
+         (c11 (match (bmod/remesh (bop/make-box 1.0 1.0 1.0) 0.15)
+                ((bb/Ok ro)
+                 (let ((rm (bmod/remeshout-mesh ro)))
+                   (check-b c10 "ops_mod remesh watertight"
+                     (and (bms/mesh-is-watertight rm) (near-f (bms/mesh-volume rm) 1.0 0.15)))))
+                ((bb/Err _) (check-b c10 "ops_mod remesh watertight" nil)))))
+    c11))
+
+(def- test-ops-extra ((c (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((sq-a (vec (vec (bm/v2 -1.0 -1.0) (bm/v2 1.0 -1.0) (bm/v2 1.0 1.0) (bm/v2 -1.0 1.0))))
+         (sq-b (vec (vec (bm/v2 0.0 -1.0) (bm/v2 2.0 -1.0) (bm/v2 2.0 1.0) (bm/v2 0.0 1.0))))
+         (u2 (bex2/flat-region sq-a sq-b (bex2/flat-join)))
+         (eu (bex2/flat-extrude u2 0.0 0.5))
+         (c1 (check-b c "ops_extra flat-region union + flat-extrude"
+               (and (bms/mesh-is-watertight eu) (near-f (bms/mesh-volume eu) 3.0 1.0e-3))))
+         (of2 (bex2/flat-offset sq-a 0.2 0))
+         (eo (bex2/flat-extrude of2 0.0 1.0))
+         (c2 (check-b c1 "ops_extra flat-offset miter"
+               (and (bms/mesh-is-watertight eo) (near-f (bms/mesh-volume eo) 5.76 1.0e-2))))
+         (n0 (bex2/noise (bm/v3 1.2 3.4 5.6) 7.0 4))
+         (r0 (bex2/bob-rand 0.0 42.0))
+         (c3 (check-b c2 "ops_extra noise & bob-rand range"
+               (and (bb/f64-finite-p n0) (bm/f64>= r0 0.0) (f64< r0 1.0))))
+         (rep (bex2/repair (bop/make-box 2.0 2.0 2.0) 0.001 t t))
+         (c4 (check-b c3 "ops_extra repair box"
+               (and (bms/mesh-is-watertight rep) (near-f (bms/mesh-volume rep) 8.0 1.0e-4))))
+         (rgh (bex2/roughen (bop/make-box 2.0 2.0 2.0) 0.08 1.5 7.0 3 2))
+         (c5 (check-b c4 "ops_extra roughen watertight"
+               (and (bms/mesh-is-watertight rgh) (f64> (bms/mesh-volume rgh) 6.0))))
+         (pts (bex2/scatter (bop/make-box 2.0 2.0 1.0) 6 "top" 42.0))
+         (c6 (check-b c5 "ops_extra scatter top face"
+               (and (fx= (vec-len pts) 6) (all-z-near pts 0 6 0.5 1.0e-6))))
+         (sph (bop/make-sphere 1.0 24 12))
+         (c7 (match (bex2/decimate sph (bb/Some 0.5) (bb/None))
+               ((bb/Ok dout)
+                (let ((dm (bex2/decimateout-mesh dout)))
+                  (check-b c6 "ops_extra decimate sphere 0.5"
+                    (and (bms/mesh-is-watertight dm)
+                         (fx< (vec-len (bms/mesh-faces dm)) (vec-len (bms/mesh-faces sph)))))))
+               ((bb/Err _) (check-b c6 "ops_extra decimate sphere 0.5" nil))))
+         (c8 (match (bex2/blend (bop/make-box 1.5 1.5 1.5)
+                      (bop/op-move (bop/make-sphere 0.9 24 12) (bm/v3 0.6 0.0 0.0))
+                      (bex2/blend-add) 0.25 0.1)
+               ((bb/Ok bm0)
+                (check-b c7 "ops_extra blend smooth_add"
+                  (and (bms/mesh-is-watertight bm0) (f64> (bms/mesh-volume bm0) 4.0))))
+               ((bb/Err _) (check-b c7 "ops_extra blend smooth_add" nil))))
+         (grid (vec (vec (bm/v3 0.0 0.0 0.0) (bm/v3 1.0 0.0 0.0) (bm/v3 2.0 0.0 0.0))
+                    (vec (bm/v3 0.0 1.0 0.0) (bm/v3 1.0 1.0 0.1) (bm/v3 2.0 1.0 0.0))
+                    (vec (bm/v3 0.0 2.0 0.0) (bm/v3 1.0 2.0 0.0) (bm/v3 2.0 2.0 0.0))))
+         (sh (bex2/thicken grid 0.05 0.05 nil))
+         (c9 (check-b c8 "ops_extra thicken sheet"
+               (and (bms/mesh-is-watertight sh) (f64> (bms/mesh-volume sh) 0.35))))
+         (lz (bex2/loft-z (vec (cons 0.0 (vec (bm/v2 -1.0 -1.0) (bm/v2 1.0 -1.0) (bm/v2 1.0 1.0) (bm/v2 -1.0 1.0)))
+                               (cons 1.5 (vec (bm/v2 -0.5 -0.5) (bm/v2 0.5 -0.5) (bm/v2 0.5 0.5) (bm/v2 -0.5 0.5))))
+                          4 0.0 t))
+         (c10 (check-b c9 "ops_extra loft-z frustum"
+                (and (bms/mesh-is-watertight lz) (near-f (bms/mesh-volume lz) 3.5 1.0e-3))))
+         (c11 (match (bex2/make-gear 16 0.5 0.4 20.0 1.5)
+                ((bb/Ok gm)
+                 (let ((gr (bms/mesh-report gm)))
+                   (check-b c10 "ops_extra make-gear with bore genus 1"
+                     (and (bms/report-watertight gr)
+                          (fx= (bms/report-shells gr) 1)
+                          (fx= (bms/report-genus gr) 1)))))
+                ((bb/Err _) (check-b c10 "ops_extra make-gear with bore genus 1" nil))))
+         (t3 (bex2/make-text3d "BOB" 1.0 0.2 nil))
+         (c12 (check-b c11 "ops_extra make-text3d BOB"
+                (and (fx= (bex2/text-len "BOB" nil) 3)
+                     (bms/mesh-is-watertight t3)
+                     (near-f (bms/mesh-volume t3) 0.2141 1.0e-2)))))
+    c12))
+
+(def xa-cli-main () -> i64 !io
+  (let* ((c0 (cons 0 0))
+         (c1 (test-csg-geom c0))
+         (c2 (test-csg-bool c1))
+         (c3 (test-ops-mod c2))
+         (c4 (test-ops-extra c3))
+         (pass (car c4))
+         (fail (cdr c4))
+         (_ (write-stdout (cat "Phase 2 unit tests: " (number-to-string pass) " passed, "
+                               (number-to-string fail) " failed\n"))))
+    (if (fx= fail 0) 0 1)))

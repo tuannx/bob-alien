@@ -1,0 +1,199 @@
+;;; test_srgb_convert.aln -- Pure-Alien test suite for build/bob-srgb-convert.
+;;; Ports all 6 tests (incl. all 13 warning + 10 no-warning + 2 line-num sub-cases)
+;;; from tools/test_srgb_convert.py with zero Python calls.
+;;; Run: alien-run --lib-dir src --lib-dir $ALIEN_LIB tools/test_srgb_convert.aln
+
+(import bob_base :as bb)
+(import sh :as sh)
+
+(def- mark-line () -> str "# colours: sRGB")
+(def- mark-suffix () -> str "# colours: sRGB (tools/srgb_convert.py)")
+
+(def- write-stdout ((s str)) -> i64 !io
+  (sys-fd-write-bytes 1 s 0 (len s)))
+
+(def- bin-path () -> str !exec
+  (let ((env (sh/getenv-or "BOB_SRGB_CONVERT" "")))
+    (if (fx> (len env) 0) env "build/bob-srgb-convert")))
+
+(def- make-tmp ((tag str)) -> str (!exec !fs-ro !fs-rw !io)
+  (let* ((hex (sh/rand-hex 4))
+         (dir (cat "/tmp/p2c_tools_srgb_" tag "_" hex))
+         (_ (sh/mkdir-p dir)))
+    dir))
+
+(def- try-write-raw ((path str) (data str)) -> bool (!fs !try)
+  (let ((tr (xa-try (lambda () -> bool (bytes-write-file data path 420)))))
+    (and (eq (at tr 0) 'ok) (at tr 1))))
+
+(def- try-read-raw ((path str)) -> str (!fs-ro !try)
+  (let ((tr (xa-try (lambda () -> str (read-file path)))))
+    (if (eq (at tr 0) 'ok) (at tr 1) "")))
+
+(def- replace-all-loop ((s str) (pat str) (rep str) (pos i64) (sb !strbuf)) -> str
+  (let ((idx (bb/str-find-from s pat pos)))
+    (if (fx< idx 0)
+      (strbuf-to-str (strbuf-push-str! sb (sub s pos (len s))))
+      (let* (((sb1 !strbuf) (strbuf-push-str! sb (sub s pos idx)))
+             ((sb2 !strbuf) (strbuf-push-str! sb1 rep)))
+        (replace-all-loop s pat rep (fx+ idx (len pat)) sb2)))))
+
+(def- replace-all ((s str) (pat str) (rep str)) -> str
+  (replace-all-loop s pat rep 0 (strbuf-new (fx+ (len s) 16))))
+
+(def- run-convert ((bin str) (dir str) (fname str) (text str)) -> (tuple i64 str str str) (!exec !fs !fs-ro !try)
+  (let* ((path (sh/path-join dir fname))
+         (_w (try-write-raw path text))
+         (res (sh/exec-cmd (list bin path) nil))
+         (rc (at res 0))
+         (err (at res 2))
+         (after (try-read-raw path)))
+    (vec rc after err path)))
+
+(def- check-case ((counts (pair i64 i64)) (label str) (ok bool)) -> (pair i64 i64) !io
+  (if ok
+    (let ((_ (write-stdout (cat "ok   " label "\n"))))
+      (cons (fx+ (car counts) 1) (cdr counts)))
+    (let ((_ (write-stdout (cat "FAIL " label "\n"))))
+      (cons (car counts) (fx+ (cdr counts) 1)))))
+
+(def- test-crlf-kept ((bin str) (dir str) (c (pair i64 i64))) -> (pair i64 i64) (!io !exec !fs !fs-ro !try)
+  (let* ((src "# a comment\na = box(1, 1, 1)\nmat(a, color=(0.5, 0.5, 0.5))\n")
+         (crlf-src (replace-all src "\n" "\r\n"))
+         (r-lf (run-convert bin dir "lf1.pipe" src))
+         (r-crlf (run-convert bin dir "crlf1.pipe" crlf-src))
+         (lf-out (at r-lf 1))
+         (crlf-out (at r-crlf 1))
+         (norm-lf (replace-all lf-out "\r\n" "\n"))
+         (norm-crlf (replace-all crlf-out "\r\n" "\n"))
+         (bare-lf (replace-all crlf-out "\r\n" ""))
+         (want-end (cat (mark-suffix) "\r\n"))
+         (ok (and (fx= (at r-lf 0) 0)
+                  (fx= (at r-crlf 0) 0)
+                  (equal norm-crlf norm-lf)
+                  (not (bb/str-has bare-lf "\n"))
+                  (bb/str-ends-with crlf-out want-end))))
+    (check-case c "test_crlf_line_endings_are_kept" ok)))
+
+(def- test-lf-kept ((bin str) (dir str) (c (pair i64 i64))) -> (pair i64 i64) (!io !exec !fs !fs-ro !try)
+  (let* ((r (run-convert bin dir "lf2.pipe" "mat(1, color=(0.5, 0.5, 0.5))\n"))
+         (out (at r 1))
+         (want-end (cat (mark-suffix) "\n"))
+         (ok (and (fx= (at r 0) 0)
+                  (not (bb/str-has out "\r"))
+                  (bb/str-ends-with out want-end))))
+    (check-case c "test_lf_line_endings_are_kept" ok)))
+
+(def- test-marker-skips ((bin str) (dir str) (c (pair i64 i64))) -> (pair i64 i64) (!io !exec !fs !fs-ro !try)
+  (let* ((txt (cat "mat(1, color=(0.5, 0.5, 0.5))\n" (mark-suffix) "\n"))
+         (r (run-convert bin dir "marked.pipe" txt))
+         (ok (and (fx= (at r 0) 0)
+                  (equal (at r 1) txt)
+                  (equal (at r 2) ""))))
+    (check-case c "test_marker_skips_an_already_converted_file" ok)))
+
+(def- check-warn-loop ((bin str) (dir str) (cases (list (pair str str))) (idx i64) (ok bool)) -> bool (!io !exec !fs !fs-ro !try)
+  (if (null cases)
+    ok
+    (let* ((item (car cases))
+           (call (car item))
+           (what (cdr item))
+           (why (if (equal what "color()") "is not called with three plain numbers" "is not plain numbers"))
+           (fname (cat "warn_" (number-to-string idx) ".pipe"))
+           (r (run-convert bin dir fname call))
+           (path (at r 3))
+           (want-err (cat "warning: " path ": line 1: " what " " why ", left linear\n"))
+           (this-ok (and (fx= (at r 0) 0)
+                         (equal (at r 1) call)
+                         (equal (at r 2) want-err)))
+           (_ (if this-ok 0 (write-stdout (cat "  sub-fail [" call "] got err=" (at r 2) " want=" want-err)))))
+      (check-warn-loop bin dir (cdr cases) (fx+ idx 1) (and ok this-ok)))))
+
+(def- test-expr-warning ((bin str) (dir str) (c (pair i64 i64))) -> (pair i64 i64) (!io !exec !fs !fs-ro !try)
+  (let* ((cases (list
+                  (cons "mat(a, color=c)" "color=")
+                  (cons "mat(a, emissive = pick(1))" "emissive=")
+                  (cons "mat(a, color=-k)" "color=")
+                  (cons "mat(a, color=[0.5, 0.2, 0.1])" "color=")
+                  (cons "mat(a, color=(0.5, 0.2, 0.1) * k)" "color=")
+                  (cons "mat(a, color=(0.5, 0.2, 0.1) if k else (0.1, 0.2, 0.3))" "color=")
+                  (cons "mat(a, color=0.5 * k)" "color=")
+                  (cons "mat(a, color=\"#cc2222\" if k else (0.5, 0.2, 0.1))" "color=")
+                  (cons "world(top=c)" "top=")
+                  (cons "a | color(c)" "color()")
+                  (cons "color(a, c)" "color()")
+                  (cons "a | color(\"#cc2222\" if k else c)" "color()")
+                  (cons "a | color((0.5, 0.2, 0.1))" "color()")))
+         (ok (check-warn-loop bin dir cases 0 t)))
+    (check-case c "test_a_colour_from_an_expression_is_left_with_a_warning (13 subtests)" ok)))
+
+(def- check-nowarn-loop ((bin str) (dir str) (cases (list (pair str str))) (idx i64) (ok bool)) -> bool (!io !exec !fs !fs-ro !try)
+  (if (null cases)
+    ok
+    (let* ((item (car cases))
+           (call (car item))
+           (want (cdr item))
+           (fname (cat "nowarn_" (number-to-string idx) ".pipe"))
+           (r (run-convert bin dir fname call))
+           (expected-file
+             (if (equal want call)
+               call
+               (let ((body (if (bb/str-ends-with want "\n") want (cat want "\n"))))
+                 (cat body (mark-suffix) "\n"))))
+           (this-ok (and (fx= (at r 0) 0)
+                         (equal (at r 2) "")
+                         (equal (at r 1) expected-file)))
+           (_ (if this-ok 0 (write-stdout (cat "  sub-fail [" call "] got=" (at r 1) " err=" (at r 2) "\n")))))
+      (check-nowarn-loop bin dir (cdr cases) (fx+ idx 1) (and ok this-ok)))))
+
+(def- test-no-warning ((bin str) (dir str) (c (pair i64 i64))) -> (pair i64 i64) (!io !exec !fs !fs-ro !try)
+  (let* ((cases (list
+                  (cons "mat(a, color=(1, 0.5, 0), metallic=1)" "mat(a, color=(1, 0.735, 0), metallic=1)")
+                  (cons "mat(a, color=(1, 0.5, 0) metallic=1)" "mat(a, color=(1, 0.735, 0) metallic=1)")
+                  (cons "mat(a, color=(1, 0.5, 0) # * k\n)" "mat(a, color=(1, 0.735, 0) # * k\n)")
+                  (cons "mat(a, color=0.5)" "mat(a, color=0.735)")
+                  (cons "a | color(1, 0.5, 0)" "a | color(1, 0.735, 0)")
+                  (cons "mat(a, color=\"#cc2222\")" "mat(a, color=\"#cc2222\")")
+                  (cons "a | color(\"#cc2222\")" "a | color(\"#cc2222\")")
+                  (cons "a | color()" "a | color()")
+                  (cons "box(1, top=c)" "box(1, top=c)")
+                  (cons "color = c" "color = c")))
+         (ok (check-nowarn-loop bin dir cases 0 t)))
+    (check-case c "test_no_warning_without_an_expression (10 subtests)" ok)))
+
+(def- count-lines-nonempty ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (count-lines-nonempty s (fx+ i 1) n (if (fx= (byte s i) 10) (fx+ acc 1) acc))))
+
+(def- test-warning-line-num ((bin str) (dir str) (c (pair i64 i64))) -> (pair i64 i64) (!io !exec !fs !fs-ro !try)
+  (let* ((r1 (run-convert bin dir "ln1.pipe" "b = a\nc = b\nmat(a, color=c)\n"))
+         (r2 (run-convert bin dir "ln2.pipe" "mat(a, color=\n0.5)\nmat(a, color=c)\n"))
+         (e1 (at r1 2))
+         (e2 (at r2 2))
+         (ok (and (fx= (at r1 0) 0)
+                  (fx= (at r2 0) 0)
+                  (fx= (count-lines-nonempty e1 0 (len e1) 0) 1)
+                  (bb/str-has e1 "line 3:")
+                  (fx= (count-lines-nonempty e2 0 (len e2) 0) 1)
+                  (bb/str-has e2 "line 3:")
+                  (bb/str-has (mark-line) "# colours: sRGB"))))
+    (check-case c "test_the_warning_names_the_right_line (2 subtests)" ok)))
+
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
+  (let* ((bin (bin-path))
+         (dir (make-tmp "main"))
+         (c0 (cons 0 0))
+         (c1 (test-crlf-kept bin dir c0))
+         (c2 (test-lf-kept bin dir c1))
+         (c3 (test-marker-skips bin dir c2))
+         (c4 (test-expr-warning bin dir c3))
+         (c5 (test-no-warning bin dir c4))
+         (c6 (test-warning-line-num bin dir c5))
+         (_ (sh/rm-rf dir))
+         (pass (car c6))
+         (fail (cdr c6))
+         (_p (write-stdout (cat "test_srgb_convert: " (number-to-string pass) "/"
+                                (number-to-string (fx+ pass fail)) " passed, "
+                                (number-to-string fail) " failed\n"))))
+    (if (fx= fail 0) 0 1)))

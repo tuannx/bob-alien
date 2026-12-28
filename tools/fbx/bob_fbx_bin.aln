@@ -1,0 +1,479 @@
+;;; bob_fbx_bin.aln -- FBX 7.4 binary record writer (pure --caps none --strict-types).
+;;; Uses an immutable FbxBuf holding reversed binary chunks + exact byte-len + LE32
+;;; patch records. Bulk arrays serialize into one local !strbuf and push a single chunk;
+;;; fbx-finish blits all chunks into one unique !u8-vec and patches headers/counts in place.
+
+(module bob_fbx_bin
+  (export fbx-version fbx-ticks
+          FbxPatch make-fbxpatch fbxpatch-p fbxpatch-pos fbxpatch-val
+          FbxLink make-fbxlink fbxlink-p fbxlink-from fbxlink-to fbxlink-prop
+          FbxCount make-fbxcount fbxcount-p fbxcount-kind fbxcount-pos fbxcount-n
+          FbxTake make-fbxtake fbxtake-p fbxtake-name fbxtake-stop
+          FbxBuf make-fbxbuf fbxbuf-p
+          fbxbuf-chunks fbxbuf-len fbxbuf-invalid fbxbuf-next fbxbuf-links
+          fbxbuf-counts fbxbuf-takes fbxbuf-patches fbxbuf-total fbxbuf-objects
+          fbx-new fbx-finish fbx-reserve fbx-link fbx-take fbx-set-invalid
+          fbx-push-chunk fbx-push-sb fbx-check-f64 fbx-check-f32
+          sb-byte! sb-u32-le! sb-i64-le! sb-u64-le! sb-f32! sb-f64! sb-point!
+          fbx-raw32 fbx-raw64 fbx-sample fbx-real fbx-point
+          fbx-begin fbx-props fbx-leaf fbx-end
+          fbx-int fbx-long fbx-double fbx-string
+          fbx-blob fbx-text fbx-integer fbx-number fbx-id
+          fbx-array-begin fbx-array-finish
+          fbx-property fbx-p-int fbx-p-time fbx-p-real fbx-p-text fbx-p-vec
+          fbx-object fbx-sep-str)
+
+  (import bob_base :as bb)
+  (import bob_math :as bm)
+
+  (def fbx-version () -> i64 7400)
+
+  (def fbx-ticks ((frame i64) (fps i64)) -> i64
+    (let ((d (if (fx> fps 0) (f64 fps) 30.0)))
+      (bb/safe-f64->usize (bm/f64-round (f64/ (f64* (f64 frame) 46186158000.0) d)))))
+
+  (struct FbxPatch (pos i64) (val i64))
+  (struct FbxLink (from i64) (to i64) (prop str))
+  (struct FbxCount (kind str) (pos i64) (n i64))
+  (struct FbxTake (name str) (stop i64))
+
+  (struct FbxBuf
+    (chunks (list str))
+    (len i64)
+    (invalid bool)
+    (next i64)
+    (links (list FbxLink))
+    (counts (list FbxCount))
+    (takes (list FbxTake))
+    (patches (list FbxPatch))
+    (total i64)
+    (objects i64))
+
+  (def- u64-byte ((v int) (sh i64)) -> i64
+    (let ((b (u64-and (u64-shr v sh) 255)))
+      (if (fixnump b) b 0)))
+
+  (def sb-byte! ((sb !strbuf) (b i64)) -> !strbuf
+    (if (fx< b 0) (sb-byte! sb 0) (strbuf-push-byte! sb (fxand b 255))))
+
+  (def- sb-zeros! ((sb !strbuf) (k i64)) -> !strbuf
+    (if (fx<= k 0) sb (sb-zeros! (sb-byte! sb 0) (fx- k 1))))
+
+  (def sb-u32-le! ((sb !strbuf) (v i64)) -> !strbuf
+    (let* (((s1 !strbuf) (sb-byte! sb (fxand v 255)))
+           ((s2 !strbuf) (sb-byte! s1 (fxand (fxshr v 8) 255)))
+           ((s3 !strbuf) (sb-byte! s2 (fxand (fxshr v 16) 255))))
+      (sb-byte! s3 (fxand (fxshr v 24) 255))))
+
+  (def sb-u64-le! ((sb !strbuf) (v int)) -> !strbuf
+    (let* (((s1 !strbuf) (sb-byte! sb (u64-byte v 0)))
+           ((s2 !strbuf) (sb-byte! s1 (u64-byte v 8)))
+           ((s3 !strbuf) (sb-byte! s2 (u64-byte v 16)))
+           ((s4 !strbuf) (sb-byte! s3 (u64-byte v 24)))
+           ((s5 !strbuf) (sb-byte! s4 (u64-byte v 32)))
+           ((s6 !strbuf) (sb-byte! s5 (u64-byte v 40)))
+           ((s7 !strbuf) (sb-byte! s6 (u64-byte v 48))))
+      (sb-byte! s7 (u64-byte v 56))))
+
+  (def sb-i64-le! ((sb !strbuf) (v i64)) -> !strbuf
+    (let* (((s1 !strbuf) (sb-byte! sb (fxand v 255)))
+           ((s2 !strbuf) (sb-byte! s1 (fxand (fxshr v 8) 255)))
+           ((s3 !strbuf) (sb-byte! s2 (fxand (fxshr v 16) 255)))
+           ((s4 !strbuf) (sb-byte! s3 (fxand (fxshr v 24) 255)))
+           ((s5 !strbuf) (sb-byte! s4 (fxand (fxshr v 32) 255)))
+           ((s6 !strbuf) (sb-byte! s5 (fxand (fxshr v 40) 255)))
+           ((s7 !strbuf) (sb-byte! s6 (fxand (fxshr v 48) 255))))
+      (sb-byte! s7 (fxand (fxshr v 56) 255))))
+
+  (def sb-f32! ((sb !strbuf) (x f64)) -> !strbuf
+    (sb-u32-le! sb (f64->f32-bits x)))
+
+  (def sb-f64! ((sb !strbuf) (x f64)) -> !strbuf
+    (sb-u64-le! sb (f64->bits x)))
+
+  (def sb-point! ((sb !strbuf) (p bm/V3)) -> !strbuf
+    (sb-f64! (sb-f64! (sb-f64! sb (bm/v3-x p)) (bm/v3-y p)) (bm/v3-z p)))
+
+  (def- hex-val ((c i64)) -> i64
+    (cond
+      ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+      ((and (fx>= c 97) (fx<= c 102)) (fx+ (fx- c 97) 10))
+      ((and (fx>= c 65) (fx<= c 70)) (fx+ (fx- c 65) 10))
+      (t 0)))
+
+  (def- sb-hex-loop! ((sb !strbuf) (h str) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n)
+      sb
+      (let* ((a (hex-val (byte h i)))
+             (b (hex-val (byte h (fx+ i 1)))))
+        (sb-hex-loop! (sb-byte! sb (fx+ (fxshl a 4) b)) h (fx+ i 2) n))))
+
+  (def- fbx-update-meta ((f FbxBuf) (inv bool) (nxt i64) (lks (list FbxLink))
+                         (cnts (list FbxCount)) (tks (list FbxTake))
+                         (pts (list FbxPatch)) (tot i64) (objs i64)) -> FbxBuf
+    (make-fbxbuf (fbxbuf-chunks f) (fbxbuf-len f) inv nxt lks cnts tks pts tot objs))
+
+  (def fbx-set-invalid ((f FbxBuf)) -> FbxBuf
+    (fbx-update-meta f t (fbxbuf-next f) (fbxbuf-links f) (fbxbuf-counts f)
+      (fbxbuf-takes f) (fbxbuf-patches f) (fbxbuf-total f) (fbxbuf-objects f)))
+
+  (def fbx-check-f64 ((f FbxBuf) (x f64)) -> FbxBuf
+    (if (bb/f64-finite-p x) f (fbx-set-invalid f)))
+
+  (def fbx-check-f32 ((f FbxBuf) (x f64)) -> FbxBuf
+    (let ((bits (f64->f32-bits x)))
+      (if (fx= (fxand bits 2139095040) 2139095040) (fbx-set-invalid f) f)))
+
+  (def fbx-push-chunk ((f FbxBuf) (s str)) -> FbxBuf
+    (let ((n (len s)))
+      (if (fx= n 0)
+        f
+        (make-fbxbuf
+          (cons s (fbxbuf-chunks f)) (fx+ (fbxbuf-len f) n)
+          (fbxbuf-invalid f) (fbxbuf-next f) (fbxbuf-links f)
+          (fbxbuf-counts f) (fbxbuf-takes f) (fbxbuf-patches f)
+          (fbxbuf-total f) (fbxbuf-objects f)))))
+
+  (def fbx-push-sb ((f FbxBuf) (sb !strbuf)) -> FbxBuf
+    (fbx-push-chunk f (strbuf-to-str sb)))
+
+  (def- add-patch ((f FbxBuf) (pos i64) (val i64)) -> FbxBuf
+    (fbx-update-meta f (fbxbuf-invalid f) (fbxbuf-next f) (fbxbuf-links f) (fbxbuf-counts f)
+      (fbxbuf-takes f) (cons (make-fbxpatch pos (fxand val 4294967295)) (fbxbuf-patches f))
+      (fbxbuf-total f) (fbxbuf-objects f)))
+
+  (def- size-u32 ((f FbxBuf) (n i64)) -> (tuple FbxBuf i64)
+    (if (or (fx< n 0) (fx> n 4294967295))
+      (vec (fbx-set-invalid f) 0)
+      (vec f n)))
+
+  (def fbx-reserve ((f FbxBuf)) -> (tuple FbxBuf i64)
+    (let ((id (fbxbuf-next f)))
+      (vec
+        (fbx-update-meta f (fbxbuf-invalid f) (fx+ id 1) (fbxbuf-links f) (fbxbuf-counts f)
+          (fbxbuf-takes f) (fbxbuf-patches f) (fbxbuf-total f) (fbxbuf-objects f))
+        id)))
+
+  (def fbx-link ((f FbxBuf) (from i64) (to i64) (prop str)) -> FbxBuf
+    (fbx-update-meta f (fbxbuf-invalid f) (fbxbuf-next f)
+      (cons (make-fbxlink from to prop) (fbxbuf-links f))
+      (fbxbuf-counts f) (fbxbuf-takes f) (fbxbuf-patches f) (fbxbuf-total f) (fbxbuf-objects f)))
+
+  (def fbx-take ((f FbxBuf) (name str) (stop i64)) -> FbxBuf
+    (fbx-update-meta f (fbxbuf-invalid f) (fbxbuf-next f) (fbxbuf-links f) (fbxbuf-counts f)
+      (cons (make-fbxtake name stop) (fbxbuf-takes f))
+      (fbxbuf-patches f) (fbxbuf-total f) (fbxbuf-objects f)))
+
+  (def fbx-raw32 ((f FbxBuf) (v i64)) -> FbxBuf
+    (fbx-push-sb f (sb-u32-le! (strbuf-new 4) v)))
+
+  (def fbx-raw64 ((f FbxBuf) (v i64)) -> FbxBuf
+    (fbx-push-sb f (sb-i64-le! (strbuf-new 8) v)))
+
+  (def fbx-sample ((f FbxBuf) (x f64)) -> FbxBuf
+    (fbx-push-sb (fbx-check-f32 f x) (sb-f32! (strbuf-new 4) x)))
+
+  (def fbx-real ((f FbxBuf) (x f64)) -> FbxBuf
+    (fbx-push-sb (fbx-check-f64 f x) (sb-f64! (strbuf-new 8) x)))
+
+  (def fbx-point ((f FbxBuf) (p bm/V3)) -> FbxBuf
+    (let ((f1 (fbx-check-f64 (fbx-check-f64 (fbx-check-f64 f (bm/v3-x p)) (bm/v3-y p)) (bm/v3-z p))))
+      (fbx-push-sb f1 (sb-point! (strbuf-new 24) p))))
+
+  (def fbx-begin ((f FbxBuf) (name str)) -> (tuple i64 FbxBuf)
+    (let* ((start (fbxbuf-len f))
+           (nl (len name))
+           (nlen (if (fx> nl 255) 255 nl))
+           ((s0 !strbuf) (sb-zeros! (strbuf-new (fx+ nlen 13)) 12))
+           ((s1 !strbuf) (sb-byte! s0 nlen))
+           ((s2 !strbuf) (if (fx= nlen 0) s1 (strbuf-push-str! s1 (if (fx= nlen nl) name (sub name 0 nlen))))))
+      (vec start (fbx-push-sb f s2))))
+
+  (def fbx-props ((f FbxBuf) (start i64) (name-len i64) (count i64)) -> FbxBuf
+    (let* ((first (fx+ (fx+ start 13) name-len))
+           (sz (size-u32 f (fx- (fbxbuf-len f) first))))
+      (add-patch (add-patch (at sz 0) (fx+ start 4) count) (fx+ start 8) (at sz 1))))
+
+  (def fbx-leaf ((f FbxBuf) (start i64) (name-len i64) (count i64)) -> FbxBuf
+    (let* ((f1 (fbx-props f start name-len count))
+           (sz (size-u32 f1 (fbxbuf-len f1))))
+      (add-patch (at sz 0) start (at sz 1))))
+
+  (def fbx-end ((f FbxBuf) (start i64)) -> FbxBuf
+    (let* ((f1 (fbx-push-sb f (sb-zeros! (strbuf-new 13) 13)))
+           (sz (size-u32 f1 (fbxbuf-len f1))))
+      (add-patch (at sz 0) start (at sz 1))))
+
+  (def fbx-int ((f FbxBuf) (x i64)) -> FbxBuf
+    (fbx-push-sb f (sb-u32-le! (sb-byte! (strbuf-new 5) 73) x)))
+
+  (def fbx-long ((f FbxBuf) (x i64)) -> FbxBuf
+    (fbx-push-sb f (sb-i64-le! (sb-byte! (strbuf-new 9) 76) x)))
+
+  (def fbx-double ((f FbxBuf) (x f64)) -> FbxBuf
+    (fbx-push-sb (fbx-check-f64 f x) (sb-f64! (sb-byte! (strbuf-new 9) 68) x)))
+
+  (def fbx-string ((f FbxBuf) (s str)) -> FbxBuf
+    (let* ((sz (size-u32 f (len s)))
+           ((sb !strbuf) (sb-u32-le! (sb-byte! (strbuf-new 5) 83) (at sz 1))))
+      (fbx-push-chunk (fbx-push-sb (at sz 0) sb) s)))
+
+  (def fbx-blob ((f FbxBuf) (name str) (data &u8-vec)) -> FbxBuf
+    (let* ((bg (fbx-begin f name))
+           (start (at bg 0))
+           (dlen (u8-vec-len data))
+           (sz (size-u32 (at bg 1) dlen))
+           ((sb !strbuf) (sb-u32-le! (sb-byte! (strbuf-new 5) 82) (at sz 1)))
+           (f1 (fbx-push-sb (at sz 0) sb))
+           (f2 (fbx-push-chunk f1 (bb/u8-vec->str (copy-u8-ro data (u8-vec-make dlen 0) 0 dlen)))))
+      (fbx-leaf f2 start (len name) 1)))
+
+  (def- copy-u8-ro ((src &u8-vec) (dst !u8-vec) (i i64) (n i64)) -> !u8-vec
+    (if (fx>= i n) dst (copy-u8-ro src (u8-vec-set dst i (u8-vec-ref src i)) (fx+ i 1) n)))
+
+  (def- fbx-blob-hex ((f FbxBuf) (name str) (hex str)) -> FbxBuf
+    (let* ((bg (fbx-begin f name))
+           (start (at bg 0))
+           (hlen (len hex))
+           (sz (size-u32 (at bg 1) (fxshr hlen 1)))
+           ((sb !strbuf) (sb-hex-loop! (sb-u32-le! (sb-byte! (strbuf-new (fx+ (fxshr hlen 1) 5)) 82) (at sz 1)) hex 0 hlen)))
+      (fbx-leaf (fbx-push-sb (at sz 0) sb) start (len name) 1)))
+
+  (def fbx-text ((f FbxBuf) (name str) (s str)) -> FbxBuf
+    (let ((bg (fbx-begin f name)))
+      (fbx-leaf (fbx-string (at bg 1) s) (at bg 0) (len name) 1)))
+
+  (def fbx-integer ((f FbxBuf) (name str) (v i64)) -> FbxBuf
+    (let ((bg (fbx-begin f name)))
+      (fbx-leaf (fbx-int (at bg 1) v) (at bg 0) (len name) 1)))
+
+  (def fbx-number ((f FbxBuf) (name str) (v f64)) -> FbxBuf
+    (let ((bg (fbx-begin f name)))
+      (fbx-leaf (fbx-double (at bg 1) v) (at bg 0) (len name) 1)))
+
+  (def fbx-id ((f FbxBuf) (name str) (v i64)) -> FbxBuf
+    (let ((bg (fbx-begin f name)))
+      (fbx-leaf (fbx-long (at bg 1) v) (at bg 0) (len name) 1)))
+
+  ;; Begins an uncompressed array leaf (kind: 100='d', 108='l', 102='f', 105='i').
+  (def fbx-array-begin ((f FbxBuf) (name str) (kind i64) (n i64)) -> (tuple i64 FbxBuf)
+    (let* ((bg (fbx-begin f name))
+           (start (at bg 0))
+           (sz1 (size-u32 (at bg 1) n))
+           (elem (if (or (fx= kind 100) (fx= kind 108)) 8 4))
+           (sz2 (size-u32 (at sz1 0) (fx* n elem)))
+           ((sb !strbuf) (sb-u32-le! (sb-u32-le! (sb-u32-le! (sb-byte! (strbuf-new 13) kind) (at sz1 1)) 0) (at sz2 1))))
+      (vec start (fbx-push-sb (at sz2 0) sb))))
+
+  (def fbx-array-finish ((f FbxBuf) (start i64) (name str) (sb !strbuf)) -> FbxBuf
+    (fbx-leaf (fbx-push-sb f sb) start (len name) 1))
+
+  (def fbx-property ((f FbxBuf) (name str) (typ str) (sub-t str) (flags str)) -> (tuple i64 FbxBuf)
+    (let* ((bg (fbx-begin f "P"))
+           (f1 (fbx-string (at bg 1) name))
+           (f2 (fbx-string f1 typ))
+           (f3 (fbx-string f2 sub-t))
+           (f4 (fbx-string f3 flags)))
+      (vec (at bg 0) f4)))
+
+  (def fbx-p-int ((f FbxBuf) (name str) (typ str) (v i64)) -> FbxBuf
+    (let ((pr (fbx-property f name typ (if (equal typ "int") "Integer" "") "")))
+      (fbx-leaf (fbx-int (at pr 1) v) (at pr 0) 1 5)))
+
+  (def fbx-p-time ((f FbxBuf) (name str) (v i64)) -> FbxBuf
+    (let ((pr (fbx-property f name "KTime" "Time" "")))
+      (fbx-leaf (fbx-long (at pr 1) v) (at pr 0) 1 5)))
+
+  (def fbx-p-real ((f FbxBuf) (name str) (v f64)) -> FbxBuf
+    (let ((pr (fbx-property f name "double" "Number" "")))
+      (fbx-leaf (fbx-double (at pr 1) v) (at pr 0) 1 5)))
+
+  (def fbx-p-text ((f FbxBuf) (name str) (v str)) -> FbxBuf
+    (let ((pr (fbx-property f name "KString" "" "")))
+      (fbx-leaf (fbx-string (at pr 1) v) (at pr 0) 1 5)))
+
+  (def fbx-p-vec ((f FbxBuf) (name str) (typ str) (v bm/V3)) -> FbxBuf
+    (let* ((pr (fbx-property f name typ "" "A"))
+           (f1 (fbx-double (at pr 1) (bm/v3-x v)))
+           (f2 (fbx-double f1 (bm/v3-y v)))
+           (f3 (fbx-double f2 (bm/v3-z v))))
+      (fbx-leaf f3 (at pr 0) 1 7)))
+
+  (def- inc-count-loop ((cs (list FbxCount)) (kind str)) -> (list FbxCount)
+    (cond
+      ((null cs) nil)
+      ((equal (fbxcount-kind (car cs)) kind)
+       (let ((c (car cs)))
+         (cons (make-fbxcount (fbxcount-kind c) (fbxcount-pos c) (fx+ (fbxcount-n c) 1)) (cdr cs))))
+      (t (cons (car cs) (inc-count-loop (cdr cs) kind)))))
+
+  (def- object-class ((kind str) (sub-t str)) -> str
+    (cond
+      ((equal kind "AnimationStack") "AnimStack")
+      ((equal kind "AnimationLayer") "AnimLayer")
+      ((equal kind "AnimationCurveNode") "AnimCurveNode")
+      ((equal kind "AnimationCurve") "AnimCurve")
+      ((and (equal kind "Deformer") (or (equal sub-t "Cluster") (equal sub-t "BlendShapeChannel"))) "SubDeformer")
+      (t kind)))
+
+  (def fbx-sep-str ((a str) (b str)) -> str
+    (let* (((s0 !strbuf) (strbuf-new (fx+ (fx+ (len a) (len b)) 2)))
+           ((s1 !strbuf) (if (fx= (len a) 0) s0 (strbuf-push-str! s0 a)))
+           ((s2 !strbuf) (sb-byte! (sb-byte! s1 0) 1))
+           ((s3 !strbuf) (if (fx= (len b) 0) s2 (strbuf-push-str! s2 b))))
+      (strbuf-to-str s3)))
+
+  (def fbx-object ((f FbxBuf) (kind str) (id i64) (name str) (sub-t str)) -> (tuple i64 FbxBuf)
+    (let* ((f0 (fbx-update-meta f (fbxbuf-invalid f) (fbxbuf-next f) (fbxbuf-links f)
+                 (inc-count-loop (fbxbuf-counts f) kind) (fbxbuf-takes f)
+                 (fbxbuf-patches f) (fbxbuf-total f) (fbxbuf-objects f)))
+           (bg (fbx-begin f0 kind))
+           (f1 (fbx-long (at bg 1) id))
+           (f2 (fbx-string f1 (fbx-sep-str name (object-class kind sub-t))))
+           (f3 (fbx-string f2 sub-t)))
+      (vec (at bg 0) (fbx-props f3 (at bg 0) (len kind) 3))))
+
+  (def- time-mode-for-fps ((fps i64)) -> i64
+    (cond
+      ((fx= fps 120) 1) ((fx= fps 100) 2) ((fx= fps 60) 3) ((fx= fps 50) 4)
+      ((fx= fps 48) 5) ((fx= fps 30) 6) ((fx= fps 25) 10) ((fx= fps 24) 11)
+      ((fx= fps 96) 15) ((fx= fps 72) 16) (t 14)))
+
+  (def- def-kinds-loop ((f FbxBuf) (kinds (list str))) -> FbxBuf
+    (if (null kinds)
+      f
+      (let* ((k (car kinds))
+             (bg (fbx-begin f "ObjectType"))
+             (it (at bg 0))
+             (f1 (fbx-props (fbx-string (at bg 1) k) it 10 1))
+             (f2 (fbx-integer f1 "Count" 0))
+             (cnt-pos (fx- (fbxbuf-len f2) 4))
+             (init-n (if (equal k "GlobalSettings") 1 0))
+             (f3 (fbx-update-meta f2 (fbxbuf-invalid f2) (fbxbuf-next f2) (fbxbuf-links f2)
+                   (cons (make-fbxcount k cnt-pos init-n) (fbxbuf-counts f2))
+                   (fbxbuf-takes f2) (fbxbuf-patches f2) (fbxbuf-total f2) (fbxbuf-objects f2))))
+        (def-kinds-loop (fbx-end f3 it) (cdr kinds)))))
+
+  (def fbx-new ((fps i64) (last i64)) -> FbxBuf
+    (let* ((f0 (make-fbxbuf nil 0 nil 1000 nil nil nil nil 0 0))
+           ((m0 !strbuf) (strbuf-push-str! (strbuf-new 28) "Kaydara FBX Binary  "))
+           ((hdr !strbuf) (sb-u32-le! (sb-byte! (sb-byte! (sb-byte! m0 0) 26) 0) 7400))
+           (f1 (fbx-push-sb f0 hdr))
+           (hbg (fbx-begin f1 "FBXHeaderExtension"))
+           (h2 (fbx-integer (fbx-integer (fbx-integer (at hbg 1) "FBXHeaderVersion" 1003) "FBXVersion" 7400) "EncryptionType" 0))
+           (tsbg (fbx-begin h2 "CreationTimeStamp"))
+           (t1 (fbx-integer (at tsbg 1) "Version" 1000))
+           (t2 (fbx-integer (fbx-integer (fbx-integer t1 "Year" 1970) "Month" 1) "Day" 1))
+           (t3 (fbx-integer (fbx-integer (fbx-integer (fbx-integer t2 "Hour" 10) "Minute" 0) "Second" 0) "Millisecond" 0))
+           (h3 (fbx-end (fbx-text (fbx-end t3 (at tsbg 0)) "Creator" "Bob FBX") (at hbg 0)))
+           (f2 (fbx-text (fbx-text (fbx-blob-hex h3 "FileId" "28b32aebb624ccc2bfc8b02aa92bfcf1")
+                 "CreationTime" "1970-01-01 10:00:00:000") "Creator" "Bob FBX"))
+           (gbg (fbx-begin f2 "GlobalSettings"))
+           (pbg (fbx-begin (fbx-integer (at gbg 1) "Version" 1000) "Properties70"))
+           (p1 (fbx-p-int (fbx-p-int (fbx-p-int (fbx-p-int (at pbg 1) "UpAxis" "int" 2) "UpAxisSign" "int" 1)
+                 "FrontAxis" "int" 1) "FrontAxisSign" "int" 4294967295))
+           (p2 (fbx-p-int (fbx-p-int (fbx-p-int (fbx-p-int p1 "CoordAxis" "int" 0) "CoordAxisSign" "int" 1)
+                 "OriginalUpAxis" "int" 2) "OriginalUpAxisSign" "int" 1))
+           (p3 (fbx-p-real (fbx-p-real p2 "UnitScaleFactor" 1.0) "OriginalUnitScaleFactor" 1.0))
+           (p4 (fbx-p-real (fbx-p-int p3 "TimeMode" "enum" (time-mode-for-fps fps)) "CustomFrameRate" (f64 fps)))
+           (p5 (fbx-p-time (fbx-p-time p4 "TimeSpanStart" 0) "TimeSpanStop" (fbx-ticks last fps)))
+           (g1 (fbx-end (fbx-end p5 (at pbg 0)) (at gbg 0)))
+           (dbg (fbx-begin g1 "Documents"))
+           (dcbg (fbx-begin (fbx-integer (at dbg 1) "Count" 1) "Document"))
+           (dc1 (fbx-props (fbx-string (fbx-string (fbx-long (at dcbg 1) 1) "Scene") "Scene") (at dcbg 0) 8 3))
+           (dpbg (fbx-begin dc1 "Properties70"))
+           (dp1 (fbx-end (fbx-p-text (at dpbg 1) "ActiveAnimStackName" "") (at dpbg 0)))
+           (d1 (fbx-end (fbx-end (fbx-id dp1 "RootNode" 0) (at dcbg 0)) (at dbg 0)))
+           (rbg (fbx-begin d1 "References"))
+           (r1 (fbx-end (at rbg 1) (at rbg 0)))
+           (dfbg (fbx-begin r1 "Definitions"))
+           (df1 (fbx-integer (fbx-integer (at dfbg 1) "Version" 100) "Count" 0))
+           (total-pos (fx- (fbxbuf-len df1) 4))
+           (df2 (def-kinds-loop df1
+                  (list "GlobalSettings" "Model" "NodeAttribute" "Geometry" "Material"
+                        "Texture" "Video" "Pose" "Deformer" "AnimationStack"
+                        "AnimationLayer" "AnimationCurveNode" "AnimationCurve")))
+           (df3 (fbx-end df2 (at dfbg 0)))
+           (obg (fbx-begin df3 "Objects"))
+           (of (at obg 1)))
+      (fbx-update-meta of (fbxbuf-invalid of) (fbxbuf-next of) (fbxbuf-links of) (fbxbuf-counts of)
+        (fbxbuf-takes of) (fbxbuf-patches of) total-pos (at obg 0))))
+
+  (def- apply-counts ((cs (list FbxCount)) (f FbxBuf) (tot i64)) -> (tuple FbxBuf i64)
+    (if (null cs)
+      (vec f tot)
+      (let ((c (car cs)))
+        (apply-counts (cdr cs) (add-patch f (fbxcount-pos c) (fbxcount-n c)) (fx+ tot (fbxcount-n c))))))
+
+  (def- write-links-loop ((f FbxBuf) (ls (list FbxLink))) -> FbxBuf
+    (if (null ls)
+      f
+      (let* ((lk (car ls))
+             (prop (fbxlink-prop lk))
+             (has-prop (fx> (len prop) 0))
+             (bg (fbx-begin f "C"))
+             (f1 (fbx-long (fbx-long (fbx-string (at bg 1) (if has-prop "OP" "OO")) (fbxlink-from lk)) (fbxlink-to lk)))
+             (f2 (if has-prop (fbx-string f1 prop) f1)))
+        (write-links-loop (fbx-leaf f2 (at bg 0) 1 (if has-prop 4 3)) (cdr ls)))))
+
+  (def- write-range ((f FbxBuf) (key str) (stop i64)) -> FbxBuf
+    (let ((bg (fbx-begin f key)))
+      (fbx-leaf (fbx-long (fbx-long (at bg 1) 0) stop) (at bg 0) (len key) 2)))
+
+  (def- write-takes-loop ((f FbxBuf) (ts (list FbxTake))) -> FbxBuf
+    (if (null ts)
+      f
+      (let* ((tk (car ts))
+             (nm (fbxtake-name tk))
+             (bg (fbx-begin f "Take"))
+             (f1 (fbx-props (fbx-string (at bg 1) nm) (at bg 0) 4 1))
+             (f2 (fbx-text f1 "FileName" (cat nm ".tak")))
+             (f3 (write-range (write-range f2 "LocalTime" (fbxtake-stop tk)) "ReferenceTime" (fbxtake-stop tk))))
+        (write-takes-loop (fbx-end f3 (at bg 0)) (cdr ts)))))
+
+  (def- blit-str-at ((s str) (dst !u8-vec) (off i64) (i i64) (n i64)) -> !u8-vec
+    (if (fx>= i n)
+      dst
+      (blit-str-at s (u8-vec-set dst (fx+ off i) (byte s i)) off (fx+ i 1) n)))
+
+  (def- blit-chunks ((cs (list str)) (dst !u8-vec) (off i64)) -> !u8-vec
+    (if (null cs)
+      dst
+      (let* ((s (car cs))
+             (n (len s))
+             ((d1 !u8-vec) (blit-str-at s dst off 0 n)))
+        (blit-chunks (cdr cs) d1 (fx+ off n)))))
+
+  (def- apply-patches! ((ps (list FbxPatch)) (dst !u8-vec)) -> !u8-vec
+    (if (null ps)
+      dst
+      (let* ((pt (car ps))
+             (pos (fbxpatch-pos pt))
+             (v (fbxpatch-val pt))
+             ((d1 !u8-vec) (u8-vec-set dst pos (fxand v 255)))
+             ((d2 !u8-vec) (u8-vec-set d1 (fx+ pos 1) (fxand (fxshr v 8) 255)))
+             ((d3 !u8-vec) (u8-vec-set d2 (fx+ pos 2) (fxand (fxshr v 16) 255)))
+             ((d4 !u8-vec) (u8-vec-set d3 (fx+ pos 3) (fxand (fxshr v 24) 255))))
+        (apply-patches! (cdr ps) d4))))
+
+  (def fbx-finish ((f0 FbxBuf)) -> (bb/Res str str)
+    (let* ((f1 (fbx-end f0 (fbxbuf-objects f0)))
+           (ac (apply-counts (fbxbuf-counts f1) f1 0))
+           (f2 (add-patch (at ac 0) (fbxbuf-total f1) (at ac 1)))
+           (cbg (fbx-begin f2 "Connections"))
+           (f3 (fbx-end (write-links-loop (at cbg 1) (reverse (fbxbuf-links f2))) (at cbg 0)))
+           (takes (reverse (fbxbuf-takes f3)))
+           (f4 (if (null takes)
+                 f3
+                 (let ((tbg (fbx-begin f3 "Takes")))
+                   (fbx-end (write-takes-loop (fbx-text (at tbg 1) "Current" (fbxtake-name (car takes))) takes) (at tbg 0)))))
+           ((ft0 !strbuf) (sb-u32-le! (sb-hex-loop! (sb-zeros! (strbuf-new 200) 13) "fabcab09d0c8d466b176fb831cf7267e" 0 32) 0))
+           (pad (fx- 16 (fxmod (fx+ (fbxbuf-len f4) (strbuf-len ft0)) 16)))
+           ((ft1 !strbuf) (sb-hex-loop! (sb-zeros! (sb-u32-le! (sb-zeros! ft0 pad) 7400) 120) "f85a8c6adef5d97eece90ce3758f290b" 0 32))
+           (f5 (fbx-push-sb f4 ft1))
+           (n (fbxbuf-len f5)))
+      (if (or (fbxbuf-invalid f5) (fx> n 4294967295))
+        (bb/Err "FBX: non-finite value or file too large for FBX 7.4")
+        (let* (((uv !u8-vec) (blit-chunks (reverse (fbxbuf-chunks f5)) (u8-vec-make n 0) 0))
+               ((patched !u8-vec) (apply-patches! (fbxbuf-patches f5) uv)))
+          (bb/Ok (bb/u8-vec->str patched)))))))

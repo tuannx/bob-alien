@@ -1,0 +1,196 @@
+;;; test_resample.aln -- Pure-Alien test suite for resample() via build/bob-alien.
+;;; Ports all 8 tests from tools/test_resample.py with zero Python calls.
+;;; Run: alien-run --lib-dir src --lib-dir $ALIEN_LIB tools/test_resample.aln [path/to/bob]
+
+(import bob_base :as bb)
+(import json :as json)
+(import sh :as sh)
+
+(def- write-stdout ((s str)) -> i64 !io
+  (sys-fd-write-bytes 1 s 0 (len s)))
+
+(def- find-bob () -> str (!io !fs-ro !exec)
+  (let* ((av (sys-argv))
+         (arg1 (if (and (not (null av)) (not (null (cdr av)))) (car (cdr av)) "")))
+    (cond
+      ((and (fx> (len arg1) 0) (sh/file-p arg1)) arg1)
+      ((fx> (len (sh/getenv-or "BOB" "")) 0) (sh/getenv-or "BOB" ""))
+      ((sh/file-p "build/bob-alien") "build/bob-alien")
+      (t "bob"))))
+
+(def- (jraw a b) ((v a)) -> b
+  (get (map 0 v) 0))
+
+(def- (jval->f64 a) ((v a)) -> f64
+  (cond
+    ((f64p v) (jraw v))
+    ((fixnump v) (f64 (jraw v)))
+    (t 0.0)))
+
+(def- near-f ((a f64) (b f64) (tol f64)) -> bool
+  (let ((d (bb/f64-abs (f64- a b))))
+    (or (f64< d tol) (f64= d tol))))
+
+(def- eval-ok-p ((bob str) (source str)) -> bool !exec
+  (let* ((res (sh/exec-cmd (list bob "eval" "--full" "-") source))
+         (pr (json/parse (at res 1))))
+    (if (not (car pr))
+      nil
+      (let ((doc (jraw (cdr pr))))
+        (and (mapp doc) (json/json-true-p (get doc "ok")))))))
+
+(def- parse-pts-loop ((arr (vec (vec str))) (i i64) (n i64)
+                      (acc (list (tuple f64 f64 f64)))) -> (vec (tuple f64 f64 f64))
+  (if (fx>= i n)
+    (bb/list-to-vec (reverse acc))
+    (let* ((el (at arr i))
+           (pt (vec (jval->f64 (at el 0)) (jval->f64 (at el 1)) (jval->f64 (at el 2)))))
+      (parse-pts-loop arr (fx+ i 1) n (cons pt acc)))))
+
+(def- parse-points ((bob str) (expr str)) -> (? (vec (tuple f64 f64 f64))) !exec
+  (let* ((res (sh/exec-cmd (list bob "eval" "--full" "-") (cat "print(" expr ")")))
+         (pr (json/parse (at res 1))))
+    (if (not (car pr))
+      nil
+      (let ((doc (jraw (cdr pr))))
+        (if (or (not (mapp doc)) (not (json/json-true-p (get doc "ok"))))
+          nil
+          (let ((lg (get doc "log")))
+            (if (or (not (vecp lg)) (fx< (len lg) 1))
+              nil
+              (let* ((s0 (at lg 0))
+                     (ppr (if (stringp s0) (json/parse s0) (cons nil "bad"))))
+                (if (not (car ppr))
+                  nil
+                  (let ((arr (jraw (cdr ppr))))
+                    (if (not (vecp arr))
+                      nil
+                      (parse-pts-loop arr 0 (len arr) nil))))))))))))
+
+(def- pts-near-loop ((got (vec (tuple f64 f64 f64))) (want (vec (tuple f64 f64 f64)))
+                     (i i64) (n i64) (tol f64)) -> bool
+  (if (fx>= i n)
+    t
+    (let ((a (vec-ref got i))
+          (b (vec-ref want i)))
+      (if (and (near-f (at a 0) (at b 0) tol)
+               (near-f (at a 1) (at b 1) tol)
+               (near-f (at a 2) (at b 2) tol))
+        (pts-near-loop got want (fx+ i 1) n tol)
+        nil))))
+
+(def- pts-near-p ((got (vec (tuple f64 f64 f64))) (want (vec (tuple f64 f64 f64))) (tol f64)) -> bool
+  (if (not (fx= (vec-len got) (vec-len want)))
+    nil
+    (pts-near-loop got want 0 (vec-len got) tol)))
+
+(def- check-case ((counts (pair i64 i64)) (label str) (ok bool)) -> (pair i64 i64) !io
+  (if ok
+    (let ((_ (write-stdout (cat "ok   " label "\n"))))
+      (cons (fx+ (car counts) 1) (cdr counts)))
+    (let ((_ (write-stdout (cat "FAIL " label "\n"))))
+      (cons (car counts) (fx+ (cdr counts) 1)))))
+
+(def- test-open ((bob str) (c (pair i64 i64))) -> (pair i64 i64) (!io !exec)
+  (let* ((want (vec (vec 0.0 0.0 0.0)
+                    (vec 0.5 0.625 0.0)
+                    (vec 1.0 1.0 0.0)
+                    (vec 1.5 0.625 0.0)
+                    (vec 2.0 0.0 0.0)))
+         (got (parse-points bob "resample([(0,0),(1,1),(2,0)],segs=4)"))
+         (ok (if-some (pts got) (pts-near-p pts want 1.0e-12) nil)))
+    (check-case c "test_open" ok)))
+
+(def- test-same-curve-as-spline ((bob str) (c (pair i64 i64))) -> (pair i64 i64) (!io !exec)
+  (let* ((p1 (parse-points bob "resample([(0,0),(1,3),(2,0),(4,1)],segs=6)"))
+         (p2 (parse-points bob "spline([(0,0),(1,3),(2,0),(4,1)],n=2)"))
+         (ok (if-some (g1 p1)
+               (if-some (g2 p2) (pts-near-p g1 g2 1.0e-12) nil)
+               nil)))
+    (check-case c "test_same_curve_as_spline" ok)))
+
+(def- check-range-x ((pts (vec (tuple f64 f64 f64))) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let ((x (at (vec-ref pts i) 0)))
+      (if (and (not (f64< x -1.0e-9)) (not (f64> x 1.000000001)))
+        (check-range-x pts (fx+ i 1) n)
+        nil))))
+
+(def- test-repeat-does-not-overshoot ((bob str) (c (pair i64 i64))) -> (pair i64 i64) (!io !exec)
+  (let* ((got (parse-points bob "resample([(0,0),(0,0),(1,0),(1,0),(1,0)],segs=12)"))
+         (ok (if-some (pts got) (check-range-x pts 0 (vec-len pts)) nil)))
+    (check-case c "test_repeat_does_not_overshoot" ok)))
+
+(def- test-linear-smooth ((bob str) (c (pair i64 i64))) -> (pair i64 i64) (!io !exec)
+  (let* ((want (vec (vec 0.0 0.0 0.0)
+                    (vec 0.5 0.24 0.0)
+                    (vec 1.0 0.48 0.0)
+                    (vec 1.5 0.24 0.0)
+                    (vec 2.0 0.0 0.0)))
+         (got (parse-points bob "resample([(0,0),(1,1),(2,0)],4,cubic=false,smooth=1)"))
+         (ok (if-some (pts got) (pts-near-p pts want 1.0e-15) nil)))
+    (check-case c "test_linear_smooth" ok)))
+
+(def- test-repeated-points ((bob str) (c (pair i64 i64))) -> (pair i64 i64) (!io !exec)
+  (let* ((want (vec (vec 0.0 0.0 2.0)
+                    (vec 0.0 0.0 2.0)
+                    (vec 0.0 0.0 2.0)
+                    (vec 0.0 0.0 2.0)))
+         (got (parse-points bob "resample([(0,0,2),(0,0,2),(0,0,2)],3)"))
+         (ok (if-some (pts got) (pts-near-p pts want 1.0e-15) nil)))
+    (check-case c "test_repeated_points" ok)))
+
+(def- test-segment-count ((bob str) (c (pair i64 i64))) -> (pair i64 i64) (!io !exec)
+  (let* ((got (parse-points bob "resample([(0,0,1),(1,2,2),(3,4,5)],7)"))
+         (ok (if-some (pts got)
+               (let ((p0 (vec-ref pts 0))
+                     (pe (vec-ref pts 7)))
+                 (and (fx= (vec-len pts) 8)
+                      (f64= (at p0 0) 0.0)
+                      (f64= (at p0 1) 0.0)
+                      (f64= (at p0 2) 1.0)
+                      (near-f (at pe 0) 3.0 1.0e-14)
+                      (near-f (at pe 1) 4.0 1.0e-14)
+                      (near-f (at pe 2) 5.0 1.0e-14)))
+               nil)))
+    (check-case c "test_segment_count" ok)))
+
+(def- test-bad-inputs ((bob str) (c (pair i64 i64))) -> (pair i64 i64) (!io !exec)
+  (let ((ok (and (not (eval-ok-p bob "print(resample([(1,1)]))"))
+                 (not (eval-ok-p bob "print(resample([(0,0),(1,1)],smooth=-1))"))
+                 (not (eval-ok-p bob "print(resample([(0,0),(1,1)],smooth=2))")))))
+    (check-case c "test_bad_inputs" ok)))
+
+(def- test-tube ((bob str) (c (pair i64 i64))) -> (pair i64 i64) (!io !exec)
+  (let* ((res (sh/exec-cmd (list bob "eval" "--full" "-") "a = tube(resample([(0,0,0),(0,0,1),(1,0,2)],18),0.05)"))
+         (pr (json/parse (at res 1)))
+         (ok (if (not (car pr))
+               nil
+               (let ((doc (jraw (cdr pr))))
+                 (if (not (mapp doc))
+                   nil
+                   (let ((parts (get doc "parts")))
+                     (if (not (mapp parts))
+                       nil
+                       (let ((pa (get parts "a")))
+                         (and (mapp pa) (json/json-true-p (get pa "watertight")))))))))))
+    (check-case c "test_tube" ok)))
+
+(def xa-cli-main () -> i64 (!io !fs-ro !exec)
+  (let* ((bob (find-bob))
+         (c0 (cons 0 0))
+         (c1 (test-open bob c0))
+         (c2 (test-same-curve-as-spline bob c1))
+         (c3 (test-repeat-does-not-overshoot bob c2))
+         (c4 (test-linear-smooth bob c3))
+         (c5 (test-repeated-points bob c4))
+         (c6 (test-segment-count bob c5))
+         (c7 (test-bad-inputs bob c6))
+         (c8 (test-tube bob c7))
+         (pass (car c8))
+         (fail (cdr c8))
+         (_p (write-stdout (cat "test_resample: " (number-to-string pass) "/"
+                                (number-to-string (fx+ pass fail)) " passed, "
+                                (number-to-string fail) " failed\n"))))
+    (if (fx= fail 0) 0 1)))

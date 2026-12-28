@@ -1,0 +1,598 @@
+;;; bob_math.aln -- Linear algebra (V3, V2, Aabb, 3x4 Mat), pure IEEE-754 math, and Bob noise/hash.
+;;; Pure --caps none --strict-types module matching Bob v1.3 math.rt and render.rt::value_noise.
+
+(module bob_math
+  (export pi tau deg2rad rad2deg
+          fmin fmax fabs fclamp f64<= f64>= f64-neg f64-round f64-mod lerp smooth-step deg
+          m-sqrt m-sin m-cos m-tan m-asin m-acos m-atan m-atan2 m-exp m-log m-pow m-sin-cos
+          V2 make-v2 v2-p v2-x v2-y v2-with-x v2-with-y v2 v2-zero
+          V3 make-v3 v3-p v3-x v3-y v3-z v3-with-x v3-with-y v3-with-z
+          v3 v3-zero v3-splat v3-add v3-sub v3-scale v3-hadamard v3-neg
+          v3-dot v3-cross v3-len2 v3-len v3-dist v3-norm v3-lerp
+          v3-min v3-max v3-axis v3-set-axis v3-max-comp v3-lum perp
+          Aabb make-aabb aabb-p aabb-lo aabb-hi aabb-with-lo aabb-with-hi
+          aabb-empty aabb-grow aabb-size aabb-center aabb-valid-p
+          Mat make-mat mat-p
+          mat-m00 mat-m01 mat-m02 mat-m03
+          mat-m10 mat-m11 mat-m12 mat-m13
+          mat-m20 mat-m21 mat-m22 mat-m23
+          mat-id mat-trans mat-scale mat-rot-x mat-rot-y mat-rot-z mat-euler-deg mat-rot-axis
+          mat-mul mat-pt mat-dir mat-det
+          NoiseSample make-noisesample noisesample-p noisesample-val noisesample-grad
+          hash32 hash3 value-noise fbm-d fbm
+          point-tri-dist-xyz point-tri-dist spline)
+
+  (import ml.math_pure :as mp)
+  (import bob_base :as bb)
+
+  (def pi () -> f64 3.141592653589793)
+  (def tau () -> f64 6.283185307179586)
+  (def deg2rad () -> f64 0.017453292519943295)
+  (def rad2deg () -> f64 57.29577951308232)
+
+  (def f64-neg ((x f64)) -> f64 (f64- 0.0 x))
+  (def fabs ((x f64)) -> f64 (bb/f64-abs x))
+  (def fmin ((a f64) (b f64)) -> f64 (bb/f64-min a b))
+  (def fmax ((a f64) (b f64)) -> f64 (bb/f64-max a b))
+  (def fclamp ((x f64) (lo f64) (hi f64)) -> f64 (bb/f64-clamp x lo hi))
+  (def f64<= ((a f64) (b f64)) -> bool (or (f64< a b) (f64= a b)))
+  (def f64>= ((a f64) (b f64)) -> bool (or (f64> a b) (f64= a b)))
+  (def lerp ((a f64) (b f64) (t0 f64)) -> f64 (f64+ a (f64* (f64- b a) t0)))
+  (def deg ((a f64)) -> f64 (f64/ (f64* a 3.141592653589793) 180.0))
+
+  (def f64-round ((x f64)) -> f64
+    (if (f64< x 0.0)
+      (f64-ceil (f64- x 0.5))
+      (f64-floor (f64+ x 0.5))))
+
+  (def f64-mod ((x f64) (y f64)) -> f64
+    (if (f64= y 0.0)
+      0.0
+      (f64- x (f64* (f64-trunc (f64/ x y)) y))))
+
+  (def smooth-step ((a f64) (b f64) (x f64)) -> f64
+    (let ((d (f64- b a)))
+      (if (f64= d 0.0)
+        (if (f64>= x b) 1.0 0.0)
+        (let ((t0 (fclamp (f64/ (f64- x a) d) 0.0 1.0)))
+          (f64* (f64* t0 t0) (f64- 3.0 (f64* 2.0 t0)))))))
+
+  ;; Pure IEEE-754 scalar math wrappers.
+  (def m-sqrt ((x f64)) -> f64 (f64sqrt x))
+  (def m-sin ((x f64)) -> f64 (mp/sin x))
+  (def m-cos ((x f64)) -> f64 (mp/cos x))
+  (def m-exp ((x f64)) -> f64 (mp/exp x))
+  (def m-log ((x f64)) -> f64 (mp/log x))
+  (def m-pow ((a f64) (b f64)) -> f64 (mp/pow a b))
+  (def m-tan ((x f64)) -> f64 (f64/ (mp/sin x) (mp/cos x)))
+
+  ;; Quarter-turn-clamped (sin, cos) matching Bob's math.rt::sin_cos so 90 deg turns are exact.
+  (def m-sin-cos ((a f64)) -> (tuple f64 f64)
+    (let* ((s (mp/sin a))
+           (c (mp/cos a))
+           (zs (if (f64< (fabs s) 1.0e-15) 0.0 s))
+           (zc (if (f64< (fabs c) 1.0e-15) 0.0 c)))
+      (vec zs zc)))
+
+  ;; atan(u) for |u| <= tan(pi/12) (~0.268): alternating Taylor series to u^23 (< 1 ULP).
+  (def- atan-tiny ((u f64)) -> f64
+    (let* ((u2 (f64* u u))
+           (p0 (f64- (f64/ 1.0 21.0) (f64* u2 (f64/ 1.0 23.0))))
+           (p1 (f64- (f64/ 1.0 19.0) (f64* u2 p0)))
+           (p2 (f64- (f64/ 1.0 17.0) (f64* u2 p1)))
+           (p3 (f64- (f64/ 1.0 15.0) (f64* u2 p2)))
+           (p4 (f64- (f64/ 1.0 13.0) (f64* u2 p3)))
+           (p5 (f64- (f64/ 1.0 11.0) (f64* u2 p4)))
+           (p6 (f64- (f64/ 1.0 9.0) (f64* u2 p5)))
+           (p7 (f64- (f64/ 1.0 7.0) (f64* u2 p6)))
+           (p8 (f64- (f64/ 1.0 5.0) (f64* u2 p7)))
+           (p9 (f64- (f64/ 1.0 3.0) (f64* u2 p8)))
+           (p10 (f64- 1.0 (f64* u2 p9))))
+      (f64* u p10)))
+
+  ;; atan(x) for x >= 0 via reciprocal and pi/6 range reduction.
+  (def- atan-pos ((x f64)) -> f64
+    (let* ((inv-p (f64> x 1.0))
+           (r (if inv-p (f64/ 1.0 x) x))
+           (sq3 1.7320508075688772)
+           (t12 0.2679491924311227)
+           (a (if (f64> r t12)
+                (f64+ 0.5235987755982989
+                      (atan-tiny (f64/ (f64- (f64* r sq3) 1.0) (f64+ r sq3))))
+                (atan-tiny r))))
+      (if inv-p (f64- 1.5707963267948966 a) a)))
+
+  (def m-atan ((x f64)) -> f64
+    (if (f64< x 0.0)
+      (f64-neg (atan-pos (f64-neg x)))
+      (atan-pos x)))
+
+  (def m-atan2 ((y f64) (x f64)) -> f64
+    (cond
+      ((not (f64= x 0.0))
+       (let ((a (m-atan (f64/ y x))))
+         (cond
+           ((f64> x 0.0) a)
+           ((f64>= y 0.0) (f64+ a 3.141592653589793))
+           (t (f64- a 3.141592653589793)))))
+      ((f64> y 0.0) 1.5707963267948966)
+      ((f64< y 0.0) -1.5707963267948966)
+      (t 0.0)))
+
+  (def m-asin ((x f64)) -> f64
+    (let ((c (fclamp x -1.0 1.0)))
+      (m-atan2 c (f64sqrt (fmax 0.0 (f64* (f64- 1.0 c) (f64+ 1.0 c)))))))
+
+  (def m-acos ((x f64)) -> f64
+    (let ((c (fclamp x -1.0 1.0)))
+      (m-atan2 (f64sqrt (fmax 0.0 (f64* (f64- 1.0 c) (f64+ 1.0 c)))) c)))
+
+  ;; Unboxed 2D vector (RAW_F64_STRUCT).
+  (struct V2 (x f64) (y f64))
+  (def v2 ((x f64) (y f64)) -> V2 (make-v2 x y))
+  (def v2-zero () -> V2 (make-v2 0.0 0.0))
+
+  ;; Unboxed 3D vector (RAW_F64_STRUCT).
+  (struct V3 (x f64) (y f64) (z f64))
+  (def v3 ((x f64) (y f64) (z f64)) -> V3 (make-v3 x y z))
+  (def v3-zero () -> V3 (make-v3 0.0 0.0 0.0))
+  (def v3-splat ((a f64)) -> V3 (make-v3 a a a))
+
+  (def v3-add ((a V3) (b V3)) -> V3
+    (make-v3 (f64+ (v3-x a) (v3-x b)) (f64+ (v3-y a) (v3-y b)) (f64+ (v3-z a) (v3-z b))))
+
+  (def v3-sub ((a V3) (b V3)) -> V3
+    (make-v3 (f64- (v3-x a) (v3-x b)) (f64- (v3-y a) (v3-y b)) (f64- (v3-z a) (v3-z b))))
+
+  (def v3-scale ((a V3) (s f64)) -> V3
+    (make-v3 (f64* (v3-x a) s) (f64* (v3-y a) s) (f64* (v3-z a) s)))
+
+  (def v3-hadamard ((a V3) (b V3)) -> V3
+    (make-v3 (f64* (v3-x a) (v3-x b)) (f64* (v3-y a) (v3-y b)) (f64* (v3-z a) (v3-z b))))
+
+  (def v3-neg ((a V3)) -> V3
+    (make-v3 (f64-neg (v3-x a)) (f64-neg (v3-y a)) (f64-neg (v3-z a))))
+
+  (def v3-dot ((a V3) (b V3)) -> f64
+    (f64+ (f64+ (f64* (v3-x a) (v3-x b)) (f64* (v3-y a) (v3-y b))) (f64* (v3-z a) (v3-z b))))
+
+  (def v3-cross ((a V3) (b V3)) -> V3
+    (make-v3
+      (f64- (f64* (v3-y a) (v3-z b)) (f64* (v3-z a) (v3-y b)))
+      (f64- (f64* (v3-z a) (v3-x b)) (f64* (v3-x a) (v3-z b)))
+      (f64- (f64* (v3-x a) (v3-y b)) (f64* (v3-y a) (v3-x b)))))
+
+  (def v3-len2 ((a V3)) -> f64 (v3-dot a a))
+  (def v3-len ((a V3)) -> f64 (f64sqrt (v3-dot a a)))
+  (def v3-dist ((a V3) (b V3)) -> f64 (v3-len (v3-sub a b)))
+
+  (def v3-norm ((a V3)) -> V3
+    (let ((l (v3-len a)))
+      (if (f64> l 1.0e-300)
+        (v3-scale a (f64/ 1.0 l))
+        (make-v3 0.0 0.0 1.0))))
+
+  (def v3-lerp ((a V3) (b V3) (t0 f64)) -> V3
+    (v3-add a (v3-scale (v3-sub b a) t0)))
+
+  (def v3-min ((a V3) (b V3)) -> V3
+    (make-v3 (fmin (v3-x a) (v3-x b)) (fmin (v3-y a) (v3-y b)) (fmin (v3-z a) (v3-z b))))
+
+  (def v3-max ((a V3) (b V3)) -> V3
+    (make-v3 (fmax (v3-x a) (v3-x b)) (fmax (v3-y a) (v3-y b)) (fmax (v3-z a) (v3-z b))))
+
+  (def v3-axis ((a V3) (ax i64)) -> f64
+    (cond
+      ((fx= ax 0) (v3-x a))
+      ((fx= ax 1) (v3-y a))
+      (t (v3-z a))))
+
+  (def v3-set-axis ((a V3) (ax i64) (val f64)) -> V3
+    (cond
+      ((fx= ax 0) (make-v3 val (v3-y a) (v3-z a)))
+      ((fx= ax 1) (make-v3 (v3-x a) val (v3-z a)))
+      (t (make-v3 (v3-x a) (v3-y a) val))))
+
+  (def v3-max-comp ((a V3)) -> f64
+    (fmax (v3-x a) (fmax (v3-y a) (v3-z a))))
+
+  (def v3-lum ((a V3)) -> f64
+    (f64+ (f64+ (f64* 0.2126 (v3-x a)) (f64* 0.7152 (v3-y a))) (f64* 0.0722 (v3-z a))))
+
+  ;; Any unit vector perpendicular to n (matches Bob math.rt::perp).
+  (def perp ((n V3)) -> V3
+    (if (f64< (fabs (v3-x n)) 0.9)
+      (v3-norm (v3-cross n (make-v3 1.0 0.0 0.0)))
+      (v3-norm (v3-cross n (make-v3 0.0 1.0 0.0)))))
+
+  ;; Axis-aligned bounding box.
+  (struct Aabb (lo V3) (hi V3))
+
+  (def aabb-empty () -> Aabb
+    (make-aabb (make-v3 1.0e300 1.0e300 1.0e300) (make-v3 -1.0e300 -1.0e300 -1.0e300)))
+
+  (def aabb-grow ((b Aabb) (p V3)) -> Aabb
+    (make-aabb (v3-min (aabb-lo b) p) (v3-max (aabb-hi b) p)))
+
+  (def aabb-size ((b Aabb)) -> V3
+    (v3-sub (aabb-hi b) (aabb-lo b)))
+
+  (def aabb-center ((b Aabb)) -> V3
+    (v3-scale (v3-add (aabb-lo b) (aabb-hi b)) 0.5))
+
+  (def aabb-valid-p ((b Aabb)) -> bool
+    (f64<= (v3-x (aabb-lo b)) (v3-x (aabb-hi b))))
+
+  ;; Unboxed row-major 3x4 affine matrix (RAW_F64_STRUCT).
+  (struct Mat
+    (m00 f64) (m01 f64) (m02 f64) (m03 f64)
+    (m10 f64) (m11 f64) (m12 f64) (m13 f64)
+    (m20 f64) (m21 f64) (m22 f64) (m23 f64))
+
+  (def mat-id () -> Mat
+    (make-mat 1.0 0.0 0.0 0.0
+              0.0 1.0 0.0 0.0
+              0.0 0.0 1.0 0.0))
+
+  (def mat-trans ((t0 V3)) -> Mat
+    (make-mat 1.0 0.0 0.0 (v3-x t0)
+              0.0 1.0 0.0 (v3-y t0)
+              0.0 0.0 1.0 (v3-z t0)))
+
+  (def mat-scale ((s V3)) -> Mat
+    (make-mat (v3-x s) 0.0 0.0 0.0
+              0.0 (v3-y s) 0.0 0.0
+              0.0 0.0 (v3-z s) 0.0))
+
+  (def mat-rot-x ((a f64)) -> Mat
+    (let* ((sc (m-sin-cos a)) (s (at sc 0)) (c (at sc 1)))
+      (make-mat 1.0 0.0 0.0 0.0
+                0.0 c (f64-neg s) 0.0
+                0.0 s c 0.0)))
+
+  (def mat-rot-y ((a f64)) -> Mat
+    (let* ((sc (m-sin-cos a)) (s (at sc 0)) (c (at sc 1)))
+      (make-mat c 0.0 s 0.0
+                0.0 1.0 0.0 0.0
+                (f64-neg s) 0.0 c 0.0)))
+
+  (def mat-rot-z ((a f64)) -> Mat
+    (let* ((sc (m-sin-cos a)) (s (at sc 0)) (c (at sc 1)))
+      (make-mat c (f64-neg s) 0.0 0.0
+                s c 0.0 0.0
+                0.0 0.0 1.0 0.0)))
+
+  (def mat-mul ((a Mat) (b Mat)) -> Mat
+    (make-mat
+      (f64+ (f64+ (f64* (mat-m00 a) (mat-m00 b)) (f64* (mat-m01 a) (mat-m10 b))) (f64* (mat-m02 a) (mat-m20 b)))
+      (f64+ (f64+ (f64* (mat-m00 a) (mat-m01 b)) (f64* (mat-m01 a) (mat-m11 b))) (f64* (mat-m02 a) (mat-m21 b)))
+      (f64+ (f64+ (f64* (mat-m00 a) (mat-m02 b)) (f64* (mat-m01 a) (mat-m12 b))) (f64* (mat-m02 a) (mat-m22 b)))
+      (f64+ (f64+ (f64+ (f64* (mat-m00 a) (mat-m03 b)) (f64* (mat-m01 a) (mat-m13 b))) (f64* (mat-m02 a) (mat-m23 b))) (mat-m03 a))
+      (f64+ (f64+ (f64* (mat-m10 a) (mat-m00 b)) (f64* (mat-m11 a) (mat-m10 b))) (f64* (mat-m12 a) (mat-m20 b)))
+      (f64+ (f64+ (f64* (mat-m10 a) (mat-m01 b)) (f64* (mat-m11 a) (mat-m11 b))) (f64* (mat-m12 a) (mat-m21 b)))
+      (f64+ (f64+ (f64* (mat-m10 a) (mat-m02 b)) (f64* (mat-m11 a) (mat-m12 b))) (f64* (mat-m12 a) (mat-m22 b)))
+      (f64+ (f64+ (f64+ (f64* (mat-m10 a) (mat-m03 b)) (f64* (mat-m11 a) (mat-m13 b))) (f64* (mat-m12 a) (mat-m23 b))) (mat-m13 a))
+      (f64+ (f64+ (f64* (mat-m20 a) (mat-m00 b)) (f64* (mat-m21 a) (mat-m10 b))) (f64* (mat-m22 a) (mat-m20 b)))
+      (f64+ (f64+ (f64* (mat-m20 a) (mat-m01 b)) (f64* (mat-m21 a) (mat-m11 b))) (f64* (mat-m22 a) (mat-m21 b)))
+      (f64+ (f64+ (f64* (mat-m20 a) (mat-m02 b)) (f64* (mat-m21 a) (mat-m12 b))) (f64* (mat-m22 a) (mat-m22 b)))
+      (f64+ (f64+ (f64+ (f64* (mat-m20 a) (mat-m03 b)) (f64* (mat-m21 a) (mat-m13 b))) (f64* (mat-m22 a) (mat-m23 b))) (mat-m23 a))))
+
+  ;; Euler XYZ in degrees (x applied first): rot_z * rot_y * rot_x.
+  (def mat-euler-deg ((r V3)) -> Mat
+    (let* ((ax (deg (v3-x r)))
+           (ay (deg (v3-y r)))
+           (az (deg (v3-z r)))
+           (sx (m-sin ax)) (cx (m-cos ax))
+           (sy (m-sin ay)) (cy (m-cos ay))
+           (sz (m-sin az)) (cz (m-cos az)))
+      (make-mat
+        (f64* cz cy)
+        (f64- (f64* (f64* cz sy) sx) (f64* sz cx))
+        (f64+ (f64* (f64* cz sy) cx) (f64* sz sx))
+        0.0
+        (f64* sz cy)
+        (f64+ (f64* (f64* sz sy) sx) (f64* cz cx))
+        (f64- (f64* (f64* sz sy) cx) (f64* cz sx))
+        0.0
+        (f64- 0.0 sy)
+        (f64* cy sx)
+        (f64* cy cx)
+        0.0)))
+
+  ;; Rodrigues rotation matrix around unit axis by angle in radians.
+  (def mat-rot-axis ((axis V3) (ang f64)) -> Mat
+    (let* ((u (v3-norm axis))
+           (ux (v3-x u)) (uy (v3-y u)) (uz (v3-z u))
+           (sc (m-sin-cos ang)) (s (at sc 0)) (c (at sc 1))
+           (t0 (f64- 1.0 c)))
+      (make-mat
+        (f64+ (f64* (f64* t0 ux) ux) c)
+        (f64- (f64* (f64* t0 ux) uy) (f64* s uz))
+        (f64+ (f64* (f64* t0 ux) uz) (f64* s uy))
+        0.0
+        (f64+ (f64* (f64* t0 ux) uy) (f64* s uz))
+        (f64+ (f64* (f64* t0 uy) uy) c)
+        (f64- (f64* (f64* t0 uy) uz) (f64* s ux))
+        0.0
+        (f64- (f64* (f64* t0 ux) uz) (f64* s uy))
+        (f64+ (f64* (f64* t0 uy) uz) (f64* s ux))
+        (f64+ (f64* (f64* t0 uz) uz) c)
+        0.0)))
+
+  (def mat-pt ((m Mat) (p V3)) -> V3
+    (make-v3
+      (f64+ (f64+ (f64+ (f64* (mat-m00 m) (v3-x p)) (f64* (mat-m01 m) (v3-y p))) (f64* (mat-m02 m) (v3-z p))) (mat-m03 m))
+      (f64+ (f64+ (f64+ (f64* (mat-m10 m) (v3-x p)) (f64* (mat-m11 m) (v3-y p))) (f64* (mat-m12 m) (v3-z p))) (mat-m13 m))
+      (f64+ (f64+ (f64+ (f64* (mat-m20 m) (v3-x p)) (f64* (mat-m21 m) (v3-y p))) (f64* (mat-m22 m) (v3-z p))) (mat-m23 m))))
+
+  (def mat-dir ((m Mat) (p V3)) -> V3
+    (make-v3
+      (f64+ (f64+ (f64* (mat-m00 m) (v3-x p)) (f64* (mat-m01 m) (v3-y p))) (f64* (mat-m02 m) (v3-z p)))
+      (f64+ (f64+ (f64* (mat-m10 m) (v3-x p)) (f64* (mat-m11 m) (v3-y p))) (f64* (mat-m12 m) (v3-z p)))
+      (f64+ (f64+ (f64* (mat-m20 m) (v3-x p)) (f64* (mat-m21 m) (v3-y p))) (f64* (mat-m22 m) (v3-z p)))))
+
+  (def mat-det ((m Mat)) -> f64
+    (f64+ (f64- (f64* (mat-m00 m) (f64- (f64* (mat-m11 m) (mat-m22 m)) (f64* (mat-m12 m) (mat-m21 m))))
+                (f64* (mat-m01 m) (f64- (f64* (mat-m10 m) (mat-m22 m)) (f64* (mat-m12 m) (mat-m20 m)))))
+          (f64* (mat-m02 m) (f64- (f64* (mat-m10 m) (mat-m21 m)) (f64* (mat-m11 m) (mat-m20 m))))))
+
+  ;; Integer 32-bit hash matching Bob math.rt::hash32.
+  (def hash32 ((x int)) -> int
+    (let* ((h0 (u64-and x 4294967295))
+           (h1 (u64-and (u64-xor h0 (u64-shr h0 16)) 4294967295))
+           (h2 (u64-and (u64* h1 2146121005) 4294967295))
+           (h3 (u64-and (u64-xor h2 (u64-shr h2 15)) 4294967295))
+           (h4 (u64-and (u64* h3 2221713035) 4294967295)))
+      (u64-and (u64-xor h4 (u64-shr h4 16)) 4294967295)))
+
+  ;; 3D lattice hash matching Bob render.rt::hash3.
+  (def hash3 ((x int) (y int) (z int)) -> f64
+    (let* ((h0 (u64-xor (u64-xor (u64* x 73856093) (u64* y 19349663)) (u64* z 83492791)))
+           (h1 (u64-xor h0 (u64-shr h0 33)))
+           (h2 (u64* h1 18397679294719823053))
+           (h3 (u64-xor h2 (u64-shr h2 33)))
+           (h4 (u64* h3 14181476777654086739))
+           (h5 (u64-xor h4 (u64-shr h4 33)))
+           (lo (u64-and h5 16777215)))
+      (f64/ (f64 (if (fixnump lo) lo 0)) 16777216.0)))
+
+  (struct NoiseSample (val f64) (grad V3))
+
+  (def- smooth-t ((t0 f64)) -> f64
+    (f64* (f64* t0 t0) (f64- 3.0 (f64* 2.0 t0))))
+
+  (def- hash3-ni ((x int) (y int) (z int)) -> f64
+    (if (and (fx< 0 0) (= x 0)) (hash3-ni x y z) (hash3 x y z)))
+
+  (def- f64-floor-ni ((x f64)) -> f64
+    (if (and (f64= x 0.0) (f64> x 1.0)) (f64-floor-ni x) (f64-floor x)))
+
+  (def- safe-f64->int-ni ((x f64)) -> int
+    (if (and (f64= x 0.0) (f64> x 1.0)) (safe-f64->int-ni x) (bb/safe-f64->int x)))
+
+  (def- vn-fill8 ((x int) (y int) (z int) (c i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= c 8)
+      out
+      (let ((dx (if (fx= (fxand c 1) 0) x (+ x 1)))
+            (dy (if (fx= (fxand c 2) 0) y (+ y 1)))
+            (dz (if (fx= (fxand c 4) 0) z (+ z 1))))
+        (vn-fill8 x y z (fx+ c 1) (f64-vec-set out c (hash3-ni dx dy dz))))))
+
+  ;; Value noise and gradient matching Bob render.rt::value_noise (exact Rust NaN & i64 saturation parity).
+  (def value-noise ((p V3)) -> NoiseSample
+    (let ((px (v3-x p))
+          (py (v3-y p))
+          (pz (v3-z p)))
+      (cond
+        ((and (f64= px 0.0) (f64> px 1.0)) (value-noise p))
+        ((not (and (bb/f64-finite-p px) (bb/f64-finite-p py) (bb/f64-finite-p pz)))
+         (let ((nan (f64/ 0.0 0.0)))
+           (make-noisesample nan (make-v3 nan nan nan))))
+        (t
+         (let* ((xi (f64-floor-ni px))
+                (yi (f64-floor-ni py))
+                (zi (f64-floor-ni pz))
+                (tx (f64- px xi))
+                (ty (f64- py yi))
+                (tz (f64- pz zi))
+                (fx (smooth-t tx))
+                (fy (smooth-t ty))
+                (fz (smooth-t tz))
+                (cs (vn-fill8 (safe-f64->int-ni xi) (safe-f64->int-ni yi) (safe-f64->int-ni zi) 0 (f64-vec-make 8 0.0)))
+                (c000 (f64-vec-ref cs 0))
+                (c100 (f64-vec-ref cs 1))
+                (c010 (f64-vec-ref cs 2))
+                (c110 (f64-vec-ref cs 3))
+                (c001 (f64-vec-ref cs 4))
+                (c101 (f64-vec-ref cs 5))
+                (c011 (f64-vec-ref cs 6))
+                (c111 (f64-vec-ref cs 7))
+                (k1 (f64- c100 c000))
+                (k2 (f64- c010 c000))
+                (k3 (f64- c001 c000))
+                (k4 (f64- (f64- c110 c010) k1))
+                (k5 (f64- (f64- c011 c001) k2))
+                (k6 (f64- (f64- c101 c001) k1))
+                (k7 (f64- (f64+ (f64- (f64- c111 c011) c101) c001) k4))
+                (v (f64+
+                     (f64+
+                       (f64+
+                         (f64+ c000 (f64* k1 fx))
+                         (f64+ (f64* k2 fy) (f64* k3 fz)))
+                       (f64+
+                         (f64* (f64* k4 fx) fy)
+                         (f64* (f64* k5 fy) fz)))
+                     (f64+
+                       (f64* (f64* k6 fz) fx)
+                       (f64* (f64* (f64* k7 fx) fy) fz))))
+                (gx (f64* (f64* (f64* 6.0 tx) (f64- 1.0 tx))
+                          (f64+ (f64+ k1 (f64* k4 fy)) (f64+ (f64* k6 fz) (f64* (f64* k7 fy) fz)))))
+                (gy (f64* (f64* (f64* 6.0 ty) (f64- 1.0 ty))
+                          (f64+ (f64+ k2 (f64* k4 fx)) (f64+ (f64* k5 fz) (f64* (f64* k7 fx) fz)))))
+                (gz (f64* (f64* (f64* 6.0 tz) (f64- 1.0 tz))
+                          (f64+ (f64+ k3 (f64* k5 fy)) (f64+ (f64* k6 fx) (f64* (f64* k7 fx) fy))))))
+           (make-noisesample v (make-v3 gx gy gz)))))))
+
+  ;; Scalarized value-noise value only (zero V3/NoiseSample allocation for fbm).
+  (def- value-noise-val-xyz ((px f64) (py f64) (pz f64)) -> f64
+    (if (and (f64= px 0.0) (f64> px 1.0))
+      (value-noise-val-xyz px py pz)
+      (noisesample-val (value-noise (make-v3 px py pz)))))
+
+  ;; Scalarized fractal Brownian motion loop with gradient (render.rt::fbm_d).
+  (def- fbm-d-loop ((qx f64) (qy f64) (qz f64) (oct i64) (i i64)
+                    (s f64) (gx f64) (gy f64) (gz f64) (a f64) (f f64)) -> NoiseSample
+    (if (fx>= i oct)
+      (let ((k (f64/ 1.0 (f64- 1.0 (f64* 2.0 a)))))
+        (make-noisesample (f64* s k) (make-v3 (f64* gx k) (f64* gy k) (f64* gz k))))
+      (let* ((ns (value-noise (make-v3 qx qy qz)))
+             (v (noisesample-val ns))
+             (dv (noisesample-grad ns))
+             (af (f64* a f)))
+        (fbm-d-loop (f64+ (f64* qx 2.03) 1.7) (f64+ (f64* qy 2.03) 9.2) (f64+ (f64* qz 2.03) 3.1)
+          oct (fx+ i 1)
+          (f64+ s (f64* a v))
+          (f64+ gx (f64* (v3-x dv) af))
+          (f64+ gy (f64* (v3-y dv) af))
+          (f64+ gz (f64* (v3-z dv) af))
+          (f64* a 0.5) (f64* f 2.03)))))
+
+  ;; Fractal noise in [0, 1] and its gradient (render.rt::fbm_d).
+  (def fbm-d ((p V3) (oct i64)) -> NoiseSample
+    (if (fx<= oct 0)
+      (make-noisesample 0.0 (v3-zero))
+      (fbm-d-loop (v3-x p) (v3-y p) (v3-z p) oct 0 0.0 0.0 0.0 0.0 0.5 1.0)))
+
+  ;; Zero-alloc scalarized fbm loop (value only).
+  (def- fbm-val-loop ((qx f64) (qy f64) (qz f64) (oct i64) (i i64) (s f64) (a f64)) -> f64
+    (if (fx>= i oct)
+      (f64/ s (f64- 1.0 (f64* 2.0 a)))
+      (fbm-val-loop (f64+ (f64* qx 2.03) 1.7) (f64+ (f64* qy 2.03) 9.2) (f64+ (f64* qz 2.03) 3.1)
+        oct (fx+ i 1)
+        (f64+ s (f64* a (value-noise-val-xyz qx qy qz)))
+        (f64* a 0.5))))
+
+  ;; Fractal noise in [0, 1] (render.rt::fbm).
+  (def fbm ((p V3) (oct i64)) -> f64
+    (if (fx<= oct 0)
+      0.0
+      (fbm-val-loop (v3-x p) (v3-y p) (v3-z p) oct 0 0.0 0.5)))
+
+  ;; Zero-alloc scalarized exact point-to-triangle distance (lang.rt::point_tri_dist).
+  (def point-tri-dist-xyz ((px f64) (py f64) (pz f64)
+                           (ax f64) (ay f64) (az f64)
+                           (bx f64) (by f64) (bz f64)
+                           (cx f64) (cy f64) (cz f64)) -> f64
+    (let* ((abx (f64- bx ax)) (aby (f64- by ay)) (abz (f64- bz az))
+           (acx (f64- cx ax)) (acy (f64- cy ay)) (acz (f64- cz az))
+           (apx (f64- px ax)) (apy (f64- py ay)) (apz (f64- pz az))
+           (d1 (f64+ (f64+ (f64* abx apx) (f64* aby apy)) (f64* abz apz)))
+           (d2 (f64+ (f64+ (f64* acx apx) (f64* acy apy)) (f64* acz apz))))
+      (if (and (not (f64> d1 0.0)) (not (f64> d2 0.0)))
+        (f64sqrt (f64+ (f64+ (f64* apx apx) (f64* apy apy)) (f64* apz apz)))
+        (let* ((bpx (f64- px bx)) (bpy (f64- py by)) (bpz (f64- pz bz))
+               (d3 (f64+ (f64+ (f64* abx bpx) (f64* aby bpy)) (f64* abz bpz)))
+               (d4 (f64+ (f64+ (f64* acx bpx) (f64* acy bpy)) (f64* acz bpz))))
+          (if (and (not (f64< d3 0.0)) (not (f64> d4 d3)))
+            (f64sqrt (f64+ (f64+ (f64* bpx bpx) (f64* bpy bpy)) (f64* bpz bpz)))
+            (let ((vc (f64- (f64* d1 d4) (f64* d3 d2))))
+              (if (and (not (f64> vc 0.0)) (not (f64< d1 0.0)) (not (f64> d3 0.0)))
+                (let* ((v (f64/ d1 (f64- d1 d3)))
+                       (dx (f64- apx (f64* abx v)))
+                       (dy (f64- apy (f64* aby v)))
+                       (dz (f64- apz (f64* abz v))))
+                  (f64sqrt (f64+ (f64+ (f64* dx dx) (f64* dy dy)) (f64* dz dz))))
+                (let* ((cpx (f64- px cx)) (cpy (f64- py cy)) (cpz (f64- pz cz))
+                       (d5 (f64+ (f64+ (f64* abx cpx) (f64* aby cpy)) (f64* abz cpz)))
+                       (d6 (f64+ (f64+ (f64* acx cpx) (f64* acy cpy)) (f64* acz cpz))))
+                  (if (and (not (f64< d6 0.0)) (not (f64> d5 d6)))
+                    (f64sqrt (f64+ (f64+ (f64* cpx cpx) (f64* cpy cpy)) (f64* cpz cpz)))
+                    (let ((vb (f64- (f64* d5 d2) (f64* d1 d6))))
+                      (if (and (not (f64> vb 0.0)) (not (f64< d2 0.0)) (not (f64> d6 0.0)))
+                        (let* ((w (f64/ d2 (f64- d2 d6)))
+                               (dx (f64- apx (f64* acx w)))
+                               (dy (f64- apy (f64* acy w)))
+                               (dz (f64- apz (f64* acz w))))
+                          (f64sqrt (f64+ (f64+ (f64* dx dx) (f64* dy dy)) (f64* dz dz))))
+                        (let ((va (f64- (f64* d3 d6) (f64* d5 d4))))
+                          (if (and (not (f64> va 0.0))
+                                   (not (f64< (f64- d4 d3) 0.0))
+                                   (not (f64< (f64- d5 d6) 0.0)))
+                            (let* ((w (f64/ (f64- d4 d3) (f64+ (f64- d4 d3) (f64- d5 d6))))
+                                   (dx (f64- bpx (f64* (f64- cx bx) w)))
+                                   (dy (f64- bpy (f64* (f64- cy by) w)))
+                                   (dz (f64- bpz (f64* (f64- cz bz) w))))
+                              (f64sqrt (f64+ (f64+ (f64* dx dx) (f64* dy dy)) (f64* dz dz))))
+                            (let* ((denom (f64/ 1.0 (f64+ (f64+ va vb) vc)))
+                                   (v (f64* vb denom))
+                                   (w (f64* vc denom))
+                                   (dx (f64- (f64- apx (f64* abx v)) (f64* acx w)))
+                                   (dy (f64- (f64- apy (f64* aby v)) (f64* acy w)))
+                                   (dz (f64- (f64- apz (f64* abz v)) (f64* acz w))))
+                              (f64sqrt (f64+ (f64+ (f64* dx dx) (f64* dy dy)) (f64* dz dz)))))))))))))))))
+
+  ;; Exact point-to-triangle distance matching lang.rt::point_tri_dist.
+  (def point-tri-dist ((p V3) (a V3) (b V3) (c V3)) -> f64
+    (point-tri-dist-xyz (v3-x p) (v3-y p) (v3-z p)
+      (v3-x a) (v3-y a) (v3-z a)
+      (v3-x b) (v3-y b) (v3-z b)
+      (v3-x c) (v3-y c) (v3-z c)))
+
+  ;; Centripetal Catmull-Rom span interpolation (scalarized, zero intermediate V3 allocations).
+  (def- spline-span-at ((p0 V3) (p1 V3) (p2 V3) (p3 V3) (j f64) (n f64)) -> V3
+    (if (and (f64= j 0.0) (f64> j 1.0))
+      (spline-span-at p0 p1 p2 p3 j n)
+      (let* ((x0 (v3-x p0)) (y0 (v3-y p0)) (z0 (v3-z p0))
+             (x1 (v3-x p1)) (y1 (v3-y p1)) (z1 (v3-z p1))
+             (x2 (v3-x p2)) (y2 (v3-y p2)) (z2 (v3-z p2))
+             (x3 (v3-x p3)) (y3 (v3-y p3)) (z3 (v3-z p3))
+             (d01 (f64sqrt (f64+ (f64+ (f64* (f64- x1 x0) (f64- x1 x0)) (f64* (f64- y1 y0) (f64- y1 y0))) (f64* (f64- z1 z0) (f64- z1 z0)))))
+             (d12 (f64sqrt (f64+ (f64+ (f64* (f64- x2 x1) (f64- x2 x1)) (f64* (f64- y2 y1) (f64- y2 y1))) (f64* (f64- z2 z1) (f64- z2 z1)))))
+             (d23 (f64sqrt (f64+ (f64+ (f64* (f64- x3 x2) (f64- x3 x2)) (f64* (f64- y3 y2) (f64- y3 y2))) (f64* (f64- z3 z2) (f64- z3 z2)))))
+             (t1 (fmax (f64sqrt d01) 1.0e-9))
+             (t2 (f64+ t1 (fmax (f64sqrt d12) 1.0e-9)))
+             (t3 (f64+ t2 (fmax (f64sqrt d23) 1.0e-9)))
+             (t0 (f64+ t1 (f64/ (f64* (f64- t2 t1) j) n)))
+             (u1 (f64/ t0 t1))
+             (u2 (f64/ (f64- t0 t1) (f64- t2 t1)))
+             (u3 (f64/ (f64- t0 t2) (f64- t3 t2)))
+             (v1 (f64/ t0 t2))
+             (v2 (f64/ (f64- t0 t1) (f64- t3 t1)))
+             (a1x (f64+ x0 (f64* (f64- x1 x0) u1))) (a1y (f64+ y0 (f64* (f64- y1 y0) u1))) (a1z (f64+ z0 (f64* (f64- z1 z0) u1)))
+             (a2x (f64+ x1 (f64* (f64- x2 x1) u2))) (a2y (f64+ y1 (f64* (f64- y2 y1) u2))) (a2z (f64+ z1 (f64* (f64- z2 z1) u2)))
+             (a3x (f64+ x2 (f64* (f64- x3 x2) u3))) (a3y (f64+ y2 (f64* (f64- y3 y2) u3))) (a3z (f64+ z2 (f64* (f64- z3 z2) u3)))
+             (b1x (f64+ a1x (f64* (f64- a2x a1x) v1))) (b1y (f64+ a1y (f64* (f64- a2y a1y) v1))) (b1z (f64+ a1z (f64* (f64- a2z a1z) v1)))
+             (b2x (f64+ a2x (f64* (f64- a3x a2x) v2))) (b2y (f64+ a2y (f64* (f64- a3y a2y) v2))) (b2z (f64+ a2z (f64* (f64- a3z a2z) v2))))
+        (make-v3 (f64+ b1x (f64* (f64- b2x b1x) u2))
+                 (f64+ b1y (f64* (f64- b2y b1y) u2))
+                 (f64+ b1z (f64* (f64- b2z b1z) u2))))))
+
+  (def- spline-fill ((pts (&vec V3)) (m i64) (n i64) (closed bool) (spans i64)
+                     (i i64) (j i64) (o i64) (out (!vec V3))) -> (!vec V3)
+    (cond
+      ((fx>= i spans)
+       (if closed out (vec-set out o (vec-ref pts (fx- m 1)))))
+      ((fx>= j n)
+       (spline-fill pts m n closed spans (fx+ i 1) 0 o out))
+      (t
+       (let* ((p1 (vec-ref pts i))
+              (p2 (vec-ref pts (fxmod (fx+ i 1) m)))
+              (p0 (if (or closed (fx> i 0))
+                    (vec-ref pts (fxmod (fx- (fx+ i m) 1) m))
+                    (v3-sub (v3-scale p1 2.0) p2)))
+              (p3 (if (or closed (fx< (fx+ i 2) m))
+                    (vec-ref pts (fxmod (fx+ i 2) m))
+                    (v3-sub (v3-scale p2 2.0) p1)))
+              (pt (spline-span-at p0 p1 p2 p3 (f64 j) (f64 n))))
+         (spline-fill pts m n closed spans i (fx+ j 1) (fx+ o 1) (vec-set out o pt))))))
+
+  ;; Centripetal Catmull-Rom spline matching mesh.rt:2035-2076.
+  (def spline ((pts (vec V3)) (n i64) (closed bool)) -> (vec V3)
+    (let ((m (vec-len pts)))
+      (if (or (fx< m 3) (fx< n 2))
+        pts
+        (let* ((spans (if closed m (fx- m 1)))
+               (total (if closed (fx* spans n) (fx+ (fx* spans n) 1)))
+               ((out (!vec V3)) (vec-make total (v3-zero))))
+          (spline-fill pts m n closed spans 0 0 0 out))))))
+

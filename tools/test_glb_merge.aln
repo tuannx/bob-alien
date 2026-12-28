@@ -1,0 +1,612 @@
+;;; test_glb_merge.aln -- Pure-Alien test suite for build/bob-glb-merge.
+;;; Ports all 5 tests from tools/test_glb_merge.py with pure-Alien GLB structural validation
+;;; and transformed-triangle multiset parity (zero Python calls, zero check_glb.py dependency).
+;;; Run: alien-run --lib-dir src --lib-dir $ALIEN_LIB tools/test_glb_merge.aln
+
+(import bob_base :as bb)
+(import bob_math :as bm)
+(import json :as json)
+(import sh :as sh)
+
+(def- (jraw a b) ((v a)) -> b
+  (get (map 0 v) 0))
+
+(def- (jhas a) ((obj a) (k str)) -> bool
+  (and (mapp obj) (not (null (get (jraw obj) k)))))
+
+(def- (jget a b) ((obj a) (k str)) -> b
+  (jraw (get (jraw obj) k)))
+
+(def- (jval->f64 a) ((v a)) -> f64
+  (cond
+    ((f64p v) (jraw v))
+    ((fixnump v) (f64 (jraw v)))
+    (t 0.0)))
+
+(def- (jval->i64 a) ((v a)) -> i64
+  (cond
+    ((fixnump v) (jraw v))
+    ((f64p v) (bb/safe-f64->i64 (jraw v)))
+    (t 0)))
+
+(def- write-stdout ((s str)) -> i64 !io
+  (sys-fd-write-bytes 1 s 0 (len s)))
+
+(def- bin-merge () -> str !exec
+  (let ((e (sh/getenv-or "BOB_GLB_MERGE" "")))
+    (if (fx> (len e) 0) e "build/bob-glb-merge")))
+
+(def- bin-bob () -> str (!exec !fs-ro)
+  (let ((e (sh/getenv-or "BOB" "")))
+    (cond
+      ((fx> (len e) 0) e)
+      ((sh/file-p "build/bob-alien") "build/bob-alien")
+      (t "bob"))))
+
+(def- make-tmp () -> str (!exec !fs-ro !fs-rw !io)
+  (let* ((dir (cat "/tmp/p2c_tools_glbmerge_" (sh/rand-hex 4)))
+         (_ (sh/mkdir-p dir)))
+    dir))
+
+(def- try-write-raw ((path str) (data str)) -> bool (!fs !try)
+  (let ((tr (xa-try (lambda () -> bool (bytes-write-file data path 420)))))
+    (and (eq (at tr 0) 'ok) (at tr 1))))
+
+(def- try-read-raw ((path str)) -> (? str) (!fs-ro !try)
+  (let ((tr (xa-try (lambda () -> str (read-file path)))))
+    (if (eq (at tr 0) 'ok) (at tr 1) nil)))
+
+(def- rd-u16-le ((s str) (off i64)) -> i64
+  (fxor (byte s off) (fxshl (byte s (fx+ off 1)) 8)))
+
+(def- rd-u32-le ((s str) (off i64)) -> i64
+  (fxor (byte s off)
+    (fxor (fxshl (byte s (fx+ off 1)) 8)
+      (fxor (fxshl (byte s (fx+ off 2)) 16)
+            (fxshl (byte s (fx+ off 3)) 24)))))
+
+(def- rd-f32-le ((s str) (off i64)) -> f64
+  (f32-bits->f64 (rd-u32-le s off)))
+
+(def- push-u16-le ((sb !strbuf) (v i64)) -> !strbuf
+  (strbuf-push-byte! (strbuf-push-byte! sb (fxand v 255)) (fxand (fxshr v 8) 255)))
+
+(def- push-u32-le ((sb !strbuf) (v i64)) -> !strbuf
+  (let* (((s1 !strbuf) (strbuf-push-byte! sb (fxand v 255)))
+         ((s2 !strbuf) (strbuf-push-byte! s1 (fxand (fxshr v 8) 255)))
+         ((s3 !strbuf) (strbuf-push-byte! s2 (fxand (fxshr v 16) 255))))
+    (strbuf-push-byte! s3 (fxand (fxshr v 24) 255))))
+
+(def- push-f32-le ((sb !strbuf) (x f64)) -> !strbuf
+  (push-u32-le sb (fxand (f64->f32-bits x) 4294967295)))
+
+(def- push-pad ((sb !strbuf) (cnt i64) (b i64)) -> !strbuf
+  (if (fx<= cnt 0) sb (push-pad (strbuf-push-byte! sb b) (fx- cnt 1) b)))
+
+(def- write-glb ((path str) (doc-json str) (bin str)) -> bool (!fs !try)
+  (let* ((jpad (fxand (fx- 4 (fxand (len doc-json) 3)) 3))
+         (jlen (fx+ (len doc-json) jpad))
+         (has-bin (fx> (len bin) 0))
+         (bpad (if has-bin (fxand (fx- 4 (fxand (len bin) 3)) 3) 0))
+         (blen (fx+ (len bin) bpad))
+         (total (if has-bin (fx+ 28 (fx+ jlen blen)) (fx+ 20 jlen)))
+         ((s0 !strbuf) (strbuf-new total))
+         ((s1 !strbuf) (push-u32-le s0 1179937895))
+         ((s2 !strbuf) (push-u32-le s1 2))
+         ((s3 !strbuf) (push-u32-le s2 total))
+         ((s4 !strbuf) (push-u32-le s3 jlen))
+         ((s5 !strbuf) (push-u32-le s4 1313821514))
+         ((s6 !strbuf) (strbuf-push-str! s5 doc-json))
+         ((s7 !strbuf) (push-pad s6 jpad 32))
+         ((s8 !strbuf) (if has-bin
+                         (push-pad (strbuf-push-str! (push-u32-le (push-u32-le s7 blen) 5130562) bin) bpad 0)
+                         s7)))
+    (try-write-raw path (strbuf-to-str s8))))
+
+(def- read-glb ((path str)) -> (tuple bool str str) (!fs-ro !try)
+  (if-some (data (try-read-raw path))
+    (let ((n (len data)))
+      (if (or (fx< n 20)
+              (not (fx= (rd-u32-le data 0) 1179937895))
+              (not (fx= (rd-u32-le data 4) 2))
+              (not (fx= (rd-u32-le data 8) n)))
+        (vec nil "bad hdr" "")
+        (let ((jlen (rd-u32-le data 12))
+              (jkind (rd-u32-le data 16)))
+          (if (or (not (fx= jkind 1313821514)) (fx> (fx+ 20 jlen) n))
+            (vec nil "bad json" "")
+            (let ((jstr (sub data 20 (fx+ 20 jlen)))
+                  (boff (fx+ 20 jlen)))
+              (cond
+                ((fx= boff n) (vec t jstr ""))
+                ((fx> (fx+ boff 8) n) (vec nil "trunc bin" ""))
+                (t
+                 (let ((blen (rd-u32-le data boff))
+                       (bkind (rd-u32-le data (fx+ boff 4))))
+                   (if (or (not (fx= bkind 5130562)) (not (fx= (fx+ boff (fx+ 8 blen)) n)))
+                     (vec nil "bad bin" "")
+                     (vec t jstr (sub data (fx+ boff 8) n)))))))))))
+    (vec nil "unreadable" "")))
+
+;; Pure-Alien structural GLB checker.
+(def- type-comps ((tname str)) -> i64
+  (cond
+    ((equal tname "SCALAR") 1)
+    ((equal tname "VEC2") 2)
+    ((equal tname "VEC3") 3)
+    ((equal tname "VEC4") 4)
+    ((equal tname "MAT2") 4)
+    ((equal tname "MAT3") 9)
+    ((equal tname "MAT4") 16)
+    (t 0)))
+
+(def- comp-bytes ((ct i64)) -> i64
+  (cond
+    ((or (fx= ct 5120) (fx= ct 5121)) 1)
+    ((or (fx= ct 5122) (fx= ct 5123)) 2)
+    ((or (fx= ct 5125) (fx= ct 5126)) 4)
+    (t 0)))
+
+(def- check-bviews ((bvs (vec (map str str))) (blen i64) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let* ((bv (at bvs i))
+           (off (if (jhas bv "byteOffset") (jval->i64 (get bv "byteOffset")) 0))
+           (bl (if (jhas bv "byteLength") (jval->i64 (get bv "byteLength")) -1)))
+      (and (fx>= off 0) (fx>= bl 0) (fx<= (fx+ off bl) blen)
+           (check-bviews bvs blen (fx+ i 1) n)))))
+
+(def- check-accs ((accs (vec (map str str))) (bvs (vec (map str str))) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let* ((ac (at accs i))
+           (bvi (if (jhas ac "bufferView") (jval->i64 (get ac "bufferView")) -1))
+           (ct (if (jhas ac "componentType") (jval->i64 (get ac "componentType")) 0))
+           (cnt (if (jhas ac "count") (jval->i64 (get ac "count")) -1))
+           (tname (if (and (jhas ac "type") (stringp (get ac "type"))) (jget ac "type") ""))
+           (aoff (if (jhas ac "byteOffset") (jval->i64 (get ac "byteOffset")) 0))
+           (nc (type-comps tname))
+           (cb (comp-bytes ct)))
+      (and (fx>= bvi 0) (fx< bvi (vec-len bvs)) (fx> nc 0) (fx> cb 0) (fx>= cnt 0) (fx>= aoff 0)
+           (let ((bvl (jval->i64 (get (at bvs bvi) "byteLength"))))
+             (fx<= (fx+ aoff (fx* cnt (fx* nc cb))) bvl))
+           (check-accs accs bvs (fx+ i 1) n)))))
+
+(def- check-glb-file ((path str)) -> bool (!fs-ro !try)
+  (let ((rd (read-glb path)))
+    (if (not (at rd 0))
+      nil
+      (let* ((pr (json/parse (at rd 1)))
+             (bin (at rd 2)))
+        (if (not (car pr))
+          nil
+          (let* ((doc (jraw (cdr pr)))
+                 (ver (if (and (jhas doc "asset") (stringp (get (jget doc "asset") "version")))
+                        (jget (jget doc "asset") "version")
+                        ""))
+                 (bvs (if (jhas doc "bufferViews") (jget doc "bufferViews") (vec)))
+                 (accs (if (jhas doc "accessors") (jget doc "accessors") (vec)))
+                 (bufs (if (jhas doc "buffers") (jget doc "buffers") (vec)))
+                 (ok-buf (if (fx> (vec-len bufs) 0)
+                           (fx<= (jval->i64 (get (at bufs 0) "byteLength")) (len bin))
+                           t)))
+            (and (equal ver "2.0") ok-buf
+                 (check-bviews bvs (len bin) 0 (vec-len bvs))
+                 (check-accs accs bvs 0 (vec-len accs)))))))))
+
+;; 4x4 column-major matrix helpers (16-element f64-vec).
+(def- mat-ident () -> f64-vec
+  (let* (((m0 !f64-vec) (f64-vec-make 16 0.0))
+         ((m1 !f64-vec) (f64-vec-set m0 0 1.0))
+         ((m2 !f64-vec) (f64-vec-set m1 5 1.0))
+         ((m3 !f64-vec) (f64-vec-set m2 10 1.0)))
+    (f64-vec-set m3 15 1.0)))
+
+(def- mat-mul-loop ((a &f64-vec) (b &f64-vec) (col i64) (row i64) (dst !f64-vec)) -> f64-vec
+  (cond
+    ((fx>= col 4) dst)
+    ((fx>= row 4) (mat-mul-loop a b (fx+ col 1) 0 dst))
+    (t
+     (let* ((s (f64+ (f64+ (f64* (f64-vec-ref a row) (f64-vec-ref b (fx* col 4)))
+                           (f64* (f64-vec-ref a (fx+ 4 row)) (f64-vec-ref b (fx+ (fx* col 4) 1))))
+                     (f64+ (f64* (f64-vec-ref a (fx+ 8 row)) (f64-vec-ref b (fx+ (fx* col 4) 2)))
+                           (f64* (f64-vec-ref a (fx+ 12 row)) (f64-vec-ref b (fx+ (fx* col 4) 3))))))
+            ((d1 !f64-vec) (f64-vec-set dst (fx+ (fx* col 4) row) s)))
+       (mat-mul-loop a b col (fx+ row 1) d1)))))
+
+(def- mat-mul ((a &f64-vec) (b &f64-vec)) -> f64-vec
+  (mat-mul-loop a b 0 0 (f64-vec-make 16 0.0)))
+
+(def- node-local-mat ((nd (map str str))) -> f64-vec
+  (if (jhas nd "matrix")
+    (let ((mv (jget nd "matrix")))
+      (fill-mat16 mv 0 (f64-vec-make 16 0.0)))
+    (let* ((tx (if (jhas nd "translation") (jval->f64 (at (jget nd "translation") 0)) 0.0))
+           (ty (if (jhas nd "translation") (jval->f64 (at (jget nd "translation") 1)) 0.0))
+           (tz (if (jhas nd "translation") (jval->f64 (at (jget nd "translation") 2)) 0.0))
+           (sx (if (jhas nd "scale") (jval->f64 (at (jget nd "scale") 0)) 1.0))
+           (sy (if (jhas nd "scale") (jval->f64 (at (jget nd "scale") 1)) 1.0))
+           (sz (if (jhas nd "scale") (jval->f64 (at (jget nd "scale") 2)) 1.0))
+           (qx (if (jhas nd "rotation") (jval->f64 (at (jget nd "rotation") 0)) 0.0))
+           (qy (if (jhas nd "rotation") (jval->f64 (at (jget nd "rotation") 1)) 0.0))
+           (qz (if (jhas nd "rotation") (jval->f64 (at (jget nd "rotation") 2)) 0.0))
+           (qw (if (jhas nd "rotation") (jval->f64 (at (jget nd "rotation") 3)) 1.0))
+           (xx (f64* qx qx)) (yy (f64* qy qy)) (zz (f64* qz qz))
+           (xy (f64* qx qy)) (xz (f64* qx qz)) (yz (f64* qy qz))
+           (wx (f64* qw qx)) (wy (f64* qw qy)) (wz (f64* qw qz))
+           ((m0 !f64-vec) (f64-vec-make 16 0.0))
+           ((m1 !f64-vec) (f64-vec-set m0 0 (f64* (f64- 1.0 (f64* 2.0 (f64+ yy zz))) sx)))
+           ((m2 !f64-vec) (f64-vec-set m1 1 (f64* (f64* 2.0 (f64+ xy wz)) sx)))
+           ((m3 !f64-vec) (f64-vec-set m2 2 (f64* (f64* 2.0 (f64- xz wy)) sx)))
+           ((m4 !f64-vec) (f64-vec-set m3 4 (f64* (f64* 2.0 (f64- xy wz)) sy)))
+           ((m5 !f64-vec) (f64-vec-set m4 5 (f64* (f64- 1.0 (f64* 2.0 (f64+ xx zz))) sy)))
+           ((m6 !f64-vec) (f64-vec-set m5 6 (f64* (f64* 2.0 (f64+ yz wx)) sy)))
+           ((m7 !f64-vec) (f64-vec-set m6 8 (f64* (f64* 2.0 (f64+ xz wy)) sz)))
+           ((m8 !f64-vec) (f64-vec-set m7 9 (f64* (f64* 2.0 (f64- yz wx)) sz)))
+           ((m9 !f64-vec) (f64-vec-set m8 10 (f64* (f64- 1.0 (f64* 2.0 (f64+ xx yy))) sz)))
+           ((m10 !f64-vec) (f64-vec-set m9 12 tx))
+           ((m11 !f64-vec) (f64-vec-set m10 13 ty))
+           ((m12 !f64-vec) (f64-vec-set m11 14 tz)))
+      (f64-vec-set m12 15 1.0))))
+
+(def- fill-mat16 ((mv (vec str)) (i i64) (dst !f64-vec)) -> f64-vec
+  (if (fx>= i 16)
+    dst
+    (let (((d1 !f64-vec) (f64-vec-set dst i (jval->f64 (at mv i)))))
+      (fill-mat16 mv (fx+ i 1) d1))))
+
+(def- round4-str ((x f64)) -> str
+  (let* ((sc (f64* x 10000.0))
+         (ri (bb/safe-f64->i64 (if (f64< sc 0.0) (f64- sc 0.5) (f64+ sc 0.5))))
+         (zi (if (fx= ri 0) 0 ri)))
+    (number-to-string zi)))
+
+(def- xform-pt ((m &f64-vec) (x f64) (y f64) (z f64) (is-pt f64)) -> (tuple f64 f64 f64)
+  (vec (f64+ (f64+ (f64* (f64-vec-ref m 0) x) (f64* (f64-vec-ref m 4) y))
+             (f64+ (f64* (f64-vec-ref m 8) z) (f64* (f64-vec-ref m 12) is-pt)))
+       (f64+ (f64+ (f64* (f64-vec-ref m 1) x) (f64* (f64-vec-ref m 5) y))
+             (f64+ (f64* (f64-vec-ref m 9) z) (f64* (f64-vec-ref m 13) is-pt)))
+       (f64+ (f64+ (f64* (f64-vec-ref m 2) x) (f64* (f64-vec-ref m 6) y))
+             (f64+ (f64* (f64-vec-ref m 10) z) (f64* (f64-vec-ref m 14) is-pt)))))
+
+(def- norm-tuple ((v (tuple f64 f64 f64))) -> (tuple f64 f64 f64)
+  (let ((ln (bm/m-sqrt (f64+ (f64* (at v 0) (at v 0))
+                             (f64+ (f64* (at v 1) (at v 1))
+                                   (f64* (at v 2) (at v 2)))))))
+    (if (f64> ln 0.0)
+      (vec (f64/ (at v 0) ln) (f64/ (at v 1) ln) (f64/ (at v 2) ln))
+      v)))
+
+(def- acc-byte-start ((doc (map str str)) (ai i64)) -> (pair i64 (pair i64 i64))
+  (let* ((ac (at (jget doc "accessors") ai))
+         (bv (at (jget doc "bufferViews") (jval->i64 (get ac "bufferView"))))
+         (st (fx+ (if (jhas bv "byteOffset") (jval->i64 (get bv "byteOffset")) 0)
+                  (if (jhas ac "byteOffset") (jval->i64 (get ac "byteOffset")) 0))))
+    (cons st (cons (jval->i64 (get ac "count")) (jval->i64 (get ac "componentType"))))))
+
+(def- read-idx-at ((bin str) (st i64) (ct i64) (i i64)) -> i64
+  (cond
+    ((fx= ct 5121) (byte bin (fx+ st i)))
+    ((fx= ct 5123) (rd-u16-le bin (fx+ st (fx* i 2))))
+    (t (rd-u32-le bin (fx+ st (fx* i 4))))))
+
+(def- corner-key ((m &f64-vec) (bin str) (pst i64) (nst i64) (vi i64)) -> str
+  (let* ((po (fx+ pst (fx* vi 12)))
+         (no (fx+ nst (fx* vi 12)))
+         (p (xform-pt m (rd-f32-le bin po) (rd-f32-le bin (fx+ po 4)) (rd-f32-le bin (fx+ po 8)) 1.0))
+         (nv (norm-tuple (xform-pt m (rd-f32-le bin no) (rd-f32-le bin (fx+ no 4)) (rd-f32-le bin (fx+ no 8)) 0.0))))
+    (cat (round4-str (at p 0)) "," (round4-str (at p 1)) "," (round4-str (at p 2)) ","
+         (round4-str (at nv 0)) "," (round4-str (at nv 1)) "," (round4-str (at nv 2)))))
+
+(def- add-tri-counts ((m &f64-vec) (doc (map str str)) (bin str) (prim (map str str))
+                      (k i64) (icnt i64) (ist i64) (ict i64) (pst i64) (nst i64)
+                      (mat-s str) (cnts (map str i64))) -> (map str i64)
+  (if (fx>= k icnt)
+    cnts
+    (let* ((i0 (read-idx-at bin ist ict k))
+           (i1 (read-idx-at bin ist ict (fx+ k 1)))
+           (i2 (read-idx-at bin ist ict (fx+ k 2)))
+           (key (cat mat-s "|" (corner-key m bin pst nst i0) "|"
+                     (corner-key m bin pst nst i1) "|"
+                     (corner-key m bin pst nst i2)))
+           (prev (let ((v (get cnts key))) (if (null v) 0 v))))
+      (add-tri-counts m doc bin prim (fx+ k 3) icnt ist ict pst nst mat-s (put cnts key (fx+ prev 1))))))
+
+(def- add-mesh-tris ((m &f64-vec) (doc (map str str)) (bin str) (mi i64) (cnts (map str i64))) -> (map str i64)
+  (let ((prims (jget (at (jget doc "meshes") mi) "primitives")))
+    (add-prims-tris m doc bin prims 0 (vec-len prims) cnts)))
+
+(def- add-prims-tris ((m &f64-vec) (doc (map str str)) (bin str) (prims (vec (map str str)))
+                      (i i64) (n i64) (cnts (map str i64))) -> (map str i64)
+  (if (fx>= i n)
+    cnts
+    (let* ((pr (at prims i))
+           (attrs (jget pr "attributes"))
+           (pa (acc-byte-start doc (jval->i64 (get attrs "POSITION"))))
+           (na (acc-byte-start doc (jval->i64 (get attrs "NORMAL"))))
+           (ia (acc-byte-start doc (jval->i64 (get pr "indices"))))
+           (ms (if (jhas pr "material") (number-to-string (jval->i64 (get pr "material"))) "none"))
+           (c1 (add-tri-counts m doc bin pr 0 (car (cdr ia)) (car ia) (cdr (cdr ia)) (car pa) (car na) ms cnts)))
+      (add-prims-tris m doc bin prims (fx+ i 1) n c1))))
+
+(def- walk-nodes-tris ((doc (map str str)) (bin str) (nodes (vec (map str str)))
+                       (idxs (vec str)) (i i64) (n i64) (parent &f64-vec) (cnts (map str i64))) -> (map str i64)
+  (if (fx>= i n)
+    cnts
+    (let* ((ni (jval->i64 (at idxs i)))
+           (nd (at nodes ni))
+           (wm (mat-mul parent (node-local-mat nd)))
+           (c1 (if (jhas nd "mesh") (add-mesh-tris wm doc bin (jval->i64 (get nd "mesh")) cnts) cnts))
+           (c2 (if (jhas nd "children")
+                 (let ((ch (jget nd "children")))
+                   (walk-nodes-tris doc bin nodes ch 0 (vec-len ch) wm c1))
+                 c1)))
+      (walk-nodes-tris doc bin nodes idxs (fx+ i 1) n parent c2))))
+
+(def- scene-triangles ((doc (map str str)) (bin str)) -> (map str i64)
+  (let* ((scenes (jget doc "scenes"))
+         (si (if (jhas doc "scene") (jval->i64 (get doc "scene")) 0))
+         (roots (jget (at scenes si) "nodes"))
+         (nodes (jget doc "nodes")))
+    (walk-nodes-tris doc bin nodes roots 0 (vec-len roots) (mat-ident) (map))))
+
+(def- map-eq-i64-loop ((a (map str i64)) (b (map str i64)) (ks (list str))) -> bool
+  (if (null ks)
+    t
+    (let* ((k (car ks))
+           (va (get a k))
+           (vb (get b k)))
+      (if (and (not (null vb)) (fx= va vb))
+        (map-eq-i64-loop a b (cdr ks))
+        nil))))
+
+(def- maps-equal-p ((a (map str i64)) (b (map str i64))) -> bool
+  (let ((ka (map-keys a))
+        (kb (map-keys b)))
+    (and (fx= (length ka) (length kb))
+         (map-eq-i64-loop a b ka))))
+
+(def- apart-size ((path str) (doc (map str str))) -> i64 !fs-ro
+  (let* ((sz (sh/file-size path))
+         (meshes (jget doc "meshes"))
+         (accs (jget doc "accessors"))
+         (bvs (jget doc "bufferViews")))
+    (apart-meshes-loop meshes accs bvs 0 (vec-len meshes) (map) sz)))
+
+(def- apart-meshes-loop ((meshes (vec (map str str))) (accs (vec (map str str))) (bvs (vec (map str str)))
+                         (i i64) (n i64) (seen (map i64 bool)) (sz i64)) -> i64
+  (if (fx>= i n)
+    sz
+    (let* ((prims (jget (at meshes i) "primitives"))
+           (res (apart-prims-loop prims accs bvs 0 (vec-len prims) seen sz)))
+      (apart-meshes-loop meshes accs bvs (fx+ i 1) n (car res) (cdr res)))))
+
+(def- apart-prims-loop ((prims (vec (map str str))) (accs (vec (map str str))) (bvs (vec (map str str)))
+                        (i i64) (n i64) (seen (map i64 bool)) (sz i64)) -> (pair (map i64 bool) i64)
+  (if (fx>= i n)
+    (cons seen sz)
+    (let* ((pr (at prims i))
+           (attrs (jget pr "attributes"))
+           (ak (map-keys attrs))
+           (r1 (apart-acc-list ak attrs accs bvs seen sz))
+           (r2 (if (jhas pr "indices")
+                 (apart-one-acc (jval->i64 (get pr "indices")) accs bvs (car r1) (cdr r1))
+                 r1)))
+      (apart-prims-loop prims accs bvs (fx+ i 1) n (car r2) (cdr r2)))))
+
+(def- apart-acc-list ((ks (list str)) (attrs (map str str)) (accs (vec (map str str)))
+                      (bvs (vec (map str str))) (seen (map i64 bool)) (sz i64)) -> (pair (map i64 bool) i64)
+  (if (null ks)
+    (cons seen sz)
+    (let* ((r (apart-one-acc (jval->i64 (get attrs (car ks))) accs bvs seen sz)))
+      (apart-acc-list (cdr ks) attrs accs bvs (car r) (cdr r)))))
+
+(def- apart-one-acc ((ai i64) (accs (vec (map str str))) (bvs (vec (map str str)))
+                     (seen (map i64 bool)) (sz i64)) -> (pair (map i64 bool) i64)
+  (if (not (null (get seen ai)))
+    (let ((bvl (jval->i64 (get (at bvs (jval->i64 (get (at accs ai) "bufferView"))) "byteLength"))))
+      (cons seen (fx+ sz (fx+ bvl 120))))
+    (cons (put seen ai t) sz)))
+
+(def- count-draw-calls ((nodes (vec (map str str))) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (count-draw-calls nodes (fx+ i 1) n (if (jhas (at nodes i) "mesh") (fx+ acc 1) acc))))
+
+(def- node-name-at ((nodes (vec (map str str))) (i i64)) -> str
+  (let ((nd (at nodes i)))
+    (if (and (jhas nd "name") (stringp (get nd "name"))) (jget nd "name") "")))
+
+(def- check-name-prefix ((old-n (vec (map str str))) (new-n (vec (map str str))) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (and (equal (node-name-at old-n i) (node-name-at new-n i))
+         (check-name-prefix old-n new-n (fx+ i 1) n))))
+
+(def- check-case ((counts (pair i64 i64)) (label str) (ok bool)) -> (pair i64 i64) !io
+  (if ok
+    (let ((_ (write-stdout (cat "ok   " label "\n"))))
+      (cons (fx+ (car counts) 1) (cdr counts)))
+    (let ((_ (write-stdout (cat "FAIL " label "\n"))))
+      (cons (car counts) (fx+ (cdr counts) 1)))))
+
+(def- run-merge-on ((bob str) (merge-bin str) (dir str) (tag str) (script str))
+  -> (tuple bool (map str str) i64 i64) (!exec !fs !fs-ro !try)
+  (let* ((a (sh/path-join dir (cat tag "_a.glb")))
+         (b (sh/path-join dir (cat tag "_b.glb")))
+         (r1 (sh/exec-cmd (list bob "eval" "-q" "--scene" "--out" a "-") script))
+         (r2 (sh/exec-cmd (list merge-bin a b) nil)))
+    (if (or (not (fx= (at r1 0) 0)) (not (fx= (at r2 0) 0)) (not (check-glb-file b)))
+      (vec nil (map) 0 0)
+      (let* ((rda (read-glb a))
+             (rdb (read-glb b))
+             (pa (json/parse (at rda 1)))
+             (pb (json/parse (at rdb 1))))
+        (if (or (not (car pa)) (not (car pb)))
+          (vec nil (map) 0 0)
+          (let* ((da (jraw (cdr pa)))
+                 (db (jraw (cdr pb)))
+                 (ba (at rda 2))
+                 (bb (at rdb 2))
+                 (na (jget da "nodes"))
+                 (nb (jget db "nodes"))
+                 (ok-t (maps-equal-p (scene-triangles da ba) (scene-triangles db bb)))
+                 (ok-p (and (fx>= (vec-len nb) (vec-len na)) (check-name-prefix na nb 0 (vec-len na))))
+                 (ok-s (fx<= (sh/file-size b) (fx+ (apart-size a da) 200))))
+            (vec (and ok-t ok-p ok-s) db
+                 (count-draw-calls na 0 (vec-len na) 0)
+                 (count-draw-calls nb 0 (vec-len nb) 0))))))))
+
+;; Test 1: root shared between scenes keeps its mesh.
+(def- build-3part-shared-glb ((path str)) -> bool (!fs !try)
+  (let* (((b0 !strbuf) (strbuf-new 320))
+         ((b1 !strbuf) (push-3quads b0))
+         (bin (strbuf-to-str b1))
+         (doc (cat "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,"
+                   "\"scenes\":[{\"nodes\":[0,1,2]},{\"nodes\":[0]}],"
+                   "\"nodes\":[{\"name\":\"shared\",\"mesh\":0},{\"name\":\"a\",\"mesh\":1},{\"name\":\"b\",\"mesh\":2}],"
+                   "\"meshes\":[{\"name\":\"shared\",\"primitives\":[{\"attributes\":{\"POSITION\":0,\"NORMAL\":1},\"indices\":2,\"material\":0}]},"
+                   "{\"name\":\"a\",\"primitives\":[{\"attributes\":{\"POSITION\":3,\"NORMAL\":4},\"indices\":5,\"material\":0}]},"
+                   "{\"name\":\"b\",\"primitives\":[{\"attributes\":{\"POSITION\":6,\"NORMAL\":7},\"indices\":8,\"material\":0}]}],"
+                   "\"materials\":[{\"name\":\"m\",\"pbrMetallicRoughness\":{}}],"
+                   "\"buffers\":[{\"byteLength\":" (number-to-string (len bin)) "}],"
+                   "\"bufferViews\":["
+                   "{\"buffer\":0,\"byteOffset\":0,\"byteLength\":48},{\"buffer\":0,\"byteOffset\":48,\"byteLength\":48},{\"buffer\":0,\"byteOffset\":96,\"byteLength\":12},"
+                   "{\"buffer\":0,\"byteOffset\":108,\"byteLength\":48},{\"buffer\":0,\"byteOffset\":156,\"byteLength\":48},{\"buffer\":0,\"byteOffset\":204,\"byteLength\":12},"
+                   "{\"buffer\":0,\"byteOffset\":216,\"byteLength\":48},{\"buffer\":0,\"byteOffset\":264,\"byteLength\":48},{\"buffer\":0,\"byteOffset\":312,\"byteLength\":12}],"
+                   "\"accessors\":["
+                   "{\"bufferView\":0,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\",\"min\":[0,0,0],\"max\":[1,1,0]},"
+                   "{\"bufferView\":1,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\"},"
+                   "{\"bufferView\":2,\"componentType\":5123,\"count\":6,\"type\":\"SCALAR\"},"
+                   "{\"bufferView\":3,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\",\"min\":[0,0,0],\"max\":[1,1,0]},"
+                   "{\"bufferView\":4,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\"},"
+                   "{\"bufferView\":5,\"componentType\":5123,\"count\":6,\"type\":\"SCALAR\"},"
+                   "{\"bufferView\":6,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\",\"min\":[0,0,0],\"max\":[1,1,0]},"
+                   "{\"bufferView\":7,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\"},"
+                   "{\"bufferView\":8,\"componentType\":5123,\"count\":6,\"type\":\"SCALAR\"}]}")))
+    (write-glb path doc bin)))
+
+(def- push-one-quad ((sb !strbuf)) -> !strbuf
+  (let* (((s1 !strbuf) (push-f32-le (push-f32-le (push-f32-le sb 0.0) 0.0) 0.0))
+         ((s2 !strbuf) (push-f32-le (push-f32-le (push-f32-le s1 1.0) 0.0) 0.0))
+         ((s3 !strbuf) (push-f32-le (push-f32-le (push-f32-le s2 1.0) 1.0) 0.0))
+         ((s4 !strbuf) (push-f32-le (push-f32-le (push-f32-le s3 0.0) 1.0) 0.0))
+         ((s5 !strbuf) (push-f32-le (push-f32-le (push-f32-le s4 0.0) 0.0) 1.0))
+         ((s6 !strbuf) (push-f32-le (push-f32-le (push-f32-le s5 0.0) 0.0) 1.0))
+         ((s7 !strbuf) (push-f32-le (push-f32-le (push-f32-le s6 0.0) 0.0) 1.0))
+         ((s8 !strbuf) (push-f32-le (push-f32-le (push-f32-le s7 0.0) 0.0) 1.0))
+         ((s9 !strbuf) (push-u16-le (push-u16-le (push-u16-le s8 0) 1) 2)))
+    (push-u16-le (push-u16-le (push-u16-le s9 0) 2) 3)))
+
+(def- push-3quads ((sb !strbuf)) -> !strbuf
+  (push-one-quad (push-one-quad (push-one-quad sb))))
+
+(def- test-root-shared ((merge-bin str) (dir str) (c (pair i64 i64))) -> (pair i64 i64) (!io !exec !fs !fs-ro !try)
+  (let* ((a (sh/path-join dir "shared_a.glb"))
+         (b (sh/path-join dir "shared_b.glb"))
+         (_w (build-3part-shared-glb a))
+         (r (sh/exec-cmd (list merge-bin a b) nil))
+         (rd (read-glb b))
+         (pr (if (at rd 0) (json/parse (at rd 1)) (cons nil "bad")))
+         (ok (if (and (fx= (at r 0) 0) (car pr) (check-glb-file b))
+               (let* ((doc (jraw (cdr pr)))
+                      (sc0 (jget (at (jget doc "scenes") 0) "nodes"))
+                      (sc1 (jget (at (jget doc "scenes") 1) "nodes"))
+                      (nodes (jget doc "nodes"))
+                      (meshes (jget doc "meshes"))
+                      (n0 (at nodes 0))
+                      (m0 (at meshes (jval->i64 (get n0 "mesh"))))
+                      (cnt0 (count-scene-meshes nodes sc0 0 (vec-len sc0) 0)))
+                 (and (fx= (vec-len sc1) 1)
+                      (fx= (jval->i64 (at sc1 0)) 0)
+                      (equal (jget m0 "name") "shared")
+                      (fx= cnt0 2)))
+               nil)))
+    (check-case c "test_root_shared_between_scenes_keeps_its_mesh" ok)))
+
+(def- count-scene-meshes ((nodes (vec (map str str))) (ids (vec str)) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((nd (at nodes (jval->i64 (at ids i)))))
+      (count-scene-meshes nodes ids (fx+ i 1) n (if (jhas nd "mesh") (fx+ acc 1) acc)))))
+
+(def- test-one-draw-per-mat ((bob str) (merge-bin str) (dir str) (c (pair i64 i64))) -> (pair i64 i64) (!io !exec !fs !fs-ro !try)
+  (let* ((src (cat "p0 = sphere(0.4, segs=12, rings=6, at=(0,0,0)) | mat(\"steel\")\n"
+                   "p1 = sphere(0.4, segs=12, rings=6, at=(1,0,0)) | mat(\"gold\")\n"
+                   "p2 = sphere(0.4, segs=12, rings=6, at=(2,0,0)) | mat(\"steel\")\n"
+                   "p3 = sphere(0.4, segs=12, rings=6, at=(3,0,0)) | mat(\"steel\")\n"
+                   "p4 = sphere(0.4, segs=12, rings=6, at=(4,0,0)) | mat(\"gold\")\n"
+                   "p5 = sphere(0.4, segs=12, rings=6, at=(5,0,0)) | mat(\"glass\")\n"))
+         (r (run-merge-on bob merge-bin dir "mat" src))
+         (ok (if (and (at r 0) (fx= (at r 2) 6) (fx= (at r 3) 3))
+               (let ((nodes (jget (at r 1) "nodes")))
+                 (and (fx= (vec-len nodes) 8)
+                      (equal (node-name-at nodes 6) "steel")
+                      (equal (node-name-at nodes 7) "gold")))
+               nil)))
+    (check-case c "test_one_draw_call_for_each_material" ok)))
+
+(def- test-groups-and-copies ((bob str) (merge-bin str) (dir str) (c (pair i64 i64))) -> (pair i64 i64) (!io !exec !fs !fs-ro !try)
+  (let* ((src (cat "a = box(1) | mat(\"steel\")\n"
+                   "b = box(1, at=(3,0,0)) | mat(\"steel\")\n"
+                   "c = box(1, at=(3,6,0)) | mat(\"steel\") | pivot((3,6,0))\n"
+                   "d = box(1, at=(3,9,0)) | mat(\"steel\")\n"
+                   "group(\"rig\", [\"c\",\"d\"], pivot=(1,0,0))\n"
+                   "s = box(0.2, at=(0,0,4)) | mat(\"steel\")\n"
+                   "inst(s, at=[(0,0,2),(1,0,2)])\n"))
+         (r (run-merge-on bob merge-bin dir "grp" src))
+         (ok (and (at r 0) (fx= (at r 2) 7) (fx= (at r 3) 4))))
+    (check-case c "test_groups_and_copies_keep_their_places" ok)))
+
+(def- check-clip-targets ((doc (map str str)) (nodes (vec (map str str)))) -> bool
+  (let ((anims (jget doc "animations")))
+    (and (fx> (vec-len anims) 0)
+         (check-anims-loop anims nodes 0 (vec-len anims)))))
+
+(def- check-anims-loop ((anims (vec (map str str))) (nodes (vec (map str str))) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let ((chs (jget (at anims i) "channels")))
+      (and (check-chs-loop chs nodes 0 (vec-len chs))
+           (check-anims-loop anims nodes (fx+ i 1) n)))))
+
+(def- check-chs-loop ((chs (vec (map str str))) (nodes (vec (map str str))) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let* ((tgt (jget (at chs i) "target"))
+           (ni (jval->i64 (get tgt "node"))))
+      (and (equal (node-name-at nodes ni) "c")
+           (check-chs-loop chs nodes (fx+ i 1) n)))))
+
+(def- test-clip-stays ((bob str) (merge-bin str) (dir str) (c (pair i64 i64))) -> (pair i64 i64) (!io !exec !fs !fs-ro !try)
+  (let* ((src (cat "a = box(1) | mat(\"steel\")\n"
+                   "b = box(1, at=(3,0,0)) | mat(\"steel\")\n"
+                   "c = box(1, at=(0,0,2+t)) | mat(\"steel\")\n"
+                   "render(frames=8, fps=8)\n"))
+         (r (run-merge-on bob merge-bin dir "clip" src))
+         (ok (and (at r 0) (fx= (at r 2) 3) (fx= (at r 3) 2)
+                  (check-clip-targets (at r 1) (jget (at r 1) "nodes")))))
+    (check-case c "test_what_a_clip_moves_stays" ok)))
+
+(def- test-nothing-to-merge ((bob str) (merge-bin str) (dir str) (c (pair i64 i64))) -> (pair i64 i64) (!io !exec !fs !fs-ro !try)
+  (let* ((r (run-merge-on bob merge-bin dir "noop" "a = box(1) | mat(\"steel\")\nb = box(1, at=(2,0,0)) | mat(\"gold\")\n"))
+         (ok (and (at r 0) (fx= (at r 2) 2) (fx= (at r 3) 2))))
+    (check-case c "test_nothing_to_merge" ok)))
+
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
+  (let* ((bob (bin-bob))
+         (mbin (bin-merge))
+         (dir (make-tmp))
+         (c0 (cons 0 0))
+         (c1 (test-root-shared mbin dir c0))
+         (c2 (test-one-draw-per-mat bob mbin dir c1))
+         (c3 (test-groups-and-copies bob mbin dir c2))
+         (c4 (test-clip-stays bob mbin dir c3))
+         (c5 (test-nothing-to-merge bob mbin dir c4))
+         (_ (sh/rm-rf dir))
+         (pass (car c5))
+         (fail (cdr c5))
+         (_p (write-stdout (cat "test_glb_merge: " (number-to-string pass) "/"
+                                (number-to-string (fx+ pass fail)) " passed, "
+                                (number-to-string fail) " failed\n"))))
+    (if (fx= fail 0) 0 1)))

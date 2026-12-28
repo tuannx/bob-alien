@@ -1,0 +1,1798 @@
+;;; bob_read.aln -- Mesh & image file readers: STL (binary+ASCII), OBJ, PLY, OFF, 3MF (ZIP+XML),
+;;; glTF 2.0 / GLB, RFC 1950/1951 inflate, and PNG decoder.
+;;; Pure --caps none --strict-types module matching Bob v1.3 read.rt, cli.rt, and uv.rt.
+
+(module bob_read
+  (export Loaded make-loaded loaded-p
+          loaded-path loaded-parts loaded-unit loaded-bad loaded-why loaded-left
+          loaded-new loaded-mesh loaded-add
+          loaded-with-why loaded-with-unit loaded-with-bad loaded-with-parts
+          PngImg make-pngimg pngimg-p pngimg-w pngimg-h pngimg-px
+          decode-png-compact decode-hdr-compact
+          JsonDoc jsondoc-p jsondoc-bad
+          json-parse json-text json-items json-get json-list json-num json-real json-int json-nums json-name
+          u8-at read-u16-le read-u32-le read-u32-be wide-f32
+          base64-decode srgb-to-lin lin-to-srgb parse-hex-color adler32
+          inflate-raw inflate-zlib decode-png decode-hdr
+          finish-mesh read-stl-bin read-stl read-obj read-obj-mesh
+          read-ply read-off read-3mf
+          gltf-text gltf-buffers read-gltf read-glb
+          read-mesh-bytes)
+
+  (import bob_base :as bb)
+  (import bob_math :as bm)
+  (import bob_codec :as bcd)
+  (import bob_mesh :as bms)
+  (import bob_csg_geom :as cg)
+
+  ;; --------------------------------------------------------------------------
+  ;; Section 1: Low-level Byte, Bit, Float, Color & String Utilities
+  ;; --------------------------------------------------------------------------
+
+  (def- fx->i64 ((x int)) -> i64
+    (if (fixnump x) x 0))
+
+  (def u8-at ((b &u8-vec) (i i64)) -> i64
+    (if (and (fx>= i 0) (fx< i (u8-vec-len b)))
+      (u8-vec-ref b i)
+      0))
+
+  (def read-u16-le ((b &u8-vec) (i i64)) -> i64
+    (fxor (u8-at b i) (fxshl (u8-at b (fx+ i 1)) 8)))
+
+  (def read-u32-le ((b &u8-vec) (i i64)) -> i64
+    (fxor (fxor (u8-at b i) (fxshl (u8-at b (fx+ i 1)) 8))
+          (fxor (fxshl (u8-at b (fx+ i 2)) 16) (fxshl (u8-at b (fx+ i 3)) 24))))
+
+  (def read-u32-be ((b &u8-vec) (i i64)) -> i64
+    (fxor (fxor (fxshl (u8-at b i) 24) (fxshl (u8-at b (fx+ i 1)) 16))
+          (fxor (fxshl (u8-at b (fx+ i 2)) 8) (u8-at b (fx+ i 3)))))
+
+  (def- read-raw-le ((b &u8-vec) (i i64) (n i64) (k i64) (acc i64)) -> i64
+    (if (fx>= k n)
+      acc
+      (read-raw-le b i n (fx+ k 1) (fxor (fxshl acc 8) (u8-at b (fx+ i (fx- (fx- n 1) k)))))))
+
+  (def- read-raw-be ((b &u8-vec) (i i64) (n i64) (k i64) (acc i64)) -> i64
+    (if (fx>= k n)
+      acc
+      (read-raw-be b i n (fx+ k 1) (fxor (fxshl acc 8) (u8-at b (fx+ i k))))))
+
+  (def- read-raw ((b &u8-vec) (i i64) (n i64) (big bool)) -> i64
+    (if big (read-raw-be b i n 0 0) (read-raw-le b i n 0 0)))
+
+  ;; Widen IEEE-754 f32 bits to f64; NaN becomes 0.0 (matching cli.rt::wide_f32).
+  (def wide-f32 ((bits i64)) -> f64
+    (let ((x (f32-bits->f64 (fxand bits 4294967295))))
+      (if (bb/f64-nan-p x) 0.0 x)))
+
+  (def- read-f64-bytes ((b &u8-vec) (i i64) (big bool)) -> f64
+    (let* ((hi (if big (read-u32-be b i) (read-u32-le b (fx+ i 4))))
+           (lo (if big (read-u32-be b (fx+ i 4)) (read-u32-le b i))))
+      (bits->f64 (+ (* hi 4294967296) lo))))
+
+  (def- type-byte-size ((t0 i64)) -> i64
+    (let ((k (fxand t0 7)))
+      (cond
+        ((or (fx= k 0) (fx= k 1)) 1)
+        ((or (fx= k 2) (fx= k 3)) 2)
+        ((fx= k 7) 8)
+        (t 4))))
+
+  ;; Decode typed binary scalar matching read.rt::number (0:i8 1:u8 2:i16 3:u16 4:i32 5:u32 6:f32 7:f64).
+  (def- read-typed-num ((b &u8-vec) (i i64) (t0 i64) (big bool)) -> f64
+    (let ((k (fxand t0 7)))
+      (cond
+        ((fx= k 7) (read-f64-bytes b i big))
+        ((fx= k 6) (wide-f32 (read-raw b i 4 big)))
+        ((fx= k 0)
+         (let ((v (u8-at b i)))
+           (f64 (if (fx>= v 128) (fx- v 256) v))))
+        ((fx= k 1) (f64 (u8-at b i)))
+        ((fx= k 2)
+         (let ((v (read-raw b i 2 big)))
+           (f64 (if (fx>= v 32768) (fx- v 65536) v))))
+        ((fx= k 3) (f64 (read-raw b i 2 big)))
+        ((fx= k 4)
+         (let ((v (read-raw b i 4 big)))
+           (f64 (if (fx>= v 2147483648) (fx- v 4294967296) v))))
+        (t (f64 (read-raw b i 4 big))))))
+
+  (def- f64->index ((x f64)) -> i64
+    (if (and (bb/f64-finite-p x) (bm/f64>= x 0.0) (f64< x 2147483647.0))
+      (bb/safe-f64->i64 x)
+      -1))
+
+  (def- f64->nonneg ((x f64)) -> i64
+    (if (and (bb/f64-finite-p x) (bm/f64>= x 0.0))
+      (if (f64> x 1099511627776.0) 1099511627776 (bb/safe-f64->i64 x))
+      0))
+
+  (def- u8-slice ((src &u8-vec) (from i64) (cnt i64)) -> !u8-vec
+    (let* ((n (u8-vec-len src))
+           (f0
+             (cond
+               ((fx< from 0) 0)
+               ((fx> from n) n)
+               (t from)))
+           (rem (fx- n f0))
+           (c0
+             (cond
+               ((fx< cnt 0) 0)
+               ((fx> cnt rem) rem)
+               (t cnt))))
+      (if (fx= c0 0)
+        (u8-vec-make 0 0)
+        (u8-vec-copy (u8-vec-make c0 0) 0 src f0 c0))))
+
+  (def- u8-slice->str ((b u8-vec) (from i64) (cnt i64)) -> str
+    (let* ((n (u8-vec-len b))
+           (f0
+             (cond
+               ((fx< from 0) 0)
+               ((fx> from n) n)
+               (t from)))
+           (rem (fx- n f0))
+           (c0
+             (cond
+               ((fx< cnt 0) 0)
+               ((fx> cnt rem) rem)
+               (t cnt))))
+      (if (fx= c0 0)
+        ""
+        (bytes-from-tvec b f0 c0))))
+
+  (def- u8-slice->str-ref ((b &u8-vec) (from i64) (cnt i64)) -> str
+    (if (fx<= cnt 0)
+      ""
+      (let ((sl (u8-slice b from cnt)))
+        (bytes-from-tvec sl 0 (u8-vec-len sl)))))
+
+  (def- u8-starts-with-loop ((b &u8-vec) (pat str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((not (fx= (u8-at b i) (byte pat i))) nil)
+      (t (u8-starts-with-loop b pat (fx+ i 1) n))))
+
+  (def- u8-starts-with ((b &u8-vec) (pat str)) -> bool
+    (let ((n (len pat)))
+      (and (fx<= n (u8-vec-len b)) (u8-starts-with-loop b pat 0 n))))
+
+  ;; Exact sRGB <-> linear curves delegated to bob_codec.
+  (def srgb-to-lin ((c bm/V3)) -> bm/V3
+    (bcd/srgb-to-lin c))
+
+  (def lin-to-srgb ((x f64)) -> f64
+    (bcd/lin-to-srgb x))
+
+  (def- hex-nibble ((c i64)) -> i64
+    (let ((h (fxor c 32)))
+      (cond
+        ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+        ((and (fx>= h 97) (fx<= h 102)) (fx+ (fx- h 97) 10))
+        (t -1))))
+
+  (def- parse-hex-digits ((s str) (i i64) (end i64) (acc i64)) -> i64
+    (if (fx>= i end)
+      acc
+      (let ((d (hex-nibble (byte s i))))
+        (if (fx< d 0) -1 (parse-hex-digits s (fx+ i 1) end (fxor (fxshl acc 4) d))))))
+
+  (def parse-hex-color ((s str)) -> (bb/Opt bm/V3)
+    (if (or (not (fx= (len s) 7)) (not (fx= (byte s 0) 35)))
+      (bb/None)
+      (let ((v (parse-hex-digits s 1 7 0)))
+        (if (fx< v 0)
+          (bb/None)
+          (let ((r (f64/ (f64 (fxand (fxshr v 16) 255)) 255.0))
+                (g (f64/ (f64 (fxand (fxshr v 8) 255)) 255.0))
+                (b (f64/ (f64 (fxand v 255)) 255.0)))
+            (bb/Some (bcd/srgb-to-lin (bm/v3 r g b))))))))
+
+  ;; Base64 decoder after first comma in data: URI (read.rt:339).
+  (def- b64-val ((c i64)) -> i64
+    (cond
+      ((and (fx>= c 65) (fx<= c 90)) (fx- c 65))
+      ((and (fx>= c 97) (fx<= c 122)) (fx+ (fx- c 97) 26))
+      ((and (fx>= c 48) (fx<= c 57)) (fx+ (fx- c 48) 52))
+      ((fx= c 43) 62)
+      ((fx= c 47) 63)
+      (t -1)))
+
+  (def- b64-loop ((s str) (i i64) (end i64) (v i64) (n i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i end)
+      sb
+      (let ((k (b64-val (byte s i))))
+        (if (fx< k 0)
+          (b64-loop s (fx+ i 1) end v n sb)
+          (let* ((v1 (fxor (fxshl (fxand v 65535) 6) k))
+                 (n1 (fx+ n 6)))
+            (if (fx>= n1 8)
+              (let ((n2 (fx- n1 8)))
+                (b64-loop s (fx+ i 1) end v1 n2 (strbuf-push-byte! sb (fxand (fxshr v1 n2) 255))))
+              (b64-loop s (fx+ i 1) end v1 n1 sb)))))))
+
+  (def base64-decode ((s str)) -> u8-vec
+    (let* ((comma (bb/str-find-from s "," 0))
+           (start (if (fx>= comma 0) comma 0))
+           (n (len s))
+           ((sb !strbuf) (strbuf-new (fx+ (fxshr (fx- n start) 2) 16))))
+      (bb/str->u8-vec (strbuf-to-str (b64-loop s start n 0 0 sb)))))
+
+  ;; Adler-32 checksum delegated to hardware-accelerated bob_codec.
+  (def adler32 ((data &u8-vec)) -> i64
+    (bcd/adler32 data))
+
+  ;; Word lookup in space-separated list (text.rt::which). Returns index or 999999 if not found.
+  (def- which-match-word ((w str) (wl i64) (list-s str) (pos i64) (k i64)) -> bool
+    (cond
+      ((fx>= k wl) t)
+      ((not (fx= (byte w k) (byte list-s (fx+ pos k)))) nil)
+      (t (which-match-word w wl list-s pos (fx+ k 1)))))
+
+  (def- which-scan ((w str) (wl i64) (list-s str) (i i64) (n i64) (idx i64)) -> i64
+    (if (fx>= i n)
+      999999
+      (let* ((sp (bb/str-find-from list-s " " i))
+             (end (if (fx>= sp 0) sp n))
+             (tlen (fx- end i)))
+        (cond
+          ((and (fx= tlen wl) (which-match-word w wl list-s i 0)) idx)
+          ((fx>= sp 0) (which-scan w wl list-s (fx+ sp 1) n (fx+ idx 1)))
+          (t 999999)))))
+
+  (def- which-word ((w str) (list-s str)) -> i64
+    (if (fx= (len w) 0) 999999 (which-scan w (len w) list-s 0 (len list-s) 0)))
+
+  ;; Whitespace-delimited token extractor (text.rt::nth).
+  (def- skip-ws-str ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (fx<= (byte s i) 32)) (skip-ws-str s (fx+ i 1) n) i))
+
+  (def- scan-word-str ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (fx> (byte s i) 32)) (scan-word-str s (fx+ i 1) n) i))
+
+  (def- nth-word-loop ((s str) (i i64) (n i64) (want i64)) -> str
+    (let ((s0 (skip-ws-str s i n)))
+      (if (fx>= s0 n)
+        ""
+        (let ((e0 (scan-word-str s s0 n)))
+          (if (fx= want 0)
+            (sub s s0 e0)
+            (nth-word-loop s e0 n (fx- want 1)))))))
+
+  (def- nth-word ((s str) (k i64)) -> str
+    (nth-word-loop s 0 (len s) k))
+
+  ;; --------------------------------------------------------------------------
+  ;; Section 2: RFC 1950/1951 Inflate, PNG & HDR Decoders (delegated to bob_codec)
+  ;; --------------------------------------------------------------------------
+
+  (def inflate-raw ((b &u8-vec) (size i64)) -> u8-vec
+    (bb/opt-unwrap-or (bcd/inflate-raw b size) (u8-vec-make 0 0)))
+
+  (def inflate-zlib ((b &u8-vec) (size i64)) -> u8-vec
+    (bb/opt-unwrap-or (bcd/inflate-zlib b size) (u8-vec-make 0 0)))
+
+  ;; Legacy V3 PNG/HDR container kept for backwards compatibility (bounded <= 33.5M px).
+  (struct PngImg (w i64) (h i64) (px (vec bm/V3)))
+
+  ;; Compact PNG decoder (u8-vec RGB, handles up to 8000x8000 safely).
+  (def decode-png-compact ((b u8-vec) (srgb bool)) -> (bb/Opt bcd/PngImg)
+    (bcd/decode-png b srgb))
+
+  ;; Compact Radiance HDR decoder (f32-vec RGB).
+  (def decode-hdr-compact ((b u8-vec)) -> (bb/Opt bcd/HdrImg)
+    (bcd/decode-hdr b))
+
+  (def decode-png ((b u8-vec) (srgb bool)) -> (bb/Opt PngImg)
+    (match (bcd/decode-png b srgb)
+      (bb/None (bb/None))
+      ((bb/Some im)
+       (match (bcd/pngimg-to-v3-vec im)
+         (bb/None (bb/None))
+         ((bb/Some px) (bb/Some (make-pngimg (bcd/pngimg-w im) (bcd/pngimg-h im) px)))))))
+
+  (def decode-hdr ((b u8-vec)) -> (bb/Opt PngImg)
+    (match (bcd/decode-hdr b)
+      (bb/None (bb/None))
+      ((bb/Some im)
+       (match (bcd/hdrimg-to-v3-vec im)
+         (bb/None (bb/None))
+         ((bb/Some px) (bb/Some (make-pngimg (bcd/hdrimg-w im) (bcd/hdrimg-h im) px)))))))
+
+  ;; --------------------------------------------------------------------------
+  ;; Section 3: Loaded Result Struct & Mesh Validation (read.rt:15-84, cli.rt:1334)
+  ;; --------------------------------------------------------------------------
+
+  (struct Loaded
+    (path str)
+    (parts (vec (pair str bms/Mesh)))
+    (unit str)
+    (bad bool)
+    (why str)
+    (left i64))
+
+  (def loaded-new ((path str) (data-len i64)) -> Loaded
+    (make-loaded path (vec) "" nil "" (fx+ (fx* data-len 32) 134217728)))
+
+  (def loaded-with-why ((ld Loaded) (why str)) -> Loaded
+    (make-loaded (loaded-path ld) (loaded-parts ld) (loaded-unit ld) (loaded-bad ld) why (loaded-left ld)))
+
+  (def loaded-with-unit ((ld Loaded) (unit str)) -> Loaded
+    (make-loaded (loaded-path ld) (loaded-parts ld) unit (loaded-bad ld) (loaded-why ld) (loaded-left ld)))
+
+  (def loaded-with-bad ((ld Loaded) (bad bool)) -> Loaded
+    (make-loaded (loaded-path ld) (loaded-parts ld) (loaded-unit ld) bad (loaded-why ld) (loaded-left ld)))
+
+  (def loaded-with-parts ((ld Loaded) (parts (vec (pair str bms/Mesh)))) -> Loaded
+    (make-loaded (loaded-path ld) parts (loaded-unit ld) (loaded-bad ld) (loaded-why ld) (loaded-left ld)))
+
+  (def- loaded-go ((ld Loaded) (n i64)) -> Loaded
+    (cond
+      ((fx< n 0) (loaded-go ld 0))
+      ((or (loaded-bad ld) (fx> n (loaded-left ld))) (loaded-with-bad ld t))
+      (t
+       (make-loaded (loaded-path ld) (loaded-parts ld) (loaded-unit ld) nil (loaded-why ld) (fx- (loaded-left ld) n)))))
+
+  (def- parts-has-name-loop ((ps (&vec (pair str bms/Mesh))) (s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) nil)
+      ((equal (car (vec-ref ps i)) s) t)
+      (t (parts-has-name-loop ps s (fx+ i 1) n))))
+
+  (def- loaded-unique-name ((ld Loaded) (base str) (s str) (k i64) (cost i64)) -> (tuple Loaded str)
+    (let ((ld1 (loaded-go ld cost)))
+      (if (or (loaded-bad ld1) (not (parts-has-name-loop (loaded-parts ld1) s 0 (vec-len (loaded-parts ld1)))))
+        (vec ld1 s)
+        (let* ((ns (cat base "_" (number-to-string k)))
+               (nk (fxand (fx+ (fx* (fxand k 1073741823) 3) 1) 1073741823)))
+          (loaded-unique-name ld1 base ns nk cost)))))
+
+  (def- copy-parts-append ((dst (!vec (pair str bms/Mesh))) (src (&vec (pair str bms/Mesh))) (i i64) (n i64)
+                           (item (pair str bms/Mesh))) -> (!vec (pair str bms/Mesh))
+    (if (fx>= i n)
+      (vec-set dst n item)
+      (copy-parts-append (vec-set dst i (vec-ref src i)) src (fx+ i 1) n item)))
+
+  (def loaded-add ((ld Loaded) (name str) (m bms/Mesh)) -> Loaded
+    (if (fx= (vec-len (bms/mesh-faces m)) 0)
+      ld
+      (let* ((base (if (fx= (len name) 0) "part" name))
+             (np (vec-len (loaded-parts ld)))
+             (cost (fx+ np (fx* (fx+ (vec-len (bms/mesh-verts m)) (vec-len (bms/mesh-faces m))) 32)))
+             (ur (loaded-unique-name ld base base np cost))
+             (ld1 (at ur 0))
+             (uname (at ur 1)))
+        (if (loaded-bad ld1)
+          ld1
+          (let* ((old (loaded-parts ld1))
+                 (item (cons uname m))
+                 ((dst (!vec (pair str bms/Mesh))) (vec-make (fx+ np 1) item)))
+            (loaded-with-parts ld1 (copy-parts-append dst old 0 np item)))))))
+
+  (def- loaded-mesh-loop ((ps (&vec (pair str bms/Mesh))) (part str) (i i64) (n i64) (out bms/Mesh)) -> bms/Mesh
+    (if (fx>= i n)
+      out
+      (let* ((entry (vec-ref ps i))
+             (nm (car entry))
+             (m (cdr entry)))
+        (if (or (fx= (len part) 0) (equal nm part))
+          (loaded-mesh-loop ps part (fx+ i 1) n
+            (if (fx= (vec-len (bms/mesh-faces out)) 0) (bms/mesh-dup m) (bms/mesh-append out m)))
+          (loaded-mesh-loop ps part (fx+ i 1) n out)))))
+
+  (def loaded-mesh ((ld Loaded) (part str)) -> bms/Mesh
+    (loaded-mesh-loop (loaded-parts ld) part 0 (vec-len (loaded-parts ld)) (bms/mesh-empty)))
+
+  ;; Mesh validation & 1e-6 welding (cli.rt:1334).
+  (def- all-verts-finite ((vs (&vec bm/V3)) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((not (bb/f64-finite-p (bm/v3-len2 (vec-ref vs i)))) nil)
+      (t (all-verts-finite vs (fx+ i 1) n))))
+
+  (def- face-indices-valid ((f (&vec i64)) (j i64) (k i64) (nv i64)) -> bool
+    (cond
+      ((fx>= j k) t)
+      ((let ((v (vec-ref f j))) (or (fx< v 0) (fx>= v nv))) nil)
+      (t (face-indices-valid f (fx+ j 1) k nv))))
+
+  (def- all-faces-valid ((fs (&vec (vec i64))) (i i64) (nf i64) (nv i64)) -> bool
+    (cond
+      ((fx>= i nf) t)
+      ((not (face-indices-valid (vec-ref fs i) 0 (vec-len (vec-ref fs i)) nv)) nil)
+      (t (all-faces-valid fs (fx+ i 1) nf nv))))
+
+  (def finish-mesh ((m bms/Mesh) (least f64)) -> (bb/Res bms/Mesh str)
+    (let* ((vs (bms/mesh-verts m))
+           (fs (bms/mesh-faces m))
+           (nv (vec-len vs))
+           (nf (vec-len fs)))
+      (cond
+        ((not (all-verts-finite vs 0 nv))
+         (bb/Err ": vertex coordinates must be finite numbers"))
+        ((not (all-faces-valid fs 0 nf nv))
+         (bb/Err ": a face refers to a missing vertex"))
+        (t
+         (let* ((bb (bms/mesh-bbox m))
+                (diag (bm/v3-len (bm/aabb-size bb)))
+                (eps (f64* 1.0e-6 (bm/fmax least diag))))
+           (bb/Ok (cg/weld-mesh m eps)))))))
+
+  ;; --------------------------------------------------------------------------
+  ;; Section 4: Flat JSON Scanner & glTF 2.0 / GLB Reader (read.rt:128-529)
+  ;; --------------------------------------------------------------------------
+
+  ;; JsonDoc stores parallel flat arrays (starts, ends, nexts) for all parsed JSON values.
+  (struct JsonDoc
+    (src str)
+    (starts i64-vec)
+    (ends i64-vec)
+    (nexts i64-vec)
+    (bad bool))
+
+  (def- json-skip-str ((s str) (i i64) (n i64)) -> i64
+    (if (or (fx>= i n) (fx= (byte s i) 34))
+      i
+      (json-skip-str s (fx+ i (if (fx= (byte s i) 92) 2 1)) n)))
+
+  (def- json-skip-atom ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      i
+      (let ((c (byte s i)))
+        (if (or (fx<= c 32) (fx= c 58) (fx= c 44) (fx= c 125) (fx= c 93))
+          i
+          (json-skip-atom s (fx+ i 1) n)))))
+
+  (def- json-count-loop ((s str) (i i64) (n i64) (cnt i64)) -> i64
+    (if (fx>= i n)
+      cnt
+      (let ((c (byte s i)))
+        (cond
+          ((or (fx= c 123) (fx= c 91)) (json-count-loop s (fx+ i 1) n (fx+ cnt 1)))
+          ((or (fx= c 125) (fx= c 93) (fx= c 58) (fx= c 44) (fx<= c 32))
+           (json-count-loop s (fx+ i 1) n cnt))
+          ((fx= c 34) (json-count-loop s (fx+ (json-skip-str s (fx+ i 1) n) 1) n (fx+ cnt 1)))
+          (t (json-count-loop s (json-skip-atom s (fx+ i 1) n) n (fx+ cnt 1)))))))
+
+  (def- json-fill-loop ((s str) (i i64) (n i64) (cnt i64) (open (list i64))
+                        (st !i64-vec) (en !i64-vec) (nx !i64-vec)) -> JsonDoc
+    (if (fx>= i n)
+      (make-jsondoc s st en nx (or (not (null open)) (fx= cnt 0)))
+      (let ((c (byte s i)))
+        (cond
+          ((or (fx= c 123) (fx= c 91))
+           (let* (((s1 !i64-vec) (i64-vec-set st cnt i))
+                  ((e1 !i64-vec) (i64-vec-set en cnt (fx+ i 1)))
+                  ((x1 !i64-vec) (i64-vec-set nx cnt 0)))
+             (json-fill-loop s (fx+ i 1) n (fx+ cnt 1) (cons cnt open) s1 e1 x1)))
+          ((or (fx= c 125) (fx= c 93))
+           (if (null open)
+             (json-fill-loop s (fx+ i 1) n cnt open st en nx)
+             (let* ((o (car open))
+                    ((e1 !i64-vec) (i64-vec-set en o (fx+ i 1)))
+                    ((x1 !i64-vec) (i64-vec-set nx o cnt)))
+               (json-fill-loop s (fx+ i 1) n cnt (cdr open) st e1 x1))))
+          ((fx= c 34)
+           (let* ((qend (json-skip-str s (fx+ i 1) n))
+                  ((s1 !i64-vec) (i64-vec-set st cnt (fx+ i 1)))
+                  ((e1 !i64-vec) (i64-vec-set en cnt qend))
+                  ((x1 !i64-vec) (i64-vec-set nx cnt (fx+ cnt 1))))
+             (json-fill-loop s (fx+ qend 1) n (fx+ cnt 1) open s1 e1 x1)))
+          ((or (fx= c 58) (fx= c 44) (fx<= c 32))
+           (json-fill-loop s (fx+ i 1) n cnt open st en nx))
+          (t
+           (let* ((aend (json-skip-atom s (fx+ i 1) n))
+                  ((s1 !i64-vec) (i64-vec-set st cnt i))
+                  ((e1 !i64-vec) (i64-vec-set en cnt aend))
+                  ((x1 !i64-vec) (i64-vec-set nx cnt (fx+ cnt 1))))
+             (json-fill-loop s aend n (fx+ cnt 1) open s1 e1 x1)))))))
+
+  (def json-parse ((s str)) -> JsonDoc
+    (with-arena
+      (let* ((n (len s))
+             (cnt (json-count-loop s 0 n 0)))
+        (if (fx= cnt 0)
+          (make-jsondoc s (i64-vec-make 0 0) (i64-vec-make 0 0) (i64-vec-make 0 0) t)
+          (json-fill-loop s 0 n 0 nil
+            (i64-vec-make cnt 0) (i64-vec-make cnt 0) (i64-vec-make cnt 0))))))
+
+  (def json-text ((j JsonDoc) (v i64)) -> str
+    (let ((st (jsondoc-starts j)))
+      (if (or (fx< v 0) (fx>= v (i64-vec-len st)))
+        ""
+        (let* ((s (jsondoc-src j))
+               (a (i64-vec-ref st v))
+               (b (i64-vec-ref (jsondoc-ends j) v))
+               (sl (len s)))
+          (if (and (fx>= a 0) (fx<= a b) (fx<= b sl)) (sub s a b) "")))))
+
+  (def- json-items-loop ((nx &i64-vec) (i i64) (end i64) (most i64) (cnt i64) (acc (list i64))) -> (list i64)
+    (if (or (fx>= i end) (fx>= cnt most))
+      (reverse acc)
+      (let* ((n1 (i64-vec-ref nx i))
+             (nxt (if (fx> n1 (fx+ i 1)) n1 (fx+ i 1))))
+        (json-items-loop nx nxt end most (fx+ cnt 1) (cons i acc)))))
+
+  (def- list->i64-fill ((out !i64-vec) (xs (list i64)) (i i64)) -> !i64-vec
+    (if (null xs) out (list->i64-fill (i64-vec-set out i (car xs)) (cdr xs) (fx+ i 1))))
+
+  (def- list->i64-vec ((xs (list i64))) -> i64-vec
+    (if (null xs) (i64-vec-make 0 0) (list->i64-fill (i64-vec-make (length xs) 0) xs 0)))
+
+  (def json-items ((j JsonDoc) (v i64) (most i64)) -> i64-vec
+    (let ((st (jsondoc-starts j)))
+      (if (or (fx< v 0) (fx>= v (i64-vec-len st)))
+        (i64-vec-make 0 0)
+        (let* ((s (jsondoc-src j))
+               (a (i64-vec-ref st v))
+               (c (if (fx< a (len s)) (byte s a) 0)))
+          (if (or (fx= c 91) (fx= c 123))
+            (list->i64-vec (json-items-loop (jsondoc-nexts j) (fx+ v 1) (i64-vec-ref (jsondoc-nexts j) v) most 0 nil))
+            (i64-vec-make 0 0))))))
+
+  (def- json-get-scan ((j JsonDoc) (l &i64-vec) (key str) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= (fx+ i 1) n) -1)
+      ((equal (json-text j (i64-vec-ref l i)) key) (i64-vec-ref l (fx+ i 1)))
+      (t (json-get-scan j l key (fx+ i 2) n))))
+
+  (def json-get ((j JsonDoc) (o i64) (key str)) -> i64
+    (let ((l (json-items j o 128)))
+      (json-get-scan j l key 0 (i64-vec-len l))))
+
+  (def json-list ((j JsonDoc) (o i64) (key str)) -> i64-vec
+    (if (fx< (len key) 0) (json-list j o "") (json-items j (json-get j o key) 2147483647)))
+
+  (def json-num ((j JsonDoc) (v i64) (dflt f64)) -> f64
+    (if (and (f64= dflt 0.0) (f64> dflt 1.0))
+      (json-num j v dflt)
+      (let ((t0 (json-text j v)))
+        (if (fx= (len t0) 0)
+          dflt
+          (match (bb/parse-f64 t0)
+            ((bb/Some x) (if (bb/f64-finite-p x) x dflt))
+            (bb/None dflt))))))
+
+  (def json-real ((j JsonDoc) (o i64) (key str) (dflt f64)) -> f64
+    (if (fx< (len key) 0) (json-real j o "" dflt) (json-num j (json-get j o key) dflt)))
+
+  (def json-int ((j JsonDoc) (o i64) (key str)) -> i64
+    (if (fx< (len key) 0)
+      (json-int j o "")
+      (let ((x (json-real j o key -1.0)))
+        (if (f64< x 0.0) -1 (f64->nonneg x)))))
+
+  (def json-nums ((j JsonDoc) (o i64) (key str) (dflt f64)) -> (tuple bm/V3 f64)
+    (if (fx< (len key) 0)
+      (json-nums j o "" dflt)
+      (let* ((l (json-items j (json-get j o key) 4))
+             (n (i64-vec-len l))
+             (x0 (if (fx> n 0) (json-num j (i64-vec-ref l 0) dflt) dflt))
+             (x1 (if (fx> n 1) (json-num j (i64-vec-ref l 1) dflt) dflt))
+             (x2 (if (fx> n 2) (json-num j (i64-vec-ref l 2) dflt) dflt))
+             (x3 (if (fx> n 3) (json-num j (i64-vec-ref l 3) dflt) dflt)))
+        (vec (bm/v3 x0 x1 x2) x3))))
+
+  (def- sb-push-utf8! ((sb !strbuf) (cp i64)) -> !strbuf
+    (cond
+      ((fx< cp 128) (strbuf-push-byte! sb cp))
+      ((fx< cp 2048)
+       (strbuf-push-byte!
+         (strbuf-push-byte! sb (fxor 192 (fxshr cp 6)))
+         (fxor 128 (fxand cp 63))))
+      ((fx< cp 65536)
+       (strbuf-push-byte!
+         (strbuf-push-byte!
+           (strbuf-push-byte! sb (fxor 224 (fxshr cp 12)))
+           (fxor 128 (fxand (fxshr cp 6) 63)))
+         (fxor 128 (fxand cp 63))))
+      (t (strbuf-push-byte! sb 95))))
+
+  (def- json-uhex4 ((s str) (i i64) (end i64) (acc i64)) -> i64
+    (if (fx>= i end)
+      acc
+      (let* ((d (if (fx< i (len s)) (byte s i) 0))
+             (nib (if (fx> d 64) (fx+ (fxand d 7) 9) (fxand d 15))))
+        (json-uhex4 s (fx+ i 1) end (fxand (fxor (fxshl acc 4) nib) 65535)))))
+
+  (def- json-unesc-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> !strbuf
+    (let ((k (bb/str-find-from s "\\" i)))
+      (if (fx< k 0)
+        (if (fx< i n) (strbuf-push-str! sb (sub s i n)) sb)
+        (let* (((sb1 !strbuf) (if (fx> k i) (strbuf-push-str! sb (sub s i k)) sb))
+               (c (if (fx< (fx+ k 1) n) (byte s (fx+ k 1)) 0))
+               (p2 (fx+ k 2)))
+          (cond
+            ((fx= c 110) (json-unesc-loop s p2 n (strbuf-push-byte! sb1 10)))
+            ((fx= c 116) (json-unesc-loop s p2 n (strbuf-push-byte! sb1 9)))
+            ((fx= c 117)
+             (let ((cp (json-uhex4 s p2 (fx+ p2 4) 0)))
+               (json-unesc-loop s (fx+ p2 4) n (sb-push-utf8! sb1 (if (and (fx>= cp 55296) (fx<= cp 57343)) 95 cp)))))
+            (t (json-unesc-loop s p2 n (strbuf-push-byte! sb1 c))))))))
+
+  (def json-name ((j JsonDoc) (o i64) (key str)) -> str
+    (let ((s (json-text j (json-get j o key))))
+      (if (fx< (bb/str-find-from s "\\" 0) 0)
+        s
+        (strbuf-to-str (json-unesc-loop s 0 (len s) (strbuf-new (len s)))))))
+
+  ;; gltf_text (read.rt:309).
+  (def gltf-text ((b u8-vec)) -> (tuple str u8-vec)
+    (let* ((blen (u8-vec-len b))
+           (glb (u8-starts-with b "glTF"))
+           (n (if (and glb (fx>= blen 20)) (read-u32-le b 12) 0))
+           (json (if glb (u8-slice->str b 20 n) (u8-slice->str b 0 blen)))
+           (has-bin (and glb (fx>= blen 28) (fx>= n 0) (fx<= n (fx- blen 28))))
+           (bin-off (fx+ n 28))
+           (bin (if has-bin
+                  (u8-slice b bin-off (fx- blen bin-off))
+                  (u8-vec-make 0 0))))
+      (vec json bin)))
+
+  ;; gltf_buffers (read.rt:320).
+  (def- gltf-check-exts ((j JsonDoc) (es &i64-vec) (i i64) (n i64)) -> str
+    (if (fx>= i n)
+      ""
+      (let ((e (json-text j (i64-vec-ref es i))))
+        (if (or (bb/str-has e "_compression") (bb/str-has e "_instancing"))
+          (cat ": it needs the glTF extension " e ", which Bob does not read")
+          (gltf-check-exts j es (fx+ i 1) n)))))
+
+  (def- gltf-buffers-loop ((j JsonDoc) (bs &i64-vec) (i i64) (n i64) (acc (list (pair str u8-vec)))) -> (vec (pair str u8-vec))
+    (if (fx>= i n)
+      (bb/list-to-vec (reverse acc))
+      (let* ((s (json-name j (i64-vec-ref bs i) "uri"))
+             (d (if (bb/str-starts-with s "data:") (base64-decode s) (u8-vec-make 0 0)))
+             (nm (if (fx= (u8-vec-len d) 0) s "")))
+        (gltf-buffers-loop j bs (fx+ i 1) n (cons (cons nm d) acc)))))
+
+  (def gltf-buffers ((json-str str)) -> (tuple (vec (pair str u8-vec)) str)
+    (let* ((j (json-parse json-str))
+           (exts (json-list j 0 "extensionsRequired"))
+           (why (gltf-check-exts j exts 0 (i64-vec-len exts)))
+           (bs (json-list j 0 "buffers")))
+      (vec (gltf-buffers-loop j bs 0 (i64-vec-len bs) nil) why)))
+
+  ;; glTF accessor reader (read.rt:379) with overflow-safe bounds checks.
+  (def- gltf-item ((lst &i64-vec) (idx i64)) -> i64
+    (if (and (fx>= idx 0) (fx< idx (i64-vec-len lst))) (i64-vec-ref lst idx) -1))
+
+  (def- gltf-read-vals-loop ((b &u8-vec) (off i64) (step i64) (sz i64) (t0 i64) (n i64) (top f64)
+                             (k i64) (cnt i64) (out (!vec bm/V3))) -> (!vec bm/V3)
+    (if (fx>= k cnt)
+      out
+      (let* ((x0 (if (fx< 0 n) (f64/ (read-typed-num b off t0 nil) top) 0.0))
+             (x1 (if (fx< 1 n) (f64/ (read-typed-num b (fx+ off sz) t0 nil) top) 0.0))
+             (x2 (if (fx< 2 n) (f64/ (read-typed-num b (fx+ off (fxshl sz 1)) t0 nil) top) 0.0)))
+        (gltf-read-vals-loop b (fx+ off step) step sz t0 n top (fx+ k 1) cnt (vec-set out k (bm/v3 x0 x1 x2))))))
+
+  (def- gltf-values ((j JsonDoc) (accs &i64-vec) (bvs &i64-vec) (files (&vec (pair str u8-vec))) (bin &u8-vec)
+                     (ai i64) (n i64)) -> (vec bm/V3)
+    (let* ((a (gltf-item accs ai))
+           (v (gltf-item bvs (json-int j a "bufferView")))
+           (bk (json-int j v "buffer"))
+           (fb (if (and (fx>= bk 0) (fx< bk (vec-len files))) (cdr (vec-ref files bk)) (u8-vec-make 0 0)))
+           (use-bin (and (fx= bk 0) (fx= (u8-vec-len fb) 0)))
+           (blen (if use-bin (u8-vec-len bin) (u8-vec-len fb)))
+           (ct (json-int j a "componentType"))
+           (t0 (fx- ct 5120))
+           (sz (type-byte-size t0))
+           (item-bytes (fx* sz n))
+           (cnt (f64->nonneg (json-real j a "count" 0.0)))
+           (step0 (f64->nonneg (json-real j v "byteStride" 0.0)))
+           (step (if (fx= step0 0) item-bytes step0))
+           (voff (f64->nonneg (json-real j v "byteOffset" 0.0)))
+           (aoff (f64->nonneg (json-real j a "byteOffset" 0.0)))
+           (norm (and (fx>= t0 0) (fx< t0 4) (equal (json-text j (json-get j a "normalized")) "true")))
+           (top (if norm
+                  (f64 (fxshr (if (fx= sz 1) 255 65535) (fx- 1 (fxand t0 1))))
+                  1.0)))
+      (if (or (fx< a 0) (fx< v 0) (fx< t0 0) (fx> t0 6)
+              (fx<= cnt 0) (fx> cnt blen) (fx> cnt 33554432)
+              (fx<= step 0) (fx< voff 0) (fx< aoff 0)
+              (fx> voff blen) (fx> aoff (fx- blen voff)))
+        (vec)
+        (let* ((off (fx+ voff aoff))
+               (avail (fx- blen off)))
+          (if (or (fx> item-bytes avail)
+                  (and (fx> cnt 1) (fx> (fx- cnt 1) (fx->i64 (/ (fx- avail item-bytes) step)))))
+            (vec)
+            (let (((out (!vec bm/V3)) (vec-make cnt (bm/v3-zero))))
+              (if use-bin
+                (gltf-read-vals-loop bin off step sz t0 n top 0 cnt out)
+                (gltf-read-vals-loop fb off step sz t0 n top 0 cnt out))))))))
+
+  (def- gltf-ext-fold ((j JsonDoc) (l &i64-vec) (key str) (i i64) (n i64) (cur f64)) -> f64
+    (if (fx>= i n)
+      cur
+      (gltf-ext-fold j l key (fx+ i 1) n (json-real j (i64-vec-ref l i) key cur))))
+
+  (def- gltf-material ((j JsonDoc) (k i64)) -> bms/Material
+    (let* ((p (json-get j k "pbrMetallicRoughness"))
+           (e (json-get j k "extensions"))
+           (nm (json-name j k "name"))
+           (bc (json-nums j p "baseColorFactor" 1.0))
+           (em (at (json-nums j k "emissiveFactor" 0.0) 0))
+           (met (json-real j p "metallicFactor" 1.0))
+           (rgh (json-real j p "roughnessFactor" 1.0))
+           (el (json-items j e 64))
+           (en (i64-vec-len el))
+           (es (gltf-ext-fold j el "emissiveStrength" 0 en 1.0))
+           (tr (gltf-ext-fold j el "transmissionFactor" 0 en 0.0))
+           (ior (gltf-ext-fold j el "ior" 0 en 1.5))
+           (cc (gltf-ext-fold j el "clearcoatFactor" 0 en 0.0))
+           (m0 (bms/material-default))
+           (m1 (bms/material-with-name m0 nm))
+           (m2 (bms/material-with-color m1 (at bc 0)))
+           (m3 (bms/material-with-alpha m2 (at bc 1)))
+           (m4 (bms/material-with-emissive m3 em))
+           (m5 (bms/material-with-metallic m4 met))
+           (m6 (bms/material-with-roughness m5 rgh))
+           (m7 (bms/material-with-emission-strength m6 es))
+           (m8 (bms/material-with-transmission m7 tr))
+           (m9 (bms/material-with-ior m8 ior)))
+      (bms/material-with-clearcoat m9 cc)))
+
+  (def- gltf-xform-verts ((ps (&vec bm/V3)) (at bm/Mat) (i i64) (n i64) (out (!vec bm/V3))) -> (!vec bm/V3)
+    (if (fx>= i n)
+      out
+      (let ((q (bm/mat-pt at (vec-ref ps i))))
+        (gltf-xform-verts ps at (fx+ i 1) n (vec-set out i (bm/v3 (bm/v3-x q) (bm/f64-neg (bm/v3-z q)) (bm/v3-y q)))))))
+
+  (def- gltf-ids-from-v3 ((ps (&vec bm/V3)) (i i64) (n i64) (out !i64-vec)) -> !i64-vec
+    (if (fx>= i n)
+      out
+      (gltf-ids-from-v3 ps (fx+ i 1) n (i64-vec-set out i (f64->index (bm/v3-x (vec-ref ps i)))))))
+
+  (def- gltf-prim-faces ((ids &i64-vec) (i i64) (n i64) (mode i64) (flip bool) (acc (list (vec i64)))) -> (vec (vec i64))
+    (if (or (fx>= i n) (fx<= mode 3))
+      (bb/list-to-vec (reverse acc))
+      (let* ((a (i64-vec-ref ids (if (fx= mode 6) 0 (fx- i 2))))
+             (b (i64-vec-ref ids (fx- i 1)))
+             (c (i64-vec-ref ids i))
+             (odd-strip (and (fx= mode 5) (fx= (fxand i 1) 1)))
+             (f (if (not (equal flip odd-strip)) (vec a c b) (vec a b c)))
+             (step (if (or (fx= mode 5) (fx= mode 6)) 1 3)))
+        (gltf-prim-faces ids (fx+ i step) n mode flip (cons f acc)))))
+
+  (def- gltf-primitive ((j JsonDoc) (accs &i64-vec) (bvs &i64-vec) (files (&vec (pair str u8-vec))) (bin &u8-vec)
+                        (p i64) (at bm/Mat)) -> (tuple bool bms/Mesh)
+    (let* ((pos-acc (json-int j (json-get j p "attributes") "POSITION"))
+           (raw-ps (gltf-values j accs bvs files bin pos-acc 3))
+           (nv (vec-len raw-ps))
+           ((v0 (!vec bm/V3)) (vec-make nv (bm/v3-zero)))
+           (vs (gltf-xform-verts raw-ps at 0 nv v0))
+           (ik (json-int j p "indices"))
+           (ids (if (fx< ik 0)
+                  (bms/iota-i64 nv)
+                  (let* ((iv (gltf-values j accs bvs files bin ik 1))
+                         (ni (vec-len iv)))
+                    (gltf-ids-from-v3 iv 0 ni (i64-vec-make ni 0)))))
+           (m0 (json-int j p "mode"))
+           (mode (if (fx< m0 0) 4 m0))
+           (flip (f64< (bm/mat-det at) 0.0))
+           (fs (gltf-prim-faces ids 2 (i64-vec-len ids) mode flip nil))
+           (ok (and (fx> nv 0) (fx> (i64-vec-len ids) 0))))
+      (vec ok (bms/mesh-build vs fs))))
+
+  ;; Quaternion rotation matching rig.rt::Quat::turn (w=0, v=0 is identity).
+  (def- quat-turn ((qv bm/V3) (qw f64) (p bm/V3)) -> bm/V3
+    (let ((c (bm/v3-scale (bm/v3-cross qv p) 2.0)))
+      (bm/v3-add (bm/v3-add p (bm/v3-scale c qw)) (bm/v3-cross qv c))))
+
+  (def- gltf-place ((j JsonDoc) (o i64)) -> bm/Mat
+    (let ((ml (json-list j o "matrix")))
+      (if (fx= (i64-vec-len ml) 16)
+        (bm/make-mat
+          (json-num j (i64-vec-ref ml 0) 0.0) (json-num j (i64-vec-ref ml 4) 0.0)
+          (json-num j (i64-vec-ref ml 8) 0.0) (json-num j (i64-vec-ref ml 12) 0.0)
+          (json-num j (i64-vec-ref ml 1) 0.0) (json-num j (i64-vec-ref ml 5) 0.0)
+          (json-num j (i64-vec-ref ml 9) 0.0) (json-num j (i64-vec-ref ml 13) 0.0)
+          (json-num j (i64-vec-ref ml 2) 0.0) (json-num j (i64-vec-ref ml 6) 0.0)
+          (json-num j (i64-vec-ref ml 10) 0.0) (json-num j (i64-vec-ref ml 14) 0.0))
+        (let* ((tr (at (json-nums j o "translation" 0.0) 0))
+               (rot (json-nums j o "rotation" 0.0))
+               (qv (at rot 0))
+               (qw (at rot 1))
+               (sc (at (json-nums j o "scale" 1.0) 0))
+               (c0 (bm/v3-scale (quat-turn qv qw (bm/v3 1.0 0.0 0.0)) (bm/v3-x sc)))
+               (c1 (bm/v3-scale (quat-turn qv qw (bm/v3 0.0 1.0 0.0)) (bm/v3-y sc)))
+               (c2 (bm/v3-scale (quat-turn qv qw (bm/v3 0.0 0.0 1.0)) (bm/v3-z sc))))
+          (bm/make-mat
+            (bm/v3-x c0) (bm/v3-x c1) (bm/v3-x c2) (bm/v3-x tr)
+            (bm/v3-y c0) (bm/v3-y c1) (bm/v3-y c2) (bm/v3-y tr)
+            (bm/v3-z c0) (bm/v3-z c1) (bm/v3-z c2) (bm/v3-z tr))))))
+
+  (def- gltf-mesh-prims ((j JsonDoc) (accs &i64-vec) (bvs &i64-vec) (mats &i64-vec)
+                         (files (&vec (pair str u8-vec))) (bin &u8-vec)
+                         (prims &i64-vec) (i i64) (n i64) (name str) (xform bm/Mat) (got Loaded)) -> Loaded
+    (if (or (fx>= i n) (loaded-bad got))
+      got
+      (let* ((p (i64-vec-ref prims i))
+             (pr (gltf-primitive j accs bvs files bin p xform))
+             (ok (at pr 0))
+             (m0 (at pr 1)))
+        (if (not ok)
+          (loaded-with-bad got t)
+          (let* ((mk (gltf-item mats (json-int j p "material")))
+                 (m1 (if (fx>= mk 0) (bms/mesh-with-mat m0 (gltf-material j mk)) m0)))
+            (gltf-mesh-prims j accs bvs mats files bin prims (fx+ i 1) n name xform (loaded-add got name m1)))))))
+
+  (def- gltf-push-children ((j JsonDoc) (nodes &i64-vec) (kids &i64-vec) (i i64) (n i64)
+                            (xform bm/Mat) (q (list (pair i64 bm/Mat)))) -> (list (pair i64 bm/Mat))
+    (if (fx>= i n)
+      q
+      (let* ((kidx (f64->index (json-num j (i64-vec-ref kids i) -1.0)))
+             (nid (gltf-item nodes kidx)))
+        (gltf-push-children j nodes kids (fx+ i 1) n xform (cons (cons nid xform) q)))))
+
+  (def- gltf-walk-queue ((j JsonDoc) (accs &i64-vec) (bvs &i64-vec) (nodes &i64-vec)
+                         (meshes &i64-vec) (mats &i64-vec) (files (&vec (pair str u8-vec))) (bin &u8-vec)
+                         (front (list (pair i64 bm/Mat))) (back (list (pair i64 bm/Mat)))
+                         (done i64) (total i64) (max-nodes i64) (got Loaded)) -> Loaded
+    (cond
+      ((and (null front) (null back)) got)
+      ((null front)
+       (gltf-walk-queue j accs bvs nodes meshes mats files bin (reverse back) nil done total max-nodes got))
+      (t
+       (let ((g0 (loaded-go got 1024)))
+         (if (loaded-bad g0)
+           g0
+           (let* ((item (car front))
+                  (o (car item))
+                  (at0 (cdr item))
+                  (bad-node (and (fx> done 0) (or (fx< o 0) (fx> total max-nodes))))
+                  (g1 (if bad-node (loaded-with-bad g0 t) g0))
+                  (xform (if (fx> done 0) (bm/mat-mul at0 (gltf-place j o)) at0))
+                  (kids (json-list j o (if (fx> done 0) "children" "nodes")))
+                  (nk (i64-vec-len kids))
+                  (nb (gltf-push-children j nodes kids 0 nk xform back))
+                  (mk (gltf-item meshes (json-int j o "mesh")))
+                  (g2 (if (fx>= mk 0)
+                        (let* ((nm0 (json-name j o "name"))
+                               (nm (if (fx= (len nm0) 0) (json-name j mk "name") nm0))
+                               (prims (json-list j mk "primitives")))
+                          (gltf-mesh-prims j accs bvs mats files bin prims 0 (i64-vec-len prims) nm xform g1))
+                        g1)))
+             (gltf-walk-queue j accs bvs nodes meshes mats files bin (cdr front) nb
+               (fx+ done 1) (fx+ total nk) max-nodes g2)))))))
+
+  (def read-gltf ((json-str str) (files (vec (pair str u8-vec))) (bin u8-vec) (got Loaded)) -> Loaded
+    (with-arena
+      (let* ((j (json-parse json-str))
+             (accs (json-list j 0 "accessors"))
+             (bvs (json-list j 0 "bufferViews"))
+             (nodes (json-list j 0 "nodes"))
+             (meshes (json-list j 0 "meshes"))
+             (mats (json-list j 0 "materials"))
+             (scenes (json-list j 0 "scenes"))
+             (g0 (loaded-with-bad got (or (loaded-bad got) (jsondoc-bad j))))
+             (sc-idx (f64->nonneg (json-real j 0 "scene" 0.0)))
+             (sc (gltf-item scenes sc-idx)))
+        (gltf-walk-queue j accs bvs nodes meshes mats files bin
+          (cons (cons sc (bm/mat-id)) nil) nil 0 1 (fx+ (i64-vec-len nodes) 1) g0))))
+
+  (def read-glb ((data u8-vec) (got Loaded)) -> Loaded
+    (let* ((gt (gltf-text data))
+           (json (at gt 0))
+           (bin (at gt 1))
+           (bf (gltf-buffers json))
+           (files (at bf 0))
+           (why (at bf 1))
+           (g1 (loaded-with-unit got "m")))
+      (if (fx> (len why) 0)
+        (loaded-with-why g1 why)
+        (read-gltf json files bin g1))))
+
+  ;; --------------------------------------------------------------------------
+  ;; Section 5: 3MF Reader (Hardened bob_codec ZIP + Zero-Alloc In-Place XML)
+  ;; --------------------------------------------------------------------------
+
+  (def- unzip-3mf-loop ((b &u8-vec) (at i64) (rem i64) (got Loaded) (sb !strbuf)) -> (tuple Loaded str)
+    (if (or (fx<= rem 0) (loaded-bad got))
+      (vec got (strbuf-to-str sb))
+      (match (bcd/zip-read-cd-entry b at)
+        (bb/None (vec (loaded-with-bad got t) (strbuf-to-str sb)))
+        ((bb/Some e)
+         (let ((name (bcd/zipentry-name e))
+               (next-at (bcd/zipentry-next-at e)))
+           (if (not (bb/str-ends-with name ".model"))
+             (unzip-3mf-loop b next-at (fx- rem 1) got sb)
+             (let* ((size (bcd/zipentry-size e))
+                    (g1 (loaded-go got size)))
+               (if (loaded-bad g1)
+                 (vec g1 (strbuf-to-str sb))
+                 (match (bcd/zip-extract-entry b e)
+                   (bb/None (vec (loaded-with-bad g1 t) (strbuf-to-str sb)))
+                   ((bb/Some d)
+                    (let* ((cur-len (strbuf-len sb))
+                           ((sb0 !strbuf) (if (and (fx= cur-len 0) (fx> size 4096))
+                                            (strbuf-new (fx+ (fx+ size (len name)) 32))
+                                            sb))
+                           ((sb1 !strbuf)
+                            (strbuf-push-str!
+                              (strbuf-push-str!
+                                (strbuf-push-str!
+                                  (strbuf-push-str! sb0 "<file path=\"/")
+                                  name)
+                                "\">")
+                              (bb/u8-vec->str d))))
+                      (unzip-3mf-loop b next-at (fx- rem 1) g1 sb1))))))))))))
+
+  (def- unzip-3mf ((b &u8-vec) (got Loaded)) -> (tuple Loaded str)
+    (let* ((blen (u8-vec-len b))
+           (eocd (bcd/zip-find-eocd b)))
+      (if (or (fx< eocd 0) (fx> (fx+ eocd 22) blen))
+        (vec (loaded-with-bad got t) "")
+        (let ((nentries (read-u16-le b (fx+ eocd 10)))
+              (cd-off (read-u32-le b (fx+ eocd 16))))
+          (if (fx= nentries 0)
+            (vec got "")
+            (unzip-3mf-loop b cd-off nentries got (strbuf-new 256)))))))
+
+  ;; Zero-allocation in-place XML scanner, attribute lookup, and scalar number parsers.
+  (def- xml-scan-word-in ((s str) (i i64) (end i64)) -> i64
+    (if (and (fx< i end) (fx> (byte s i) 32)) (xml-scan-word-in s (fx+ i 1) end) i))
+
+  (def- xml-find-byte-in ((s str) (i i64) (end i64) (ch i64)) -> i64
+    (cond
+      ((fx>= i end) -1)
+      ((fx= (byte s i) ch) i)
+      (t (xml-find-byte-in s (fx+ i 1) end ch))))
+
+  (def- xml-tag-kind ((s str) (raw0 i64) (raw1 i64)) -> i64
+    (let* ((col (xml-find-byte-in s raw0 raw1 58))
+           (ns (if (fx>= col 0) (fx+ col 1) raw0))
+           (tl (fx- raw1 ns)))
+      (if (fx<= tl 0)
+        -1
+        (let ((b0 (byte s ns)))
+          (cond
+            ((and (fx= tl 6) (fx= b0 118) (string-eq-at s ns "vertex")) 0)
+            ((and (fx= tl 8) (fx= b0 116) (string-eq-at s ns "triangle")) 1)
+            ((and (fx= tl 4) (fx= b0 105) (string-eq-at s ns "item")) 2)
+            ((and (fx= tl 9) (fx= b0 99) (string-eq-at s ns "component")) 3)
+            ((and (fx= tl 6) (fx= b0 111) (string-eq-at s ns "object")) 4)
+            ((and (fx= tl 13) (fx= b0 98) (string-eq-at s ns "basematerials")) 5)
+            ((and (fx= tl 4) (fx= b0 98) (string-eq-at s ns "base")) 6)
+            ((and (fx= tl 5) (fx= b0 109) (string-eq-at s ns "model")) 7)
+            ((and (fx= tl 4) (fx= b0 102) (string-eq-at s ns "file")) 8)
+            (t -1))))))
+
+  ;; Find value start index right after opening quote for attribute `key` in s[a0..a1), or -1.
+  (def- xml-attr-find-loop ((s str) (i i64) (lim i64) (a1 i64) (key str) (kl i64) (k0 i64)) -> i64
+    (cond
+      ((fx> i lim) -1)
+      ((and (fx= (byte s i) k0)
+            (let ((prev (byte s (fx- i 1)))) (or (fx<= prev 32) (fx= prev 58)))
+            (fx= (byte s (fx+ i kl)) 61)
+            (string-eq-at s i key))
+       (let ((vstart (fx+ (fx+ i kl) 2)))
+         (if (fx<= vstart a1) vstart -1)))
+      (t (xml-attr-find-loop s (fx+ i 1) lim a1 key kl k0))))
+
+  (def- xml-attr-find ((s str) (a0 i64) (a1 i64) (key str)) -> i64
+    (let* ((kl (len key))
+           (lim (fx- (fx- a1 kl) 2)))
+      (if (or (fx<= kl 0) (fx>= a0 lim))
+        -1
+        (xml-attr-find-loop s (fx+ a0 1) lim a1 key kl (byte key 0)))))
+
+  (def- xml-attr-slice ((s str) (a0 i64) (a1 i64) (key str)) -> str
+    (if (fx< a0 0)
+      (xml-attr-slice s 0 a1 key)
+      (let ((vs (xml-attr-find s a0 a1 key)))
+        (if (fx< vs 0)
+          ""
+          (let* ((qch (if (fx= (byte s (fx- vs 1)) 39) 39 34))
+                 (ve (xml-find-byte-in s vs a1 qch)))
+            (if (fx>= ve vs) (sub s vs ve) ""))))))
+
+  ;; Zero-alloc scalar pow10 and direct range f64 / index parsers for <vertex> & <triangle>.
+  (def- pfr-pow10 ((e i64) (base f64) (acc f64)) -> f64
+    (if (fx<= e 0)
+      acc
+      (pfr-pow10 (fxshr e 1) (f64* base base) (if (fx= (fxand e 1) 1) (f64* acc base) acc))))
+
+  (def- pfr-scale10 ((v f64) (exp10 i64)) -> f64
+    (cond
+      ((fx= exp10 0) v)
+      ((fx> exp10 308) (f64* v 1.0e308))
+      ((fx< exp10 -324) 0.0)
+      ((fx> exp10 0) (f64* v (pfr-pow10 exp10 10.0 1.0)))
+      ((fx< exp10 -308) (f64/ (f64/ v 1.0e300) (pfr-pow10 (fx- -300 exp10) 10.0 1.0)))
+      (t (f64/ v (pfr-pow10 (fx- 0 exp10) 10.0 1.0)))))
+
+  (def- pfr-trim-l ((s str) (i i64) (end i64)) -> i64
+    (if (and (fx< i end) (fx<= (byte s i) 32)) (pfr-trim-l s (fx+ i 1) end) i))
+
+  (def- pfr-trim-r ((s str) (i i64) (end i64)) -> i64
+    (if (and (fx> end i) (fx<= (byte s (fx- end 1)) 32)) (pfr-trim-r s i (fx- end 1)) end))
+
+  ;; flags: bits 0..1 = stage (0=int, 1=frac, 2=exp sign/first, 3=exp digits), bit 2 = neg, bit 3 = eneg.
+  (def- pfr-loop ((s str) (i i64) (end i64) (flags i64)
+                  (mant f64) (digs i64) (frac i64) (eval i64) (edigs i64)) -> f64
+    (let ((stage (fxand flags 3)))
+      (if (fx>= i end)
+        (if (or (fx= digs 0) (and (fx>= stage 2) (fx= edigs 0)))
+          (f64/ 0.0 0.0)
+          (let* ((e (if (not (fx= (fxand flags 8) 0)) (fx- 0 eval) eval))
+                 (v (pfr-scale10 mant (fx- e frac))))
+            (if (not (fx= (fxand flags 4) 0)) (bm/f64-neg v) v)))
+        (let ((c (byte s i)))
+          (cond
+            ((and (fx>= c 48) (fx<= c 57))
+             (cond
+               ((fx= stage 0)
+                (pfr-loop s (fx+ i 1) end flags (f64+ (f64* mant 10.0) (f64 (fx- c 48))) (fx+ digs 1) frac eval edigs))
+               ((fx= stage 1)
+                (pfr-loop s (fx+ i 1) end flags (f64+ (f64* mant 10.0) (f64 (fx- c 48))) (fx+ digs 1) (fx+ frac 1) eval edigs))
+               (t
+                (let ((ne (if (fx< eval 1000) (fx+ (fx* eval 10) (fx- c 48)) 1000)))
+                  (pfr-loop s (fx+ i 1) end (fxor flags 1) mant digs frac ne (fx+ edigs 1))))))
+            ((and (fx= c 46) (fx= stage 0))
+             (pfr-loop s (fx+ i 1) end (fxor flags 1) mant digs frac eval edigs))
+            ((and (or (fx= c 101) (fx= c 69)) (fx< stage 2) (fx> digs 0))
+             (pfr-loop s (fx+ i 1) end (fxor (fxand flags 4) 2) mant digs frac 0 0))
+            ((and (or (fx= c 45) (fx= c 43)) (fx= stage 2))
+             (pfr-loop s (fx+ i 1) end (fxor (fxor (fxand flags 4) 3) (if (fx= c 45) 8 0)) mant digs frac 0 0))
+            (t (f64/ 0.0 0.0)))))))
+
+  (def- parse-f64-range ((s str) (i0 i64) (end0 i64)) -> f64
+    (let* ((a (pfr-trim-l s i0 end0))
+           (b (pfr-trim-r s a end0)))
+      (if (fx>= a b)
+        (f64/ 0.0 0.0)
+        (let* ((c0 (byte s a))
+               (flags (if (fx= c0 45) 4 0))
+               (start (if (or (fx= c0 45) (fx= c0 43)) (fx+ a 1) a)))
+          (if (fx>= start b)
+            (f64/ 0.0 0.0)
+            (pfr-loop s start b flags 0.0 0 0 0 0))))))
+
+  (def- parse-idx-fast ((s str) (i i64) (end i64) (acc i64) (cnt i64) (orig-a i64)) -> i64
+    (if (fx>= i end)
+      (if (and (fx> cnt 0) (fx< acc 2147483647)) acc -1)
+      (let ((c (byte s i)))
+        (if (and (fx>= c 48) (fx<= c 57))
+          (let ((na (if (fx< acc 2147483647) (fx+ (fx* acc 10) (fx- c 48)) 2147483647)))
+            (parse-idx-fast s (fx+ i 1) end na (fx+ cnt 1) orig-a))
+          (f64->index (parse-f64-range s orig-a end))))))
+
+  (def- parse-idx-range ((s str) (i0 i64) (end0 i64)) -> i64
+    (let* ((a (pfr-trim-l s i0 end0))
+           (b (pfr-trim-r s a end0)))
+      (if (fx>= a b) -1 (parse-idx-fast s a b 0 0 a))))
+
+  (def- xml-attr-f64 ((s str) (a0 i64) (a1 i64) (key str)) -> f64
+    (let ((vs (xml-attr-find s a0 a1 key)))
+      (if (fx< vs 0)
+        (f64/ 0.0 0.0)
+        (let* ((qch (if (fx= (byte s (fx- vs 1)) 39) 39 34))
+               (ve (xml-find-byte-in s vs a1 qch)))
+          (if (fx>= ve vs) (parse-f64-range s vs ve) (f64/ 0.0 0.0))))))
+
+  (def- xml-attr-index ((s str) (a0 i64) (a1 i64) (key str)) -> i64
+    (let ((vs (xml-attr-find s a0 a1 key)))
+      (if (fx< vs 0)
+        -1
+        (let* ((qch (if (fx= (byte s (fx- vs 1)) 39) 39 34))
+               (ve (xml-find-byte-in s vs a1 qch)))
+          (if (fx>= ve vs) (parse-idx-range s vs ve) -1)))))
+
+  (def- xml-plain-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> !strbuf
+    (let ((k (bb/str-find-from s "&" i)))
+      (if (fx< k 0)
+        (if (fx< i n) (strbuf-push-str! sb (sub s i n)) sb)
+        (let* (((sb1 !strbuf) (if (fx> k i) (strbuf-push-str! sb (sub s i k)) sb))
+               (semi (bb/str-find-from s ";" k))
+               (elen (if (and (fx>= semi k) (fx< (fx- semi k) 6)) (fx- semi k) 0))
+               (ent (if (fx> elen 0) (sub s k semi) ""))
+               (c (which-word ent "&amp &lt &gt &quot &apos"))
+               (ch (cond ((fx= c 0) 38) ((fx= c 1) 60) ((fx= c 2) 62) ((fx= c 3) 34) ((fx= c 4) 39) (t 38)))
+               (next-i (if (fx< c 5) (fx+ semi 1) (fx+ k 1))))
+          (xml-plain-loop s next-i n (strbuf-push-byte! sb1 ch))))))
+
+  (def- xml-plain ((s str)) -> str
+    (if (fx< (bb/str-find-from s "&" 0) 0)
+      s
+      (strbuf-to-str (xml-plain-loop s 0 (len s) (strbuf-new (len s))))))
+
+  (def- xml-real ((s str)) -> f64
+    (parse-f64-range s 0 (len s)))
+
+  ;; 3MF transform attribute (12 numbers column-major, shift last, read.rt:647).
+  (def- mf3-matrix-loop ((s str) (n i64) (m !f64-vec)) -> !f64-vec
+    (if (fx>= n 12)
+      m
+      (let ((w (nth-word s n)))
+        (if (fx= (len w) 0)
+          m
+          (let ((slot (fx+ (fx* (fxmod n 3) 4) (fx->i64 (/ n 3)))))
+            (mf3-matrix-loop s (fx+ n 1) (f64-vec-set m slot (xml-real w))))))))
+
+  (def- mf3-matrix ((s str)) -> bm/Mat
+    (cond
+      ((fx< (len s) 0) (mf3-matrix ""))
+      ((fx= (len s) 0) (bm/mat-id))
+      (t
+       (let* (((m0 !f64-vec) (f64-vec-make 12 0.0))
+              ((m1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set m0 0 1.0) 5 1.0) 10 1.0))
+              (m (mf3-matrix-loop s 0 m1)))
+         (bm/make-mat
+           (f64-vec-ref m 0) (f64-vec-ref m 1) (f64-vec-ref m 2) (f64-vec-ref m 3)
+           (f64-vec-ref m 4) (f64-vec-ref m 5) (f64-vec-ref m 6) (f64-vec-ref m 7)
+           (f64-vec-ref m 8) (f64-vec-ref m 9) (f64-vec-ref m 10) (f64-vec-ref m 11))))))
+
+  (def- mat-is-id ((m bm/Mat)) -> bool
+    (and (f64= (bm/mat-m00 m) 1.0) (f64= (bm/mat-m01 m) 0.0) (f64= (bm/mat-m02 m) 0.0) (f64= (bm/mat-m03 m) 0.0)
+         (f64= (bm/mat-m10 m) 0.0) (f64= (bm/mat-m11 m) 1.0) (f64= (bm/mat-m12 m) 0.0) (f64= (bm/mat-m13 m) 0.0)
+         (f64= (bm/mat-m20 m) 0.0) (f64= (bm/mat-m21 m) 0.0) (f64= (bm/mat-m22 m) 1.0) (f64= (bm/mat-m23 m) 0.0)))
+
+  (struct Mf3Obj (file str) (id str) (name str) (mat bms/Material) (vs (list bm/V3)) (fs (list (vec i64))))
+  (struct Mf3Link (of i64) (file str) (id str) (at bm/Mat))
+  (struct Mf3Look (file str) (list-id str) (name str) (color bm/V3))
+
+  (def- mf3-find-look ((looks (list Mf3Look)) (file str) (pid str) (want i64) (seen i64)) -> (bb/Opt Mf3Look)
+    (if (null looks)
+      (bb/None)
+      (let ((lk (car looks)))
+        (if (and (equal (mf3look-file lk) file) (equal (mf3look-list-id lk) pid))
+          (if (fx= seen want)
+            (bb/Some lk)
+            (mf3-find-look (cdr looks) file pid want (fx+ seen 1)))
+          (mf3-find-look (cdr looks) file pid want seen)))))
+
+  (def- mf3-flush-cur ((has-cur bool) (cf str) (cid str) (cnm str) (cmat bms/Material)
+                       (cvs (list bm/V3)) (cfs (list (vec i64))) (objs-rev (list Mf3Obj))) -> (list Mf3Obj)
+    (if has-cur (cons (make-mf3obj cf cid cnm cmat cvs cfs) objs-rev) objs-rev))
+
+  (def- mf3-look-mat ((s str) (k0 i64) (end i64) (looks-rev (list Mf3Look)) (file str)) -> bms/Material
+    (if (fx< k0 0)
+      (mf3-look-mat s 0 end looks-rev file)
+      (let* ((pi (xml-attr-index s k0 end "pindex"))
+             (mat0 (bms/material-default)))
+        (if (fx>= pi 0)
+          (match (mf3-find-look (reverse looks-rev) file (xml-attr-slice s k0 end "pid") pi 0)
+            ((bb/Some lk)
+             (bms/material-with-color (bms/material-with-name mat0 (xml-plain (mf3look-name lk))) (mf3look-color lk)))
+            (bb/None mat0))
+          mat0))))
+
+  ;; Streaming zero-alloc-per-tag 3MF XML parser threading current object vs/fs directly.
+  (def- mf3-parse-tags ((s str) (pos i64) (slen i64)
+                        (file str) (list-id str) (obj-count i64)
+                        (has-cur bool) (cf str) (cid str) (cnm str) (cmat bms/Material)
+                        (cvs (list bm/V3)) (cfs (list (vec i64)))
+                        (objs-rev (list Mf3Obj)) (links-rev (list Mf3Link))
+                        (looks-rev (list Mf3Look)) (looks-count i64) (got Loaded)) -> (tuple (list Mf3Obj) (list Mf3Link) Loaded)
+    (if (loaded-bad got)
+      (vec (mf3-flush-cur has-cur cf cid cnm cmat cvs cfs objs-rev) links-rev got)
+      (let ((lt (xml-find-byte-in s pos slen 60)))
+        (if (fx< lt 0)
+          (vec (mf3-flush-cur has-cur cf cid cnm cmat cvs cfs objs-rev) links-rev got)
+          (let* ((from (fx+ lt 1))
+                 (is-note (and (fx<= (fx+ from 3) slen)
+                               (fx= (byte s from) 33)
+                               (fx= (byte s (fx+ from 1)) 45)
+                               (fx= (byte s (fx+ from 2)) 45)))
+                 (end (if is-note
+                        (bb/str-find-from s "-->" from)
+                        (xml-find-byte-in s from slen 62))))
+            (cond
+              ((fx< end 0)
+               (vec (mf3-flush-cur has-cur cf cid cnm cmat cvs cfs objs-rev) links-rev got))
+              (is-note
+               (mf3-parse-tags s (fx+ end 3) slen file list-id obj-count
+                 has-cur cf cid cnm cmat cvs cfs objs-rev links-rev looks-rev looks-count got))
+              (t
+               (let* ((npos (fx+ end 1))
+                      (k0 (xml-scan-word-in s from end))
+                      (ne (if (and (fx= k0 end) (fx> (fx- k0 from) 1) (fx= (byte s (fx- k0 1)) 47)) (fx- k0 1) k0))
+                      (kind (xml-tag-kind s from ne)))
+                 (cond
+                   ((fx= kind 0) ;; vertex (hot path: zero substring/struct/state alloc!)
+                    (if (not has-cur)
+                      (mf3-parse-tags s npos slen file list-id obj-count
+                        has-cur cf cid cnm cmat cvs cfs objs-rev links-rev looks-rev looks-count got)
+                      (let ((v (bm/v3 (xml-attr-f64 s k0 end "x")
+                                      (xml-attr-f64 s k0 end "y")
+                                      (xml-attr-f64 s k0 end "z"))))
+                        (mf3-parse-tags s npos slen file list-id obj-count
+                          t cf cid cnm cmat (cons v cvs) cfs objs-rev links-rev looks-rev looks-count got))))
+                   ((fx= kind 1) ;; triangle (hot path: direct integer index scan!)
+                    (if (not has-cur)
+                      (mf3-parse-tags s npos slen file list-id obj-count
+                        has-cur cf cid cnm cmat cvs cfs objs-rev links-rev looks-rev looks-count got)
+                      (let ((f (vec (xml-attr-index s k0 end "v1")
+                                    (xml-attr-index s k0 end "v2")
+                                    (xml-attr-index s k0 end "v3"))))
+                        (mf3-parse-tags s npos slen file list-id obj-count
+                          t cf cid cnm cmat cvs (cons f cfs) objs-rev links-rev looks-rev looks-count got))))
+                   ((or (fx= kind 2) (fx= kind 3))
+                    (let* ((rp (xml-attr-slice s k0 end "path"))
+                           (path (if (fx> (len rp) 1) (sub rp 1 (len rp)) ""))
+                           (lk (make-mf3link (if (fx= kind 2) -1 (fx- obj-count 1)) (if (fx= (len path) 0) file path)
+                                 (xml-attr-slice s k0 end "objectid") (mf3-matrix (xml-attr-slice s k0 end "transform")))))
+                      (mf3-parse-tags s npos slen file list-id obj-count
+                        has-cur cf cid cnm cmat cvs cfs objs-rev (cons lk links-rev) looks-rev looks-count got)))
+                   ((fx= kind 4)
+                    (mf3-parse-tags s npos slen file list-id (fx+ obj-count 1)
+                      t file (xml-attr-slice s k0 end "id") (xml-attr-slice s k0 end "name")
+                      (mf3-look-mat s k0 end looks-rev file) nil nil
+                      (mf3-flush-cur has-cur cf cid cnm cmat cvs cfs objs-rev)
+                      links-rev looks-rev looks-count (loaded-go got (fx* looks-count 8))))
+                   ((fx= kind 5)
+                    (mf3-parse-tags s npos slen file (xml-attr-slice s k0 end "id") obj-count
+                      has-cur cf cid cnm cmat cvs cfs objs-rev links-rev looks-rev looks-count got))
+                   ((fx= kind 6)
+                    (let* ((dc (xml-attr-slice s k0 end "displaycolor"))
+                           (col (bb/opt-unwrap-or (parse-hex-color (if (fx>= (len dc) 7) (sub dc 0 7) dc)) (bm/v3-splat 0.8)))
+                           (lk (make-mf3look file list-id (xml-attr-slice s k0 end "name") col)))
+                      (mf3-parse-tags s npos slen file list-id obj-count
+                        has-cur cf cid cnm cmat cvs cfs objs-rev links-rev (cons lk looks-rev) (fx+ looks-count 1) got)))
+                   ((fx= kind 7)
+                    (mf3-parse-tags s npos slen file list-id obj-count
+                      has-cur cf cid cnm cmat cvs cfs objs-rev links-rev looks-rev looks-count
+                      (loaded-with-unit got (xml-attr-slice s k0 end "unit"))))
+                   ((fx= kind 8)
+                    (let* ((rp (xml-attr-slice s k0 end "path"))
+                           (path (if (fx> (len rp) 1) (sub rp 1 (len rp)) "")))
+                      (mf3-parse-tags s npos slen path list-id obj-count
+                        has-cur cf cid cnm cmat cvs cfs objs-rev links-rev looks-rev looks-count got)))
+                   (t
+                    (mf3-parse-tags s npos slen file list-id obj-count
+                      has-cur cf cid cnm cmat cvs cfs objs-rev links-rev looks-rev looks-count got)))))))))))
+
+  (def- list-len-v3 ((xs (list bm/V3)) (acc i64)) -> i64
+    (if (null xs) acc (list-len-v3 (cdr xs) (fx+ acc 1))))
+
+  (def- fill-rev-v3 ((xs (list bm/V3)) (i i64) (out (!vec bm/V3))) -> (!vec bm/V3)
+    (if (null xs) out (fill-rev-v3 (cdr xs) (fx- i 1) (vec-set out i (car xs)))))
+
+  (def- list-len-face ((xs (list (vec i64))) (acc i64)) -> i64
+    (if (null xs) acc (list-len-face (cdr xs) (fx+ acc 1))))
+
+  (def- fill-rev-face ((xs (list (vec i64))) (i i64) (out (!vec (vec i64)))) -> (!vec (vec i64))
+    (if (null xs) out (fill-rev-face (cdr xs) (fx- i 1) (vec-set out i (car xs)))))
+
+  (def- mf3-build-meshes ((objs (&vec Mf3Obj)) (i i64) (n i64) (out (!vec bms/Mesh))) -> (!vec bms/Mesh)
+    (if (fx>= i n)
+      out
+      (let* ((o (vec-ref objs i))
+             (vs-l (mf3obj-vs o))
+             (fs-l (mf3obj-fs o))
+             (nv (list-len-v3 vs-l 0))
+             (nf (list-len-face fs-l 0))
+             (vs (if (fx= nv 0) (vec) (fill-rev-v3 vs-l (fx- nv 1) (vec-make nv (bm/v3-zero)))))
+             (fs (if (fx= nf 0) (vec) (fill-rev-face fs-l (fx- nf 1) (vec-make nf (vec)))))
+             (m (bms/mesh-with-mat (bms/mesh-build vs fs) (mf3obj-mat o))))
+        (mf3-build-meshes objs (fx+ i 1) n (vec-set out i m)))))
+
+  (def- mf3-find-obj ((objs (&vec Mf3Obj)) (file str) (id str) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= i n) -1)
+      ((and (equal (mf3obj-id (vec-ref objs i)) id) (equal (mf3obj-file (vec-ref objs i)) file)) i)
+      (t (mf3-find-obj objs file id (fx+ i 1) n))))
+
+  ;; Push links matching `of` in reverse order onto stack `todo` (matching read.rt:739).
+  (def- mf3-open-links ((links (&vec Mf3Link)) (of i64) (xform bm/Mat) (deep i64) (i i64)
+                        (todo (list (tuple i64 str str bm/Mat))) (added i64)) -> (tuple (list (tuple i64 str str bm/Mat)) i64)
+    (if (fx< i 0)
+      (vec todo added)
+      (let ((lk (vec-ref links i)))
+        (if (fx= (mf3link-of lk) of)
+          (mf3-open-links links of xform deep (fx- i 1)
+            (cons (vec deep (mf3link-file lk) (mf3link-id lk) (bm/mat-mul xform (mf3link-at lk))) todo)
+            (fx+ added 1))
+          (mf3-open-links links of xform deep (fx- i 1) todo added)))))
+
+  (def- mf3-walk ((objs (&vec Mf3Obj)) (meshes (&vec bms/Mesh)) (links (&vec Mf3Link))
+                  (no i64) (nl i64) (todo (list (tuple i64 str str bm/Mat))) (got Loaded)) -> Loaded
+    (if (null todo)
+      got
+      (let* ((top (car todo))
+             (deep (at top 0))
+             (file (at top 1))
+             (id (at top 2))
+             (xform (at top 3))
+             (k (mf3-find-obj objs file id 0 no))
+             (g0 (if (or (fx< k 0) (fx> deep 64)) (loaded-with-bad got t) got)))
+        (if (loaded-bad g0)
+          g0
+          (let* ((op (mf3-open-links links k xform (fx+ deep 1) (fx- nl 1) (cdr todo) 0))
+                 (ntodo (at op 0))
+                 (added (at op 1))
+                 (g1 (loaded-go g0 (fx+ (fx+ (fx* added 64) nl) no))))
+            (if (loaded-bad g1)
+              g1
+              (let* ((nm (xml-plain (mf3obj-name (vec-ref objs k))))
+                     (mk (vec-ref meshes k))
+                     (m (if (mat-is-id xform) mk (bms/mesh-transformed mk xform))))
+                (mf3-walk objs meshes links no nl ntodo (loaded-add g1 nm m)))))))))
+
+  (def read-3mf ((b u8-vec) (got Loaded)) -> Loaded
+    (let* ((uz (unzip-3mf b got))
+           (g0 (at uz 0))
+           (text (at uz 1))
+           (pr (mf3-parse-tags text 0 (len text) "" "" 0 nil "" "" "" (bms/material-default) nil nil nil nil nil 0 g0))
+           (objs (bb/list-to-vec (reverse (at pr 0))))
+           (links (bb/list-to-vec (reverse (at pr 1))))
+           (g1 (at pr 2))
+           (no (vec-len objs))
+           (nl (vec-len links))
+           ((mbuf (!vec bms/Mesh)) (vec-make no (bms/mesh-empty)))
+           (meshes (mf3-build-meshes objs 0 no mbuf))
+           (init (mf3-open-links links -1 (bm/mat-id) 0 (fx- nl 1) nil 0)))
+      (mf3-walk objs meshes links no nl (at init 0) g1)))
+
+  ;; --------------------------------------------------------------------------
+  ;; Section 6: Binary STL, ASCII STL, OBJ, PLY & OFF Readers (read.rt:777-961, cli.rt:1203-1417)
+  ;; --------------------------------------------------------------------------
+
+  ;; Binary STL reader (read.rt:843).
+  (def- stl-bin-loop ((b &u8-vec) (k i64) (n i64) (off i64)
+                      (vs (!vec bm/V3)) (fs (!vec (vec i64)))) -> (tuple bool (vec bm/V3) (vec (vec i64)))
+    (if (fx>= k n)
+      (vec t vs fs)
+      (let* ((p0 (fx+ off 12))
+             (x0 (wide-f32 (read-u32-le b p0)))
+             (y0 (wide-f32 (read-u32-le b (fx+ p0 4))))
+             (z0 (wide-f32 (read-u32-le b (fx+ p0 8))))
+             (x1 (wide-f32 (read-u32-le b (fx+ p0 12))))
+             (y1 (wide-f32 (read-u32-le b (fx+ p0 16))))
+             (z1 (wide-f32 (read-u32-le b (fx+ p0 20))))
+             (x2 (wide-f32 (read-u32-le b (fx+ p0 24))))
+             (y2 (wide-f32 (read-u32-le b (fx+ p0 28))))
+             (z2 (wide-f32 (read-u32-le b (fx+ p0 32))))
+             (ok (and (bb/f64-finite-p x0) (bb/f64-finite-p y0) (bb/f64-finite-p z0)
+                      (bb/f64-finite-p x1) (bb/f64-finite-p y1) (bb/f64-finite-p z1)
+                      (bb/f64-finite-p x2) (bb/f64-finite-p y2) (bb/f64-finite-p z2))))
+        (if (not ok)
+          (vec nil vs fs)
+          (let* ((vi (fx* k 3))
+                 ((v1 (!vec bm/V3)) (vec-set vs vi (bm/v3 x0 y0 z0)))
+                 ((v2 (!vec bm/V3)) (vec-set v1 (fx+ vi 1) (bm/v3 x1 y1 z1)))
+                 ((v3 (!vec bm/V3)) (vec-set v2 (fx+ vi 2) (bm/v3 x2 y2 z2)))
+                 ((f1 (!vec (vec i64))) (vec-set fs k (vec vi (fx+ vi 1) (fx+ vi 2)))))
+            (stl-bin-loop b (fx+ k 1) n (fx+ off 50) v3 f1))))))
+
+  (def read-stl-bin ((b u8-vec)) -> (bb/Opt bms/Mesh)
+    (let ((blen (u8-vec-len b)))
+      (if (fx< blen 84)
+        (bb/None)
+        (let ((n (read-u32-le b 80)))
+          (if (or (fx< n 0) (fx> n 11184810) (fx> n (fx->i64 (/ (fx- blen 84) 50))))
+            (bb/None)
+            (let* (((vs (!vec bm/V3)) (vec-make (fx* n 3) (bm/v3-zero)))
+                   ((fs (!vec (vec i64))) (vec-make n (vec)))
+                   (r (stl-bin-loop b 0 n 84 vs fs)))
+              (if (at r 0) (bb/Some (bms/mesh-build (at r 1) (at r 2))) (bb/None))))))))
+
+  ;; Text line point/face parsers (cli.rt:1206-1244).
+  (def- line-point-loop ((s str) (i i64) (n i64) (cnt i64) (x f64) (y f64) (z f64)) -> (tuple bm/V3 i64)
+    (let ((s0 (skip-ws-str s i n)))
+      (if (fx>= s0 n)
+        (vec (bm/v3 x y z) cnt)
+        (let* ((e0 (scan-word-str s s0 n))
+               (tok (sub s s0 e0)))
+          (match (bb/parse-f64 tok)
+            ((bb/Some v)
+             (line-point-loop s e0 n (fx+ cnt 1)
+               (if (fx= cnt 0) v x) (if (fx= cnt 1) v y) (if (fx= cnt 2) v z)))
+            (bb/None (line-point-loop s e0 n cnt x y z)))))))
+
+  (def- line-point ((line str)) -> (tuple bm/V3 i64)
+    (let* ((n (len line))
+           (s0 (skip-ws-str line 0 n))
+           (e0 (scan-word-str line s0 n)))
+      (line-point-loop line e0 n 0 0.0 0.0 0.0)))
+
+  (def- line-face-field ((tok str) (k i64)) -> str
+    (let ((s1 (bb/str-find-from tok "/" 0)))
+      (cond
+        ((fx= k 0) (if (fx>= s1 0) (sub tok 0 s1) tok))
+        ((fx< s1 0) "")
+        (t
+         (let ((s2 (bb/str-find-from tok "/" (fx+ s1 1))))
+           (if (fx>= s2 0) (sub tok (fx+ s1 1) s2) (sub tok (fx+ s1 1) (len tok))))))))
+
+  (def- line-face-loop ((s str) (i i64) (n i64) (nv i64) (k i64) (acc (list i64))) -> (vec i64)
+    (let ((s0 (skip-ws-str s i n)))
+      (if (fx>= s0 n)
+        (bb/list-to-vec (reverse acc))
+        (let* ((e0 (scan-word-str s s0 n))
+               (field (line-face-field (sub s s0 e0) k)))
+          (match (bb/parse-i64 field)
+            ((bb/Some raw)
+             (let ((idx (if (fx< raw 0) (fx+ raw nv) (fx- raw 1))))
+               (line-face-loop s e0 n nv k (if (and (fx>= idx 0) (fx<= idx 2147483647)) (cons idx acc) acc))))
+            (bb/None (line-face-loop s e0 n nv k acc)))))))
+
+  (def- line-face ((line str) (nv i64) (k i64)) -> (vec i64)
+    (let* ((n (len line))
+           (s0 (skip-ws-str line 0 n))
+           (e0 (scan-word-str line s0 n)))
+      (line-face-loop line e0 n nv k nil)))
+
+  ;; Fan-triangulate OBJ face UVs into 6-V3-per-tri soup (uv.rt:218).
+  (def- obj-uv-all-valid ((g (&vec i64)) (i i64) (k i64) (nvt i64)) -> bool
+    (cond
+      ((fx>= i k) t)
+      ((let ((v (vec-ref g i))) (or (fx< v 0) (fx>= v nvt))) nil)
+      (t (obj-uv-all-valid g (fx+ i 1) k nvt))))
+
+  (def- obj-uv-fan-loop ((f (&vec i64)) (g (&vec i64)) (vs (&vec bm/V3)) (vt (&vec bm/V3))
+                         (ok bool) (t0 i64) (nt i64) (acc (list bm/V3))) -> (list bm/V3)
+    (if (fx>= t0 nt)
+      acc
+      (let* ((i0 (vec-ref f 0))
+             (i1 (vec-ref f (fx+ t0 1)))
+             (i2 (vec-ref f (fx+ t0 2)))
+             (nv (vec-len vs))
+             (p0 (if (and (fx>= i0 0) (fx< i0 nv)) (vec-ref vs i0) (bm/v3-zero)))
+             (p1 (if (and (fx>= i1 0) (fx< i1 nv)) (vec-ref vs i1) (bm/v3-zero)))
+             (p2 (if (and (fx>= i2 0) (fx< i2 nv)) (vec-ref vs i2) (bm/v3-zero)))
+             (u0 (if ok (vec-ref vt (vec-ref g 0)) (bm/v3-zero)))
+             (u1 (if ok (vec-ref vt (vec-ref g (fx+ t0 1))) (bm/v3-zero)))
+             (u2 (if ok (vec-ref vt (vec-ref g (fx+ t0 2))) (bm/v3-zero))))
+        (obj-uv-fan-loop f g vs vt ok (fx+ t0 1) nt
+          (cons u2 (cons u1 (cons u0 (cons p2 (cons p1 (cons p0 acc))))))))))
+
+  (def- ascii-stl-loop ((text str) (i i64) (n i64) (vcnt i64)
+                        (vs (list bm/V3)) (cur-f (list i64)) (fs (list (vec i64)))) -> bms/Mesh
+    (if (fx>= i n)
+      (bms/mesh-build (bb/list-to-vec (reverse vs)) (bb/list-to-vec (reverse fs)))
+      (let* ((nl (bb/str-find-from text "\n" i))
+             (end (if (fx>= nl 0) nl n))
+             (line (sub text i end))
+             (w (which-word (nth-word line 0) "v f vt vertex endloop"))
+             (ni (fx+ end 1)))
+        (cond
+          ((fx= w 3)
+           (let ((lp (line-point line)))
+             (if (fx= (at lp 1) 3)
+               (ascii-stl-loop text ni n (fx+ vcnt 1) (cons (at lp 0) vs) (cons vcnt cur-f) fs)
+               (ascii-stl-loop text ni n vcnt vs cur-f fs))))
+          ((fx= w 4)
+           (ascii-stl-loop text ni n vcnt vs nil (cons (bb/list-to-vec (reverse cur-f)) fs)))
+          (t (ascii-stl-loop text ni n vcnt vs cur-f fs))))))
+
+  (def read-stl ((data u8-vec)) -> (bb/Res bms/Mesh str)
+    (with-arena
+      (let* ((dlen (u8-vec-len data))
+             (is-bin (and (fx>= dlen 84)
+                          (or (not (u8-starts-with data "solid"))
+                              (fx= (fx+ (fx* (read-u32-le data 80) 50) 84) dlen)))))
+        (if is-bin
+          (match (read-stl-bin data)
+            ((bb/Some m) (finish-mesh m 1.0))
+            (bb/None (bb/Err ": the STL file is cut short")))
+          (let* ((text (u8-slice->str data 0 dlen))
+                 (m (ascii-stl-loop text 0 (len text) 0 nil nil nil)))
+            (if (not (bb/str-has text "endsolid"))
+              (bb/Err ": the STL file is cut short")
+              (finish-mesh m 1.0)))))))
+
+  ;; OBJ reader returning (mesh, uv-soup) (cli.rt:1368-1416).
+  (def- obj-read-loop ((text str) (i i64) (n i64) (vcnt i64) (vtcnt i64)
+                       (vs (list bm/V3)) (vt (list bm/V3)) (fs (list (vec i64)))
+                       (f-uvs (list (pair (vec i64) (vec i64)))) (has-uv bool)) -> (tuple bms/Mesh (vec bm/V3) (list (pair (vec i64) (vec i64))) bool)
+    (if (fx>= i n)
+      (vec (bms/mesh-build (bb/list-to-vec (reverse vs)) (bb/list-to-vec (reverse fs)))
+           (bb/list-to-vec (reverse vt)) (reverse f-uvs) has-uv)
+      (let* ((nl (bb/str-find-from text "\n" i))
+             (end (if (fx>= nl 0) nl n))
+             (line (sub text i end))
+             (w (which-word (nth-word line 0) "v f vt vertex endloop"))
+             (ni (fx+ end 1)))
+        (cond
+          ((fx= w 0)
+           (let ((lp (line-point line)))
+             (if (fx>= (at lp 1) 3)
+               (obj-read-loop text ni n (fx+ vcnt 1) vtcnt (cons (at lp 0) vs) vt fs f-uvs has-uv)
+               (obj-read-loop text ni n vcnt vtcnt vs vt fs f-uvs has-uv))))
+          ((fx= w 2)
+           (let* ((p (at (line-point line) 0))
+                  (uv (if (f64< (bm/v3-len2 p) 1.0e18) (bm/v3 (bm/v3-x p) (bm/v3-y p) 1.0) (bm/v3-zero))))
+             (obj-read-loop text ni n vcnt (fx+ vtcnt 1) vs (cons uv vt) fs f-uvs has-uv)))
+          ((fx= w 1)
+           (let ((f (line-face line vcnt 0)))
+             (if (fx>= (vec-len f) 3)
+               (if (fx> vtcnt 0)
+                 (let* ((g (line-face line vtcnt 1))
+                        (nh (or has-uv (fx> (vec-len g) 0))))
+                   (obj-read-loop text ni n vcnt vtcnt vs vt (cons f fs) (cons (cons f g) f-uvs) nh))
+                 (obj-read-loop text ni n vcnt vtcnt vs vt (cons f fs) f-uvs has-uv))
+               (obj-read-loop text ni n vcnt vtcnt vs vt fs f-uvs has-uv))))
+          (t (obj-read-loop text ni n vcnt vtcnt vs vt fs f-uvs has-uv))))))
+
+  (def- obj-build-uv-soup ((fuvs (list (pair (vec i64) (vec i64)))) (vs (&vec bm/V3)) (vt (&vec bm/V3))
+                           (acc (list bm/V3))) -> (vec bm/V3)
+    (if (null fuvs)
+      (bb/list-to-vec (reverse acc))
+      (let* ((item (car fuvs))
+             (f (car item))
+             (g (cdr item))
+             (fk (vec-len f))
+             (ok (and (fx= fk (vec-len g)) (obj-uv-all-valid g 0 fk (vec-len vt)))))
+        (obj-build-uv-soup (cdr fuvs) vs vt (obj-uv-fan-loop f g vs vt ok 0 (fx- fk 2) acc)))))
+
+  (def read-obj ((data u8-vec)) -> (bb/Res (tuple bms/Mesh (vec bm/V3)) str)
+    (with-arena
+      (let* ((text (u8-slice->str data 0 (u8-vec-len data)))
+             (r (obj-read-loop text 0 (len text) 0 0 nil nil nil nil nil))
+             (m0 (at r 0))
+             (vt (at r 1))
+             (fuvs (at r 2))
+             (has-uv (at r 3)))
+        (match (finish-mesh m0 1.0)
+          ((bb/Err e) (bb/Err e))
+          ((bb/Ok m1)
+           (let ((uv-soup (if has-uv (obj-build-uv-soup fuvs (bms/mesh-verts m0) vt nil) (vec))))
+             (bb/Ok (vec m1 uv-soup))))))))
+
+  (def read-obj-mesh ((data u8-vec)) -> (bb/Res bms/Mesh str)
+    (match (read-obj data)
+      ((bb/Ok p) (bb/Ok (at p 0)))
+      ((bb/Err e) (bb/Err e))))
+
+  ;; PLY and OFF reader (read.rt:781-961).
+  (struct PlyElem (kind i64) (count i64) (some bool))
+  (struct PlyProp (ty i64) (lty i64) (elem i64) (name i64))
+
+  (def- ply-skip-line ((b &u8-vec) (i i64) (blen i64)) -> i64
+    (if (or (fx>= i blen) (fx= (u8-vec-ref b i) 10)) i (ply-skip-line b (fx+ i 1) blen)))
+
+  (def- ply-skip-ws-cmt ((b &u8-vec) (i i64) (blen i64)) -> i64
+    (if (fx>= i blen)
+      i
+      (let ((c (u8-vec-ref b i)))
+        (cond
+          ((fx= c 35) (ply-skip-ws-cmt b (fx+ (ply-skip-line b i blen) 1) blen))
+          ((fx<= c 35) (ply-skip-ws-cmt b (fx+ i 1) blen))
+          (t i)))))
+
+  (def- ply-scan-word ((b &u8-vec) (i i64) (blen i64)) -> i64
+    (if (and (fx< i blen) (fx> (u8-vec-ref b i) 32)) (ply-scan-word b (fx+ i 1) blen) i))
+
+  (def- ply-word ((b &u8-vec) (i i64) (blen i64)) -> (tuple str i64)
+    (if (fx< i 0)
+      (ply-word b 0 blen)
+      (let* ((from (ply-skip-ws-cmt b i blen))
+             (end (ply-scan-word b from blen)))
+        (vec (u8-slice->str-ref b from (fx- end from)) end))))
+
+  (def- ply-next-num ((b &u8-vec) (i i64) (blen i64) (kind i64) (t0 i64) (bad bool)) -> (tuple f64 i64 bool)
+    (cond
+      ((fx< i 0) (ply-next-num b 0 blen kind t0 bad))
+      ((fx= kind 0)
+       (let* ((wr (ply-word b i blen))
+              (x (xml-real (at wr 0)))
+              (nb (or bad (not (bb/f64-finite-p x)))))
+         (vec x (at wr 1) nb)))
+      (t
+       (let* ((sz (type-byte-size t0))
+              (ni (fx+ i sz))
+              (x (read-typed-num b i t0 (fx= kind 2)))
+              (nb (or bad (fx> ni blen) (not (bb/f64-finite-p x)))))
+         (vec x ni nb)))))
+
+  (def- ply-read-list ((b &u8-vec) (i i64) (blen i64) (kind i64) (t0 i64) (rem i64) (bad bool)
+                       (acc (list i64))) -> (tuple (vec i64) i64 bool)
+    (if (or (fx<= rem 0) bad)
+      (vec (bb/list-to-vec (reverse acc)) i bad)
+      (let* ((nr (ply-next-num b i blen kind t0 bad)))
+        (ply-read-list b (at nr 1) blen kind t0 (fx- rem 1) (at nr 2) (cons (f64->index (at nr 0)) acc)))))
+
+  (def- ply-header-loop ((b &u8-vec) (i i64) (blen i64) (kind i64) (bad bool)
+                         (elems (list PlyElem)) (ne i64) (props (list PlyProp)) (np i64)) -> (tuple i64 i64 bool (vec PlyElem) (vec PlyProp))
+    (if bad
+      (vec i kind t (bb/list-to-vec (reverse elems)) (bb/list-to-vec (reverse props)))
+      (let* ((wr (ply-word b i blen))
+             (w (at wr 0))
+             (i1 (at wr 1))
+             (kw (which-word w "comment obj_info format element property end_header")))
+        (cond
+          ((or (fx= kw 0) (fx= kw 1))
+           (ply-header-loop b (ply-skip-line b i1 blen) blen kind bad elems ne props np))
+          ((fx= kw 2)
+           (let* ((fw (ply-word b i1 blen))
+                  (nk (which-word (at fw 0) "ascii binary_little_endian binary_big_endian")))
+             (ply-header-loop b (at fw 1) blen nk bad elems ne props np)))
+          ((fx= kw 3)
+           (let* ((ew (ply-word b i1 blen))
+                  (cw (ply-word b (at ew 1) blen))
+                  (ek (which-word (at ew 0) "vertex face"))
+                  (ec (match (bb/parse-i64 (at cw 0)) ((bb/Some v) (if (fx>= v 0) v -1)) (bb/None -1))))
+             (ply-header-loop b (at cw 1) blen kind (or bad (fx< ec 0))
+               (cons (make-plyelem ek ec nil) elems) (fx+ ne 1) props np)))
+          ((fx= kw 4)
+           (let* ((types-s "char uchar short ushort int uint float double int8 uint8 int16 uint16 int32 uint32 float32 float64 list")
+                  (tw (ply-word b i1 blen))
+                  (t0 (which-word (at tw 0) types-s))
+                  (tl (if (fx= t0 16)
+                        (let* ((lw (ply-word b (at tw 1) blen))
+                               (tvw (ply-word b (at lw 1) blen))
+                               (l0 (which-word (at lw 0) types-s))
+                               (t1 (which-word (at tvw 0) types-s)))
+                          (vec t1 (if (fx< l0 16) l0 16) (at tvw 1)))
+                        (vec t0 -1 (at tw 1))))
+                  (ty (at tl 0))
+                  (lty (at tl 1))
+                  (nw (ply-word b (at tl 2) blen))
+                  (pbad (or bad (fx> ty 15) (fx= lty 16) (fx> np 999)))
+                  (nm0 (which-word (at nw 0) "x y z red green blue vertex_indices vertex_index"))
+                  (nm (if (fx< nm0 8) nm0 8)))
+             (if (null elems)
+               (ply-header-loop b (at nw 1) blen kind pbad elems ne props np)
+               (let* ((top (car elems))
+                      (nelems (cons (make-plyelem (plyelem-kind top) (plyelem-count top) t) (cdr elems)))
+                      (pr (make-plyprop ty lty (fx- ne 1) nm)))
+                 (ply-header-loop b (at nw 1) blen kind pbad nelems ne (cons pr props) (fx+ np 1))))))
+          ((fx= kw 5)
+           (vec i1 kind bad (bb/list-to-vec (reverse elems)) (bb/list-to-vec (reverse props))))
+          (t (ply-header-loop b i1 blen kind (or bad (fx>= i1 blen)) elems ne props np))))))
+
+  (def- ply-row-props ((b &u8-vec) (i i64) (blen i64) (kind i64) (bad bool)
+                       (props (&vec PlyProp)) (pi i64) (np i64) (e i64) (ek i64)
+                       (vals !f64-vec) (fs (list (vec i64)))) -> (tuple i64 bool bm/V3 bm/V3 (list (vec i64)))
+    (if (fx>= pi np)
+      (vec i bad (bm/v3 (f64-vec-ref vals 0) (f64-vec-ref vals 1) (f64-vec-ref vals 2))
+           (bm/v3 (f64-vec-ref vals 3) (f64-vec-ref vals 4) (f64-vec-ref vals 5)) fs)
+      (let ((pr (vec-ref props pi)))
+        (if (not (fx= (plyprop-elem pr) e))
+          (ply-row-props b i blen kind bad props (fx+ pi 1) np e ek vals fs)
+          (let ((nm (plyprop-name pr))
+                (ty (plyprop-ty pr))
+                (lty (plyprop-lty pr)))
+            (if (fx< lty 0)
+              (let* ((nr (ply-next-num b i blen kind ty bad))
+                     (x0 (at nr 0))
+                     (x (if (fx= (fxand ty 7) 1) (f64/ x0 255.0) x0)))
+                (ply-row-props b (at nr 1) blen kind (at nr 2) props (fx+ pi 1) np e ek
+                  (f64-vec-set vals nm x) fs))
+              (let* ((lr (ply-next-num b i blen kind lty bad))
+                     (cnt (f64->nonneg (at lr 0)))
+                     (fr (ply-read-list b (at lr 1) blen kind ty cnt (at lr 2) nil))
+                     (f (at fr 0))
+                     (nfs (if (and (fx= ek 1) (fx> (vec-len f) 2) (fx> nm 5) (fx< nm 8)) (cons f fs) fs)))
+                (ply-row-props b (at fr 1) blen kind (at fr 2) props (fx+ pi 1) np e ek vals nfs))))))))
+
+  (def- ply-elem-rows ((b &u8-vec) (i i64) (blen i64) (kind i64) (bad bool) (is-off bool)
+                       (props (&vec PlyProp)) (np i64) (e i64) (ek i64) (k i64) (cnt i64)
+                       (vs (list bm/V3)) (fs (list (vec i64))) (look bm/V3) (same bool)) -> (tuple i64 bool (list bm/V3) (list (vec i64)) bm/V3 bool)
+    (if (or (fx>= k cnt) bad)
+      (vec i bad vs fs look same)
+      (let* ((rr (ply-row-props b i blen kind bad props 0 np e ek (f64-vec-make 16 0.0) fs))
+             (i1 (at rr 0))
+             (b1 (at rr 1))
+             (v (at rr 2))
+             (c (at rr 3))
+             (fs1 (at rr 4))
+             (vs1 (if (fx= ek 0) (cons v vs) vs))
+             (nsame (if (fx= ek 0)
+                      (and same (or (fx= k 0)
+                                    (and (f64= (bm/v3-x c) (bm/v3-x look))
+                                         (f64= (bm/v3-y c) (bm/v3-y look))
+                                         (f64= (bm/v3-z c) (bm/v3-z look)))))
+                      same))
+             (nlook (if (fx= ek 0) c look))
+             (i2 (if is-off (ply-skip-line b i1 blen) i1)))
+        (ply-elem-rows b i2 blen kind b1 is-off props np e ek (fx+ k 1) cnt vs1 fs1 nlook nsame))))
+
+  (def- ply-all-elems ((b &u8-vec) (i i64) (blen i64) (kind i64) (bad bool) (is-off bool)
+                       (elems (&vec PlyElem)) (props (&vec PlyProp)) (e i64) (ne i64) (np i64)
+                       (vs (list bm/V3)) (fs (list (vec i64))) (look bm/V3) (same bool)) -> (tuple bool (vec bm/V3) (vec (vec i64)) bm/V3 bool)
+    (if (fx>= e ne)
+      (vec bad (bb/list-to-vec (reverse vs)) (bb/list-to-vec (reverse fs)) look same)
+      (let ((el (vec-ref elems e)))
+        (if (not (plyelem-some el))
+          (ply-all-elems b i blen kind bad is-off elems props (fx+ e 1) ne np vs fs look same)
+          (let ((er (ply-elem-rows b i blen kind bad is-off props np e (plyelem-kind el) 0 (plyelem-count el) vs fs look same)))
+            (ply-all-elems b (at er 0) blen kind (at er 1) is-off elems props (fx+ e 1) ne np
+              (at er 2) (at er 3) (at er 4) (at er 5)))))))
+
+  (def- ply-has-red ((props (&vec PlyProp)) (i i64) (np i64)) -> bool
+    (cond
+      ((fx>= i np) nil)
+      ((fx= (plyprop-name (vec-ref props i)) 3) t)
+      (t (ply-has-red props (fx+ i 1) np))))
+
+  (def read-ply ((b u8-vec) (got Loaded)) -> (tuple Loaded bms/Mesh)
+    (with-arena
+      (let* ((blen (u8-vec-len b))
+             (w0 (ply-word b 0 blen))
+             (is-off (bb/str-ends-with (at w0 0) "OFF"))
+             (hdr
+               (if is-off
+                 (let* ((nvr (ply-next-num b (at w0 1) blen 0 0 nil))
+                        (nfr (ply-next-num b (at nvr 1) blen 0 0 (at nvr 2)))
+                        (ner (ply-next-num b (at nfr 1) blen 0 0 (at nfr 2)))
+                        (es (vec (make-plyelem 0 (f64->nonneg (at nvr 0)) t)
+                                 (make-plyelem 1 (f64->nonneg (at nfr 0)) t)))
+                        (ps (vec (make-plyprop 7 -1 0 0) (make-plyprop 7 -1 0 1)
+                                 (make-plyprop 7 -1 0 2) (make-plyprop 5 5 1 6))))
+                   (vec (at ner 1) 0 (at ner 2) es ps))
+                 (ply-header-loop b (at w0 1) blen 0 nil nil 0 nil 0)))
+             (i0 (at hdr 0))
+             (kind (at hdr 1))
+             (bad0 (or (at hdr 2) (fx> kind 2)))
+             (elems (at hdr 3))
+             (props (at hdr 4))
+             (i-data (if is-off i0 (fx+ (ply-skip-line b i0 blen) 1)))
+             (has-r (ply-has-red props 0 (vec-len props)))
+             (ar (ply-all-elems b i-data blen kind bad0 is-off elems props 0 (vec-len elems) (vec-len props) nil nil (bm/v3-zero) has-r))
+             (bad1 (at ar 0))
+             (m0 (bms/mesh-build (at ar 1) (at ar 2)))
+             (m1 (if (at ar 4)
+                   (bms/mesh-with-mat m0 (bms/material-with-color (bms/material-default) (srgb-to-lin (at ar 3))))
+                   m0)))
+        (vec (loaded-with-bad got (or (loaded-bad got) bad1)) m1))))
+
+  (def read-off ((b u8-vec) (got Loaded)) -> (tuple Loaded bms/Mesh)
+    (read-ply b got))
+
+  ;; --------------------------------------------------------------------------
+  ;; Section 7: Unified Format Dispatcher (cli.rt:1296-1329)
+  ;; --------------------------------------------------------------------------
+
+  (def- base-stem ((path str)) -> str
+    (let* ((b (base-after-slash path (fx- (len path) 1)))
+           (dot (bb/str-last-dot b)))
+      (if (fx> dot 0) (sub b 0 dot) b)))
+
+  (def- base-after-slash ((s str) (i i64)) -> str
+    (cond
+      ((fx< i 0) s)
+      ((fx= (byte s i) 47) (sub s (fx+ i 1) (len s)))
+      (t (base-after-slash s (fx- i 1)))))
+
+  (def- finish-loaded-parts ((ps (&vec (pair str bms/Mesh))) (i i64) (n i64)
+                             (out (!vec (pair str bms/Mesh)))) -> (bb/Res (vec (pair str bms/Mesh)) str)
+    (if (fx>= i n)
+      (bb/Ok out)
+      (let ((entry (vec-ref ps i)))
+        (match (finish-mesh (cdr entry) 0.0)
+          ((bb/Err e) (bb/Err e))
+          ((bb/Ok m1) (finish-loaded-parts ps (fx+ i 1) n (vec-set out i (cons (car entry) m1))))))))
+
+  (def read-mesh-bytes ((path str) (data u8-vec)) -> (bb/Res Loaded str)
+    (let* ((ext (bb/str-ext-lower path))
+           (k (which-word ext "stl obj ply off 3mf glb gltf"))
+           (stem (base-stem path)))
+      (if (fx> k 99)
+        (bb/Err (cat "unsupported mesh format: " path))
+        (let ((ld0 (loaded-new path (u8-vec-len data))))
+          (cond
+            ((fx= k 0) ;; stl
+             (match (read-stl data)
+               ((bb/Err e) (bb/Err (cat path e)))
+               ((bb/Ok m) (bb/Ok (loaded-with-parts ld0 (vec (cons stem m)))))))
+            ((fx= k 1) ;; obj
+             (match (read-obj-mesh data)
+               ((bb/Err e) (bb/Err (cat path e)))
+               ((bb/Ok m) (bb/Ok (loaded-with-parts ld0 (vec (cons stem m)))))))
+            ((or (fx= k 2) (fx= k 3)) ;; ply / off
+             (let* ((pr (read-ply data ld0))
+                    (ld1 (at pr 0))
+                    (m (at pr 1)))
+               (if (or (loaded-bad ld1) (fx= (vec-len (bms/mesh-faces m)) 0))
+                 (bb/Err (cat path ": the file is empty, broken or cut short"))
+                 (match (finish-mesh m 0.0)
+                   ((bb/Err e) (bb/Err (cat path e)))
+                   ((bb/Ok m1) (bb/Ok (loaded-with-parts ld1 (vec (cons stem m1)))))))))
+            (t ;; 3mf / glb / gltf
+             (let ((ld1 (if (fx= k 4) (read-3mf data ld0) (read-glb data ld0))))
+               (cond
+                 ((fx> (len (loaded-why ld1)) 0) (bb/Err (cat path (loaded-why ld1))))
+                 ((or (loaded-bad ld1) (fx= (vec-len (loaded-parts ld1)) 0))
+                  (bb/Err (cat path ": the file is empty, broken or cut short")))
+                 (t
+                  (let* ((ps (loaded-parts ld1))
+                         (np (vec-len ps))
+                         ((dst (!vec (pair str bms/Mesh))) (vec-make np (cons "" (bms/mesh-empty)))))
+                    (match (finish-loaded-parts ps 0 np dst)
+                      ((bb/Err e) (bb/Err (cat path e)))
+                      ((bb/Ok fps) (bb/Ok (loaded-with-parts ld1 fps)))))))))))))))

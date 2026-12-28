@@ -1,0 +1,313 @@
+;;; bob_lang_mat.aln -- Material presets, color words, sRGB->linear, hex parser, and Sculta aliases.
+;;; Pure --caps none --strict-types module matching Bob v1.3 lang.rt.
+
+(module bob_lang_mat
+  (export srgb->lin parse-hex-color is-round-fn resolve-kw-alias
+          mat-preset mat-look mat-hue apply-mat-kw-num apply-mat-kw-str apply-mat-kw-v3
+          finish-mat-name)
+
+  (import bob_base :as bb)
+  (import bob_math :as bm)
+  (import bob_mesh :as bms)
+
+  ;; sRGB channel to linear (lang.rt::lin).
+  (def- lin-ch ((x f64)) -> f64
+    (if (bm/f64<= x 0.04045)
+      (f64/ x 12.92)
+      (bm/m-pow (f64/ (f64+ x 0.055) 1.055) 2.4)))
+
+  (def srgb->lin ((c bm/V3)) -> bm/V3
+    (bm/v3 (lin-ch (bm/v3-x c)) (lin-ch (bm/v3-y c)) (lin-ch (bm/v3-z c))))
+
+  (def- hex-val ((c i64)) -> i64
+    (cond
+      ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+      ((and (fx>= c 97) (fx<= c 102)) (fx+ (fx- c 97) 10))
+      ((and (fx>= c 65) (fx<= c 70)) (fx+ (fx- c 65) 10))
+      (t -1)))
+
+  ;; Parse "#rrggbb" into linear V3 (lang.rt::hex).
+  (def parse-hex-color ((s str)) -> (bb/Opt bm/V3)
+    (if (or (not (fx= (len s) 7)) (not (fx= (byte s 0) 35)))
+      (bb/None)
+      (let ((d0 (hex-val (byte s 1))) (d1 (hex-val (byte s 2)))
+            (d2 (hex-val (byte s 3))) (d3 (hex-val (byte s 4)))
+            (d4 (hex-val (byte s 5))) (d5 (hex-val (byte s 6))))
+        (if (or (fx< d0 0) (fx< d1 0) (fx< d2 0) (fx< d3 0) (fx< d4 0) (fx< d5 0))
+          (bb/None)
+          (let ((r (f64/ (f64 (fx+ (fx* d0 16) d1)) 255.0))
+                (g (f64/ (f64 (fx+ (fx* d2 16) d3)) 255.0))
+                (b (f64/ (f64 (fx+ (fx* d4 16) d5)) 255.0)))
+            (bb/Some (srgb->lin (bm/v3 r g b))))))))
+
+  ;; Round shapes that accept d= / diameter= as halved r=.
+  (def is-round-fn ((fname str)) -> bool
+    (or (equal fname "cyl") (equal fname "cylinder") (equal fname "cone")
+        (equal fname "sphere") (equal fname "uvsphere") (equal fname "icosphere")
+        (equal fname "pipe") (equal fname "tube_cyl") (equal fname "polygon")
+        (equal fname "ngon") (equal fname "tube") (equal fname "arc_tube")
+        (equal fname "circle2d") (equal fname "regpoly2d")))
+
+  (def- kw-alias-lookup ((tbl str) (k str) (i i64) (n i64)) -> str
+    (if (fx>= i n)
+      k
+      (let* ((eq (bb/str-find-from tbl "=" i))
+             (bar (bb/str-find-from tbl "|" i)))
+        (cond
+          ((or (fx< eq 0) (fx< bar 0)) k)
+          ((equal (sub tbl i eq) k) (sub tbl (fx+ eq 1) bar))
+          (t (kw-alias-lookup tbl k (fx+ bar 1) n))))))
+
+  ;; Map Sculta keyword alias to canonical Bob keyword for fname (or return k unchanged).
+  (def resolve-kw-alias ((fname str) (k str)) -> str
+    (let ((is-box (or (equal fname "box") (equal fname "cube"))))
+      (cond
+        ((and (is-round-fn fname) (or (equal k "d") (equal k "diameter"))) "r")
+        ((equal k "radius") (cond ((equal fname "cone") "r0") ((equal fname "pipe") "ro") (t "r")))
+        ((or (equal k "segments") (equal k "sides")) (if (or (equal fname "polygon") (equal fname "ngon")) "n" "segs"))
+        ((and is-box (equal k "depth")) "sy")
+        ((and is-box (equal k "z")) "sz")
+        ((and is-box (or (equal k "w") (equal k "width"))) "sx")
+        ((and is-box (or (equal k "h") (equal k "height"))) "sz")
+        ((equal k "r_out") (if (equal fname "thread") "r_major" "ro"))
+        ((equal k "r_in") (if (equal fname "thread") "r_minor" "ri"))
+        ((and (equal fname "thread") (equal k "p")) "pitch")
+        ((equal k "points") (if (equal fname "revolve") "profile" "path"))
+        ((equal k "pts") (if (or (equal fname "revolve") (equal fname "sweep")) "profile" "path"))
+        (t
+         (let ((tbl "rotate=rot|center=at|len=h|length=h|x=sx|y=sy|d=sy|count=n|major=R|minor=r|outer=ro|inner=ri|r_bot=r0|r_bottom=r0|r_top=r1|r_min=r_minor|r_maj=r_major|subdivisions=subdiv|level=subdiv|levels=subdiv|rough=roughness|opacity=alpha|emissive_strength=emission_strength|target=look|position=at|pos=at|energy=power|intensity=power|pivot=origin|delta=d|"))
+           (kw-alias-lookup tbl k 0 (len tbl)))))))
+
+  (def- presets-table () -> str
+    "steel chrome aluminum aluminium metal : m1 r.2 c.75 .76 .78 e.577 .54 .579\n+chrome : r.05 e.571 .556 .688\n+aluminum aluminium : c.91 .92 .92 e.97 .979 .988\n+brushed : r.35 a.8\ngold brass : m1 r.2 c1 .78 .34 e.998 .981 .751\n+brass : c.89 .72 .42 e.988 .976 .843\ncopper : m1 r.25 c.95 .64 .54 e.996 .957 .823\nglass : t1 r0 i1.5 c.98 .99 1\nwater : t1 r0 i1.33 c.45 .8 .85 l1\nplastic : r.35 v.3\nrubber : r.9 c.05 .05 .05\nceramic porcelain : r.15 v.8 c.92 .91 .88 s1 q.0013 .0013 .0013\nwood oak walnut ^pine : kwood r.55 c.5 .31 .16 z-6\n+^pine : c.62 .43 .25\n+walnut : c.15 .075 .038\n+^ : f.5\nmarble : kmarble r.12 v.6 c.93 .92 .9 d.35 .36 .4 s.6 q.0013 .0013 .0013\nconcrete stone : knoise r.85 c.46 .45 .43 d.27 .265 .255 b.3\nfabric velvet cloth : r.95 h1\nalpine : kalpine r.9 c.14 .19 .07 d.34 .31 .28 z-.5 b.4\nwindows : kwindows r.8 c.42 .41 .4 d.1 .13 .17 g1 .85 .62 p2.5 z-.3 n.3\nemit neon lamp : o1 p5")
+
+  (def- looks-table () -> str
+    "skin : r.45 c.66 .37 .25 s1 q.0025 .0017 .0014\nleaf leaves : knoise r.5 c.1 .2 .03 d.05 .12 .02\nleather : knoise r.45 c.17 .075 .035 f.6 z-60 b.5\nbrick : kbrick r.85 c.36 .11 .065 d.42 .39 .35 z-9 b.3 n.5\nclay : r.85 c.5 .2 .11")
+
+  (def- next-word-end ((s str) (i i64) (n i64)) -> i64
+    (if (or (fx>= i n) (fx= (byte s i) 32)) i (next-word-end s (fx+ i 1) n)))
+
+  (def- skip-sp ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (fx= (byte s i) 32)) (skip-sp s (fx+ i 1) n) i))
+
+  (def- shift-v3 ((v bm/V3) (x f64)) -> bm/V3
+    (bm/v3 (bm/v3-y v) (bm/v3-z v) x))
+
+  (def- preset-match-hdr ((line str) (at i64) (ln i64) (name str) (hit bool)) -> (pair i64 bool)
+    (let ((i0 (skip-sp line at ln)))
+      (if (fx>= i0 ln)
+        (cons ln hit)
+        (let* ((j (next-word-end line i0 ln))
+               (w (sub line i0 j)))
+          (if (equal w ":")
+            (cons j hit)
+            (preset-match-hdr line j ln name (or hit (bb/str-has name w))))))))
+
+  (def- preset-apply-ops ((m bms/Material) (line str) (at i64) (ln i64) (key i64) (known bool)) -> (tuple bms/Material bool)
+    (let ((i0 (skip-sp line at ln)))
+      (if (fx>= i0 ln)
+        (vec m known)
+        (let* ((j (next-word-end line i0 ln))
+               (w0 (sub line i0 j))
+               (c0 (byte w0 0))
+               (is-lc (and (fx>= c0 97) (fx<= c0 122)))
+               (k1 (if is-lc c0 key))
+               (w (if is-lc (sub w0 1 (len w0)) w0)))
+          (if (fx= k1 107)
+            (preset-apply-ops (bms/material-set-shader m w) line j ln k1 t)
+            (let* ((x (bb/opt-unwrap-or (bb/parse-f64 w) 0.0))
+                   (m1 (cond
+                         ((fx= k1 97) (bms/material-with-aniso m x))
+                         ((fx= k1 98) (bms/material-with-bump m x))
+                         ((fx= k1 99) (bms/material-with-color m (shift-v3 (bms/material-color m) x)))
+                         ((fx= k1 100) (bms/material-with-color2 m (shift-v3 (bms/material-color2 m) x)))
+                         ((fx= k1 101) (bms/material-with-edge m (shift-v3 (bms/material-edge m) x)))
+                         ((fx= k1 102) (bms/material-with-color2 m (bm/v3-scale (bms/material-color m) x)))
+                         ((fx= k1 103) (bms/material-with-emissive m (shift-v3 (bms/material-emissive m) x)))
+                         ((fx= k1 104) (bms/material-with-sheen m x))
+                         ((fx= k1 105) (bms/material-with-ior m x))
+                         ((fx= k1 108) (bms/material-with-depth m x))
+                         ((fx= k1 109) (bms/material-with-metallic m x))
+                         ((fx= k1 110) (bms/material-with-snow m x))
+                         ((fx= k1 111) (bms/material-with-emissive m (bm/v3-scale (bms/material-color m) x)))
+                         ((fx= k1 112) (bms/material-with-emission-strength m x))
+                         ((fx= k1 113) (bms/material-with-sss-radius m (shift-v3 (bms/material-sss-radius m) x)))
+                         ((fx= k1 114) (bms/material-with-roughness m x))
+                         ((fx= k1 115) (bms/material-with-sss m x))
+                         ((fx= k1 116) (bms/material-with-transmission m x))
+                         ((fx= k1 118) (bms/material-with-clearcoat m x))
+                         ((fx= k1 122) (bms/material-with-shader-scale m x))
+                         (t m))))
+              (preset-apply-ops m1 line j ln k1 t)))))))
+
+  (def- preset-scan ((m bms/Material) (name str) (tbl str) (i i64) (n i64) (known bool)) -> (tuple bms/Material bool)
+    (if (fx>= i n)
+      (vec (if known (bms/material-with-fin m (bms/material-finish-kind m)) m) known)
+      (let* ((j0 (bb/str-find-from tbl "\n" i))
+             (j (if (fx< j0 0) n j0))
+             (line (sub tbl i j))
+             (is-cont (and (fx> (len line) 0) (fx= (byte line 0) 43))))
+        (if (not (eq is-cont known))
+          (if known
+            (vec (bms/material-with-fin m (bms/material-finish-kind m)) t)
+            (preset-scan m name tbl (fx+ j 1) n nil))
+          (let* ((hdr (preset-match-hdr line (if known 1 0) (len line) name nil))
+                 (at0 (car hdr))
+                 (hit (cdr hdr)))
+            (if (not hit)
+              (preset-scan m name tbl (fx+ j 1) n known)
+              (let ((r (preset-apply-ops m line at0 (len line) 0 known)))
+                (preset-scan (at r 0) name tbl (fx+ j 1) n (at r 1)))))))))
+
+  (def- run-preset-table ((m bms/Material) (name str) (tbl str)) -> (tuple bms/Material bool)
+    (preset-scan m (cat "^" (bb/str-lower name)) tbl 0 (len tbl) nil))
+
+  ;; Named material presets (lang.rt::preset with PRESETS table).
+  (def mat-preset ((m bms/Material) (name str)) -> (tuple bms/Material bool)
+    (run-preset-table m name (presets-table)))
+
+  ;; Secondary material words (lang.rt::preset with LOOKS table).
+  (def mat-look ((m bms/Material) (name str)) -> (tuple bms/Material bool)
+    (run-preset-table m name (looks-table)))
+
+  ;; Named hue words (lang.rt::hue).
+  (def- hue-rgb ((w str)) -> i64
+    (cond
+      ((equal w "red") 11740702)
+      ((equal w "orange") 14708762)
+      ((equal w "yellow") 15776798)
+      ((equal w "green") 3506234)
+      ((equal w "blue") 2382261)
+      ((equal w "purple") 7027356)
+      ((equal w "pink") 15043238)
+      ((equal w "white") 15658732)
+      ((equal w "black") 1579034)
+      ((or (equal w "gray") (equal w "grey")) 8422020)
+      ((equal w "brown") 7029286)
+      ((equal w "beige") 14272419)
+      ((equal w "navy") 1846098)
+      ((equal w "teal") 1802109)
+      (t -1)))
+
+  (def- lc-alpha-p ((c i64)) -> bool
+    (or (and (fx>= c 97) (fx<= c 122)) (fx>= c 128)))
+
+  (def- hue-scan ((s str) (from i64) (to i64) (n i64) (out bm/V3) (k f64) (hit bool) (known bool)) -> (bb/Opt bm/V3)
+    (cond
+      ((fx> to n)
+       (if hit
+         (bb/Some (bm/v3-min (bm/v3-scale out k) (bm/v3-splat 0.9)))
+         (bb/None)))
+      ((and (fx< to n) (lc-alpha-p (byte s to)))
+       (hue-scan s from (fx+ to 1) n out k hit known))
+      (t (hue-word-step s (sub s from to) (fx+ to 1) n out k hit known))))
+
+  (def- hue-word-step ((s str) (w str) (nxt i64) (n i64) (out bm/V3) (k f64) (hit bool) (known bool)) -> (bb/Opt bm/V3)
+    (let ((rgb (hue-rgb w)))
+      (cond
+        ((fx>= rgb 0)
+         (let* ((r (f64/ (f64 (fxand (fxshr rgb 16) 255)) 255.0))
+                (g (f64/ (f64 (fxand (fxshr rgb 8) 255)) 255.0))
+                (b (f64/ (f64 (fxand rgb 255)) 255.0)))
+           (hue-scan s nxt nxt n (bm/v3 (f64* r r) (f64* g g) (f64* b b)) k t known)))
+        ((equal w "dark") (hue-scan s nxt nxt n out 0.35 (or hit known) known))
+        ((equal w "light") (hue-scan s nxt nxt n out 1.6 (or hit known) known))
+        (t (hue-scan s nxt nxt n out k hit known)))))
+
+  (def mat-hue ((name str) (c bm/V3) (known bool)) -> (bb/Opt bm/V3)
+    (let ((lo (bb/str-lower name)))
+      (hue-scan lo 0 0 (len lo) c 1.0 nil known)))
+
+  ;; Apply material name + preset/look/hue when no explicit color= was given.
+  (def finish-mat-name ((m bms/Material) (name str) (has-color bool)) -> bms/Material
+    (let* ((m0 (bms/material-with-name m name))
+           (pr (mat-preset m0 name))
+           (m1 (at pr 0))
+           (k1 (at pr 1)))
+      (if (or has-color (f64> (bms/material-metallic m1) 0.0))
+        m1
+        (let* ((lr (if k1 (vec m1 t) (mat-look m1 name)))
+               (m2 (at lr 0))
+               (k2 (at lr 1)))
+          (match (mat-hue name (bms/material-color m2) k2)
+            (bb/None m2)
+            ((bb/Some c)
+             (let* ((c2 (if (fx= (bms/material-sk m2) (bms/sh-brick))
+                          (bms/material-color2 m2)
+                          (bm/v3-scale c (bm/fmin (f64/ (bm/v3-lum (bms/material-color2 m2))
+                                                        (bm/fmax (bm/v3-lum (bms/material-color m2)) 0.01))
+                                                  1.0))))
+                    (mc (if (f64> (bms/material-transmission m2) 0.0)
+                          (bm/v3 (f64sqrt (bm/v3-x c)) (f64sqrt (bm/v3-y c)) (f64sqrt (bm/v3-z c)))
+                          c))
+                    (me (if (f64> (bm/v3-max-comp (bms/material-emissive m2)) 0.0) c (bms/material-emissive m2))))
+               (bms/material-with-emissive (bms/material-with-color2 (bms/material-with-color m2 mc) c2) me))))))))
+
+  ;; Apply numeric material keyword.
+  (def apply-mat-kw-num ((m bms/Material) (k str) (v f64)) -> bms/Material
+    (let ((fx0 (bms/material-fx m)))
+      (cond
+        ((equal k "metallic") (bms/material-with-metallic m v))
+        ((equal k "roughness") (bms/material-with-roughness m v))
+        ((equal k "alpha") (bms/material-with-alpha m v))
+        ((equal k "transmission") (bms/material-with-transmission m v))
+        ((equal k "ior") (bms/material-with-ior m v))
+        ((equal k "depth") (bms/material-with-depth m v))
+        ((equal k "clearcoat") (bms/material-with-clearcoat m v))
+        ((equal k "sheen") (bms/material-with-sheen m v))
+        ((equal k "emission_strength") (bms/material-with-emission-strength m v))
+        ((equal k "emission")
+         (let ((m1 (bms/material-with-emission-strength m v)))
+           (if (f64= (bm/v3-max-comp (bms/material-emissive m1)) 0.0)
+             (bms/material-with-emissive m1 (bms/material-color m1))
+             m1)))
+        ((equal k "scale") (bms/material-with-shader-scale m v))
+        ((equal k "bump") (bms/material-with-bump m v))
+        ((equal k "bay") (bms/material-with-bump m v))
+        ((equal k "snow") (bms/material-with-snow m v))
+        ((equal k "plank") (bms/material-with-snow m v))
+        ((equal k "grime") (bms/material-with-snow m v))
+        ((equal k "lit") (bms/material-with-lit m v))
+        ((equal k "round") (bms/material-with-fx m (bm/v3 (if (bm/f64<= v 0.0) -1.0 v) (bm/v3-y fx0) (bm/v3-z fx0))))
+        ((equal k "wear") (bms/material-with-fin (bms/material-with-fx m (bm/v3 (bm/v3-x fx0) v (bm/v3-z fx0))) (bms/fn-none)))
+        ((equal k "dirt") (bms/material-with-fx m (bm/v3 (bm/v3-x fx0) (bm/v3-y fx0) v)))
+        ((equal k "aniso") (bms/material-with-aniso m v))
+        ((equal k "rough_var") (bms/material-with-rough-var m v))
+        ((equal k "vary") (bms/material-with-vary m v))
+        ((equal k "subsurface") (bms/material-with-sss m v))
+        ((equal k "sss_radius") (bms/material-with-sss-radius m (bm/v3-splat v)))
+        ((equal k "tscale") (bms/material-with-tscale m (bm/fmax v 1.0e-3)))
+        (t m))))
+
+  (def apply-mat-kw-str ((m bms/Material) (k str) (s str)) -> bms/Material
+    (cond
+      ((equal k "shader")
+       (let* ((sk (bms/shader-kind s))
+              (m0 (if (or (fx= sk (bms/sh-alpine)) (fx= sk (bms/sh-windows))) (at (mat-preset m s) 0) m)))
+         (bms/material-set-shader m0 s)))
+      ((equal k "brush")
+       (bms/material-with-brush m (cond ((equal s "spun") 1) ((equal s "sunburst") 2) (t 0))))
+      (t m)))
+
+  (def apply-mat-kw-v3 ((m bms/Material) (k str) (c bm/V3) (preset-emit bool)) -> bms/Material
+    (cond
+      ((equal k "color")
+       (let* ((sk (bms/material-sk m))
+              (o (bms/material-color m))
+              (m1 (if (or (fx= sk (bms/sh-wood)) (fx= sk (bms/sh-noise)) (fx= sk (bms/sh-marble)))
+                    (let ((oc (bms/material-color2 m)))
+                      (bms/material-with-color2 m
+                        (bm/v3 (f64/ (f64* (bm/v3-x oc) (bm/v3-x c)) (bm/fmax (bm/v3-x o) 1.0e-3))
+                               (f64/ (f64* (bm/v3-y oc) (bm/v3-y c)) (bm/fmax (bm/v3-y o) 1.0e-3))
+                               (f64/ (f64* (bm/v3-z oc) (bm/v3-z c)) (bm/fmax (bm/v3-z o) 1.0e-3)))))
+                    m))
+              (m2 (bms/material-with-color m1 c)))
+         (if (and preset-emit (not (fx= sk (bms/sh-windows))))
+           (bms/material-with-emissive m2 c)
+           m2)))
+      ((equal k "color2") (bms/material-with-color2 m c))
+      ((equal k "emissive") (bms/material-with-emissive m c))
+      ((equal k "edge") (bms/material-with-edge m c))
+      ((equal k "sss_radius") (bms/material-with-sss-radius m c))
+      ((equal k "sss_color") (bms/material-with-sss-color m c))
+      (t m))))

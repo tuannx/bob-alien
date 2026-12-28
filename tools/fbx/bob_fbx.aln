@@ -1,0 +1,860 @@
+;;; bob_fbx.aln -- Scene export to FBX 7.4 (pure --caps none --strict-types).
+;;; Matches upstream tools/fbx/fbx.rt: geometry, smoothing edges, OBJ/box UVs,
+;;; materials, embedded PNG maps, groups/pivots, instancing, camera, lights, sun.
+
+(module bob_fbx
+  (export FbxImg make-fbximg fbximg-p fbximg-ti fbximg-color fbximg-img
+          FbxLamp make-fbxlamp fbxlamp-p fbxlamp-path fbxlamp-color fbxlamp-intensity
+          FbxRecording make-fbxrecording fbxrecording-p
+          fbxrecording-enabled fbxrecording-shapes fbxrecording-limit
+          fbxrecording-changed-lights fbxrecording-lamps
+          fbxrecording-lens fbxrecording-focus fbxrecording-fov
+          FbxCamFull make-fbxcamfull fbxcamfull-p
+          fbxcamfull-set fbxcamfull-pos fbxcamfull-target fbxcamfull-up
+          fbxcamfull-fov fbxcamfull-aperture fbxcamfull-focus fbxcamfull-ortho
+          FbxLightFull make-fbxlightfull fbxlightfull-p
+          fbxlightfull-kind fbxlf-ty fbxlf-pos fbxlf-dir fbxlf-color
+          fbxlf-power fbxlf-angle fbxlf-blend fbxlf-size fbxlf-size2
+          FbxSceneDesc make-fbxscenedesc fbxscenedesc-p
+          fbxsd-units fbxsd-pivot-default fbxsd-tags fbxsd-width fbxsd-height
+          fbxsd-camera fbxsd-lights fbxsd-sun-dir fbxsd-sun-color fbxsd-sun-strength fbxsd-sun-size
+          fbx-recording-new fbx-recording-with-shapes fbx-recording-with-limit
+          fbx-recording-sample fbx-write)
+
+  (import bob_base :as bb)
+  (import bob_math :as bm)
+  (import bob_mesh :as bms)
+  (import bob_codec :as bcd)
+  (import bob_uv :as buv)
+  (import bob_rig :as rig)
+  (import bob_export_core :as bex)
+  (import bob_fbx_bin :as fb)
+  (import bob_fbx_anim :as fa)
+  (import bob_fbx_shape :as fs)
+
+  (def- f64<= ((a f64) (b f64)) -> bool (not (f64> a b)))
+  (def- f64>= ((a f64) (b f64)) -> bool (not (f64< a b)))
+
+  (struct FbxImg (ti i64) (color bool) (img buv/Img))
+
+  (struct FbxLamp
+    (path (vec rig/Moved))
+    (color (vec bm/V3))
+    (intensity (vec bm/V3)))
+
+  (struct FbxRecording
+    (enabled bool)
+    (shapes (vec fs/FbxTrack))
+    (limit i64)
+    (changed-lights bool)
+    (lamps (vec FbxLamp))
+    (lens (vec bm/V3))
+    (focus (vec bm/V3))
+    (fov (vec bm/V3)))
+
+  (struct FbxCamFull
+    (set bool)
+    (pos bm/V3)
+    (target bm/V3)
+    (up bm/V3)
+    (fov f64)
+    (aperture f64)
+    (focus f64)
+    (ortho bool))
+
+  ;; ty: 0=sun, 1=point, 2=spot, 3=area (matches GlbLight).
+  (struct FbxLightFull
+    (kind str)
+    (ty i64)
+    (pos bm/V3)
+    (dir bm/V3)
+    (color bm/V3)
+    (power f64)
+    (angle f64)
+    (blend f64)
+    (size f64)
+    (size2 f64))
+
+  (def fbxlf-ty ((l FbxLightFull)) -> i64 (fbxlightfull-ty l))
+  (def fbxlf-pos ((l FbxLightFull)) -> bm/V3 (fbxlightfull-pos l))
+  (def fbxlf-dir ((l FbxLightFull)) -> bm/V3 (fbxlightfull-dir l))
+  (def fbxlf-color ((l FbxLightFull)) -> bm/V3 (fbxlightfull-color l))
+  (def fbxlf-power ((l FbxLightFull)) -> f64 (fbxlightfull-power l))
+  (def fbxlf-angle ((l FbxLightFull)) -> f64 (fbxlightfull-angle l))
+  (def fbxlf-blend ((l FbxLightFull)) -> f64 (fbxlightfull-blend l))
+  (def fbxlf-size ((l FbxLightFull)) -> f64 (fbxlightfull-size l))
+  (def fbxlf-size2 ((l FbxLightFull)) -> f64 (fbxlightfull-size2 l))
+
+  (struct FbxSceneDesc
+    (units str)
+    (pivot-default i64)
+    (tags (vec bex/GlbGroupTag))
+    (width i64)
+    (height i64)
+    (camera FbxCamFull)
+    (lights (vec FbxLightFull))
+    (sun-dir bm/V3)
+    (sun-color bm/V3)
+    (sun-strength f64)
+    (sun-size f64))
+
+  (def fbxsd-units ((sc FbxSceneDesc)) -> str (fbxscenedesc-units sc))
+  (def fbxsd-pivot-default ((sc FbxSceneDesc)) -> i64 (fbxscenedesc-pivot-default sc))
+  (def fbxsd-tags ((sc FbxSceneDesc)) -> (vec bex/GlbGroupTag) (fbxscenedesc-tags sc))
+  (def fbxsd-width ((sc FbxSceneDesc)) -> i64 (fbxscenedesc-width sc))
+  (def fbxsd-height ((sc FbxSceneDesc)) -> i64 (fbxscenedesc-height sc))
+  (def fbxsd-camera ((sc FbxSceneDesc)) -> FbxCamFull (fbxscenedesc-camera sc))
+  (def fbxsd-lights ((sc FbxSceneDesc)) -> (vec FbxLightFull) (fbxscenedesc-lights sc))
+  (def fbxsd-sun-dir ((sc FbxSceneDesc)) -> bm/V3 (fbxscenedesc-sun-dir sc))
+  (def fbxsd-sun-color ((sc FbxSceneDesc)) -> bm/V3 (fbxscenedesc-sun-color sc))
+  (def fbxsd-sun-strength ((sc FbxSceneDesc)) -> f64 (fbxscenedesc-sun-strength sc))
+  (def fbxsd-sun-size ((sc FbxSceneDesc)) -> f64 (fbxscenedesc-sun-size sc))
+
+  (def- basis-quat ((x bm/V3) (y bm/V3) (z bm/V3)) -> rig/Quat
+    (let ((q (bex/quat-of x y z)))
+      (rig/make-quat (at q 3) (bm/v3 (at q 0) (at q 1) (at q 2)))))
+
+  (def- fbx-perp ((n bm/V3)) -> bm/V3
+    (let* ((a (if (f64< (bm/fabs (bm/v3-z n)) 0.9) (bm/v3 0.0 0.0 1.0) (bm/v3 1.0 0.0 0.0))))
+      (bm/v3-norm (bm/v3-cross a n))))
+
+  (def- fbx-aspect ((sc FbxSceneDesc)) -> f64
+    (let ((h (if (fx> (fbxsd-height sc) 0) (fbxsd-height sc) 1)))
+      (f64/ (f64 (fbxsd-width sc)) (f64 h))))
+
+  (def- fbx-focal ((c FbxCamFull) (aspect f64)) -> f64
+    (let ((w (if (f64> aspect 1.0) 36.0 (f64* 36.0 aspect)))
+          (t0 (bm/m-tan (bm/deg (f64* (fbxcamfull-fov c) 0.5)))))
+      (if (f64> (bm/fabs t0) 1e-9) (f64/ w (f64* 2.0 t0)) 35.0)))
+
+  (def- fbx-focus ((c FbxCamFull)) -> f64
+    (let ((f (fbxcamfull-focus c)))
+      (if (f64> f 0.0) f (bm/v3-len (bm/v3-sub (fbxcamfull-target c) (fbxcamfull-pos c))))))
+
+  (def- fbx-cam-seen ((c FbxCamFull)) -> rig/Moved
+    (bex/glb-seen (bex/make-glbcamera (fbxcamfull-set c) (fbxcamfull-pos c) (fbxcamfull-target c) (fbxcamfull-fov c))))
+
+  (def- lamp-pose ((l FbxLightFull)) -> rig/Moved
+    (let ((m0 (fa/fbx-position (fbxlf-pos l))))
+      (if (and (not (fx= (fbxlf-ty l) 1)) (f64> (bm/v3-len2 (fbxlf-dir l)) 0.0))
+        (let* ((y (bm/v3-neg (bm/v3-norm (fbxlf-dir l))))
+               (x (fbx-perp y))
+               (z (bm/v3-cross x y)))
+          (rig/make-moved (basis-quat x y z) (bm/v3-splat 1.0) (fbxlf-pos l)))
+        m0)))
+
+  (def- sun-light ((sc FbxSceneDesc)) -> FbxLightFull
+    (make-fbxlightfull "sun" 0 (bm/v3-zero) (bm/v3-neg (fbxsd-sun-dir sc))
+      (fbxsd-sun-color sc) (fbxsd-sun-strength sc) 0.0 0.0 (fbxsd-sun-size sc) 0.0))
+
+  (def fbx-recording-new ((enabled bool) (parts i64)) -> FbxRecording
+    (let ((shapes (if enabled (vec-make parts (fs/fbx-track-new)) (vec))))
+      (make-fbxrecording enabled shapes (fs/fbx-max-offsets) nil (vec) (vec) (vec) (vec))))
+
+  (def fbx-recording-with-shapes ((rec FbxRecording) (shapes (vec fs/FbxTrack))) -> FbxRecording
+    (make-fbxrecording
+      (fbxrecording-enabled rec) shapes (fbxrecording-limit rec)
+      (fbxrecording-changed-lights rec) (fbxrecording-lamps rec)
+      (fbxrecording-lens rec) (fbxrecording-focus rec) (fbxrecording-fov rec)))
+
+  (def fbx-recording-with-limit ((rec FbxRecording) (limit i64)) -> FbxRecording
+    (make-fbxrecording
+      (fbxrecording-enabled rec) (fbxrecording-shapes rec) limit
+      (fbxrecording-changed-lights rec) (fbxrecording-lamps rec)
+      (fbxrecording-lens rec) (fbxrecording-focus rec) (fbxrecording-fov rec)))
+
+  (def- push-v3 ((xs (vec bm/V3)) (v bm/V3)) -> (vec bm/V3)
+    (bb/list-to-vec (reverse (cons v (reverse (bb/vec-to-list xs))))))
+
+  (def- push-moved ((xs (vec rig/Moved)) (v rig/Moved)) -> (vec rig/Moved)
+    (bb/list-to-vec (reverse (cons v (reverse (bb/vec-to-list xs))))))
+
+  (def- push-lamp ((xs (vec FbxLamp)) (v FbxLamp)) -> (vec FbxLamp)
+    (bb/list-to-vec (reverse (cons v (reverse (bb/vec-to-list xs))))))
+
+  (def- record-v3 ((xs (vec bm/V3)) (k i64) (first bm/V3) (now bm/V3)) -> (vec bm/V3)
+    (cond
+      ((fx> (vec-len xs) 0) (push-v3 xs now))
+      ((f64> (bm/v3-len2 (bm/v3-sub now first)) 1e-18)
+       (push-v3 (vec-make k first) now))
+      (t (vec))))
+
+  (def- record-moved ((xs (vec rig/Moved)) (k i64) (first rig/Moved) (now rig/Moved)) -> (vec rig/Moved)
+    (cond
+      ((fx> (vec-len xs) 0) (push-moved xs now))
+      ((not (rig/moved-same first now)) (push-moved (vec-make k first) now))
+      (t (vec))))
+
+  (def- update-lamp ((l FbxLamp) (k i64) (first FbxLightFull) (now FbxLightFull)) -> FbxLamp
+    (make-fbxlamp
+      (record-moved (fbxlamp-path l) k (lamp-pose first) (lamp-pose now))
+      (record-v3 (fbxlamp-color l) k (fbxlf-color first) (fbxlf-color now))
+      (record-v3 (fbxlamp-intensity l) k
+        (bm/v3-splat (f64* (fbxlf-power first) 100.0))
+        (bm/v3-splat (f64* (fbxlf-power now) 100.0)))))
+
+  (def- sample-lamps-loop ((base-ls (&vec FbxLightFull)) (frame-ls (&vec FbxLightFull))
+                           (lamps (&vec FbxLamp)) (k i64) (i i64) (n i64)
+                           (chg bool) (acc (list FbxLamp))) -> (tuple bool (vec FbxLamp))
+    (if (fx>= i n)
+      (vec chg (bb/list-to-vec (reverse acc)))
+      (let* ((l (vec-ref base-ls i))
+             (has-other (and (fx< i (vec-len frame-ls)) (fx= (fbxlf-ty (vec-ref frame-ls i)) (fbxlf-ty l))))
+             (other (if has-other (vec-ref frame-ls i) l))
+             (chg1 (or chg (not has-other)))
+             (lamp1 (if (fx= k 0) (make-fbxlamp (vec) (vec) (vec)) (update-lamp (vec-ref lamps i) k l other))))
+        (sample-lamps-loop base-ls frame-ls lamps k (fx+ i 1) n chg1 (cons lamp1 acc)))))
+
+  (def fbx-recording-sample ((rec FbxRecording) (base FbxSceneDesc) (frame FbxSceneDesc) (k i64)) -> FbxRecording
+    (if (not (fbxrecording-enabled rec))
+      rec
+      (let* ((a (fbxsd-camera base))
+             (b (fbxsd-camera frame))
+             (cam-r
+               (if (fbxcamfull-set a)
+                 (let* ((cm (f64/ (bex/glb-unit-mm (fbxsd-units base)) 10.0))
+                        (ratio (fbx-aspect base))
+                        (lens1 (record-v3 (fbxrecording-lens rec) k (bm/v3-splat (fbx-focal a ratio)) (bm/v3-splat (fbx-focal b ratio))))
+                        (fov1 (record-v3 (fbxrecording-fov rec) k (bm/v3-splat (fbxcamfull-fov a)) (bm/v3-splat (fbxcamfull-fov b))))
+                        (foc1 (record-v3 (fbxrecording-focus rec) k
+                                (bm/v3-splat (f64* (f64* (fbx-focus a) cm) 1000.0))
+                                (bm/v3-splat (f64* (f64* (fbx-focus b) cm) 1000.0)))))
+                   (vec lens1 foc1 fov1))
+                 (vec (fbxrecording-lens rec) (fbxrecording-focus rec) (fbxrecording-fov rec))))
+             (bl (fbxsd-lights base))
+             (fl (fbxsd-lights frame))
+             (nb (vec-len bl))
+             (chg0 (or (fbxrecording-changed-lights rec) (not (fx= nb (vec-len fl)))))
+             (lr (sample-lamps-loop bl fl (fbxrecording-lamps rec) k 0 nb chg0 nil))
+             (chg1 (at lr 0))
+             (lamps1 (at lr 1))
+             (has-bsun (f64> (fbxsd-sun-strength base) 0.0))
+             (has-fsun (f64> (fbxsd-sun-strength frame) 0.0))
+             (chg2 (if has-bsun chg1 (or chg1 has-fsun)))
+             (lamps2
+               (if has-bsun
+                 (let ((sl (if (fx= k 0)
+                             (make-fbxlamp (vec) (vec) (vec))
+                             (update-lamp (vec-ref (fbxrecording-lamps rec) nb) k (sun-light base) (sun-light frame)))))
+                   (push-lamp lamps1 sl))
+                 lamps1)))
+        (make-fbxrecording t (fbxrecording-shapes rec) (fbxrecording-limit rec)
+          chg2 lamps2 (at cam-r 0) (at cam-r 1) (at cam-r 2)))))
+
+  (def- fbx-layer ((f fb/FbxBuf) (kind str) (name str) (mapping str) (ref-mode str)) -> (tuple i64 fb/FbxBuf)
+    (let* ((bg (fb/fbx-begin f kind))
+           (a (at bg 0))
+           (f1 (fb/fbx-props (fb/fbx-int (at bg 1) 0) a (len kind) 1))
+           (f2 (fb/fbx-text (fb/fbx-text (fb/fbx-text (fb/fbx-integer f1 "Version" 101) "Name" name)
+                 "MappingInformationType" mapping) "ReferenceInformationType" ref-mode)))
+      (vec a f2)))
+
+  (def- next-corner ((i i64)) -> i64
+    (if (fx= (fxmod i 3) 2) (fx- i 2) (fx+ i 1)))
+
+  (def- write-uv-vals! ((sb !strbuf) (vs (&vec bm/V3)) (ts (&vec i64)) (uvs (&vec bm/V3))
+                         (scale f64) (aspect f64) (i i64) (nc i64) (t-idx i64) (c-idx i64) (plane i64)) -> !strbuf
+    (if (fx>= i nc)
+      sb
+      (let* ((p (vec-ref vs (vec-ref ts i)))
+             (pl (if (fx= c-idx 0)
+                   (let* ((p1 (vec-ref vs (vec-ref ts (fx+ i 1))))
+                          (p2 (vec-ref vs (vec-ref ts (fx+ i 2))))
+                          (n (bm/v3-cross (bm/v3-sub p1 p) (bm/v3-sub p2 p)))
+                          (ax (bm/fabs (bm/v3-x n)))
+                          (ay (bm/fabs (bm/v3-y n)))
+                          (az (bm/fabs (bm/v3-z n))))
+                     (cond ((and (f64>= ax ay) (f64>= ax az)) 0) ((f64>= ay az) 1) (t 2)))
+                   plane))
+             (uidx (fx+ (fx+ (fx* t-idx 6) 3) c-idx))
+             (has-t (fx< uidx (vec-len uvs)))
+             (tu (if has-t (vec-ref uvs uidx) (bm/v3-zero)))
+             (u0 (if has-t (bm/v3-x tu) (f64/ (if (fx= pl 0) (bm/v3-y p) (bm/v3-x p)) scale)))
+             (v0 (if has-t (bm/v3-y tu) (f64/ (f64* (if (fx= pl 2) (bm/v3-y p) (bm/v3-z p)) aspect) scale)))
+             (nc-idx (if (fx= c-idx 2) 0 (fx+ c-idx 1)))
+             (nt-idx (if (fx= c-idx 2) (fx+ t-idx 1) t-idx)))
+        (write-uv-vals! (fb/sb-f64! (fb/sb-f64! sb u0) v0) vs ts uvs scale aspect (fx+ i 1) nc nt-idx nc-idx pl))))
+
+  (def- write-seq-u32! ((sb !strbuf) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n) sb (write-seq-u32! (fb/sb-u32-le! sb i) (fx+ i 1) n)))
+
+  (def- coordinates ((f fb/FbxBuf) (vs (&vec bm/V3)) (ts (&vec i64)) (uvs (&vec bm/V3))
+                     (scale0 f64) (aspect f64)) -> fb/FbxBuf
+    (let* ((nc (vec-len ts))
+           (scale (if (f64> scale0 0.0) scale0 1.0))
+           (ly (fbx-layer f "LayerElementUV" "UVMap" "ByPolygonVertex" "IndexToDirect"))
+           (ua (fb/fbx-array-begin (at ly 1) "UV" 100 (fx* nc 2)))
+           (f1 (fb/fbx-array-finish (at ua 1) (at ua 0) "UV"
+                 (write-uv-vals! (strbuf-new (fx* nc 16)) vs ts uvs scale aspect 0 nc 0 0 0)))
+           (ia (fb/fbx-array-begin f1 "UVIndex" 105 nc))
+           (f2 (fb/fbx-array-finish (at ia 1) (at ia 0) "UVIndex" (write-seq-u32! (strbuf-new (fx* nc 4)) 0 nc))))
+      (fb/fbx-end f2 (at ly 0))))
+
+  (def- edge-key-of ((a i64) (b i64)) -> i64
+    (let ((lo (if (fx< a b) a b)) (hi (if (fx< a b) b a)))
+      (fx+ (fxshl lo 30) hi)))
+
+  (def- rev-append ((xs (list (pair i64 i64))) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (null xs) acc (rev-append (cdr xs) (cons (car xs) acc))))
+
+  (def- split-pairs ((xs (list (pair i64 i64))) (a (list (pair i64 i64))) (b (list (pair i64 i64)))
+                     (flip bool)) -> (tuple (list (pair i64 i64)) (list (pair i64 i64)))
+    (if (null xs) (vec a b)
+      (split-pairs (cdr xs) (if flip a (cons (car xs) a)) (if flip (cons (car xs) b) b) (not flip))))
+
+  (def- merge-pairs ((a (list (pair i64 i64))) (b (list (pair i64 i64)))
+                     (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (cond
+      ((null a) (reverse (rev-append b acc)))
+      ((null b) (reverse (rev-append a acc)))
+      ((fx<= (car (car a)) (car (car b))) (merge-pairs (cdr a) b (cons (car a) acc)))
+      (t (merge-pairs a (cdr b) (cons (car b) acc)))))
+
+  (def- sort-edge-pairs ((xs (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (or (null xs) (null (cdr xs))) xs
+      (let ((sp (split-pairs xs nil nil nil)))
+        (merge-pairs (sort-edge-pairs (at sp 0)) (sort-edge-pairs (at sp 1)) nil))))
+
+  (def- build-edge-list ((ts (&vec i64)) (i i64) (nc i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (fx>= i nc) acc
+      (let ((a (vec-ref ts i)) (b (vec-ref ts (next-corner i))))
+        (build-edge-list ts (fx+ i 1) nc (cons (cons (edge-key-of a b) i) acc)))))
+
+  (def- count-same-key ((xs (list (pair i64 i64))) (k i64) (c i64)) -> i64
+    (if (and (not (null xs)) (fx= (car (car xs)) k)) (count-same-key (cdr xs) k (fx+ c 1)) c))
+
+  (def- drop-same-key ((xs (list (pair i64 i64))) (k i64)) -> (list (pair i64 i64))
+    (if (and (not (null xs)) (fx= (car (car xs)) k)) (drop-same-key (cdr xs) k) xs))
+
+  (def- group-edges ((sorted (list (pair i64 i64))) (ts (&vec i64)) (nrm (&vec bm/V3))
+                     (acc (list (pair i64 i64)))) -> (vec (pair i64 i64))
+    (if (null sorted)
+      (bb/list-to-vec (reverse acc))
+      (let* ((k (car (car sorted)))
+             (a (cdr (car sorted)))
+             (r1 (cdr sorted))
+             (run-len (count-same-key r1 k 1))
+             (smooth
+               (if (fx= run-len 2)
+                 (let* ((b (cdr (car r1)))
+                        (c (if (fx= (vec-ref ts a) (vec-ref ts b)) b (next-corner b)))
+                        (d (if (fx= (vec-ref ts a) (vec-ref ts b)) (next-corner b) b))
+                        (d1 (bm/v3-len2 (bm/v3-sub (vec-ref nrm a) (vec-ref nrm c))))
+                        (d2 (bm/v3-len2 (bm/v3-sub (vec-ref nrm (next-corner a)) (vec-ref nrm d)))))
+                   (if (and (f64< d1 1e-12) (f64< d2 1e-12)) 1 0))
+                 0)))
+        (group-edges (drop-same-key r1 k) ts nrm (cons (cons a smooth) acc)))))
+
+  (def- write-edges-idx! ((sb !strbuf) (es (&vec (pair i64 i64))) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n) sb (write-edges-idx! (fb/sb-u32-le! sb (car (vec-ref es i))) es (fx+ i 1) n)))
+
+  (def- write-edges-sm! ((sb !strbuf) (es (&vec (pair i64 i64))) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n) sb (write-edges-sm! (fb/sb-u32-le! sb (cdr (vec-ref es i))) es (fx+ i 1) n)))
+
+  (def- smoothing ((f fb/FbxBuf) (ts (&vec i64)) (nrm (&vec bm/V3))) -> fb/FbxBuf
+    (let* ((edges (group-edges (sort-edge-pairs (build-edge-list ts 0 (vec-len ts) nil)) ts nrm nil))
+           (ne (vec-len edges))
+           (ea (fb/fbx-array-begin f "Edges" 105 ne))
+           (f1 (fb/fbx-array-finish (at ea 1) (at ea 0) "Edges" (write-edges-idx! (strbuf-new (fx* ne 4)) edges 0 ne)))
+           (ly (fbx-layer f1 "LayerElementSmoothing" "" "ByEdge" "Direct"))
+           (sa (fb/fbx-array-begin (at ly 1) "Smoothing" 105 ne))
+           (f2 (fb/fbx-array-finish (at sa 1) (at sa 0) "Smoothing" (write-edges-sm! (strbuf-new (fx* ne 4)) edges 0 ne))))
+      (fb/fbx-end f2 (at ly 0))))
+
+  (def- collect-fans-loop ((ts (&vec i64)) (nv i64) (i i64) (nc i64) (cur-idx i64) (cur-ring (list i64))
+                          (acc (list (pair i64 (vec i64))))) -> (vec (pair i64 (vec i64)))
+    (if (fx>= i nc)
+      (bb/list-to-vec (reverse (if (fx>= cur-idx 0) (cons (cons cur-idx (bb/list-to-vec (reverse cur-ring))) acc) acc)))
+      (let ((v (vec-ref ts i)))
+        (if (fx>= v nv)
+          (let ((nxt (vec-ref ts (fx+ i 1))))
+            (if (and (fx>= cur-idx 0) (fx= v cur-idx))
+              (collect-fans-loop ts nv (fx+ i 1) nc cur-idx (cons nxt cur-ring) acc)
+              (let ((acc1 (if (fx>= cur-idx 0) (cons (cons cur-idx (bb/list-to-vec (reverse cur-ring))) acc) acc)))
+                (collect-fans-loop ts nv (fx+ i 1) nc v (list nxt) acc1))))
+          (collect-fans-loop ts nv (fx+ i 1) nc cur-idx cur-ring acc)))))
+
+  (def- check-verts-pts ((f fb/FbxBuf) (vs (&vec bm/V3)) (pivot bm/V3) (cm f64) (i i64) (n i64)) -> fb/FbxBuf
+    (if (fx>= i n) f
+      (let ((p (bm/v3-scale (bm/v3-sub (vec-ref vs i) pivot) cm)))
+        (check-verts-pts (fb/fbx-check-f64 (fb/fbx-check-f64 (fb/fbx-check-f64 f (bm/v3-x p)) (bm/v3-y p)) (bm/v3-z p)) vs pivot cm (fx+ i 1) n))))
+
+  (def- write-verts-pts! ((sb !strbuf) (vs (&vec bm/V3)) (pivot bm/V3) (cm f64) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n) sb (write-verts-pts! (fb/sb-point! sb (bm/v3-scale (bm/v3-sub (vec-ref vs i) pivot) cm)) vs pivot cm (fx+ i 1) n)))
+
+  (def- write-poly-idx! ((sb !strbuf) (ts (&vec i64)) (i i64) (nc i64)) -> !strbuf
+    (if (fx>= i nc) sb
+      (let* ((v (vec-ref ts i)) (enc (if (fx= (fxmod i 3) 2) (fx- -1 v) v)))
+        (write-poly-idx! (fb/sb-u32-le! sb enc) ts (fx+ i 1) nc))))
+
+  (def- check-nrm-pts ((f fb/FbxBuf) (nrm (&vec bm/V3)) (i i64) (nc i64)) -> fb/FbxBuf
+    (if (fx>= i nc) f
+      (let ((p (vec-ref nrm i)))
+        (check-nrm-pts (fb/fbx-check-f64 (fb/fbx-check-f64 (fb/fbx-check-f64 f (bm/v3-x p)) (bm/v3-y p)) (bm/v3-z p)) nrm (fx+ i 1) nc))))
+
+  (def- write-normals-pts! ((sb !strbuf) (nrm (&vec bm/V3)) (i i64) (nc i64)) -> !strbuf
+    (if (fx>= i nc) sb (write-normals-pts! (fb/sb-point! sb (vec-ref nrm i)) nrm (fx+ i 1) nc)))
+
+  (def- write-layer-refs ((f fb/FbxBuf) (kinds (list str))) -> fb/FbxBuf
+    (if (null kinds) f
+      (let ((bg (fb/fbx-begin f "LayerElement")))
+        (write-layer-refs
+          (fb/fbx-end (fb/fbx-integer (fb/fbx-text (at bg 1) "Type" (car kinds)) "TypedIndex" 0) (at bg 0))
+          (cdr kinds)))))
+
+  (def- fbx-geometry ((f fb/FbxBuf) (id i64) (name str) (mesh bms/Mesh) (uvs (vec bm/V3))
+                      (pivot bm/V3) (cm f64) (aspect f64)) -> (tuple (vec (pair i64 (vec i64))) fb/FbxBuf)
+    (let* ((sh (bex/fbx-shade-mesh mesh uvs))
+           (vs (at sh 0)) (nrm (at sh 1)) (ts (at sh 2))
+           (nv (bms/mesh-vert-count mesh)) (nvs (vec-len vs)) (nc (vec-len ts))
+           (fans (collect-fans-loop ts nv 0 nc -1 nil nil))
+           (ob (fb/fbx-object f "Geometry" id name "Mesh"))
+           (f1 (fb/fbx-integer (at ob 1) "GeometryVersion" 124))
+           (f1c (check-verts-pts f1 vs pivot cm 0 nvs))
+           (va (fb/fbx-array-begin f1c "Vertices" 100 (fx* nvs 3)))
+           (f2 (fb/fbx-array-finish (at va 1) (at va 0) "Vertices"
+                 (write-verts-pts! (strbuf-new (fx* nvs 24)) vs pivot cm 0 nvs)))
+           (pa (fb/fbx-array-begin f2 "PolygonVertexIndex" 105 nc))
+           (f3 (fb/fbx-array-finish (at pa 1) (at pa 0) "PolygonVertexIndex"
+                 (write-poly-idx! (strbuf-new (fx* nc 4)) ts 0 nc)))
+           (nly (fbx-layer f3 "LayerElementNormal" "" "ByPolygonVertex" "Direct"))
+           (nlyc (check-nrm-pts (at nly 1) nrm 0 nc))
+           (na (fb/fbx-array-begin nlyc "Normals" 100 (fx* nc 3)))
+           (f4 (fb/fbx-end (fb/fbx-array-finish (at na 1) (at na 0) "Normals"
+                 (write-normals-pts! (strbuf-new (fx* nc 24)) nrm 0 nc)) (at nly 0)))
+           (f5 (smoothing f4 ts nrm))
+           (f6 (coordinates f5 vs ts uvs (bms/material-tscale (bms/mesh-mat mesh)) aspect))
+           (mly (fbx-layer f6 "LayerElementMaterial" "" "AllSame" "IndexToDirect"))
+           (ma (fb/fbx-array-begin (at mly 1) "Materials" 105 1))
+           (f7 (fb/fbx-end (fb/fbx-array-finish (at ma 1) (at ma 0) "Materials" (fb/sb-u32-le! (strbuf-new 4) 0)) (at mly 0)))
+           (lbg (fb/fbx-begin f7 "Layer"))
+           (l1 (fb/fbx-integer (fb/fbx-props (fb/fbx-int (at lbg 1) 0) (at lbg 0) 5 1) "Version" 100))
+           (l2 (write-layer-refs l1 (list "LayerElementNormal" "LayerElementMaterial" "LayerElementUV" "LayerElementSmoothing"))))
+      (vec fans (fb/fbx-end (fb/fbx-end l2 (at lbg 0)) (at ob 0)))))
+
+  (def- fill-img-rgb! ((im buv/Img) (color bool) (i i64) (np i64) (out !u8-vec)) -> !u8-vec
+    (if (fx>= i np) out
+      (let* ((p (buv/img-sample-at im i))
+             (o (fx* i 3))
+             ((o1 !u8-vec) (u8-vec-set out o (bex/level-u8 (bm/v3-x p) color)))
+             ((o2 !u8-vec) (u8-vec-set o1 (fx+ o 1) (bex/level-u8 (bm/v3-y p) color))))
+        (fill-img-rgb! im color (fx+ i 1) np (u8-vec-set o2 (fx+ o 2) (bex/level-u8 (bm/v3-z p) color))))))
+
+  (def- fnv-hash-u8 ((data &u8-vec) (i i64) (n i64) (h int)) -> int
+    (if (fx>= i n) (u64-and h 1152921504606846975)
+      (fnv-hash-u8 data (fx+ i 1) n (u64* (u64-xor h (u8-vec-ref data i)) 1099511628211))))
+
+  (def- fbx-texture ((f fb/FbxBuf) (im buv/Img) (color bool)) -> (tuple i64 fb/FbxBuf)
+    (let* ((w (buv/img-w im)) (h (buv/img-h im)) (np (fx* w h))
+           (rgb (fill-img-rgb! im color 0 np (u8-vec-make (fx* np 3) 0)))
+           (png (bcd/encode-png w h 3 rgb))
+           (name (cat "bob_" (number-to-string (fnv-hash-u8 png 0 (u8-vec-len png) 0)) ".png"))
+           (rv (fb/fbx-reserve f)) (vid (at rv 1))
+           (vob (fb/fbx-object (at rv 0) "Video" vid name "Clip"))
+           (vpbg (fb/fbx-begin (fb/fbx-text (at vob 1) "Type" "Clip") "Properties70"))
+           (v1 (fb/fbx-end (fb/fbx-p-text (at vpbg 1) "Path" name) (at vpbg 0)))
+           (v2 (fb/fbx-text (fb/fbx-text (fb/fbx-integer v1 "UseMipMap" 0) "Filename" name) "RelativeFilename" name))
+           (v3 (fb/fbx-end (fb/fbx-blob v2 "Content" png) (at vob 0)))
+           (rt (fb/fbx-reserve v3)) (tid (at rt 1))
+           (tob (fb/fbx-object (at rt 0) "Texture" tid name "TextureVideoClip"))
+           (t1 (fb/fbx-text (fb/fbx-integer (fb/fbx-text (at tob 1) "Type" "TextureVideoClip") "Version" 202)
+                 "TextureName" (fb/fbx-sep-str name "Texture")))
+           (tpbg (fb/fbx-begin t1 "Properties70"))
+           (t2 (fb/fbx-end (fb/fbx-p-text (at tpbg 1) "UVSet" "UVMap") (at tpbg 0)))
+           (t3 (fb/fbx-text (fb/fbx-text (fb/fbx-text t2 "Media" (fb/fbx-sep-str name "Video")) "FileName" name) "RelativeFilename" name))
+           (t4 (fb/fbx-end t3 (at tob 0))))
+      (vec tid (fb/fbx-link t4 vid tid ""))))
+
+  (def- find-tex-id ((ts (list (tuple i64 bool i64))) (ti i64) (color bool)) -> i64
+    (cond
+      ((null ts) 0)
+      ((and (fx= (at (car ts) 0) ti) (equal (at (car ts) 1) color)) (at (car ts) 2))
+      (t (find-tex-id (cdr ts) ti color))))
+
+  (def- find-img ((imgs (&vec FbxImg)) (ti i64) (color bool) (i i64) (n i64)) -> (bb/Opt buv/Img)
+    (cond
+      ((fx>= i n) (bb/None))
+      ((and (fx= (fbximg-ti (vec-ref imgs i)) ti) (equal (fbximg-color (vec-ref imgs i)) color))
+       (bb/Some (fbximg-img (vec-ref imgs i))))
+      (t (find-img imgs ti color (fx+ i 1) n))))
+
+  (def- find-img-any ((imgs (&vec FbxImg)) (ti i64) (i i64) (n i64)) -> (bb/Opt buv/Img)
+    (cond
+      ((fx>= i n) (bb/None))
+      ((fx= (fbximg-ti (vec-ref imgs i)) ti) (bb/Some (fbximg-img (vec-ref imgs i))))
+      (t (find-img-any imgs ti (fx+ i 1) n))))
+
+  (def- tex-slot-prop ((i i64)) -> str
+    (cond ((fx= i 0) "DiffuseColor") ((fx= i 1) "ShininessExponent") ((fx= i 2) "Bump") ((fx= i 3) "ClearCoat") (t "NormalMap")))
+
+  (def- bind-mat-textures ((f fb/FbxBuf) (mat-id i64) (m bms/Material) (imgs (&vec FbxImg))
+                           (textures (list (tuple i64 bool i64))) (i i64))
+                           -> (tuple (list (tuple i64 bool i64)) fb/FbxBuf)
+    (let ((tis (bms/material-ti m)))
+      (if (or (fx>= i 5) (fx>= i (vec-len tis)))
+        (vec textures f)
+        (let ((ti (vec-ref tis i)))
+          (if (fx= ti 0)
+            (bind-mat-textures f mat-id m imgs textures (fx+ i 1))
+            (let* ((color (fx= i 0))
+                   (existing (find-tex-id textures ti color))
+                   (tr (if (fx> existing 0)
+                         (vec existing textures f)
+                         (match (find-img imgs ti color 0 (vec-len imgs))
+                           (bb/None (vec 0 textures f))
+                           ((bb/Some im)
+                            (let ((tx (fbx-texture f im color)))
+                              (vec (at tx 0) (cons (vec ti color (at tx 0)) textures) (at tx 1)))))))
+                   (tid (at tr 0))
+                   (f1 (if (fx> tid 0)
+                         (let ((a (fb/fbx-link (at tr 2) tid mat-id (tex-slot-prop i))))
+                           (if (and color (f64> (bm/v3-max-comp (bms/material-emissive m)) 0.0))
+                             (fb/fbx-link a tid mat-id "EmissiveColor") a))
+                         (at tr 2))))
+              (bind-mat-textures f1 mat-id m imgs (at tr 1) (fx+ i 1))))))))
+
+  (def- mat-mean-color ((m bms/Material)) -> bm/V3
+    (if (fx= (len (bms/material-shader m)) 0)
+      (bms/material-color m)
+      (bm/v3-scale (bm/v3-add (bms/material-color m) (bms/material-color2 m)) 0.5)))
+
+  (def- fbx-material ((f fb/FbxBuf) (node-id i64) (name str) (m bms/Material) (imgs (&vec FbxImg))
+                      (textures (list (tuple i64 bool i64))))
+                      -> (tuple i64 (list (tuple i64 bool i64)) fb/FbxBuf)
+    (let* ((rm (fb/fbx-reserve f)) (id (at rm 1))
+           (mname (if (fx= (len (bms/material-name m)) 0) name (bms/material-name m)))
+           (ob (fb/fbx-object (at rm 0) "Material" id mname ""))
+           (f1 (fb/fbx-integer (fb/fbx-text (fb/fbx-integer (at ob 1) "Version" 102) "ShadingModel" "phong") "MultiLayer" 0))
+           (pbg (fb/fbx-begin f1 "Properties70"))
+           (gloss (f64- 1.0 (bms/material-roughness m)))
+           (shin (f64* (f64* gloss gloss) 100.0))
+           (opac (bms/material-alpha m))
+           (bump (let ((b (bms/material-bump m))) (if (f64> b 0.0) b 1.0)))
+           (p1 (fb/fbx-p-real (fb/fbx-p-vec (fb/fbx-p-real (fb/fbx-p-vec (at pbg 1)
+                 "DiffuseColor" "Color" (mat-mean-color m)) "DiffuseFactor" 1.0)
+                 "EmissiveColor" "Color" (bms/material-emissive m)) "EmissiveFactor" (bms/material-emission-strength m)))
+           (p2 (fb/fbx-p-real (fb/fbx-p-real (fb/fbx-p-real p1 "SpecularFactor" 0.25) "Shininess" shin) "ShininessExponent" shin))
+           (p3 (fb/fbx-p-real (fb/fbx-p-real (fb/fbx-p-real p2 "ReflectionFactor" (bms/material-metallic m))
+                 "Metalness" (bms/material-metallic m)) "Roughness" (bms/material-roughness m)))
+           (p4 (fb/fbx-p-vec (fb/fbx-p-real (fb/fbx-p-real p3 "Opacity" opac) "TransparencyFactor" (f64- 1.0 opac))
+                 "TransparentColor" "Color" (bm/v3-splat (f64- 1.0 opac))))
+           (p5 (fb/fbx-p-real (fb/fbx-p-real (fb/fbx-p-real (fb/fbx-p-real p4 "BumpFactor" bump)
+                 "ClearCoat" (bms/material-clearcoat m)) "Transmission" (bms/material-transmission m))
+                 "IndexOfRefraction" (bms/material-ior m)))
+           (p6 (if (fx= (len (bms/material-shader m)) 0) p5 (fb/fbx-p-text p5 "BobShader" (bms/material-shader m))))
+           (f2 (fb/fbx-link (fb/fbx-end (fb/fbx-end p6 (at pbg 0)) (at ob 0)) id node-id ""))
+           (br (bind-mat-textures f2 id m imgs textures 0)))
+      (vec id (at br 0) (at br 1))))
+
+  (def- find-group-id ((gs (list (pair str i64))) (path str)) -> i64
+    (cond ((null gs) -1) ((equal (car (car gs)) path) (cdr (car gs))) (t (find-group-id (cdr gs) path))))
+
+  (def- collect-group-ancestors ((gs (list (pair str i64))) (path str) (acc (list str))) -> (pair i64 (list str))
+    (if (fx= (len path) 0) (cons 0 acc)
+      (let ((id (find-group-id gs path)))
+        (if (fx>= id 0) (cons id acc)
+          (collect-group-ancestors gs (bex/parent-path path) (cons path acc))))))
+
+  (def- create-groups-loop ((f fb/FbxBuf) (tags (vec bex/GlbGroupTag)) (gs (list (pair str i64)))
+                            (parent i64) (names (list str)) (cm f64))
+                            -> (tuple i64 (list (pair str i64)) fb/FbxBuf)
+    (if (null names) (vec parent gs f)
+      (let* ((path (car names)) (above (bex/parent-path path))
+             (by (bm/v3-sub (bex/origin-of-loop tags path 0 (vec-len tags) 0 (bm/v3-zero))
+                            (bex/origin-of-loop tags above 0 (vec-len tags) 0 (bm/v3-zero))))
+             (rg (fb/fbx-reserve f)) (id (at rg 1))
+             (short (if (fx= (len above) 0) path (sub path (fx+ (len above) 1) (len path))))
+             (f1 (fa/fbx-model (at rg 0) id short "Null" parent (fa/fbx-position by) cm)))
+        (create-groups-loop f1 tags (cons (cons path id) gs) id (cdr names) cm))))
+
+  (def- fbx-group ((f fb/FbxBuf) (tags (vec bex/GlbGroupTag)) (gs (list (pair str i64))) (g str) (cm f64))
+                   -> (tuple i64 (list (pair str i64)) fb/FbxBuf)
+    (let ((ca (collect-group-ancestors gs g nil)))
+      (create-groups-loop f tags gs (car ca) (cdr ca) cm)))
+
+  (def- turn-path-loop ((p (&vec rig/Moved)) (turn rig/Quat) (i i64) (n i64)
+                        (acc (list rig/Moved))) -> (vec rig/Moved)
+    (if (fx>= i n) (bb/list-to-vec (reverse acc))
+      (let ((m (vec-ref p i)))
+        (turn-path-loop p turn (fx+ i 1) n
+          (cons (rig/make-moved (rig/quat-mul (rig/moved-q m) turn) (rig/moved-s m) (rig/moved-by m)) acc)))))
+
+  (def- fbx-camera ((f fb/FbxBuf) (sc FbxSceneDesc) (cm f64) (track bex/GlbTake) (rec FbxRecording)
+                    (spans (vec bex/GlbClip)) (layers (&vec i64)) (fps i64))
+                    -> (tuple (vec bex/GlbClip) fb/FbxBuf)
+    (let* ((c (fbxsd-camera sc))
+           (rc (fb/fbx-reserve f)) (id (at rc 1))
+           (turn (basis-quat (bm/v3 0.0 1.0 0.0) (bm/v3 0.0 0.0 1.0) (bm/v3 1.0 0.0 0.0)))
+           (h0 (fbx-cam-seen c))
+           (home (rig/make-moved (rig/quat-mul (rig/moved-q h0) turn) (rig/moved-s h0) (rig/moved-by h0)))
+           (f1 (fa/fbx-model (at rc 0) id "Camera" "Camera" 0 home cm))
+           (ra (fb/fbx-reserve f1)) (attr (at ra 1))
+           (ao (fb/fbx-object (at ra 0) "NodeAttribute" attr "Camera" "Camera"))
+           (a1 (fb/fbx-integer (fb/fbx-text (at ao 1) "TypeFlags" "Camera") "GeometryVersion" 124))
+           (pbg (fb/fbx-begin a1 "Properties70"))
+           (aspect (fbx-aspect sc))
+           (h (f64/ 36.0 aspect))
+           (tn (bm/m-tan (bm/deg (f64* (fbxcamfull-fov c) 0.5))))
+           (fovx (f64* (bm/m-atan (f64* tn aspect)) (f64/ 360.0 (bm/pi))))
+           (ortho-z (f64/ (f64* (f64* (f64* (bm/v3-len (bm/v3-sub (fbxcamfull-target c) (fbxcamfull-pos c))) tn) 2.0) (f64* aspect cm)) 100.0))
+           (p1 (fb/fbx-p-int (fb/fbx-p-real (fb/fbx-p-real (fb/fbx-p-real (at pbg 1)
+                 "FilmWidth" (f64/ 36.0 25.4)) "FilmHeight" (f64/ h 25.4)) "FocalLength" (fbx-focal c aspect))
+                 "ApertureMode" "enum" 2))
+           (p2 (fb/fbx-p-real (fb/fbx-p-real (fb/fbx-p-real (fb/fbx-p-real (fb/fbx-p-real p1
+                 "FieldOfView" (fbxcamfull-fov c)) "FieldOfViewX" fovx) "FieldOfViewY" (fbxcamfull-fov c))
+                 "NearPlane" 0.1) "FarPlane" 1000000.0))
+           (p3 (fb/fbx-p-real (fb/fbx-p-real (fb/fbx-p-real p2 "AspectWidth" (f64 (fbxsd-width sc)))
+                 "AspectHeight" (f64 (fbxsd-height sc))) "FocusDistance" (f64* (fbx-focus c) cm)))
+           (p4 (fb/fbx-p-real (fb/fbx-p-int (fb/fbx-p-int p3 "UseDepthOfField" "bool" (if (f64> (fbxcamfull-aperture c) 0.0) 1 0))
+                 "CameraProjectionType" "enum" (if (fbxcamfull-ortho c) 1 0)) "OrthoZoom" ortho-z))
+           (f2 (fb/fbx-link (fb/fbx-end (fb/fbx-end p4 (at pbg 0)) (at ao 0)) attr id ""))
+           (f3 (fa/fbx-attribute f2 attr "FocalLength" "d|FocalLength" (fbxrecording-lens rec) spans layers fps))
+           (f4 (fa/fbx-attribute f3 attr "FieldOfView" "d|FieldOfView" (fbxrecording-fov rec) spans layers fps))
+           (f5 (fa/fbx-attribute f4 attr "FocusDistance" "d|FocusDistance" (fbxrecording-focus rec) spans layers fps))
+           (path (turn-path-loop (bex/glbtake-path track) turn 0 (vec-len (bex/glbtake-path track)) nil)))
+      (fa/fbx-animate f5 id home path cm spans layers fps nil)))
+
+  (def- fbx-light ((f fb/FbxBuf) (l FbxLightFull) (idx i64) (cm f64) (lamp FbxLamp)
+                   (spans (vec bex/GlbClip)) (layers (&vec i64)) (fps i64))
+                   -> (tuple (vec bex/GlbClip) fb/FbxBuf)
+    (let* ((name (cat (fbxlightfull-kind l) "_" (number-to-string idx)))
+           (home (lamp-pose l))
+           (rl (fb/fbx-reserve f)) (id (at rl 1))
+           (f1 (fa/fbx-model (at rl 0) id name "Light" 0 home cm))
+           (ra (fb/fbx-reserve f1)) (attr (at ra 1))
+           (ao (fb/fbx-object (at ra 0) "NodeAttribute" attr name "Light"))
+           (pbg (fb/fbx-begin (fb/fbx-text (at ao 1) "TypeFlags" "Light") "Properties70"))
+           (lty (cond ((fx= (fbxlf-ty l) 0) 1) ((fx= (fbxlf-ty l) 2) 2) ((fx= (fbxlf-ty l) 3) 3) (t 0)))
+           (w0 (f64* (fbxlf-size l) cm))
+           (h0 (if (f64> (fbxlf-size2 l) 0.0) (f64* (fbxlf-size2 l) cm) w0))
+           (p1 (fb/fbx-p-real (fb/fbx-p-vec (fb/fbx-p-int (at pbg 1) "LightType" "enum" lty)
+                 "Color" "Color" (fbxlf-color l)) "Intensity" (f64* (fbxlf-power l) 100.0)))
+           (p2 (fb/fbx-p-real (fb/fbx-p-real (fb/fbx-p-real (fb/fbx-p-real p1
+                 "OuterAngle" (fbxlf-angle l)) "InnerAngle" (f64* (fbxlf-angle l) (f64- 1.0 (fbxlf-blend l))))
+                 "Width" w0) "Height" h0))
+           (f2 (fb/fbx-link (fb/fbx-end (fb/fbx-end p2 (at pbg 0)) (at ao 0)) attr id ""))
+           (an (fa/fbx-animate f2 id home (fbxlamp-path lamp) cm spans layers fps nil))
+           (f3 (fa/fbx-attribute (at an 1) attr "Intensity" "d|Intensity" (fbxlamp-intensity lamp) spans layers fps))
+           (f4 (fa/fbx-attribute f3 attr "Color" "" (fbxlamp-color lamp) spans layers fps)))
+      (vec (at an 0) f4)))
+
+  ;; Exact orthogonal affine instance detection for static parts with identical topology and material.
+  (def- has-any-ti ((m bms/Material)) -> bool
+    (let ((ti (bms/material-ti m)))
+      (and (fx>= (vec-len ti) 5)
+           (or (fx> (vec-ref ti 0) 0) (fx> (vec-ref ti 1) 0) (fx> (vec-ref ti 2) 0)
+               (fx> (vec-ref ti 3) 0) (fx> (vec-ref ti 4) 0)))))
+
+  (def- first-ti ((m bms/Material)) -> i64
+    (let ((ti (bms/material-ti m)))
+      (cond
+        ((fx< (vec-len ti) 5) 0)
+        ((fx> (vec-ref ti 0) 0) (vec-ref ti 0))
+        ((fx> (vec-ref ti 1) 0) (vec-ref ti 1))
+        ((fx> (vec-ref ti 2) 0) (vec-ref ti 2))
+        ((fx> (vec-ref ti 3) 0) (vec-ref ti 3))
+        ((fx> (vec-ref ti 4) 0) (vec-ref ti 4))
+        (t 0))))
+
+  (def- v3-eq-tol ((a bm/V3) (b bm/V3)) -> bool (f64<= (bm/v3-len2 (bm/v3-sub a b)) 1e-12))
+
+  (def- mat-same ((a bms/Material) (b bms/Material)) -> bool
+    (and (equal (bms/material-name a) (bms/material-name b))
+         (v3-eq-tol (bms/material-color a) (bms/material-color b))
+         (f64= (bms/material-roughness a) (bms/material-roughness b))
+         (f64= (bms/material-metallic a) (bms/material-metallic b))
+         (f64= (bms/material-alpha a) (bms/material-alpha b))
+         (equal (bms/material-shader a) (bms/material-shader b))
+         (equal (bms/material-ti a) (bms/material-ti b))))
+
+  (def- det3 ((c0 bm/V3) (c1 bm/V3) (c2 bm/V3)) -> f64 (bm/v3-dot c0 (bm/v3-cross c1 c2)))
+
+  (def- find-indep-v1 ((a (&vec bm/V3)) (a0 bm/V3) (i i64) (n i64)) -> i64
+    (cond ((fx>= i n) -1) ((f64> (bm/v3-len2 (bm/v3-sub (vec-ref a i) a0)) 1e-12) i) (t (find-indep-v1 a a0 (fx+ i 1) n))))
+
+  (def- find-indep-v2 ((a (&vec bm/V3)) (a0 bm/V3) (u0 bm/V3) (i i64) (n i64)) -> i64
+    (cond ((fx>= i n) -1) ((f64> (bm/v3-len2 (bm/v3-cross u0 (bm/v3-sub (vec-ref a i) a0))) 1e-12) i) (t (find-indep-v2 a a0 u0 (fx+ i 1) n))))
+
+  (def- find-indep-v3 ((a (&vec bm/V3)) (a0 bm/V3) (cr bm/V3) (i i64) (n i64)) -> i64
+    (cond ((fx>= i n) -1) ((f64> (bm/fabs (bm/v3-dot cr (bm/v3-sub (vec-ref a i) a0))) 1e-12) i) (t (find-indep-v3 a a0 cr (fx+ i 1) n))))
+
+  (def- check-xform-all ((a (&vec bm/V3)) (b (&vec bm/V3)) (cx bm/V3) (cy bm/V3) (cz bm/V3) (tr bm/V3)
+                         (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let* ((p (vec-ref a i))
+             (q (bm/v3-add tr (bm/v3-add (bm/v3-scale cx (bm/v3-x p))
+                                 (bm/v3-add (bm/v3-scale cy (bm/v3-y p)) (bm/v3-scale cz (bm/v3-z p)))))))
+        (if (f64<= (bm/v3-len2 (bm/v3-sub q (vec-ref b i))) 1e-10)
+          (check-xform-all a b cx cy cz tr (fx+ i 1) n) nil))))
+
+  (struct FbxXform (cx bm/V3) (cy bm/V3) (cz bm/V3) (tr bm/V3))
+
+  (def- fit-ortho-xform ((a (&vec bm/V3)) (b (&vec bm/V3))) -> (bb/Opt FbxXform)
+    (let ((n (vec-len a)))
+      (if (or (fx< n 4) (not (fx= n (vec-len b)))) (bb/None)
+        (let* ((a0 (vec-ref a 0)) (b0 (vec-ref b 0))
+               (i1 (find-indep-v1 a a0 1 n))
+               (i2 (if (fx>= i1 0) (find-indep-v2 a a0 (bm/v3-sub (vec-ref a i1) a0) 1 n) -1))
+               (i3 (if (fx>= i2 0) (find-indep-v3 a a0 (bm/v3-cross (bm/v3-sub (vec-ref a i1) a0) (bm/v3-sub (vec-ref a i2) a0)) 1 n) -1)))
+          (if (fx< i3 0) (bb/None)
+            (let* ((u0 (bm/v3-sub (vec-ref a i1) a0)) (u1 (bm/v3-sub (vec-ref a i2) a0)) (u2 (bm/v3-sub (vec-ref a i3) a0))
+                   (d (det3 u0 u1 u2)))
+              (if (f64< (bm/fabs d) 1e-12) (bb/None)
+                (let* ((w0 (bm/v3-sub (vec-ref b i1) b0)) (w1 (bm/v3-sub (vec-ref b i2) b0)) (w2 (bm/v3-sub (vec-ref b i3) b0))
+                       (inv-d (f64/ 1.0 d))
+                       (r0 (bm/v3-scale (bm/v3-cross u1 u2) inv-d))
+                       (r1 (bm/v3-scale (bm/v3-cross u2 u0) inv-d))
+                       (r2 (bm/v3-scale (bm/v3-cross u0 u1) inv-d))
+                       (cx (bm/v3-add (bm/v3-scale w0 (bm/v3-x r0)) (bm/v3-add (bm/v3-scale w1 (bm/v3-x r1)) (bm/v3-scale w2 (bm/v3-x r2)))))
+                       (cy (bm/v3-add (bm/v3-scale w0 (bm/v3-y r0)) (bm/v3-add (bm/v3-scale w1 (bm/v3-y r1)) (bm/v3-scale w2 (bm/v3-y r2)))))
+                       (cz (bm/v3-add (bm/v3-scale w0 (bm/v3-z r0)) (bm/v3-add (bm/v3-scale w1 (bm/v3-z r1)) (bm/v3-scale w2 (bm/v3-z r2)))))
+                       (sx (bm/v3-len cx)) (sy (bm/v3-len cy)) (sz (bm/v3-len cz))
+                       (ortho (and (f64> sx 1e-9) (f64> sy 1e-9) (f64> sz 1e-9) (f64> (det3 cx cy cz) 0.0)
+                                   (f64< (bm/fabs (bm/v3-dot cx cy)) (f64* 1e-6 (f64* sx sy)))
+                                   (f64< (bm/fabs (bm/v3-dot cy cz)) (f64* 1e-6 (f64* sy sz)))
+                                   (f64< (bm/fabs (bm/v3-dot cz cx)) (f64* 1e-6 (f64* sz sx)))))
+                       (tr (bm/v3-sub b0 (bm/v3-add (bm/v3-scale cx (bm/v3-x a0))
+                                             (bm/v3-add (bm/v3-scale cy (bm/v3-y a0)) (bm/v3-scale cz (bm/v3-z a0)))))))
+                  (if (and ortho (check-xform-all a b cx cy cz tr 0 n)) (bb/Some (make-fbxxform cx cy cz tr)) (bb/None))))))))))
+
+  (def- find-shared-proto ((protos (list (tuple bms/Mesh i64 i64))) (m bms/Mesh))
+                           -> (bb/Opt (tuple bms/Mesh i64 i64 FbxXform))
+    (if (null protos) (bb/None)
+      (let* ((pr (car protos)) (pm (at pr 0)))
+        (if (and (fs/fbx-matches-mesh pm m) (mat-same (bms/mesh-mat pm) (bms/mesh-mat m)))
+          (match (fit-ortho-xform (bms/mesh-verts pm) (bms/mesh-verts m))
+            ((bb/Some xf) (bb/Some (vec pm (at pr 1) (at pr 2) xf)))
+            (bb/None (find-shared-proto (cdr protos) m)))
+          (find-shared-proto (cdr protos) m)))))
+
+  (def- find-uvs ((uv-map (map str (vec bm/V3))) (name str)) -> (vec bm/V3)
+    (if (map-has uv-map name) (map-get uv-map name) (vec)))
+
+  (def- find-rig-idx ((rigs (list bex/GlbTake)) (t0 bex/GlbTake) (i i64)) -> (tuple i64 (list bex/GlbTake))
+    (cond
+      ((null rigs) (vec i (list t0)))
+      ((and (fx> (vec-len (bex/glbtake-poses (car rigs))) 0)
+            (fx> (vec-len (bex/glbtake-poses t0)) 0)
+            (rig/rig-alike (vec-ref (bex/glbtake-poses (car rigs)) 0) (vec-ref (bex/glbtake-poses t0) 0)))
+       (vec i rigs))
+      (t (let ((r (find-rig-idx (cdr rigs) t0 (fx+ i 1)))) (vec (at r 0) (cons (car rigs) (at r 1)))))))
+
+  (def- shift-path-pivot ((p (&vec rig/Moved)) (pivot bm/V3) (above bm/V3) (i i64) (n i64)
+                          (acc (list rig/Moved))) -> (vec rig/Moved)
+    (if (fx>= i n) (bb/list-to-vec (reverse acc))
+      (let ((m (vec-ref p i)))
+        (shift-path-pivot p pivot above (fx+ i 1) n
+          (cons (rig/make-moved (rig/moved-q m) (rig/moved-s m) (bm/v3-sub (rig/moved-of m pivot) above)) acc)))))
+
+  (def- write-parts-loop ((f fb/FbxBuf) (parts (&vec (pair str bms/Mesh))) (sc FbxSceneDesc)
+                          (takes (&vec bex/GlbTake)) (spans (vec bex/GlbClip)) (layers (&vec i64))
+                          (rec FbxRecording) (fps i64) (imgs (&vec FbxImg)) (uv-map (map str (vec bm/V3)))
+                          (cm f64) (groups (list (pair str i64))) (textures (list (tuple i64 bool i64)))
+                          (rigs (list bex/GlbTake)) (joints (vec (vec i64)))
+                          (protos (list (tuple bms/Mesh i64 i64))) (i i64) (np i64))
+                          -> (tuple (vec bex/GlbClip) fb/FbxBuf)
+    (if (fx>= i np) (vec spans f)
+      (let* ((pe (vec-ref parts i)) (name (car pe)) (part (cdr pe))
+             (t0 (vec-ref takes i))
+             (bound (fx> (vec-len (bex/glbtake-poses t0)) 0))
+             (has-path (fx> (vec-len (bex/glbtake-path t0)) 0))
+             (trk (vec-ref (fbxrecording-shapes rec) i))
+             (has-sh (fs/fbx-track-has-shapes trk))
+             (uvs (find-uvs uv-map name))
+             (box-mapped (and (has-any-ti (bms/mesh-mat part)) (fx= (vec-len uvs) 0)))
+             (can-share (and (not bound) (not has-path) (not has-sh) (not box-mapped)
+                             (fx> (vec-len (bms/mesh-faces part)) 0)))
+             (shared-hit (if can-share (find-shared-proto protos part) (bb/None)))
+             (g (if bound "" (bex/group-of-loop (fbxsd-tags sc) name 0 (vec-len (fbxsd-tags sc)) "")))
+             (gr (fbx-group f (fbxsd-tags sc) groups g cm))
+             (parent (at gr 0)) (groups1 (at gr 1))
+             (above (bex/origin-of-loop (fbxsd-tags sc) g 0 (vec-len (fbxsd-tags sc)) 0 (bm/v3-zero)))
+             (mesh (if bound (bex/glbtake-rest t0) part))
+             (pivot (cond
+                      (bound (bm/v3-zero))
+                      ((or (bb/opt-is-some shared-hit) (fx= (len g) 0) (bb/opt-is-some (bms/mesh-pivot mesh)))
+                       (bex/part-pivot mesh (fbxsd-pivot-default sc)))
+                      (t above)))
+             (rid (fb/fbx-reserve (at gr 2))) (id (at rid 1)) (f0 (at rid 0))
+             (home0 (fa/fbx-position (bm/v3-sub pivot above))))
+        (if (fx= (vec-len (bms/mesh-faces mesh)) 0)
+          (write-parts-loop (fa/fbx-model f0 id name "Null" parent home0 cm) parts sc takes spans layers rec fps imgs
+            uv-map cm groups1 textures rigs joints protos (fx+ i 1) np)
+          (match shared-hit
+            ((bb/Some sh)
+             (let* ((pm (at sh 0)) (pgeo (at sh 1)) (pmat (at sh 2)) (xf (at sh 3))
+                    (cx (fbxxform-cx xf)) (cy (fbxxform-cy xf)) (cz (fbxxform-cz xf)) (tr (fbxxform-tr xf))
+                    (ppiv (bex/part-pivot pm (fbxsd-pivot-default sc)))
+                    (by (bm/v3-sub (bm/v3-add tr (bm/v3-add (bm/v3-scale cx (bm/v3-x ppiv))
+                                                   (bm/v3-add (bm/v3-scale cy (bm/v3-y ppiv))
+                                                              (bm/v3-scale cz (bm/v3-z ppiv))))) above))
+                    (home (rig/make-moved (basis-quat (bm/v3-norm cx) (bm/v3-norm cy) (bm/v3-norm cz))
+                            (bm/v3 (bm/v3-len cx) (bm/v3-len cy) (bm/v3-len cz)) by))
+                    (f1 (fb/fbx-link (fb/fbx-link (fa/fbx-model f0 id name "Mesh" parent home cm) pgeo id "") pmat id "")))
+               (write-parts-loop f1 parts sc takes spans layers rec fps imgs
+                 uv-map cm groups1 textures rigs joints protos (fx+ i 1) np)))
+            (bb/None
+             (let* ((f1 (fa/fbx-model f0 id name "Mesh" parent home0 cm))
+                    (rg (fb/fbx-reserve f1)) (geo (at rg 1))
+                    (ti (first-ti (bms/mesh-mat mesh)))
+                    (aspect (if (fx= ti 0) 1.0
+                              (match (find-img-any imgs ti 0 (vec-len imgs))
+                                (bb/None 1.0)
+                                ((bb/Some im) (f64/ (f64 (buv/img-w im)) (f64 (if (fx> (buv/img-h im) 0) (buv/img-h im) 1)))))))
+                    (go1 (fbx-geometry (at rg 0) geo name mesh uvs pivot cm aspect))
+                    (fans (at go1 0))
+                    (f2 (fb/fbx-link (at go1 1) geo id ""))
+                    (matr (fbx-material f2 id name (bms/mesh-mat mesh) imgs textures))
+                    (mat-id (at matr 0)) (textures1 (at matr 1)) (f3 (at matr 2))
+                    (protos1 (if can-share (cons (vec mesh geo mat-id) protos) protos))
+                    (ar (cond
+                          (bound
+                           (let* ((rk (find-rig-idx rigs t0 0)) (k (at rk 0)) (rigs1 (at rk 1))
+                                  (sr (if (fx= k (vec-len joints))
+                                        (let ((sk (fa/fbx-skeleton f3 t0 cm spans layers fps)))
+                                          (vec (at sk 0) (at sk 1) (at sk 2) (bb/list-to-vec (reverse (cons (at sk 0) (reverse (bb/vec-to-list joints)))))))
+                                        (vec (vec-ref joints k) spans f3 joints)))
+                                  (f4 (fa/fbx-skin (at sr 2) id geo t0 (at sr 0) cm fans)))
+                             (vec rigs1 (at sr 3) (at sr 1) f4)))
+                          (has-path
+                           (let* ((spath (shift-path-pivot (bex/glbtake-path t0) pivot above 0 (vec-len (bex/glbtake-path t0)) nil))
+                                  (an (fa/fbx-animate f3 id home0 spath cm spans layers fps nil)))
+                             (vec rigs joints (at an 0) (at an 1))))
+                          (t (vec rigs joints spans f3))))
+                    (f5 (fs/fbx-track-write (at ar 3) trk geo cm (at ar 2) layers fps fans)))
+               (write-parts-loop f5 parts sc takes (at ar 2) layers rec fps imgs
+                 uv-map cm groups1 textures1 (at ar 0) (at ar 1) protos1 (fx+ i 1) np))))))))
+
+  (def- write-lights-loop ((f fb/FbxBuf) (ls (&vec FbxLightFull)) (lamps (&vec FbxLamp))
+                           (cm f64) (spans (vec bex/GlbClip)) (layers (&vec i64)) (fps i64)
+                           (i i64) (n i64)) -> (tuple (vec bex/GlbClip) fb/FbxBuf)
+    (if (fx>= i n) (vec spans f)
+      (let ((lo (fbx-light f (vec-ref ls i) i cm (vec-ref lamps i) spans layers fps)))
+        (write-lights-loop (at lo 1) ls lamps cm (at lo 0) layers fps (fx+ i 1) n))))
+
+  (def- max-span-n ((spans (&vec bex/GlbClip)) (i i64) (n i64) (mx i64)) -> i64
+    (if (fx>= i n) mx
+      (let ((sn (bex/glbclip-n (vec-ref spans i))))
+        (max-span-n spans (fx+ i 1) n (if (fx> sn mx) sn mx)))))
+
+  (def fbx-write ((parts (&vec (pair str bms/Mesh))) (sc FbxSceneDesc) (takes (&vec bex/GlbTake))
+                  (spans (vec bex/GlbClip)) (rec FbxRecording) (fps i64) (imgs (&vec FbxImg))
+                  (uv-map (map str (vec bm/V3)))) -> (bb/Res (tuple str (vec bex/GlbClip)) str)
+    (let* ((cm (f64/ (bex/glb-unit-mm (fbxsd-units sc)) 10.0))
+           (mx (max-span-n spans 0 (vec-len spans) 1))
+           (f0 (fb/fbx-new fps (fx- mx 1)))
+           (ly (fa/fbx-layers f0 spans fps))
+           (layers (at ly 0))
+           (pr (write-parts-loop (at ly 1) parts sc takes spans layers rec fps imgs
+                 uv-map cm nil nil nil (vec) nil 0 (vec-len parts)))
+           (cr (if (fbxcamfull-set (fbxsd-camera sc))
+                 (fbx-camera (at pr 1) sc cm (vec-ref takes (vec-len parts)) rec (at pr 0) layers fps)
+                 pr))
+           (ls (fbxsd-lights sc)) (nl (vec-len ls))
+           (lr (write-lights-loop (at cr 1) ls (fbxrecording-lamps rec) cm (at cr 0) layers fps 0 nl))
+           (sr (if (f64> (fbxsd-sun-strength sc) 0.0)
+                 (fbx-light (at lr 1) (sun-light sc) nl cm (vec-ref (fbxrecording-lamps rec) nl) (at lr 0) layers fps)
+                 lr)))
+      (match (fb/fbx-finish (at sr 1))
+        ((bb/Err e) (bb/Err e))
+        ((bb/Ok bytes) (bb/Ok (vec bytes (at sr 0))))))))

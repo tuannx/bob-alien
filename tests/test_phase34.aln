@@ -1,0 +1,404 @@
+;;; test_phase34.aln -- Pure Alien unit tests for Phase 3 & 4 modules of bob-alien.
+;;; Covers bob_read, bob_files, bob_rig, bob_uv, bob_export_core (Phase 3/4),
+;;; bob_render_bvh, and bob_render.
+
+(import bob_base :as bb)
+(import bob_math :as bm)
+(import bob_mesh :as bms)
+(import bob_ops_prim :as bop)
+(import bob_ops_extra :as bex2)
+(import bob_export_core :as bex)
+(import bob_read :as brd)
+(import bob_files :as bfl)
+(import bob_rig :as rig)
+(import bob_uv :as buv)
+(import bob_render_bvh :as bvh)
+(import bob_render :as rnd)
+
+(def- abs-f ((x f64)) -> f64
+  (if (f64< x 0.0) (f64- 0.0 x) x))
+
+(def- near-f ((a f64) (b f64) (tol f64)) -> bool
+  (let ((d (abs-f (f64- a b))))
+    (or (f64< d tol) (f64= d tol))))
+
+(def- check-b ((counts (pair i64 i64)) (label str) (ok bool)) -> (pair i64 i64) !io
+  (if ok
+    (cons (fx+ (car counts) 1) (cdr counts))
+    (let ((_ (write-stdout (cat "FAIL: " label "\n"))))
+      (cons (car counts) (fx+ (cdr counts) 1)))))
+
+(def- str->u8-vec ((s str)) -> u8-vec
+  (bb/str->u8-vec s))
+
+(def- str-has-prefix ((s str) (pre str)) -> bool
+  (bb/str-starts-with s pre))
+
+(def- str-contains ((s str) (sub str)) -> bool
+  (bb/str-has s sub))
+
+(def- u8-vec-prefix-4 ((v &u8-vec) (b0 i64) (b1 i64) (b2 i64) (b3 i64)) -> bool
+  (and (fx>= (u8-vec-len v) 4)
+       (fx= (u8-vec-ref v 0) b0)
+       (fx= (u8-vec-ref v 1) b1)
+       (fx= (u8-vec-ref v 2) b2)
+       (fx= (u8-vec-ref v 3) b3)))
+
+;; ---------------------------------------------------------------------------
+;; 1. bob_read & bob_files roundtrips + all 11 extra export formats
+;; ---------------------------------------------------------------------------
+
+(def- test-read-files ((c (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((bx (bop/make-box 1.2 0.8 0.6))
+         (sp (bop/op-move (bop/make-sphere 0.4 16 8) (bm/v3 1.2 0.0 0.0)))
+         (parts (vec (cons "box" bx) (cons "ball" sp)))
+         ;; STL roundtrip
+         (stl-s (bex/export-stl (vec bx)))
+         (c1 (match (brd/read-stl (str->u8-vec stl-s))
+               ((bb/Ok m)
+                (check-b c "read/stl roundtrip"
+                  (and (bms/mesh-is-watertight m) (near-f (bms/mesh-volume m) 0.576 1.0e-4))))
+               ((bb/Err _) (check-b c "read/stl roundtrip" nil))))
+         ;; OBJ roundtrip
+         (obj-s (bex/export-obj (vec (cons "box" bx))))
+         (c2 (match (brd/read-obj-mesh (str->u8-vec obj-s))
+               ((bb/Ok m)
+                (check-b c1 "read/obj roundtrip"
+                  (and (bms/mesh-is-watertight m) (near-f (bms/mesh-volume m) 0.576 1.0e-4))))
+               ((bb/Err _) (check-b c1 "read/obj roundtrip" nil))))
+         ;; GLB roundtrip (2 named parts)
+         (glb-s (bex/export-glb parts (bb/None)))
+         (c3 (match (brd/read-mesh-bytes "test.glb" (str->u8-vec glb-s))
+               ((bb/Ok ld)
+                (let ((ps (brd/loaded-parts ld)))
+                  (check-b c2 "read/glb 2-part roundtrip"
+                    (and (fx= (vec-len ps) 2)
+                         (equal (car (vec-ref ps 0)) "box")
+                         (bms/mesh-is-watertight (cdr (vec-ref ps 0)))
+                         (near-f (bms/mesh-volume (cdr (vec-ref ps 0))) 0.576 1.0e-3)))))
+               ((bb/Err _) (check-b c2 "read/glb 2-part roundtrip" nil))))
+         ;; 3MF export + read roundtrip (mm scaling: 1.2m -> 1200mm, vol = 576e6 mm^3)
+         (c4 (match (bfl/export-3mf parts "m")
+               ((bb/Ok mf3-s)
+                (match (brd/read-mesh-bytes "test.3mf" (str->u8-vec mf3-s))
+                  ((bb/Ok ld)
+                   (let ((ps (brd/loaded-parts ld)))
+                     (check-b c3 "files/3mf + read/3mf roundtrip"
+                       (and (fx= (vec-len ps) 2)
+                            (bms/mesh-is-watertight (cdr (vec-ref ps 0)))
+                            (near-f (bms/mesh-volume (cdr (vec-ref ps 0))) 576000000.0 100.0)))))
+                  ((bb/Err _) (check-b c3 "files/3mf + read/3mf roundtrip" nil))))
+               ((bb/Err _) (check-b c3 "files/3mf + read/3mf roundtrip" nil))))
+         ;; PLY export + read roundtrip
+         (c5 (match (bfl/export-ply (vec (cons "box" bx)))
+               ((bb/Ok ply-s)
+                (match (brd/read-mesh-bytes "test.ply" (str->u8-vec ply-s))
+                  ((bb/Ok ld)
+                   (let ((m (cdr (vec-ref (brd/loaded-parts ld) 0))))
+                     (check-b c4 "files/ply + read/ply roundtrip"
+                       (and (bms/mesh-is-watertight m) (near-f (bms/mesh-volume m) 0.576 1.0e-4)))))
+                  ((bb/Err _) (check-b c4 "files/ply + read/ply roundtrip" nil))))
+               ((bb/Err _) (check-b c4 "files/ply + read/ply roundtrip" nil))))
+         ;; OFF export + read roundtrip
+         (c6 (match (bfl/export-off (vec (cons "box" bx)))
+               ((bb/Ok off-s)
+                (match (brd/read-mesh-bytes "test.off" (str->u8-vec off-s))
+                  ((bb/Ok ld)
+                   (let ((m (cdr (vec-ref (brd/loaded-parts ld) 0))))
+                     (check-b c5 "files/off + read/off roundtrip"
+                       (and (bms/mesh-is-watertight m) (near-f (bms/mesh-volume m) 0.576 1.0e-4)))))
+                  ((bb/Err _) (check-b c5 "files/off + read/off roundtrip" nil))))
+               ((bb/Err _) (check-b c5 "files/off + read/off roundtrip" nil))))
+         ;; STEP, AMF, DAE, X3D, WRL, USDA, USDZ, SVG structure checks
+         (c7 (match (bfl/export-step parts "m")
+               ((bb/Ok s)
+                (check-b c6 "files/step AP214 header & BREP"
+                  (and (str-has-prefix s "ISO-10303-21;")
+                       (str-contains s "MANIFOLD_SOLID_BREP")
+                       (str-contains s "CLOSED_SHELL"))))
+               ((bb/Err _) (check-b c6 "files/step AP214 header & BREP" nil))))
+         (c8 (match (bfl/export-amf parts "m")
+               ((bb/Ok s)
+                (check-b c7 "files/amf XML structure"
+                  (and (str-contains s "<amf ") (str-contains s "<triangle>"))))
+               ((bb/Err _) (check-b c7 "files/amf XML structure" nil))))
+         (c9 (match (bfl/export-dae parts "m")
+               ((bb/Ok s)
+                (check-b c8 "files/dae COLLADA structure"
+                  (and (str-contains s "<COLLADA ") (str-contains s "<visual_scene"))))
+               ((bb/Err _) (check-b c8 "files/dae COLLADA structure" nil))))
+         (c10 (match (bfl/export-x3d parts "m")
+                ((bb/Ok s)
+                 (check-b c9 "files/x3d XML structure"
+                   (and (str-contains s "<X3D ") (str-contains s "IndexedTriangleSet"))))
+                ((bb/Err _) (check-b c9 "files/x3d XML structure" nil))))
+         (c11 (match (bfl/export-wrl parts "m")
+                ((bb/Ok s)
+                 (check-b c10 "files/wrl VRML2 structure"
+                   (and (str-has-prefix s "#VRML V2.0 utf8") (str-contains s "IndexedFaceSet"))))
+                ((bb/Err _) (check-b c10 "files/wrl VRML2 structure" nil))))
+         (c12 (match (bfl/export-usda parts "m")
+                ((bb/Ok s)
+                 (check-b c11 "files/usda structure"
+                   (and (str-has-prefix s "#usda 1.0") (str-contains s "def Mesh"))))
+                ((bb/Err _) (check-b c11 "files/usda structure" nil))))
+         (c13 (match (bfl/export-usdz parts "m")
+                ((bb/Ok s)
+                 (check-b c12 "files/usdz ZIP header + model.usda"
+                   (and (fx>= (len s) 64)
+                        (fx= (byte s 0) 80)
+                        (fx= (byte s 1) 75)
+                        (str-contains s "model.usda"))))
+                ((bb/Err _) (check-b c12 "files/usdz ZIP header + model.usda" nil))))
+         (c14 (match (bfl/export-svg parts "m")
+                ((bb/Ok s)
+                 (check-b c13 "files/svg 3-view drawing"
+                   (and (str-has-prefix s "<svg ")
+                        (str-contains s "<path")
+                        (str-contains s "<text")
+                        (str-contains s "</svg>"))))
+                ((bb/Err _) (check-b c13 "files/svg 3-view drawing" nil))))
+         ;; PNG encode (bob_files) -> decode (bob_read) roundtrip
+         (px (u8-vec-make 12 200))
+         (png-s (bfl/encode-png 2 2 3 px))
+         (c15 (match (brd/decode-png (str->u8-vec png-s) nil)
+                ((bb/Some im)
+                 (check-b c14 "files/encode-png -> read/decode-png"
+                   (and (fx= (brd/pngimg-w im) 2)
+                        (fx= (brd/pngimg-h im) 2)
+                        (fx= (vec-len (brd/pngimg-px im)) 4))))
+                (bb/None (check-b c14 "files/encode-png -> read/decode-png" nil)))))
+    c15))
+
+;; ---------------------------------------------------------------------------
+;; 2. bob_rig (Quat, FK/IK, heat-diffusion skinning, animation helpers)
+;; ---------------------------------------------------------------------------
+
+(def- test-rig ((c (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((qz (rig/quat-about (bm/v3 0.0 0.0 1.0) 90.0))
+         (p1 (rig/quat-turn qz (bm/v3 1.0 0.0 0.0)))
+         (p0 (rig/quat-turn (rig/quat-inv qz) p1))
+         (c1 (check-b c "rig quat 90deg Z turn & inverse"
+               (and (near-f (bm/v3-x p1) 0.0 1.0e-9)
+                    (near-f (bm/v3-y p1) 1.0 1.0e-9)
+                    (near-f (bm/v3-x p0) 1.0 1.0e-9)
+                    (near-f (bm/v3-y p0) 0.0 1.0e-9))))
+         ;; 2-bone arm rig + FK settle + posed tip
+         (b0 (rig/bone-make (bm/v3 0.0 0.0 0.0) (bm/v3 0.0 0.0 1.0) (rig/rig-root)))
+         (b1 (rig/bone-make (bm/v3 0.0 0.0 1.0) (bm/v3 0.0 0.0 2.0) 0))
+         (r0 (rig/rig-settle-rig (rig/make-rig "lower upper" 0 (vec b0 b1))))
+         (c2 (check-b c1 "rig settle & find"
+               (and (bb/opt-is-some (rig/rig-find r0 "upper" nil))
+                    (near-f (bm/v3-z (rig/rig-posed r0 1 1.0)) 2.0 1.0e-9))))
+         ;; Bend upper bone by 90 deg around X -> tip moves from (0,0,2) to (0,-1,1)
+         (qx (rig/quat-about (bm/v3 1.0 0.0 0.0) 90.0))
+         (b1-rot (rig/bone-with-q (rig/rig-get r0 1) qx))
+         (r1 (rig/rig-settle-rig (rig/rig-set-bone r0 1 b1-rot)))
+         (tip1 (rig/rig-posed r1 1 1.0))
+         (c3 (check-b c2 "rig FK 90deg bend"
+               (and (near-f (bm/v3-y tip1) -1.0 1.0e-6) (near-f (bm/v3-z tip1) 1.0 1.0e-6))))
+         ;; 2-bone IK reach on a 3-bone chain (0->1->2)
+         (c-b0 (rig/bone-make (bm/v3 0.0 0.0 0.0) (bm/v3 0.0 0.0 1.0) (rig/rig-root)))
+         (c-b1 (rig/bone-make (bm/v3 0.0 0.0 1.0) (bm/v3 0.0 0.0 2.0) 0))
+         (c-b2 (rig/bone-make (bm/v3 0.0 0.0 2.0) (bm/v3 0.0 0.0 2.2) 1))
+         (ik-r0 (rig/rig-settle-rig (rig/make-rig "thigh shin foot" 0 (vec c-b0 c-b1 c-b2))))
+         (target (bm/v3 0.0 -1.0 1.0))
+         (ik-res (rig/rig-reach ik-r0 2 target (bm/v3 0.0 -1.0 0.0) (bm/v3-zero)))
+         (ik-r1 (rig/rig-settle-rig (at ik-res 0)))
+         (ik-pos (rig/rig-posed ik-r1 2 0.0))
+         (c4 (check-b c3 "rig IK 2-bone reach"
+               (f64< (bm/v3-dist ik-pos target) 1.0e-4)))
+         ;; Heat-diffusion skinning weights + bend on cylinder
+         (cyl (bop/op-move (bop/make-cyl 0.15 2.0 16) (bm/v3 0.0 0.0 1.0)))
+         (rest (rig/weights cyl r0))
+         (key0 (rig/rig-key r0 0 nil))
+         (bres (rig/bend cyl key0 rest r1))
+         (bent (at bres 0))
+         (c5 (check-b c4 "rig weights & bend watertight"
+               (and (fx= (vec-len rest) (vec-len (bms/mesh-verts cyl)))
+                    (bms/mesh-is-watertight bent)
+                    (rig/rig-alike r0 r1))))
+         ;; Animation easing, Path, kind-of, rigid motion recovery
+         (c6 (check-b c5 "rig anim shape & kind-of"
+               (and (near-f (bb/opt-unwrap-or (rig/shape "smooth" 0.5) -1.0) 0.5 1.0e-9)
+                    (near-f (bb/opt-unwrap-or (rig/shape "linear" 0.25) -1.0) 0.25 1.0e-9)
+                    (bb/opt-is-some (rig/kind-of "walk"))
+                    (bb/opt-is-none (rig/kind-of "nonexistent")))))
+         (p-pts (vec (bm/v3 0.0 0.0 0.0) (bm/v3 1.0 0.0 0.0) (bm/v3 2.0 1.0 0.0) (bm/v3 2.0 2.0 0.0)))
+         (c7 (match (rig/path-new p-pts)
+               ((bb/Some pa)
+                (let ((mid (rig/path-point pa (f64* (rig/path-len pa) 0.5))))
+                  (check-b c6 "rig Path spline evaluation"
+                    (and (f64> (rig/path-len pa) 2.5) (bb/f64-finite-p (bm/v3-x mid))))))
+               (bb/None (check-b c6 "rig Path spline evaluation" nil))))
+         (b-orig (bop/make-box 1.0 1.0 1.0))
+         (b-moved (bop/op-move b-orig (bm/v3 2.0 -1.0 3.0)))
+         (c8 (match (rig/motion (bms/mesh-verts b-orig) (bms/mesh-verts b-moved))
+               ((bb/Some mv)
+                (check-b c7 "rig rigid motion extraction"
+                  (f64< (bm/v3-dist (rig/moved-by mv) (bm/v3 2.0 -1.0 3.0)) 1.0e-6)))
+               (bb/None (check-b c7 "rig rigid motion extraction" nil)))))
+    c8))
+
+;; ---------------------------------------------------------------------------
+;; 3. bob_uv (unwrap, UV soup, hold/drape, PNG decode, mipmap shrink/sheet)
+;; ---------------------------------------------------------------------------
+
+(def- uvs-in-unit-square ((uvs (&vec bm/V3)) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let* ((u0 (vec-ref uvs (fx+ i 3)))
+           (u1 (vec-ref uvs (fx+ i 4)))
+           (u2 (vec-ref uvs (fx+ i 5)))
+           (ok (and (bm/f64>= (bm/v3-x u0) -1.0e-6) (bm/f64<= (bm/v3-x u0) 1.000001)
+                    (bm/f64>= (bm/v3-y u0) -1.0e-6) (bm/f64<= (bm/v3-y u0) 1.000001)
+                    (bm/f64>= (bm/v3-x u1) -1.0e-6) (bm/f64<= (bm/v3-x u1) 1.000001)
+                    (bm/f64>= (bm/v3-y u1) -1.0e-6) (bm/f64<= (bm/v3-y u1) 1.000001)
+                    (bm/f64>= (bm/v3-x u2) -1.0e-6) (bm/f64<= (bm/v3-x u2) 1.000001)
+                    (bm/f64>= (bm/v3-y u2) -1.0e-6) (bm/f64<= (bm/v3-y u2) 1.000001))))
+      (if ok (uvs-in-unit-square uvs (fx+ i 6) n) nil))))
+
+(def- test-uv ((c (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((bx (bop/make-box 1.0 1.0 1.0))
+         (uv-bx (buv/unwrap bx 45.0 0.01))
+         (c1 (check-b c "uv unwrap box count & [0,1] bounds"
+               (and (fx= (vec-len uv-bx) 72) (uvs-in-unit-square uv-bx 0 (vec-len uv-bx)))))
+         (sp (bop/make-sphere 1.0 16 8))
+         (uv-sp (buv/unwrap sp 45.0 0.01))
+         (c2 (check-b c1 "uv unwrap sphere non-empty & [0,1]"
+               (and (fx> (vec-len uv-sp) 0) (uvs-in-unit-square uv-sp 0 (vec-len uv-sp)))))
+         (held (buv/uv-hold bx uv-bx))
+         (bx2 (bop/op-move bx (bm/v3 3.0 0.0 0.0)))
+         (draped (buv/uv-drape bx2 held))
+         (c3 (check-b c2 "uv hold/drape across move"
+               (fx= (vec-len draped) (vec-len uv-bx))))
+         ;; PNG encode (export_core) -> bob_uv/decode-png + shrink + sheet
+         (px (u8-vec-make 48 180))
+         (png-u8 (bex/encode-png 4 4 3 px))
+         (c4 (match (buv/decode-png png-u8 t)
+               ((bb/Some im)
+                (let* ((sm (buv/img-shrink im))
+                       (col (buv/img-sheet sm (bm/v3 0.5 0.5 0.0) (bm/v3 0.1 0.0 0.0) (bm/v3 0.0 0.1 0.0) (bm/v3-zero))))
+                  (check-b c3 "uv decode-png + shrink + sheet"
+                    (and (fx= (buv/img-w im) 4)
+                         (fx= (buv/img-h im) 4)
+                         (f64> (bm/v3-x col) 0.4)
+                         (f64< (bm/v3-x col) 0.55)))))
+               (bb/None (check-b c3 "uv decode-png + shrink + sheet" nil)))))
+    c4))
+
+;; ---------------------------------------------------------------------------
+;; 4. bob_export_core Phase 3/4 extensions (export-glb-ex, PNG, GIF, Y4M)
+;; ---------------------------------------------------------------------------
+
+(def- test-export-ex ((c (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((bx (bop/make-box 1.0 1.0 1.0))
+         (parts (vec (cons "box" bx)))
+         (g0 (bex/export-glb parts (bb/None)))
+         (g1 (bex/glbexportout-bytes (bex/export-glb-ex parts (bb/None) (bex/glb-extras-empty))))
+         (c1 (check-b c "export-glb-ex empty extras matches export-glb" (equal g0 g1)))
+         ;; Export with UVs
+         (uv-bx (buv/unwrap bx 45.0 0.01))
+         (ex-uv (bex/make-glbextras (map-put (map) "box" uv-bx) (vec) (vec) (vec) (vec) 24))
+         (guv (bex/glbexportout-bytes (bex/export-glb-ex parts (bb/None) ex-uv)))
+         (c2 (check-b c1 "export-glb-ex emits TEXCOORD_0"
+               (and (str-has-prefix guv "glTF") (str-contains guv "TEXCOORD_0"))))
+         ;; Export with rigid animation take
+         (mv0 (rig/make-moved (rig/quat-one) (bm/v3 1.0 1.0 1.0) (bm/v3 0.0 0.0 0.0)))
+         (mv1 (rig/make-moved (rig/quat-one) (bm/v3 1.0 1.0 1.0) (bm/v3 1.0 0.0 0.0)))
+         (tk (bex/make-glbtake "box" (bms/mesh-empty) (bb/None) (vec) 1 (vec mv0 mv1)))
+         (cl (bex/make-glbclip "slide" 0.5 nil 0 2 2.0 0.0))
+         (ex-an (bex/make-glbextras (map) (vec) (vec) (vec tk) (vec cl) 24))
+         (gan (bex/glbexportout-bytes (bex/export-glb-ex parts (bb/None) ex-an)))
+         (c3 (check-b c2 "export-glb-ex emits animations & clip name"
+               (and (str-contains gan "\"animations\"") (str-contains gan "\"slide\""))))
+         ;; Raster encoders: PNG, GIF89a, YUV4MPEG2
+         (fr (u8-vec-make (fx* (fx* 16 12) 3) 128))
+         (png-b (bex/encode-png 16 12 3 fr))
+         (gif-b (bex/encode-gif 16 12 10 (vec fr fr)))
+         (y4m-b (bex/encode-y4m 16 12 10 (vec fr fr)))
+         (c4 (check-b c3 "export-core encode-png header" (u8-vec-prefix-4 png-b 137 80 78 71)))
+         (c5 (check-b c4 "export-core encode-gif GIF89a + trailer"
+               (and (u8-vec-prefix-4 gif-b 71 73 70 56)
+                    (fx= (u8-vec-ref gif-b (fx- (u8-vec-len gif-b) 1)) 59))))
+         (c6 (check-b c5 "export-core encode-y4m YUV4MPEG" (u8-vec-prefix-4 y4m-b 89 85 86 52))))
+    c6))
+
+;; ---------------------------------------------------------------------------
+;; 5. bob_render_bvh & bob_render (BVH, shaders, visibility, path tracer, CRC)
+;; ---------------------------------------------------------------------------
+
+(def- test-render ((c (pair i64 i64))) -> (pair i64 i64) !io
+  (let* (;; CRC32 & Adler32 test vectors
+         (tbl (rnd/crc32-table))
+         (v123 (str->u8-vec "123456789"))
+         (c1 (check-b c "render crc32('123456789') == 0xCBF43926"
+               (= (rnd/crc32 tbl v123) 3421780262)))
+         (c2 (check-b c1 "render adler32('123456789') == 0x091E01DE"
+               (= (rnd/adler32 v123) 152961502)))
+         (c3 (check-b c2 "render tone srgb & aces monotonic"
+               (and (near-f (rnd/srgb 0.0) 0.0 1.0e-9)
+                    (near-f (rnd/srgb 1.0) 1.0 1.0e-6)
+                    (f64> (rnd/aces 1.0) (rnd/aces 0.2)))))
+         ;; Visibility: separated 2-part scene
+         (m-a (bop/make-box 1.2 0.8 0.6))
+         (m-b (bop/op-move (bop/make-sphere 0.4 16 8) (bm/v3 1.2 0.0 0.0)))
+         (cam (rnd/make-rendercamera (bm/v3 3.0 -3.0 2.0) (bm/v3 0.5 0.0 0.0) (bm/v3 0.0 0.0 1.0) 40.0 0.0 0.0 t nil))
+         (sc0 (rnd/render-scene-with-camera
+                (rnd/render-scene-with-size (rnd/render-scene-default (vec m-a m-b)) 64 48)
+                cam))
+         (vis (rnd/visibility sc0))
+         (pa (i64-vec-ref (rnd/visibility-pixels vis) 0))
+         (pb (i64-vec-ref (rnd/visibility-pixels vis) 1))
+         (c4 (check-b c3 "render visibility separated 2-part scene"
+               (and (fx= (rnd/visibility-w vis) 64)
+                    (fx= (rnd/visibility-h vis) 48)
+                    (fx> pa 150)
+                    (fx> pb 80)
+                    (bb/opt-is-some (vec-ref (rnd/visibility-bbox vis) 0))
+                    (bb/opt-is-some (vec-ref (rnd/visibility-bbox vis) 1)))))
+         ;; Visibility: occluded sphere behind wall
+         (wall (bop/op-move (bop/make-box 4.0 0.2 4.0) (bm/v3 0.0 -1.0 0.0)))
+         (hid (bop/op-move (bop/make-sphere 0.3 12 6) (bm/v3 0.0 2.0 0.0)))
+         (cam-occ (rnd/make-rendercamera (bm/v3 0.0 -5.0 0.0) (bm/v3 0.0 0.0 0.0) (bm/v3 0.0 0.0 1.0) 40.0 0.0 0.0 t nil))
+         (sc-occ (rnd/render-scene-with-camera
+                   (rnd/render-scene-with-size (rnd/render-scene-default (vec wall hid)) 48 36)
+                   cam-occ))
+         (vis-occ (rnd/visibility sc-occ))
+         (c5 (check-b c4 "render visibility occluded part has 0 pixels"
+               (and (fx> (i64-vec-ref (rnd/visibility-pixels vis-occ) 0) 500)
+                    (fx= (i64-vec-ref (rnd/visibility-pixels vis-occ) 1) 0)
+                    (bb/opt-is-none (vec-ref (rnd/visibility-bbox vis-occ) 1)))))
+         ;; Path-traced render (32x24 spp=2) + PNG encode + decode roundtrip
+         (sc-r (rnd/render-scene-with-spp (rnd/render-scene-with-size sc0 32 24) 2))
+         (img (rnd/render sc-r))
+         (png-r (rnd/encode-render-png img))
+         (c6 (check-b c5 "render 32x24 spp=2 produces RGB image & stats"
+               (and (fx= (rnd/renderimage-w img) 32)
+                    (fx= (rnd/renderimage-h img) 24)
+                    (fx= (u8-vec-len (rnd/renderimage-rgb img)) (fx* (fx* 32 24) 3))
+                    (str-has-prefix (rnd/renderimage-stats img) "render 32x24"))))
+         (c7 (match (buv/decode-png png-r t)
+               ((bb/Some dec)
+                (check-b c6 "render PNG decode roundtrip"
+                  (and (fx= (buv/img-w dec) 32) (fx= (buv/img-h dec) 24))))
+               (bb/None (check-b c6 "render PNG decode roundtrip" nil))))
+         ;; Transparent RGBA render
+         (sc-tr (rnd/render-scene-with-transparent sc-r t))
+         (img-tr (rnd/render sc-tr))
+         (c8 (check-b c7 "render transparent RGBA alpha buffer"
+               (fx= (u8-vec-len (rnd/renderimage-alpha img-tr)) (fx* 32 24)))))
+    c8))
+
+(def xa-cli-main () -> i64 !io
+  (let* ((c0 (cons 0 0))
+         (c1 (test-read-files c0))
+         (c2 (test-rig c1))
+         (c3 (test-uv c2))
+         (c4 (test-export-ex c3))
+         (c5 (test-render c4))
+         (pass (car c5))
+         (fail (cdr c5))
+         (_ (write-stdout (cat "Phase 3/4 unit tests: " (number-to-string pass) " passed, "
+                               (number-to-string fail) " failed\n"))))
+    (if (fx= fail 0) 0 1)))

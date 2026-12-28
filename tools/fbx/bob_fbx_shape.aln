@@ -1,0 +1,425 @@
+;;; bob_fbx_shape.aln -- FBX blend shapes and animated deformation tracks.
+;;; Pure --caps none --strict-types module matching upstream tools/fbx/fbx_shape.rt.
+
+(module bob_fbx_shape
+  (export fbx-max-offsets
+          FbxShape make-fbxshape fbxshape-p fbxshape-name fbxshape-offsets fbxshape-hash
+          FbxTrack make-fbxtrack fbxtrack-p
+          fbxtrack-shapes fbxtrack-frames fbxtrack-changed-skin fbxtrack-held fbxtrack-turned
+          fbx-matches-mesh fbx-mirrored
+          fbx-track-new fbx-track-has-shapes fbx-track-active
+          fbx-track-capture fbx-track-sample fbx-track-skin-sample fbx-track-write)
+
+  (import bob_base :as bb)
+  (import bob_math :as bm)
+  (import bob_mesh :as bms)
+  (import bob_rig :as rig)
+  (import bob_export_core :as bex)
+  (import bob_fbx_bin :as fb)
+  (import bob_fbx_anim :as fa)
+
+  (def fbx-max-offsets () -> i64 16000000)
+
+  (struct FbxShape (name str) (offsets (vec (pair i64 bm/V3))) (hash int))
+
+  (struct FbxTrack
+    (shapes (vec FbxShape))
+    (frames (vec i64))
+    (changed-skin bool)
+    (held bool)
+    (turned bool))
+
+  (def fbx-track-new () -> FbxTrack
+    (make-fbxtrack (vec) (vec) nil nil nil))
+
+  (def fbx-track-has-shapes ((tr FbxTrack)) -> bool
+    (fx> (vec-len (fbxtrack-shapes tr)) 0))
+
+  (def fbx-track-active ((tr FbxTrack)) -> bool
+    (fx> (vec-len (fbxtrack-frames tr)) 0))
+
+  (def- vec-push-i64 ((xs (vec i64)) (v i64)) -> (vec i64)
+    (bb/list-to-vec (reverse (cons v (reverse (bb/vec-to-list xs))))))
+
+  (def- vec-push-shape ((xs (vec FbxShape)) (v FbxShape)) -> (vec FbxShape)
+    (bb/list-to-vec (reverse (cons v (reverse (bb/vec-to-list xs))))))
+
+  (def- face-eq ((a (&vec i64)) (b (&vec i64)) (i i64) (n i64) (rev bool)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((j (if rev (fx- (fx- n 1) i) i)))
+        (if (fx= (vec-ref a i) (vec-ref b j))
+          (face-eq a b (fx+ i 1) n rev)
+          nil))))
+
+  (def- faces-eq ((fa0 (&vec (vec i64))) (fb0 (&vec (vec i64))) (i i64) (n i64) (rev bool)) -> bool
+    (if (fx>= i n)
+      t
+      (let* ((a (vec-ref fa0 i))
+             (b (vec-ref fb0 i))
+             (na (vec-len a)))
+        (if (and (fx= na (vec-len b)) (face-eq a b 0 na rev))
+          (faces-eq fa0 fb0 (fx+ i 1) n rev)
+          nil))))
+
+  (def fbx-matches-mesh ((base bms/Mesh) (target bms/Mesh)) -> bool
+    (let* ((fb0 (bms/mesh-faces base))
+           (ft0 (bms/mesh-faces target)))
+      (and (fx= (bms/mesh-vert-count base) (bms/mesh-vert-count target))
+           (fx= (vec-len fb0) (vec-len ft0))
+           (faces-eq fb0 ft0 0 (vec-len fb0) nil))))
+
+  (def fbx-mirrored ((base bms/Mesh) (target bms/Mesh)) -> bool
+    (let* ((fb0 (bms/mesh-faces base))
+           (ft0 (bms/mesh-faces target)))
+      (and (fx= (bms/mesh-vert-count base) (bms/mesh-vert-count target))
+           (fx= (vec-len fb0) (vec-len ft0))
+           (faces-eq fb0 ft0 0 (vec-len fb0) t))))
+
+  (def- track-repeat ((tr FbxTrack)) -> FbxTrack
+    (let* ((fs (fbxtrack-frames tr))
+           (nf (vec-len fs))
+           (last (if (fx> nf 0) (vec-ref fs (fx- nf 1)) 0)))
+      (make-fbxtrack (fbxtrack-shapes tr) (vec-push-i64 fs last)
+        (fbxtrack-changed-skin tr) (fbxtrack-held tr) (fbxtrack-turned tr))))
+
+  (def- hash-offsets ((ds (&vec (pair i64 bm/V3))) (i i64) (n i64) (h int)) -> int
+    (if (fx>= i n)
+      h
+      (let ((e (vec-ref ds i)))
+        (hash-offsets ds (fx+ i 1) n (rig/mix-v3 (u64-xor h (car e)) (cdr e))))))
+
+  (def- offsets-eq ((a (&vec (pair i64 bm/V3))) (b (&vec (pair i64 bm/V3))) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((ea (vec-ref a i)) (eb (vec-ref b i)))
+        (if (and (fx= (car ea) (car eb))
+                 (f64= (bm/v3-x (cdr ea)) (bm/v3-x (cdr eb)))
+                 (f64= (bm/v3-y (cdr ea)) (bm/v3-y (cdr eb)))
+                 (f64= (bm/v3-z (cdr ea)) (bm/v3-z (cdr eb))))
+          (offsets-eq a b (fx+ i 1) n)
+          nil))))
+
+  (def- find-shape-by-delta ((ss (&vec FbxShape)) (h int) (ds (&vec (pair i64 bm/V3)))
+                             (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      -1
+      (let* ((s (vec-ref ss i))
+             (sd (fbxshape-offsets s)))
+        (if (and (equal (fbxshape-hash s) h)
+                 (fx= (vec-len sd) (vec-len ds))
+                 (offsets-eq sd ds 0 (vec-len ds)))
+          i
+          (find-shape-by-delta ss h ds (fx+ i 1) n)))))
+
+  (def- has-shape-name ((ss (&vec FbxShape)) (name str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) nil)
+      ((equal (fbxshape-name (vec-ref ss i)) name) t)
+      (t (has-shape-name ss name (fx+ i 1) n))))
+
+  (def- track-add ((tr FbxTrack) (name str) (delta (vec (pair i64 bm/V3)))
+                   (animated bool) (limit i64)) -> (bb/Res (tuple FbxTrack i64) str)
+    (let ((nd (vec-len delta)))
+      (if (fx= nd 0)
+        (let ((fs1 (if animated (vec-push-i64 (fbxtrack-frames tr) 0) (fbxtrack-frames tr))))
+          (bb/Ok (vec (make-fbxtrack (fbxtrack-shapes tr) fs1
+                        (fbxtrack-changed-skin tr) (fbxtrack-held tr) (fbxtrack-turned tr))
+                      limit)))
+        (let* ((ss (fbxtrack-shapes tr))
+               (ns (vec-len ss))
+               (h (if animated (hash-offsets delta 0 nd 0) 0))
+               (dup (if animated (find-shape-by-delta ss h delta 0 ns) -1)))
+          (cond
+            ((fx>= dup 0)
+             (bb/Ok (vec (make-fbxtrack ss (vec-push-i64 (fbxtrack-frames tr) (fx+ dup 1))
+                           (fbxtrack-changed-skin tr) (fbxtrack-held tr) (fbxtrack-turned tr))
+                         limit)))
+            ((and (not animated) (has-shape-name ss name 0 ns))
+             (bb/Err (cat "--shape " name ": name already used by the FBX animation")))
+            ((fx> nd limit)
+             (bb/Err "FBX: too many blend shape offsets; reduce frames or mesh resolution"))
+            (t
+             (let* ((ss1 (vec-push-shape ss (make-fbxshape name delta h)))
+                    (fs1 (if animated (vec-push-i64 (fbxtrack-frames tr) (fx+ ns 1)) (fbxtrack-frames tr))))
+               (bb/Ok (vec (make-fbxtrack ss1 fs1
+                             (fbxtrack-changed-skin tr) (fbxtrack-held tr) (fbxtrack-turned tr))
+                           (fx- limit nd))))))))))
+
+  (def- collect-delta ((base-vs (&vec bm/V3)) (now-vs (&vec bm/V3)) (has-bind bool)
+                       (now-bind (bb/Opt rig/Bind)) (i i64) (n i64)
+                       (acc (list (pair i64 bm/V3)))) -> (vec (pair i64 bm/V3))
+    (if (fx>= i n)
+      (bb/list-to-vec (reverse acc))
+      (let* ((p (vec-ref base-vs i))
+             (q (if has-bind
+                  (match now-bind
+                    ((bb/Some b) (rig/rest-pos (vec-ref (rig/bind-rest b) i)))
+                    (bb/None (vec-ref now-vs i)))
+                  (vec-ref now-vs i)))
+             (d (bm/v3-sub q p)))
+        (collect-delta base-vs now-vs has-bind now-bind (fx+ i 1) n
+          (if (f64> (bm/v3-len2 d) 1e-24) (cons (cons i d) acc) acc)))))
+
+  (def fbx-track-capture ((tr FbxTrack) (base bms/Mesh) (now bms/Mesh) (base-has-bind bool)
+                          (now-bind (bb/Opt rig/Bind)) (name str) (animated bool)
+                          (limit i64)) -> (bb/Res (tuple FbxTrack i64) str)
+    (let* ((bvs (bms/mesh-verts base))
+           (nvs (bms/mesh-verts now))
+           (delta (collect-delta bvs nvs base-has-bind now-bind 0 (vec-len bvs) nil)))
+      (track-add tr name delta animated limit)))
+
+  (def- delta-from-moved ((vs (&vec bm/V3)) (m rig/Moved) (i i64) (n i64)
+                          (acc (list (pair i64 bm/V3)))) -> (vec (pair i64 bm/V3))
+    (if (fx>= i n)
+      (bb/list-to-vec (reverse acc))
+      (let* ((p (vec-ref vs i))
+             (d (bm/v3-sub (rig/moved-of m p) p)))
+        (delta-from-moved vs m (fx+ i 1) n
+          (if (f64> (bm/v3-len2 d) 1e-24) (cons (cons i d) acc) acc)))))
+
+  (def- replay-rigid-path ((tr FbxTrack) (vs (&vec bm/V3)) (path (&vec rig/Moved))
+                          (i i64) (n i64) (limit i64)) -> (bb/Res (tuple FbxTrack i64) str)
+    (if (fx>= i n)
+      (bb/Ok (vec tr limit))
+      (let* ((d (delta-from-moved vs (vec-ref path i) 0 (vec-len vs) nil))
+             (nm (cat "frame_" (number-to-string (vec-len (fbxtrack-frames tr))))))
+        (match (track-add tr nm d t limit)
+          ((bb/Err e) (bb/Err e))
+          ((bb/Ok r) (replay-rigid-path (at r 0) vs path (fx+ i 1) n (at r 1)))))))
+
+  (def fbx-track-sample ((tr FbxTrack) (base bms/Mesh) (part (bb/Opt bms/Mesh))
+                         (path (&vec rig/Moved)) (end bool) (limit i64))
+                         -> (bb/Res (tuple FbxTrack (bb/Opt rig/Moved) i64) str)
+    (let* ((match-now
+             (match part
+               (bb/None (bb/None))
+               ((bb/Some m)
+                (if (or (fbx-matches-mesh base m) (fbx-mirrored base m))
+                  (bb/Some m)
+                  (bb/None))))))
+      (match match-now
+        (bb/None
+         (if end
+           (let* ((tr1 (make-fbxtrack (fbxtrack-shapes tr) (fbxtrack-frames tr)
+                         (fbxtrack-changed-skin tr) (or (fbxtrack-held tr) (bb/opt-is-some part))
+                         (fbxtrack-turned tr)))
+                  (tr2 (if (fbx-track-active tr1) (track-repeat tr1) tr1))
+                  (np (vec-len path))
+                  (last (if (fx> np 0) (bb/Some (vec-ref path (fx- np 1))) (bb/None))))
+             (bb/Ok (vec tr2 last limit)))
+           (bb/Ok (vec (fbx-track-new) (bb/None) limit))))
+        ((bb/Some now)
+         (let ((rigid-res
+                 (if (not (fbx-track-active tr))
+                   (rig/motion (bms/mesh-verts base) (bms/mesh-verts now))
+                   (bb/None))))
+           (match rigid-res
+             ((bb/Some m) (bb/Ok (vec tr (bb/Some m) limit)))
+             (bb/None
+              (let ((rep (if (not (fbx-track-active tr))
+                           (replay-rigid-path tr (bms/mesh-verts base) path 0 (vec-len path) limit)
+                           (bb/Ok (vec tr limit)))))
+                (match rep
+                  ((bb/Err e) (bb/Err e))
+                  ((bb/Ok rp)
+                   (let* ((tr1 (at rp 0))
+                          (lim1 (at rp 1))
+                          (turned1 (or (fbxtrack-turned tr1) (not (fbx-matches-mesh base now))))
+                          (tr2 (make-fbxtrack (fbxtrack-shapes tr1) (fbxtrack-frames tr1)
+                                 (fbxtrack-changed-skin tr1) (fbxtrack-held tr1) turned1))
+                          (nm (cat "frame_" (number-to-string (vec-len (fbxtrack-frames tr2))))))
+                     (match (fbx-track-capture tr2 base now nil (bb/None) nm t lim1)
+                       ((bb/Err e) (bb/Err e))
+                       ((bb/Ok cr)
+                        (bb/Ok (vec (at cr 0) (bb/Some (fa/fbx-position (bm/v3-zero))) (at cr 1))))))))))))))))
+
+  (def- share-eq ((a rig/Share) (b rig/Share)) -> bool
+    (and (fx= (rig/share-b0 a) (rig/share-b0 b)) (fx= (rig/share-b1 a) (rig/share-b1 b))
+         (fx= (rig/share-b2 a) (rig/share-b2 b)) (fx= (rig/share-b3 a) (rig/share-b3 b))
+         (f64= (rig/share-w0 a) (rig/share-w0 b)) (f64= (rig/share-w1 a) (rig/share-w1 b))
+         (f64= (rig/share-w2 a) (rig/share-w2 b)) (f64= (rig/share-w3 a) (rig/share-w3 b))))
+
+  (def- skin-weights-differ ((ra (&vec rig/Rest)) (rb (&vec rig/Rest)) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) nil)
+      ((not (share-eq (rig/rest-s (vec-ref ra i)) (rig/rest-s (vec-ref rb i)))) t)
+      (t (skin-weights-differ ra rb (fx+ i 1) n))))
+
+  (def fbx-track-skin-sample ((tr FbxTrack) (base bms/Mesh) (base-bind (bb/Opt rig/Bind))
+                              (part (bb/Opt bms/Mesh)) (now-bind (bb/Opt rig/Bind))
+                              (end bool) (limit i64)) -> (bb/Res (tuple FbxTrack i64) str)
+    (match base-bind
+      (bb/None
+       (let ((tr1 (make-fbxtrack (fbxtrack-shapes tr) (fbxtrack-frames tr)
+                    (or (fbxtrack-changed-skin tr) (not end))
+                    (or (fbxtrack-held tr) (and end (bb/opt-is-some part)))
+                    (fbxtrack-turned tr))))
+         (bb/Ok (vec (track-repeat tr1) limit))))
+      ((bb/Some a)
+       (let ((handled
+               (match part
+                 (bb/None (bb/None))
+                 ((bb/Some now)
+                  (match now-bind
+                    (bb/None (bb/None))
+                    ((bb/Some b)
+                     (let ((na (vec-len (rig/bind-rest a)))
+                           (nb (vec-len (rig/bind-rest b))))
+                       (cond
+                         ((and (equal (rig/bind-key a) (rig/bind-key b)) (fx= na nb))
+                          (bb/Some (bb/Ok (vec (make-fbxtrack (fbxtrack-shapes tr)
+                                                 (vec-push-i64 (fbxtrack-frames tr) 0)
+                                                 (fbxtrack-changed-skin tr) (fbxtrack-held tr)
+                                                 (fbxtrack-turned tr))
+                                               limit))))
+                         ((and (or (fbx-mirrored base now) (fbx-matches-mesh base now))
+                               (fx= nb (bms/mesh-vert-count base))
+                               (rig/rig-alike (rig/bind-rig a) (rig/bind-rig b)))
+                          (let* ((turned (or (fbxtrack-turned tr) (fbx-mirrored base now)))
+                                 (chg (or (fbxtrack-changed-skin tr)
+                                          (skin-weights-differ (rig/bind-rest a) (rig/bind-rest b) 0 nb)))
+                                 (tr1 (make-fbxtrack (fbxtrack-shapes tr) (fbxtrack-frames tr)
+                                        chg (fbxtrack-held tr) turned))
+                                 (nm (cat "frame_" (number-to-string (vec-len (fbxtrack-frames tr1))))))
+                            (bb/Some (fbx-track-capture tr1 base now t (bb/Some b) nm t limit))))
+                         (t (bb/None))))))))))
+         (match handled
+           ((bb/Some r) r)
+           (bb/None
+            (let ((tr1 (make-fbxtrack (fbxtrack-shapes tr) (fbxtrack-frames tr)
+                         (or (fbxtrack-changed-skin tr) (not end))
+                         (or (fbxtrack-held tr) (and end (bb/opt-is-some part)))
+                         (fbxtrack-turned tr))))
+              (bb/Ok (vec (track-repeat tr1) limit)))))))))
+
+  (def- bsearch-offset ((ds (&vec (pair i64 bm/V3))) (key i64) (lo i64) (hi i64)) -> (bb/Opt bm/V3)
+    (if (fx>= lo hi)
+      (bb/None)
+      (let* ((mid (fx+ lo (fxshr (fx- hi lo) 1)))
+             (e (vec-ref ds mid))
+             (k (car e)))
+        (cond
+          ((fx= k key) (bb/Some (cdr e)))
+          ((fx< k key) (bsearch-offset ds key (fx+ mid 1) hi))
+          (t (bsearch-offset ds key lo mid))))))
+
+  (def- sum-fan-offset ((ds (&vec (pair i64 bm/V3))) (ring (&vec i64)) (j i64) (rn i64) (acc bm/V3)) -> bm/V3
+    (if (fx>= j rn)
+      acc
+      (let ((d (match (bsearch-offset ds (vec-ref ring j) 0 (vec-len ds))
+                 ((bb/Some v) v)
+                 (bb/None (bm/v3-zero)))))
+        (sum-fan-offset ds ring (fx+ j 1) rn (bm/v3-add acc d)))))
+
+  (def- collect-fan-offsets ((ds (&vec (pair i64 bm/V3))) (fans (&vec (pair i64 (vec i64))))
+                             (j i64) (fn i64) (acc (list (pair i64 bm/V3)))) -> (vec (pair i64 bm/V3))
+    (if (fx>= j fn)
+      (bb/list-to-vec (reverse acc))
+      (let* ((f0 (vec-ref fans j))
+             (ring (cdr f0))
+             (rn (vec-len ring))
+             (sum (if (fx> rn 0) (sum-fan-offset ds ring 0 rn (bm/v3-zero)) (bm/v3-zero))))
+        (collect-fan-offsets ds fans (fx+ j 1) fn
+          (if (f64> (bm/v3-len2 sum) 0.0)
+            (cons (cons (car f0) (bm/v3-scale sum (f64/ 1.0 (f64 rn)))) acc)
+            acc)))))
+
+  (def- write-offset-idx! ((sb !strbuf) (ds (&vec (pair i64 bm/V3))) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n) sb (write-offset-idx! (fb/sb-u32-le! sb (car (vec-ref ds i))) ds (fx+ i 1) n)))
+
+  (def- check-offset-pts ((f fb/FbxBuf) (ds (&vec (pair i64 bm/V3))) (cm f64) (i i64) (n i64)) -> fb/FbxBuf
+    (if (fx>= i n) f
+      (let ((p (bm/v3-scale (cdr (vec-ref ds i)) cm)))
+        (check-offset-pts (fb/fbx-check-f64 (fb/fbx-check-f64 (fb/fbx-check-f64 f (bm/v3-x p)) (bm/v3-y p)) (bm/v3-z p)) ds cm (fx+ i 1) n))))
+
+  (def- write-offset-pts! ((sb !strbuf) (ds (&vec (pair i64 bm/V3))) (cm f64) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n) sb (write-offset-pts! (fb/sb-point! sb (bm/v3-scale (cdr (vec-ref ds i)) cm)) ds cm (fx+ i 1) n)))
+
+  (def- frames-contains ((fs (&vec i64)) (v i64) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) nil)
+      ((fx= (vec-ref fs i) v) t)
+      (t (frames-contains fs v (fx+ i 1) n))))
+
+  (def- build-shape-keys ((fs (&vec i64)) (at0 i64) (sn i64) (target i64)
+                          (k i64) (on bool) (last-k i64) (acc (list (pair i64 f64)))) -> (vec (pair i64 f64))
+    (if (fx>= k sn)
+      (let* ((end (fx- sn 1))
+             (acc1 (if (and (not (null acc)) (fx< last-k end))
+                     (cons (cons end (if on 100.0 0.0)) acc)
+                     acc)))
+        (bb/list-to-vec (reverse acc1)))
+      (let ((val (fx= (vec-ref fs (fx+ at0 k)) target)))
+        (if (or (fx= k 0) (not (equal val on)))
+          (let* ((acc0 (if (and (fx> k 0) (or (null acc) (fx< last-k (fx- k 1))))
+                         (cons (cons (fx- k 1) (if on 100.0 0.0)) acc)
+                         acc))
+                 (acc1 (cons (cons k (if val 100.0 0.0)) acc0)))
+            (build-shape-keys fs at0 sn target (fx+ k 1) val k acc1))
+          (build-shape-keys fs at0 sn target (fx+ k 1) on last-k acc)))))
+
+  (def- write-shape-clips ((f fb/FbxBuf) (ch i64) (fs (&vec i64)) (target i64)
+                           (spans (&vec bex/GlbClip)) (layers (&vec i64)) (fps i64)
+                           (i i64) (n i64)) -> fb/FbxBuf
+    (if (fx>= i n)
+      f
+      (let ((layer (vec-ref layers i)))
+        (if (fx= layer 0)
+          (write-shape-clips f ch fs target spans layers fps (fx+ i 1) n)
+          (let* ((sp (vec-ref spans i))
+                 (keys (build-shape-keys fs (bex/glbclip-at sp) (bex/glbclip-n sp) target 0 nil -1 nil))
+                 (cn (fa/fbx-curve-node f layer ch "DeformPercent" "DeformPercent" (bm/v3-zero) "d|DeformPercent"))
+                 (f1 (fa/fbx-curve (at cn 1) (at cn 0) 0 "d|DeformPercent" 0.0 keys fps)))
+            (write-shape-clips f1 ch fs target spans layers fps (fx+ i 1) n))))))
+
+  (def- write-shapes-loop ((f fb/FbxBuf) (deformer i64) (tr FbxTrack) (cm f64)
+                           (spans (&vec bex/GlbClip)) (layers (&vec i64)) (fps i64)
+                           (fans (&vec (pair i64 (vec i64)))) (i i64) (n i64)) -> fb/FbxBuf
+    (if (fx>= i n)
+      f
+      (let* ((sh (vec-ref (fbxtrack-shapes tr) i))
+             (nm (fbxshape-name sh))
+             (ds (fbxshape-offsets sh))
+             (extra (collect-fan-offsets ds fans 0 (vec-len fans) nil))
+             (rc (fb/fbx-reserve f))
+             (ch (at rc 1))
+             (cob (fb/fbx-object (at rc 0) "Deformer" ch nm "BlendShapeChannel"))
+             (co1 (fb/fbx-integer (at cob 1) "Version" 100))
+             (pbg (fb/fbx-begin co1 "Properties70"))
+             (pr (fb/fbx-property (at pbg 1) "DeformPercent" "Number" "" "A"))
+             (pe (fb/fbx-end (fb/fbx-leaf (fb/fbx-double (at pr 1) 0.0) (at pr 0) 1 5) (at pbg 0)))
+             (co2 (fb/fbx-number pe "DeformPercent" 0.0))
+             (fw (fb/fbx-array-begin co2 "FullWeights" 100 1))
+             (co3 (fb/fbx-end (fb/fbx-array-finish (at fw 1) (at fw 0) "FullWeights" (fb/sb-f64! (strbuf-new 8) 100.0)) (at cob 0)))
+             (cst0 (fb/fbx-link co3 ch deformer ""))
+             (rid (fb/fbx-reserve cst0))
+             (gid (at rid 1))
+             (gob (fb/fbx-object (at rid 0) "Geometry" gid nm "Shape"))
+             (go1 (fb/fbx-integer (at gob 1) "Version" 100))
+             (ntot (fx+ (vec-len ds) (vec-len extra)))
+             (ia (fb/fbx-array-begin go1 "Indexes" 105 ntot))
+             ((isb !strbuf) (write-offset-idx! (write-offset-idx! (strbuf-new (fx* ntot 4)) ds 0 (vec-len ds)) extra 0 (vec-len extra)))
+             (go2 (fb/fbx-array-finish (at ia 1) (at ia 0) "Indexes" isb))
+             (go2c (check-offset-pts (check-offset-pts go2 ds cm 0 (vec-len ds)) extra cm 0 (vec-len extra)))
+             (va (fb/fbx-array-begin go2c "Vertices" 100 (fx* ntot 3)))
+             ((vsb !strbuf) (write-offset-pts! (write-offset-pts! (strbuf-new (fx* ntot 24)) ds cm 0 (vec-len ds)) extra cm 0 (vec-len extra)))
+             (go3 (fb/fbx-end (fb/fbx-array-finish (at va 1) (at va 0) "Vertices" vsb) (at gob 0)))
+             (gst0 (fb/fbx-link go3 gid ch ""))
+             (fs (fbxtrack-frames tr))
+             (fnext (if (frames-contains fs (fx+ i 1) 0 (vec-len fs))
+                      (write-shape-clips gst0 ch fs (fx+ i 1) spans layers fps 0 (vec-len spans))
+                      gst0)))
+        (write-shapes-loop fnext deformer tr cm spans layers fps fans (fx+ i 1) n))))
+
+  (def fbx-track-write ((f fb/FbxBuf) (tr FbxTrack) (geo i64) (cm f64)
+                        (spans (&vec bex/GlbClip)) (layers (&vec i64)) (fps i64)
+                        (fans (&vec (pair i64 (vec i64))))) -> fb/FbxBuf
+    (let ((ns (vec-len (fbxtrack-shapes tr))))
+      (if (fx= ns 0)
+        f
+        (let* ((rd (fb/fbx-reserve f))
+               (def-id (at rd 1))
+               (ob (fb/fbx-object (at rd 0) "Deformer" def-id "Shapes" "BlendShape"))
+               (f1 (fb/fbx-link (fb/fbx-end (fb/fbx-integer (at ob 1) "Version" 100) (at ob 0)) def-id geo "")))
+          (write-shapes-loop f1 def-id tr cm spans layers fps fans 0 ns))))))

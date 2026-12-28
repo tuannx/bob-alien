@@ -1,0 +1,2525 @@
+;;; redteam_suite.aln -- Pure native Alien port of tests/redteam_suite.py.
+;;; Adversarial red-team test suite (ALL 477 cases) for bob-alien vs bob-v1.3 / bob-v1.3.1.
+;;; Zero Python dependencies. Uses Alien stdlib json, sh, crypto_hash, deflate, png_zlib.
+
+(import json :as json)
+(import sh :as sh)
+(import crypto_hash :as ch)
+(import deflate :as dfl)
+(import png_zlib :as pz)
+(import result :as res)
+
+(type JV dyn)
+
+(def- (jv-cast a b) ((x a)) -> b
+  (let ((k__ 1)) (vec-ref (vec 0 x) k__)))
+
+;; --------------------------------------------------------------------------
+;; Numeric / string / byte helpers (self-contained, zero src/ deps)
+;; --------------------------------------------------------------------------
+
+(def- pi-f64 () -> f64 3.141592653589793)
+(def- tau-f64 () -> f64 6.283185307179586)
+
+(def- f64-neg ((x f64)) -> f64 (f64- 0.0 x))
+(def- f64-abs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+(def- f64-finite-p ((x f64)) -> bool (and (f64= x x) (f64= (f64- x x) 0.0)))
+(def- f64-max ((a f64) (b f64)) -> f64 (if (f64> a b) a b))
+(def- f64<= ((a f64) (b f64)) -> bool (or (f64< a b) (f64= a b)))
+
+(def- i64-max ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+(def- i64-abs ((x i64)) -> i64 (if (fx< x 0) (fx- 0 x) x))
+
+(def- i64-div ((a i64) (b i64)) -> i64
+  (if (fx= b 0) 0 (let ((q (/ a b))) (if (fixnump q) (jv-cast q) 0))))
+
+(def- i64-mod ((a i64) (b i64)) -> i64
+  (if (fx= b 0) 0 (fx- a (fx* (i64-div a b) b))))
+
+(def- wrap-tau ((x f64)) -> f64
+  (let* ((t0 (tau-f64))
+         (q (f64/ x t0))
+         (n (if (f64>= q 0.0) (f64 (f64->int q)) (f64- (f64 (f64->int (f64- 0.0 q))) 1.0)))
+         (r (f64- x (f64* n t0))))
+    (cond
+      ((f64>= r (pi-f64)) (f64- r t0))
+      ((f64< r (f64-neg (pi-f64))) (f64+ r t0))
+      (t r))))
+
+(def- f64>= ((a f64) (b f64)) -> bool (or (f64> a b) (f64= a b)))
+
+(def- sin-loop ((x2 f64) (term f64) (k i64) (acc f64)) -> f64
+  (if (fx>= k 14)
+    acc
+    (let* ((d (f64 (fx* (fx* 2 k) (fx+ (fx* 2 k) 1))))
+           (nt (f64-neg (f64/ (f64* term x2) d))))
+      (sin-loop x2 nt (fx+ k 1) (f64+ acc nt)))))
+
+(def- cos-loop ((x2 f64) (term f64) (k i64) (acc f64)) -> f64
+  (if (fx>= k 14)
+    acc
+    (let* ((d (f64 (fx* (fx- (fx* 2 k) 1) (fx* 2 k))))
+           (nt (f64-neg (f64/ (f64* term x2) d))))
+      (cos-loop x2 nt (fx+ k 1) (f64+ acc nt)))))
+
+(def- sin-f64 ((x f64)) -> f64
+  (let ((r (wrap-tau x)))
+    (sin-loop (f64* r r) r 1 r)))
+
+(def- cos-f64 ((x f64)) -> f64
+  (let ((r (wrap-tau x)))
+    (cos-loop (f64* r r) 1.0 1 1.0)))
+
+(def- pow10-i64 ((n i64) (acc i64)) -> i64
+  (if (fx<= n 0) acc (pow10-i64 (fx- n 1) (fx* acc 10))))
+
+(def- pad-zeros-left ((s str) (w i64)) -> str
+  (if (fx>= (len s) w) s (pad-zeros-left (cat "0" s) w)))
+
+(def- fmt-fixed ((x f64) (dp i64)) -> str
+  (let* ((neg (f64< x 0.0))
+         (ax (if neg (f64-neg x) x))
+         (sc (pow10-i64 dp 1))
+         (scaled (f64+ (f64* ax (f64 sc)) 0.5))
+         (iv (f64->int scaled))
+         (ip (i64-div iv sc))
+         (fp (i64-mod iv sc))
+         (pfx (if (and neg (fx> iv 0)) "-" "")))
+    (if (fx<= dp 0)
+      (cat pfx (number-to-string ip))
+      (cat pfx (number-to-string ip) "." (pad-zeros-left (number-to-string fp) dp)))))
+
+(def- ws-byte-p ((c i64)) -> bool
+  (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13) (fx= c 11) (fx= c 12)))
+
+(def- ascii-lower-b ((c i64)) -> i64
+  (if (and (fx>= c 65) (fx<= c 90)) (fx+ c 32) c))
+
+(def- str-lower-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (str-lower-loop s (fx+ i 1) n (strbuf-push-byte! sb (ascii-lower-b (byte s i))))))
+
+(def- str-lower ((s str)) -> str
+  (str-lower-loop s 0 (len s) (strbuf-new (len s))))
+
+(def- trim-s0 ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (ws-byte-p (byte s i))) (trim-s0 s (fx+ i 1) n) i))
+
+(def- trim-s1 ((s str) (i i64)) -> i64
+  (if (and (fx> i 0) (ws-byte-p (byte s (fx- i 1)))) (trim-s1 s (fx- i 1)) i))
+
+(def- trim-s ((s str)) -> str
+  (let* ((n (len s)) (a (trim-s0 s 0 n)) (b (trim-s1 s n)))
+    (if (fx<= b a) "" (sub s a b))))
+
+(def- str-find-from ((hay str) (needle str) (pos i64)) -> i64
+  (let ((hn (len hay)) (nn (len needle)))
+    (cond
+      ((fx= nn 0) pos)
+      ((fx> (fx+ pos nn) hn) -1)
+      ((equal (sub hay pos (fx+ pos nn)) needle) pos)
+      (t (str-find-from hay needle (fx+ pos 1))))))
+
+(def- str-contains-p ((hay str) (needle str)) -> bool
+  (fx>= (str-find-from hay needle 0) 0))
+
+(def- str-starts-p ((s str) (pfx str)) -> bool
+  (let ((n (len s)) (m (len pfx)))
+    (and (fx>= n m) (equal (sub s 0 m) pfx))))
+
+(def- str-find-byte ((s str) (b i64) (pos i64) (n i64)) -> i64
+  (cond
+    ((fx>= pos n) -1)
+    ((fx= (byte s pos) b) pos)
+    (t (str-find-byte s b (fx+ pos 1) n))))
+
+(def- str-slice-trunc ((s str) (max-n i64)) -> str
+  (if (fx<= (len s) max-n) s (sub s 0 max-n)))
+
+(def- repeat-str-loop ((unit str) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0)
+    (strbuf-to-str sb)
+    (repeat-str-loop unit (fx- n 1) (strbuf-push-str! sb unit))))
+
+(def- repeat-str ((unit str) (n i64)) -> str
+  (repeat-str-loop unit n (strbuf-new (fx* (len unit) (i64-max n 0)))))
+
+(def- repeat-byte-loop ((b i64) (n i64) (sb !strbuf)) -> !strbuf
+  (if (fx<= n 0) sb (repeat-byte-loop b (fx- n 1) (strbuf-push-byte! sb b))))
+
+(def- repeat-byte ((b i64) (n i64)) -> str
+  (strbuf-to-str (repeat-byte-loop b n (strbuf-new (i64-max n 0)))))
+
+(def- lcg-bytes-loop ((i i64) (n i64) (mul i64) (add i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (lcg-bytes-loop (fx+ i 1) n mul add (strbuf-push-byte! sb (fxand (fx+ (fx* i mul) add) 255)))))
+
+(def- lcg-bytes ((n i64) (mul i64) (add i64)) -> str
+  (lcg-bytes-loop 0 n mul add (strbuf-new n)))
+
+(def- hex-nib ((v i64)) -> i64
+  (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
+
+(def- bytes-to-hex-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let* ((b (byte s i))
+           ((s1 !strbuf) (strbuf-push-byte! sb (hex-nib (fxshr b 4))))
+           ((s2 !strbuf) (strbuf-push-byte! s1 (hex-nib (fxand b 15)))))
+      (bytes-to-hex-loop s (fx+ i 1) n s2))))
+
+(def- bytes-to-hex ((s str)) -> str
+  (bytes-to-hex-loop s 0 (len s) (strbuf-new (fx* (len s) 2))))
+
+(def- split-byte-loop ((s str) (sep i64) (i i64) (st i64) (n i64) (acc (list str))) -> (list str)
+  (cond
+    ((fx>= i n) (reverse (cons (sub s st n) acc)))
+    ((fx= (byte s i) sep) (split-byte-loop s sep (fx+ i 1) (fx+ i 1) n (cons (sub s st i) acc)))
+    (t (split-byte-loop s sep (fx+ i 1) st n acc))))
+
+(def- split-lines ((s str)) -> (list str)
+  (if (fx= (len s) 0) nil (split-byte-loop s 10 0 0 (len s) nil)))
+
+(def- join-strs-loop ((xs (list str)) (sep str) (first bool) (sb !strbuf)) -> str
+  (if (null xs)
+    (strbuf-to-str sb)
+    (let* (((s1 !strbuf) (if first sb (strbuf-push-str! sb sep)))
+           ((s2 !strbuf) (strbuf-push-str! s1 (car xs))))
+      (join-strs-loop (cdr xs) sep nil s2))))
+
+(def- join-strs ((xs (list str)) (sep str)) -> str
+  (join-strs-loop xs sep t (strbuf-new 64)))
+
+(def- take-strs ((xs (list str)) (k i64) (acc (list str))) -> (list str)
+  (if (or (null xs) (fx<= k 0)) (reverse acc) (take-strs (cdr xs) (fx- k 1) (cons (car xs) acc))))
+
+(def- str-lt-loop ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool
+  (cond
+    ((fx>= i na) (fx< na nb))
+    ((fx>= i nb) nil)
+    ((fx= (byte a i) (byte b i)) (str-lt-loop a b (fx+ i 1) na nb))
+    (t (fx< (byte a i) (byte b i)))))
+
+(def- str-list-sorted-insert ((x str) (xs (list str))) -> (list str)
+  (cond
+    ((null xs) (list x))
+    ((str-lt-loop x (car xs) 0 (len x) (len (car xs))) (cons x xs))
+    (t (cons (car xs) (str-list-sorted-insert x (cdr xs))))))
+
+(def- sort-str-list ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs) acc (sort-str-list (cdr xs) (str-list-sorted-insert (car xs) acc))))
+
+(def- str-list-eq ((a (list str)) (b (list str))) -> bool
+  (cond
+    ((and (null a) (null b)) t)
+    ((or (null a) (null b)) nil)
+    ((not (equal (car a) (car b))) nil)
+    (t (str-list-eq (cdr a) (cdr b)))))
+
+(def- str-list-mem ((x str) (xs (list str))) -> bool
+  (cond
+    ((null xs) nil)
+    ((equal x (car xs)) t)
+    (t (str-list-mem x (cdr xs)))))
+
+(def- str-list-intersect ((a (list str)) (b (list str)) (acc (list str))) -> (list str)
+  (cond
+    ((null a) (reverse acc))
+    ((str-list-mem (car a) b) (str-list-intersect (cdr a) b (cons (car a) acc)))
+    (t (str-list-intersect (cdr a) b acc))))
+
+(def- write-out ((s str)) -> i64 !io
+  (sys-fd-write-bytes 1 s 0 (len s)))
+
+(def- read-bytes-opt ((path str)) -> (pair bool str) (!fs-ro !try)
+  (let ((tr (xa-try (lambda () -> str (read-file path)))))
+    (if (eq (at tr 0) 'ok) (cons t (at tr 1)) (cons nil ""))))
+
+(def- write-bytes-ok ((path str) (data str)) -> bool (!fs !try)
+  (let ((tr (xa-try (lambda () -> bool (bytes-write-file data path 420)))))
+    (and (eq (at tr 0) 'ok) (at tr 1))))
+
+(def- file-size-opt ((path str)) -> i64 (!fs-ro !try)
+  (let ((r (read-bytes-opt path))) (if (car r) (len (cdr r)) -1)))
+
+(def- sha256-file ((path str)) -> (pair bool str) (!fs-ro !try)
+  (let ((r (read-bytes-opt path)))
+    (if (car r)
+      (cons t (bytes-to-hex (ch/digest (cdr r))))
+      (cons nil ""))))
+
+(def- parse-uint-loop ((s str) (i i64) (n i64) (acc i64) (saw bool)) -> (pair bool i64)
+  (if (fx>= i n)
+    (cons saw acc)
+    (let ((c (byte s i)))
+      (if (and (fx>= c 48) (fx<= c 57))
+        (parse-uint-loop s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)) t)
+        (cons nil 0)))))
+
+(def- parse-i64-def ((s str) (dflt i64)) -> i64
+  (let* ((t0 (trim-s s))
+         (pr (parse-uint-loop t0 0 (len t0) 0 nil)))
+    (if (car pr) (cdr pr) dflt)))
+
+(def- parse-f64-frac-loop ((s str) (i i64) (n i64) (val f64) (sc f64) (saw bool)) -> (tuple bool f64 i64)
+  (if (fx>= i n)
+    (vec saw val i)
+    (let ((c (byte s i)))
+      (if (and (fx>= c 48) (fx<= c 57))
+        (let ((ns (f64* sc 0.1)))
+          (parse-f64-frac-loop s (fx+ i 1) n (f64+ val (f64* (f64 (fx- c 48)) ns)) ns t))
+        (vec nil 0.0 i)))))
+
+(def- parse-f64-int-loop ((s str) (i i64) (n i64) (val f64) (saw bool)) -> (tuple bool f64 i64)
+  (if (fx>= i n)
+    (vec saw val i)
+    (let ((c (byte s i)))
+      (cond
+        ((and (fx>= c 48) (fx<= c 57))
+         (parse-f64-int-loop s (fx+ i 1) n (f64+ (f64* val 10.0) (f64 (fx- c 48))) t))
+        ((fx= c 46) (vec saw val i))
+        (t (vec nil 0.0 i))))))
+
+(def- parse-pos-f64-def ((s str) (dflt f64)) -> f64
+  (let* ((t0 (trim-s s)) (n (len t0)))
+    (if (fx= n 0)
+      dflt
+      (let* ((ri (parse-f64-int-loop t0 0 n 0.0 nil))
+             (i1 (at ri 2))
+             (rf (if (and (fx< i1 n) (fx= (byte t0 i1) 46))
+                   (parse-f64-frac-loop t0 (fx+ i1 1) n (at ri 1) 1.0 (at ri 0))
+                   ri)))
+        (if (and (at rf 0) (f64> (at rf 1) 0.0)) (at rf 1) dflt)))))
+
+;; --------------------------------------------------------------------------
+;; Binary little/big-endian packers & readers
+;; --------------------------------------------------------------------------
+
+(def- read-u16-le ((s str) (off i64)) -> i64
+  (fxor (byte s off) (fxshl (byte s (fx+ off 1)) 8)))
+
+(def- read-u32-le ((s str) (off i64)) -> i64
+  (fxand (bytes-u32-at s off) 4294967295))
+
+(def- read-u32-be ((s str) (off i64)) -> i64
+  (fxor (fxshl (byte s off) 24)
+        (fxor (fxshl (byte s (fx+ off 1)) 16)
+              (fxor (fxshl (byte s (fx+ off 2)) 8)
+                    (byte s (fx+ off 3))))))
+
+(def- push-u32-be! ((sb !strbuf) (v i64)) -> !strbuf
+  (let* (((s1 !strbuf) (strbuf-push-byte! sb (fxand (fxshr v 24) 255)))
+         ((s2 !strbuf) (strbuf-push-byte! s1 (fxand (fxshr v 16) 255)))
+         ((s3 !strbuf) (strbuf-push-byte! s2 (fxand (fxshr v 8) 255))))
+    (strbuf-push-byte! s3 (fxand v 255))))
+
+(def- push-u16-le! ((sb !strbuf) (v i64)) -> !strbuf
+  (strbuf-push-u16! sb (fxand v 65535)))
+
+(def- push-u32-le! ((sb !strbuf) (v i64)) -> !strbuf
+  (strbuf-push-u32! sb (fxand v 4294967295)))
+
+(def- push-f32-le! ((sb !strbuf) (x f64)) -> !strbuf
+  (strbuf-push-f32! sb x))
+
+(def- push-f32-list! ((sb !strbuf) (xs (list f64))) -> !strbuf
+  (if (null xs) sb (push-f32-list! (push-f32-le! sb (car xs)) (cdr xs))))
+
+(def- crc32-bytes ((s str)) -> i64
+  (fxand (pz/crc32-range 0 s 0 (len s)) 4294967295))
+
+(def- crc32-upd ((crc i64) (s str)) -> i64
+  (fxand (pz/crc32-range crc s 0 (len s)) 4294967295))
+
+;; --------------------------------------------------------------------------
+;; JSON dynamic helpers & strict equality
+;; --------------------------------------------------------------------------
+
+(def- (jv-has a) ((m a) (k str)) -> bool
+  (and (mapp m) (map-has (jv-cast m) k)))
+
+(def- (jv-get a) ((m a) (k str)) -> JV
+  (map-get (jv-cast m) k))
+
+(def- jv-empty () -> JV
+  (jv-cast (make-map)))
+
+(def- (jv-str a) ((m a) (k str) (dflt str)) -> str
+  (if (jv-has m k) (let ((v (jv-get m k))) (if (stringp v) (jv-cast v) dflt)) dflt))
+
+(def- (jv-vec a) ((m a) (k str)) -> (vec JV)
+  (if (and (jv-has m k) (vecp (jv-get m k))) (jv-cast (jv-get m k)) (vec)))
+
+(def- (jv-map a) ((m a) (k str)) -> JV
+  (if (and (jv-has m k) (mapp (jv-get m k))) (jv-get m k) (jv-empty)))
+
+(def- (jv-is-true a) ((v a)) -> bool (json/json-true-p v))
+(def- (jv-is-false a) ((v a)) -> bool (json/json-false-p v))
+
+(def- parse-any-f64-def ((s str) (dflt f64)) -> f64
+  (let* ((t0 (trim-s s)) (n (len t0)))
+    (if (fx= n 0)
+      dflt
+      (let* ((neg (fx= (byte t0 0) 45))
+             (i0 (if (or neg (fx= (byte t0 0) 43)) 1 0))
+             (ri (parse-f64-int-loop t0 i0 n 0.0 nil))
+             (i1 (at ri 2))
+             (rf (if (and (fx< i1 n) (fx= (byte t0 i1) 46))
+                   (parse-f64-frac-loop t0 (fx+ i1 1) n (at ri 1) 1.0 (at ri 0))
+                   ri)))
+        (if (not (at rf 0))
+          dflt
+          (let ((v (if neg (f64-neg (at rf 1)) (at rf 1))))
+            (if (f64-finite-p v) v dflt)))))))
+
+(def- (jv-is-num a) ((v a)) -> bool (or (fixnump v) (f64p v) (numberp v)))
+
+(def- (jv-to-f64 a) ((v a) (dflt f64)) -> f64
+  (cond
+    ((f64p v) (jv-cast v))
+    ((fixnump v) (f64 (jv-cast v)))
+    ((numberp v) (parse-any-f64-def (json/stringify v) dflt))
+    (t dflt)))
+
+(def- (jv-get-i64 a) ((m a) (k str) (dflt i64)) -> i64
+  (if (jv-has m k) (let ((v (jv-get m k))) (if (fixnump v) (jv-cast v) dflt)) dflt))
+
+(def- (jv-repr a) ((v a)) -> str
+  (cond
+    ((json/json-null-p v) "None")
+    ((json/json-true-p v) "True")
+    ((json/json-false-p v) "False")
+    ((stringp v) (cat "'" (jv-cast v) "'"))
+    (t (json/stringify v))))
+
+(def- jv-vec-eq ((a (&vec JV)) (b (&vec JV)) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (jv-eq (vec-ref a i) (vec-ref b i))) nil)
+    (t (jv-vec-eq a b (fx+ i 1) n))))
+
+(def- jv-map-eq-keys ((ks (list str)) (a JV) (b JV)) -> bool
+  (if (null ks)
+    t
+    (let ((k (car ks)))
+      (if (and (jv-has b k) (jv-eq (jv-get a k) (jv-get b k)))
+        (jv-map-eq-keys (cdr ks) a b)
+        nil))))
+
+(def- (jv-eq a b) ((x a) (y b)) -> bool
+  (cond
+    ((json/json-null-p x) (json/json-null-p y))
+    ((json/json-true-p x) (json/json-true-p y))
+    ((json/json-false-p x) (json/json-false-p y))
+    ((stringp x) (and (stringp y) (equal (jv-cast x) (jv-cast y))))
+    ((fixnump x)
+     (cond
+       ((fixnump y) (fx= (jv-cast x) (jv-cast y)))
+       ((f64p y) (f64= (f64 (jv-cast x)) (jv-cast y)))
+       (t nil)))
+    ((f64p x)
+     (cond
+       ((f64p y) (f64= (jv-cast x) (jv-cast y)))
+       ((fixnump y) (f64= (jv-cast x) (f64 (jv-cast y))))
+       (t nil)))
+    ((vecp x)
+     (if (not (vecp y))
+       nil
+       (let ((vx (jv-cast x)) (vy (jv-cast y)))
+         (and (fx= (vec-len vx) (vec-len vy)) (jv-vec-eq vx vy 0 (vec-len vx))))))
+    ((mapp x)
+     (if (not (mapp y))
+       nil
+       (let ((kx (map-keys (jv-cast x))) (ky (map-keys (jv-cast y))))
+         (and (fx= (length kx) (length ky)) (jv-map-eq-keys kx (jv-cast x) (jv-cast y))))))
+    (t (equal x y))))
+
+(def- jv-map-del ((m JV) (k str)) -> JV
+  (if (mapp m) (jv-cast (map-del (jv-cast m) k)) m))
+
+(def- strict-json-parse ((text str)) -> (pair bool JV)
+  (let ((s (trim-s text)))
+    (if (fx= (len s) 0)
+      (cons nil (jv-cast "empty JSON"))
+      (let ((pr (json/parse s)))
+        (if (car pr)
+          (cons t (cdr pr))
+          (cons nil (jv-cast (cdr pr))))))))
+
+;; --------------------------------------------------------------------------
+;; Process runner (timeout -k 2 <secs>, signal/panic detection, VmHWM RSS)
+;; --------------------------------------------------------------------------
+
+(def- panic-markers () -> (list str)
+  (list "LispError:" "Backtrace:" "Segmentation fault" "Aborted" "Bus error"
+        "Floating point exception" "stack overflow" "Stack overflow"
+        "fatal error" "FATAL:" "panic:" "PANIC" "Assertion failed" "core dumped"))
+
+(def- find-line-with ((text str) (needle str)) -> str
+  (find-line-with-loop (split-lines text) needle))
+
+(def- find-line-with-loop ((ls (list str)) (needle str)) -> str
+  (cond
+    ((null ls) needle)
+    ((str-contains-p (car ls) needle) (str-slice-trunc (trim-s (car ls)) 220))
+    (t (find-line-with-loop (cdr ls) needle))))
+
+(def- detect-panic-loop ((combined str) (ms (list str))) -> str
+  (cond
+    ((null ms) "")
+    ((str-contains-p combined (car ms)) (find-line-with combined (car ms)))
+    (t (detect-panic-loop combined (cdr ms)))))
+
+(def- detect-panic ((out str) (err str)) -> str
+  (detect-panic-loop (cat err "\n" out) (panic-markers)))
+
+(def- sig-name ((rc i64)) -> str
+  (cond
+    ((fx= rc 124) "TIMEOUT")
+    ((fx= rc 137) "SIGKILL")
+    ((fx= rc 139) "SIGSEGV")
+    ((fx= rc 134) "SIGABRT")
+    ((fx= rc 136) "SIGFPE")
+    ((fx= rc 135) "SIGBUS")
+    ((fx= rc 143) "SIGTERM")
+    ((fx> rc 128) (cat "EXIT_" (number-to-string rc)))
+    (t "")))
+
+(def- opt-argv ((xs (list str))) -> (list (? str))
+  (if (null xs) nil (cons (car xs) (opt-argv (cdr xs)))))
+
+(def- rss-sh-script () -> str
+  (cat "rf=\"$1\"; shift; "
+       "trap 'kill -TERM \"$p\" 2>/dev/null; wait \"$p\" 2>/dev/null; exit 124' TERM; "
+       "\"$@\" & p=$!; m=0; i=0; "
+       "while kill -0 \"$p\" 2>/dev/null; do "
+       "if [ -r \"/proc/$p/status\" ]; then "
+       "while read -r k v _; do "
+       "if [ \"$k\" = \"VmHWM:\" ]; then "
+       "[ \"${v:-0}\" -gt \"$m\" ] 2>/dev/null && m=\"$v\"; break; fi; "
+       "done < \"/proc/$p/status\" 2>/dev/null; fi; "
+       "i=$((i+1)); [ \"$i\" -gt 2 ] && sleep 0.01; done; "
+       "wait \"$p\"; rc=$?; printf '%s' \"$m\" > \"$rf\"; exit \"$rc\""))
+
+(struct RunRes
+  (rc i64)
+  (out str)
+  (err str)
+  (elapsed-ms i64)
+  (max-rss-kb i64)
+  (timed-out bool)
+  (signal str)
+  (panic str))
+
+(def- run-monitored ((cmd (list str)) (timeout-s f64) (gnu-time str) (rss-file str)) -> RunRes (!io !fs !exec !try)
+  (let* ((t-str (fmt-fixed (f64-max timeout-s 1.0) 1))
+         (full-cmd
+           (if (fx> (len gnu-time) 0)
+             (cons "/usr/bin/timeout"
+                   (cons "-k" (cons "2" (cons "--" (cons t-str
+                         (cons gnu-time (cons "-q" (cons "-f" (cons "%M"
+                               (cons "-o" (cons rss-file (cons "--" (opt-argv cmd)))))))))))))
+             (cons "/usr/bin/timeout"
+                   (cons "-k" (cons "2" (cons "--" (cons t-str
+                         (cons "/bin/sh" (cons "-c" (cons (rss-sh-script) (cons "_" (cons rss-file (opt-argv cmd)))))))))))))
+         (t0 (sys-time-ns))
+         (res (sh/exec-cmd full-cmd nil))
+         (t1 (sys-time-ns))
+         (dt (if (> t1 t0) (/ (- t1 t0) 1000000) 0))
+         (rc (at res 0))
+         (out (at res 1))
+         (err (at res 2))
+         (rraw (read-bytes-opt rss-file))
+         (rss-kb (if (car rraw) (parse-i64-def (cdr rraw) 0) 0))
+         (_u (sys-unlink rss-file))
+         (timed (or (fx= rc 124) (fx= rc 137)))
+         (sn (if timed "TIMEOUT" (sig-name rc)))
+         (pan (detect-panic out err)))
+    (make-runres rc out err (if (fixnump dt) (jv-cast dt) 0) rss-kb timed sn pan)))
+
+;; --------------------------------------------------------------------------
+;; Strict geometry, PNG, GIF, Y4M, GLB validators
+;; --------------------------------------------------------------------------
+
+(def- approx ((a f64) (b f64) (rel f64) (abs-tol f64)) -> bool
+  (if (or (not (f64-finite-p a)) (not (f64-finite-p b)))
+    nil
+    (let* ((d (f64-abs (f64- a b)))
+           (lim (f64-max abs-tol (f64* rel (f64-max (f64-abs a) (f64-abs b))))))
+      (f64<= d lim))))
+
+(def- jv-approx ((ra JV) (ga JV) (rel f64) (abs-tol f64)) -> bool
+  (cond
+    ((and (json/json-null-p ra) (json/json-null-p ga)) t)
+    ((or (json/json-null-p ra) (json/json-null-p ga)) nil)
+    ((and (jv-is-num ra) (jv-is-num ga))
+     (approx (jv-to-f64 ra 0.0) (jv-to-f64 ga 0.0) rel abs-tol))
+    (t nil)))
+
+(def- cmp-int-fields ((pname str) (rp JV) (gp JV) (keys (list str)) (diffs (list str))) -> (list str)
+  (if (null keys)
+    diffs
+    (let ((k (car keys)))
+      (if (not (jv-has rp k))
+        (cmp-int-fields pname rp gp (cdr keys) diffs)
+        (let ((rv (jv-get rp k)) (gv (if (jv-has gp k) (jv-get gp k) (json/json-null))))
+          (if (jv-eq rv gv)
+            (cmp-int-fields pname rp gp (cdr keys) diffs)
+            (cmp-int-fields pname rp gp (cdr keys)
+                            (cons (cat pname "." k ": ref=" (jv-repr rv) " got=" (jv-repr gv)) diffs))))))))
+
+(def- cmp-bbox-elems ((pname str) (k str) (rb (&vec JV)) (gb (&vec JV)) (i i64) (n i64)
+                      (rel f64) (abs-tol f64) (diffs (list str))) -> (list str)
+  (if (fx>= i n)
+    diffs
+    (let ((rv (vec-ref rb i)) (gv (vec-ref gb i)))
+      (if (jv-approx rv gv rel abs-tol)
+        (cmp-bbox-elems pname k rb gb (fx+ i 1) n rel abs-tol diffs)
+        (cmp-bbox-elems pname k rb gb (fx+ i 1) n rel abs-tol
+                        (cons (cat pname "." k "[" (number-to-string i) "]: ref=" (jv-repr rv) " got=" (jv-repr gv)) diffs))))))
+
+(def- cmp-bbox-fields ((pname str) (rp JV) (gp JV) (keys (list str))
+                       (rel f64) (abs-tol f64) (diffs (list str))) -> (list str)
+  (if (null keys)
+    diffs
+    (let ((k (car keys)))
+      (if (not (jv-has rp k))
+        (cmp-bbox-fields pname rp gp (cdr keys) rel abs-tol diffs)
+        (let ((rb (jv-vec rp k)) (gv (if (jv-has gp k) (jv-get gp k) (json/json-null))))
+          (if (or (not (vecp gv)) (not (fx= (vec-len rb) (vec-len (jv-cast gv)))))
+            (cmp-bbox-fields pname rp gp (cdr keys) rel abs-tol
+                             (cons (cat pname "." k ": ref=" (jv-repr (jv-get rp k)) " got=" (jv-repr gv)) diffs))
+            (cmp-bbox-fields pname rp gp (cdr keys) rel abs-tol
+                             (cmp-bbox-elems pname k rb (jv-cast gv) 0 (vec-len rb) rel abs-tol diffs))))))))
+
+(def- compare-part-metrics ((pname str) (rp JV) (gp JV) (rel f64) (abs-tol f64)) -> (list str)
+  (let* ((d0 nil)
+         (rwt (if (jv-has rp "watertight") (jv-get rp "watertight") (json/json-null)))
+         (gwt (if (jv-has gp "watertight") (jv-get gp "watertight") (json/json-null)))
+         (d1 (cond
+               ((and (jv-is-true rwt) (not (jv-is-true gwt)))
+                (cons (cat pname ".watertight: ref=True got=" (jv-repr gwt) " (LEAK!)") d0))
+               ((not (jv-eq rwt gwt))
+                (cons (cat pname ".watertight: ref=" (jv-repr rwt) " got=" (jv-repr gwt)) d0))
+               (t d0)))
+         (d2 (cmp-int-fields pname rp gp (list "components" "genus" "boundary_edges" "non_manifold_edges") d1))
+         (rv (if (jv-has rp "volume") (jv-get rp "volume") (json/json-null)))
+         (gv (if (jv-has gp "volume") (jv-get gp "volume") (json/json-null)))
+         (d3
+           (cond
+             ((and (jv-is-num rv) (jv-is-num gv))
+              (let ((rf (jv-to-f64 rv 0.0)) (gf (jv-to-f64 gv 0.0)))
+                (cond
+                  ((and (f64> rf 1.0e-7) (f64< gf -1.0e-7))
+                   (cons (cat pname ".volume FLIPPED_NORMAL: ref=" (jv-repr rv) " got=" (jv-repr gv)) d2))
+                  ((not (approx rf gf rel abs-tol))
+                   (cons (cat pname ".volume: ref=" (jv-repr rv) " got=" (jv-repr gv)) d2))
+                  (t d2))))
+             ((jv-eq rv gv) d2)
+             (t
+              (cons (cat pname ".volume: ref=" (jv-repr rv) " got=" (jv-repr gv)) d2)))))
+    (->>
+      (if (jv-has rp "surface_area")
+        (let ((ra (jv-get rp "surface_area"))
+              (ga (if (jv-has gp "surface_area") (jv-get gp "surface_area") (json/json-null))))
+          (if (jv-approx ra ga rel abs-tol)
+            d3
+            (cons (cat pname ".surface_area: ref=" (jv-repr ra) " got=" (jv-repr ga)) d3)))
+        d3)
+      (cmp-bbox-fields pname rp gp (list "bbox_min" "bbox_max") rel abs-tol)
+      reverse)))
+
+(def- cmp-common-parts ((names (list str)) (rp JV) (gp JV) (rel f64) (abs-tol f64) (acc (list str))) -> (list str)
+  (if (null names)
+    acc
+    (let* ((pn (car names))
+           (ds (compare-part-metrics pn (jv-map rp pn) (jv-map gp pn) rel abs-tol)))
+      (cmp-common-parts (cdr names) rp gp rel abs-tol (append acc ds)))))
+
+(def- compare-eval-json ((rj JV) (gj JV) (rel f64) (abs-tol f64)) -> (list str)
+  (let ((ro (if (jv-has rj "ok") (jv-get rj "ok") (json/json-null)))
+        (go (if (jv-has gj "ok") (jv-get gj "ok") (json/json-null))))
+    (if (not (jv-eq ro go))
+      (list (cat "ok: ref=" (jv-repr ro) " got=" (jv-repr go)))
+      (let* ((rp (jv-map rj "parts"))
+             (gp (jv-map gj "parts"))
+             (rk (sort-str-list (if (mapp rp) (map-keys (jv-cast rp)) nil) nil))
+             (gk (sort-str-list (if (mapp gp) (map-keys (jv-cast gp)) nil) nil))
+             (d0 (if (str-list-eq rk gk)
+                   nil
+                   (list (cat "parts keys: ref=[" (join-strs rk ",") "] got=[" (join-strs gk ",") "]")))))
+        (cmp-common-parts (str-list-intersect rk gk nil) rp gp rel abs-tol d0)))))
+
+;; --- Strict PNG decoder (signature, CRC, IHDR, IDAT, IEND, filters 0..4) ---
+
+(def- png-sig () -> str
+  (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte!
+                   (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte!
+                     (strbuf-new 8) 137) 80) 78) 71) 13) 10) 26) 10)))
+
+(def- paeth-pred ((a i64) (b i64) (c i64)) -> i64
+  (let* ((p (fx- (fx+ a b) c))
+         (pa (i64-abs (fx- p a)))
+         (pb (i64-abs (fx- p b)))
+         (pc (i64-abs (fx- p c))))
+    (cond
+      ((and (fx<= pa pb) (fx<= pa pc)) a)
+      ((fx<= pb pc) b)
+      (t c))))
+
+(def- unfilter-row ((raw str) (ro i64) (ftype i64) (stride i64) (bpp i64) (prev &u8-vec)
+                    (cur !u8-vec) (i i64)) -> !u8-vec
+  (if (fx>= i stride)
+    cur
+    (let* ((sv (byte raw (fx+ ro (fx+ 1 i))))
+           (a (if (fx>= i bpp) (u8-vec-ref cur (fx- i bpp)) 0))
+           (b (u8-vec-ref prev i))
+           (c (if (fx>= i bpp) (u8-vec-ref prev (fx- i bpp)) 0))
+           (pr (cond
+                 ((fx= ftype 0) 0)
+                 ((fx= ftype 1) a)
+                 ((fx= ftype 2) b)
+                 ((fx= ftype 3) (fxshr (fx+ a b) 1))
+                 (t (paeth-pred a b c))))
+           (nv (fxand (fx+ sv pr) 255)))
+      (unfilter-row raw ro ftype stride bpp prev (u8-vec-set cur i nv) (fx+ i 1)))))
+
+(def- copy-row-to-out ((cur &u8-vec) (out !u8-vec) (base i64) (stride i64) (i i64)) -> !u8-vec
+  (if (fx>= i stride)
+    out
+    (copy-row-to-out cur (u8-vec-set out (fx+ base i) (u8-vec-ref cur i)) base stride (fx+ i 1))))
+
+(def- clone-u8 ((src &u8-vec) (dst !u8-vec) (n i64) (i i64)) -> !u8-vec
+  (if (fx>= i n) dst (clone-u8 src (u8-vec-set dst i (u8-vec-ref src i)) n (fx+ i 1))))
+
+(def- unfilter-png-rows ((raw str) (y i64) (h i64) (stride i64) (bpp i64) (prev u8-vec) (out !u8-vec))
+  -> (pair bool u8-vec)
+  (if (fx>= y h)
+    (cons t out)
+    (let* ((ro (fx* y (fx+ stride 1)))
+           (ft (byte raw ro)))
+      (if (fx> ft 4)
+        (cons nil out)
+        (let* (((cur0 !u8-vec) (unfilter-row raw ro ft stride bpp prev (u8-vec-make stride 0) 0))
+               ((out1 !u8-vec) (copy-row-to-out cur0 out (fx* y stride) stride 0))
+               ((prev1 !u8-vec) (clone-u8 cur0 (u8-vec-make stride 0) stride 0)))
+          (unfilter-png-rows raw (fx+ y 1) h stride bpp prev1 out1))))))
+
+(def- parse-png-chunks ((data str) (pos i64) (n i64) (w i64) (h i64) (ct i64) (idat !strbuf)
+                        (saw-ihdr bool) (saw-iend bool)) -> (tuple str i64 i64 i64 str)
+  (if (fx> (fx+ pos 8) n)
+    (if (and saw-iend saw-ihdr)
+      (vec "" w h ct (strbuf-to-str idat))
+      (vec "incomplete PNG" 0 0 0 ""))
+    (let* ((clen (read-u32-be data pos))
+           (ctype (sub data (fx+ pos 4) (fx+ pos 8))))
+      (if (or (fx< clen 0) (fx> (fx+ pos (fx+ 12 clen)) n))
+        (vec "truncated PNG chunk" 0 0 0 "")
+        (let* ((cstart (fx+ pos 8))
+               (cend (fx+ cstart clen))
+               (crc-got (read-u32-be data cend))
+               (crc-exp (fxand (pz/crc32-range 0 data (fx+ pos 4) cend) 4294967295))
+               (npos (fx+ cend 4)))
+          (cond
+            ((not (fx= crc-got crc-exp))
+             (vec (cat "PNG CRC mismatch in " ctype) 0 0 0 ""))
+            ((equal ctype "IHDR")
+             (if (not (fx= clen 13))
+               (vec "bad IHDR length" 0 0 0 "")
+               (let ((iw (read-u32-be data cstart))
+                     (ih (read-u32-be data (fx+ cstart 4)))
+                     (bd (byte data (fx+ cstart 8)))
+                     (ict (byte data (fx+ cstart 9)))
+                     (comp (byte data (fx+ cstart 10)))
+                     (filt (byte data (fx+ cstart 11)))
+                     (intl (byte data (fx+ cstart 12))))
+                 (if (or (not (fx= bd 8)) (not (fx= comp 0)) (not (fx= filt 0)) (not (fx= intl 0)))
+                   (vec "unsupported IHDR" 0 0 0 "")
+                   (parse-png-chunks data npos n iw ih ict idat t saw-iend)))))
+            ((equal ctype "IDAT")
+             (parse-png-chunks data npos n w h ct (strbuf-push-str! idat (sub data cstart cend)) saw-ihdr saw-iend))
+            ((equal ctype "IEND")
+             (vec "" w h ct (strbuf-to-str idat)))
+            (t
+             (parse-png-chunks data npos n w h ct idat saw-ihdr saw-iend))))))))
+
+(def- decode-png-file ((path str)) -> (tuple str i64 i64 i64 u8-vec) (!fs-ro !try)
+  (let ((rd (read-bytes-opt path)))
+    (if (not (car rd))
+      (vec "cannot read PNG" 0 0 0 (u8-vec-make 0 0))
+      (let* ((data (cdr rd)) (n (len data)))
+        (if (or (fx< n 33) (not (equal (sub data 0 8) (png-sig))))
+          (vec "bad PNG signature" 0 0 0 (u8-vec-make 0 0))
+          (let* ((ch (parse-png-chunks data 8 n 0 0 -1 (strbuf-new 256) nil nil))
+                 (err (at ch 0)) (w (at ch 1)) (h (at ch 2)) (ct (at ch 3)) (idat (at ch 4)))
+            (cond
+              ((fx> (len err) 0) (vec err 0 0 0 (u8-vec-make 0 0)))
+              ((not (or (fx= ct 2) (fx= ct 6)))
+               (vec (cat "bad color_type=" (number-to-string ct)) 0 0 0 (u8-vec-make 0 0)))
+              (t
+               (let* ((bpp (if (fx= ct 2) 3 4))
+                      (stride (fx* w bpp))
+                      (exp-len (fx* h (fx+ stride 1)))
+                      (zr (dfl/zlib-decompress-limit idat (i64-max exp-len 16))))
+                 (match zr
+                   ((res/Err e) (vec (cat "zlib error: " e) 0 0 0 (u8-vec-make 0 0)))
+                   ((res/Ok raw)
+                    (if (not (fx= (len raw) exp-len))
+                      (vec "decompressed len mismatch" 0 0 0 (u8-vec-make 0 0))
+                      (let ((uf (unfilter-png-rows raw 0 h stride bpp (u8-vec-make stride 0) (u8-vec-make (fx* h stride) 0))))
+                        (if (not (car uf))
+                          (vec "bad PNG filter" 0 0 0 (u8-vec-make 0 0))
+                          (vec "" w h ct (cdr uf))))))))))))))))
+
+(def- image-mae-loop ((a &u8-vec) (b &u8-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (image-mae-loop a b (fx+ i 1) n (fx+ acc (i64-abs (fx- (u8-vec-ref a i) (u8-vec-ref b i)))))))
+
+(def- image-mae ((a &u8-vec) (b &u8-vec)) -> f64
+  (let ((na (u8-vec-len a)) (nb (u8-vec-len b)))
+    (if (or (fx= na 0) (not (fx= na nb)))
+      999.0
+      (f64/ (f64 (image-mae-loop a b 0 na 0)) (f64 na)))))
+
+(def- rgba-max-alpha-loop ((buf &u8-vec) (i i64) (n i64) (mx i64)) -> i64
+  (if (fx>= i n)
+    mx
+    (let ((a (u8-vec-ref buf i)))
+      (rgba-max-alpha-loop buf (fx+ i 4) n (if (fx> a mx) a mx)))))
+
+(def- validate-gif ((path str) (exp-w i64) (exp-h i64)) -> str (!fs-ro !try)
+  (let ((rd (read-bytes-opt path)))
+    (if (not (car rd))
+      "cannot read GIF"
+      (let* ((data (cdr rd)) (n (len data)))
+        (cond
+          ((fx< n 14) (cat "GIF too short (" (number-to-string n) " bytes)"))
+          ((not (or (equal (sub data 0 6) "GIF89a") (equal (sub data 0 6) "GIF87a")))
+           (cat "bad GIF header " (sub data 0 6)))
+          (t
+           (let ((w (read-u16-le data 6)) (h (read-u16-le data 8)) (tr (byte data (fx- n 1))))
+             (cond
+               ((or (not (fx= w exp-w)) (not (fx= h exp-h)))
+                (cat "GIF dims (" (number-to-string w) "," (number-to-string h) ")"))
+               ((not (fx= tr 59))
+                (cat "GIF missing trailer 0x3B (got " (number-to-string tr) ")"))
+               (t "")))))))))
+
+(def- count-y4m-frames ((data str) (pos i64) (n i64) (fbytes i64) (cnt i64)) -> (pair str i64)
+  (cond
+    ((fx>= pos n)
+     (if (fx= pos n) (cons "" cnt) (cons "Y4M byte length mismatch" cnt)))
+    ((or (fx> (fx+ pos 6) n) (not (equal (sub data pos (fx+ pos 6)) "FRAME\n")))
+     (cons (cat "Y4M bad FRAME marker at offset " (number-to-string pos)) cnt))
+    (t (count-y4m-frames data (fx+ pos (fx+ 6 fbytes)) n fbytes (fx+ cnt 1)))))
+
+(def- validate-y4m ((path str) (exp-w i64) (exp-h i64) (exp-frames i64)) -> str (!fs-ro !try)
+  (let ((rd (read-bytes-opt path)))
+    (if (not (car rd))
+      "cannot read Y4M"
+      (let* ((data (cdr rd)) (n (len data)) (nl (str-find-byte data 10 0 n)))
+        (if (fx< nl 0)
+          "Y4M missing header newline"
+          (let ((hdr (sub data 0 nl)))
+            (cond
+              ((not (str-starts-p hdr "YUV4MPEG2 ")) (cat "bad Y4M header: " hdr))
+              ((not (and (str-contains-p hdr (cat "W" (number-to-string exp-w) " "))
+                         (str-contains-p hdr (cat "H" (number-to-string exp-h) " "))))
+               (cat "Y4M dims mismatch: " hdr))
+              (t
+               (let* ((cw (i64-div (fx+ exp-w 1) 2))
+                      (ch (i64-div (fx+ exp-h 1) 2))
+                      (fb (fx+ (fx* exp-w exp-h) (fx* 2 (fx* cw ch))))
+                      (cr (count-y4m-frames data (fx+ nl 1) n fb 0)))
+                 (cond
+                   ((fx> (len (car cr)) 0) (car cr))
+                   ((not (fx= (cdr cr) exp-frames))
+                    (cat "Y4M frame count " (number-to-string (cdr cr)) " != " (number-to-string exp-frames)))
+                   (t "")))))))))))
+
+(def- parse-glb-json ((path str)) -> (tuple str JV) (!fs-ro !try)
+  (let ((rd (read-bytes-opt path)))
+    (if (not (car rd))
+      (vec "cannot read GLB" (jv-empty))
+      (let* ((data (cdr rd)) (n (len data)))
+        (if (or (fx< n 20) (not (equal (sub data 0 4) "glTF")))
+          (vec "invalid GLB magic" (jv-empty))
+          (let ((ver (read-u32-le data 4)) (tlen (read-u32-le data 8)))
+            (if (or (not (fx= ver 2)) (not (fx= tlen n)))
+              (vec "bad GLB header" (jv-empty))
+              (let ((clen (read-u32-le data 12)) (ctype (read-u32-le data 16)))
+                (cond
+                  ((not (fx= ctype 1313821514)) (vec "chunk 0 not JSON" (jv-empty)))
+                  ((fx> (fx+ 20 clen) n) (vec "truncated GLB JSON chunk" (jv-empty)))
+                  (t
+                   (let ((pr (strict-json-parse (sub data 20 (fx+ 20 clen)))))
+                     (if (car pr) (vec "" (cdr pr)) (vec (jv-cast (cdr pr)) (jv-empty))))))))))))))
+
+;; --------------------------------------------------------------------------
+;; Pure-Alien corrupt file builders (incl. RFC 1950/1951 streaming bombs!)
+;; --------------------------------------------------------------------------
+
+(def- rev-bits-loop ((v i64) (nb i64) (acc i64)) -> i64
+  (if (fx<= nb 0) acc (rev-bits-loop (fxshr v 1) (fx- nb 1) (fxor (fxshl acc 1) (fxand v 1)))))
+
+;; Encodes a sequence of (val, nbits) pairs (LSB-first) into an LSB-first byte buffer.
+(def- pack-bits-flush ((sb !strbuf) (bits i64) (cnt i64)) -> !strbuf
+  (if (fx< cnt 8)
+    (if (fx> cnt 0) (strbuf-push-byte! sb (fxand bits 255)) sb)
+    (pack-bits-flush (strbuf-push-byte! sb (fxand bits 255)) (fxshr bits 8) (fx- cnt 8))))
+
+(def- pack-bit-pairs ((pairs (list (pair i64 i64))) (sb !strbuf) (bits i64) (cnt i64)) -> !strbuf
+  (if (null pairs)
+    (pack-bits-flush sb bits cnt)
+    (let* ((v (car (car pairs)))
+           (nb (cdr (car pairs)))
+           (nbits (fxor bits (fxshl v cnt)))
+           (ncnt (fx+ cnt nb)))
+      (pack-bit-pairs-drain (cdr pairs) sb nbits ncnt))))
+
+(def- pack-bit-pairs-drain ((rest (list (pair i64 i64))) (sb !strbuf) (bits i64) (cnt i64)) -> !strbuf
+  (if (fx< cnt 8)
+    (pack-bit-pairs rest sb bits cnt)
+    (pack-bit-pairs-drain rest (strbuf-push-byte! sb (fxand bits 255)) (fxshr bits 8) (fx- cnt 8))))
+
+(def- lit-pairs-str ((s str) (i i64) (n i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (if (fx>= i n)
+    (reverse acc)
+    (lit-pairs-str s (fx+ i 1) n (cons (cons (rev-bits-loop (fx+ 48 (byte s i)) 8 0) 8) acc))))
+
+(def- rep258-pairs ((k i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (if (fx<= k 0)
+    acc
+    (rep258-pairs (fx- k 1) (cons (cons 163 8) (cons (cons 0 5) acc)))))
+
+(def- count-bit-len ((pairs (list (pair i64 i64))) (acc i64)) -> i64
+  (if (null pairs) acc (count-bit-len (cdr pairs) (fx+ acc (cdr (car pairs))))))
+
+(def- deflate-rle-bytes ((pre str) (rep-b i64) (count i64) (suf str)) -> str
+  (let* ((rem1 (fx- count 1))
+         (n258 (i64-div rem1 258))
+         (tail (i64-mod rem1 258))
+         (n-grp (i64-div n258 8))
+         (n-rem (i64-mod n258 8))
+         (head-p (cons (cons 3 3) (append (lit-pairs-str pre 0 (len pre) nil)
+                                          (list (cons (rev-bits-loop (fx+ 48 rep-b) 8 0) 8)))))
+         (head-bits (count-bit-len head-p 0))
+         (h-shift (i64-mod head-bits 8))
+         ;; Emit head into temp string (last byte may be partial when h-shift > 0)
+         (head-s (strbuf-to-str (pack-bit-pairs head-p (strbuf-new 32) 0 0)))
+         (tail-p (append (rep258-pairs n-rem nil)
+                         (append (lit-pairs-str (repeat-byte rep-b tail) 0 tail nil)
+                                 (append (lit-pairs-str suf 0 (len suf) nil) (list (cons 0 7))))))
+         (grp-full (fx* n-grp 8)))
+    (if (fx= n-grp 0)
+      (strbuf-to-str (pack-bit-pairs (append head-p (append (rep258-pairs n-rem nil)
+                                                            (append (lit-pairs-str (repeat-byte rep-b tail) 0 tail nil)
+                                                                    (append (lit-pairs-str suf 0 (len suf) nil) (list (cons 0 7))))))
+                                     (strbuf-new 256) 0 0))
+      (let* ((h-len (len head-s))
+             (h-carry (if (fx> h-shift 0) (byte head-s (fx- h-len 1)) 0))
+             (h-full (if (fx> h-shift 0) (sub head-s 0 (fx- h-len 1)) head-s))
+             ;; Build 1 single 13-byte (8x258) chunk starting at bit offset 0, plus shifted chunk at h-shift!
+             ;; For bit offset h-shift, the first byte combines h-carry with bits [0..8-h-shift) of the chunk;
+             ;; every subsequent byte of each 13-byte period carries the top h-shift bits into the next chunk.
+             (g0 (strbuf-to-str (pack-bit-pairs (rep258-pairs 8 nil) (strbuf-new 16) 0 h-shift)))
+             (g0-first (fxor h-carry (byte g0 0)))
+             (g0-mid (sub g0 1 13))
+             (g0-carry (byte g0 13))
+             ;; Tail starts at bit offset h-shift after n-grp periods (carry = g0-carry)!
+             (t-end (strbuf-to-str (pack-bit-pairs tail-p (strbuf-new 1024) g0-carry h-shift)))
+             (period (if (fx> h-shift 0) (cat g0-mid (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) (fxor g0-carry (byte g0 0))))) g0))
+             (est (fx+ h-len (fx+ (fx* n-grp 13) (fx+ (len t-end) 16))))
+             ((sb0 !strbuf) (strbuf-push-str! (strbuf-new est) h-full))
+             ((sb1 !strbuf) (if (fx> h-shift 0) (strbuf-push-byte! sb0 g0-first) sb0))
+             ((sb2 !strbuf) (if (fx> h-shift 0)
+                              (strbuf-push-str! (strbuf-push-str! sb1 (repeat-str period (fx- n-grp 1))) g0-mid)
+                              (strbuf-push-str! sb1 (repeat-str period n-grp))))
+             ((sb3 !strbuf) (strbuf-push-str! sb2 (if (fx> h-shift 0) t-end (sub t-end 0 (len t-end))))))
+        (if (fx= grp-full -1) "" (strbuf-to-str sb3))))))
+
+(def- push-png-chunk! ((sb !strbuf) (tag str) (payload str)) -> !strbuf
+  (let* ((crc (crc32-upd (crc32-bytes tag) payload))
+         ((s1 !strbuf) (push-u32-be! sb (len payload)))
+         ((s2 !strbuf) (strbuf-push-str! s1 tag))
+         ((s3 !strbuf) (strbuf-push-str! s2 payload)))
+    (push-u32-be! s3 crc)))
+
+(def- make-png-bytes ((w i64) (h i64) (ct i64) (bd i64) (interlace i64) (idat str)) -> str
+  (let* ((ihdr (strbuf-to-str
+                 (strbuf-push-byte!
+                   (strbuf-push-byte!
+                     (strbuf-push-byte!
+                       (strbuf-push-byte!
+                         (strbuf-push-byte!
+                           (push-u32-be! (push-u32-be! (strbuf-new 13) w) h)
+                           bd)
+                         ct)
+                       0)
+                     0)
+                   interlace)))
+         ((s0 !strbuf) (strbuf-push-str! (strbuf-new (fx+ 64 (len idat))) (png-sig)))
+         ((s1 !strbuf) (push-png-chunk! s0 "IHDR" ihdr))
+         ((s2 !strbuf) (push-png-chunk! s1 "IDAT" idat))
+         ((s3 !strbuf) (push-png-chunk! s2 "IEND" "")))
+    (strbuf-to-str s3)))
+
+(def- make-png-valid-bomb ((w i64) (h i64)) -> str
+  (let* ((total (fx* h (fx+ 1 (fx* w 3))))
+         (raw (deflate-rle-bytes "" 0 total ""))
+         (s2 (i64-mod total 65521))
+         (adler (fxor (fxshl s2 16) 1))
+         ((z0 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-new (fx+ 8 (len raw))) 120) 218))
+         ((z1 !strbuf) (strbuf-push-str! z0 raw))
+         ((z2 !strbuf) (push-u32-be! z1 adler)))
+    (make-png-bytes w h 2 8 0 (strbuf-to-str z2))))
+
+(def- pad-str-4 ((s str) (pad-b i64)) -> str
+  (let ((rem (i64-mod (fx- 4 (i64-mod (len s) 4)) 4)))
+    (if (fx= rem 0) s (cat s (repeat-byte pad-b rem)))))
+
+(def- make-glb-bytes ((js str) (bin str) (override-jlen i64)) -> str
+  (let* ((jp (pad-str-4 js 32))
+         (bp (if (fx> (len bin) 0) (pad-str-4 bin 0) ""))
+         (jlen (if (fx>= override-jlen 0) override-jlen (len jp)))
+         (total (fx+ 20 (fx+ (len jp) (if (fx> (len bp) 0) (fx+ 8 (len bp)) 0))))
+         ((s0 !strbuf) (strbuf-push-str! (strbuf-new (fx+ total 16)) "glTF"))
+         ((s1 !strbuf) (push-u32-le! (push-u32-le! s0 2) total))
+         ((s2 !strbuf) (strbuf-push-str! (push-u32-le! (push-u32-le! s1 jlen) 1313821514) jp))
+         ((s3 !strbuf) (if (fx> (len bp) 0)
+                         (strbuf-push-str! (push-u32-le! (push-u32-le! s2 (len bp)) 5130562) bp)
+                         s2)))
+    (strbuf-to-str s3)))
+
+(def- make-crafted-zip ((name str) (method i64) (packed i64) (uncomp i64) (payload str) (crc i64)) -> str
+  (let* ((nlen (len name))
+         (lh (strbuf-to-str
+               (strbuf-push-str!
+                 (strbuf-push-str!
+                   (push-u16-le!
+                     (push-u16-le!
+                       (push-u32-le!
+                         (push-u32-le!
+                           (push-u32-le!
+                             (push-u16-le!
+                               (push-u16-le!
+                                 (push-u16-le!
+                                   (push-u16-le!
+                                     (push-u16-le!
+                                       (push-u32-le! (strbuf-new (fx+ 30 (fx+ nlen (len payload)))) 67324752)
+                                       20)
+                                     0)
+                                   method)
+                                 0)
+                               0)
+                             crc)
+                           packed)
+                         uncomp)
+                       nlen)
+                     0)
+                   name)
+                 payload)))
+         (cd-off (len lh))
+         (cd (strbuf-to-str
+               (strbuf-push-str!
+                 (push-u32-le!
+                   (push-u32-le!
+                     (push-u16-le!
+                       (push-u16-le!
+                         (push-u16-le!
+                           (push-u16-le!
+                             (push-u16-le!
+                               (push-u32-le!
+                                 (push-u32-le!
+                                   (push-u32-le!
+                                     (push-u16-le!
+                                       (push-u16-le!
+                                         (push-u16-le!
+                                           (push-u16-le!
+                                             (push-u16-le!
+                                               (push-u16-le!
+                                                 (push-u32-le! (strbuf-new (fx+ 46 nlen)) 33639248)
+                                                 20)
+                                               20)
+                                             0)
+                                           method)
+                                         0)
+                                       0)
+                                     crc)
+                                   packed)
+                                 uncomp)
+                               nlen)
+                             0)
+                           0)
+                         0)
+                       0)
+                     0)
+                   0)
+                 name)))
+         (eocd (strbuf-to-str
+                 (push-u16-le!
+                   (push-u32-le!
+                     (push-u32-le!
+                       (push-u16-le!
+                         (push-u16-le!
+                           (push-u16-le!
+                             (push-u16-le!
+                               (push-u32-le! (strbuf-new 22) 101010256)
+                               0)
+                             0)
+                           1)
+                         1)
+                       (len cd))
+                     cd-off)
+                   0))))
+    (cat lh cd eocd)))
+
+(def- make-3mf-zip-one ((name str) (body str)) -> str
+  (let ((comp (dfl/deflate-compress body))
+        (crc (crc32-bytes body)))
+    (make-crafted-zip name 8 (len comp) (len body) comp crc)))
+
+(def- crc32-repeat-chunk ((crc i64) (chunk str) (k i64)) -> i64
+  (if (fx<= k 0) crc (crc32-repeat-chunk (crc32-upd crc chunk) chunk (fx- k 1))))
+
+(def- make-3mf-stream-bomb ((uncomp-mb i64)) -> str
+  (let* ((chunk (repeat-byte 32 65536))
+         (n-chunks (i64-div (fx* uncomp-mb 1048576) 65536))
+         (pre "<model>")
+         (suf "</model>")
+         (count (fx* n-chunks 65536))
+         (total (fx+ (len pre) (fx+ count (len suf))))
+         (crc (crc32-upd (crc32-repeat-chunk (crc32-bytes pre) chunk n-chunks) suf))
+         (payload (deflate-rle-bytes pre 32 count suf)))
+    (make-crafted-zip "3D/3dmodel.model" 8 (len payload) total payload crc)))
+
+;; --------------------------------------------------------------------------
+;; Harness & finding tracker
+;; --------------------------------------------------------------------------
+
+(struct Finding (sev str) (name str) (detail str) (repro str))
+(struct Cfg (alien str) (ref str) (ref-repo str) (filters (list str)) (timeout f64) (gnu-time str) (td str))
+(struct CatCnt (name str) (passed i64) (failed i64))
+(struct State (passed i64) (failed i64) (findings (list Finding)) (cats (list CatCnt)))
+
+(def- empty-state () -> State
+  (make-state 0 0 nil nil))
+
+(def- bump-cat ((cats (list CatCnt)) (cat-n str) (is-pass bool)) -> (list CatCnt)
+  (cond
+    ((null cats) (list (make-catcnt cat-n (if is-pass 1 0) (if is-pass 0 1))))
+    ((equal (catcnt-name (car cats)) cat-n)
+     (let ((c (car cats)))
+       (cons (make-catcnt cat-n
+                          (fx+ (catcnt-passed c) (if is-pass 1 0))
+                          (fx+ (catcnt-failed c) (if is-pass 0 1)))
+             (cdr cats))))
+    (t (cons (car cats) (bump-cat (cdr cats) cat-n is-pass)))))
+
+(def- match-filter-loop ((filters (list str)) (cat-l str) (full str)) -> bool
+  (cond
+    ((null filters) nil)
+    ((or (equal (car filters) cat-l) (str-contains-p full (car filters))) t)
+    (t (match-filter-loop (cdr filters) cat-l full))))
+
+(def- wanted-p ((cfg Cfg) (cat-n str) (name str)) -> bool
+  (if (null (cfg-filters cfg))
+    t
+    (match-filter-loop (cfg-filters cfg) (str-lower cat-n) (str-lower (cat cat-n "/" name)))))
+
+(def- record-pass ((st State) (cat-n str) (name str) (note str)) -> State !io
+  (let* ((extra (if (fx> (len note) 0) (cat " (" note ")") ""))
+         (_ (write-out (cat "[PASS] " cat-n "/" name extra "\n"))))
+    (make-state (fx+ (state-passed st) 1) (state-failed st)
+                (state-findings st) (bump-cat (state-cats st) cat-n t))))
+
+(def- record-fail ((st State) (cat-n str) (name str) (sev str) (detail str) (repro str)) -> State !io
+  (let* ((_ (write-out (cat "[FAIL][" sev "] " cat-n "/" name ": " detail "\n")))
+         (f (make-finding sev (cat cat-n "/" name) detail repro)))
+    (make-state (state-passed st) (fx+ (state-failed st) 1)
+                (cons f (state-findings st)) (bump-cat (state-cats st) cat-n nil))))
+
+(def- check-p0 ((cfg Cfg) (res RunRes) (rss-limit-kb i64) (has-ref bool) (ref-timed bool)) -> str
+  (cond
+    ((runres-timed-out res)
+     (if (and has-ref ref-timed) "" (cat "TIMEOUT (> " (fmt-fixed (cfg-timeout cfg) 1) "s)")))
+    ((fx> (runres-rc res) 128)
+     (cat "CRASH signal=" (runres-signal res) " rc=" (number-to-string (runres-rc res))
+          " stderr='" (str-slice-trunc (trim-s (runres-err res)) 160) "'"))
+    ((fx> (len (runres-panic res)) 0)
+     (cat "PANIC '" (runres-panic res) "'"))
+    ((fx> (runres-max-rss-kb res) rss-limit-kb)
+     (cat "RSS_BLOWUP peak_rss=" (number-to-string (i64-div (runres-max-rss-kb res) 1024))
+          "MB (limit " (number-to-string (i64-div rss-limit-kb 1024)) "MB)"))
+    (t "")))
+
+(def- rss-file-path ((cfg Cfg) (tag str)) -> str
+  (sh/path-join (cfg-td cfg) (cat "rss_" tag ".txt")))
+
+(def- run-cfg ((cfg Cfg) (tag str) (cmd (list str)) (timeout-s f64)) -> RunRes (!io !fs !exec !try)
+  (run-monitored cmd timeout-s (cfg-gnu-time cfg) (rss-file-path cfg tag)))
+
+(def- eval-diff-one ((cfg Cfg) (st State) (cat-n str) (name str) (code str)
+                     (extra (list str)) (rel f64) (abs-tol f64)
+                     (timeout-s f64) (rss-limit-kb i64)) -> State (!io !fs !exec !try)
+  (if (not (wanted-p cfg cat-n name))
+    st
+    (let* ((sp (sh/path-join (cfg-td cfg) (cat cat-n "_" name ".pipe")))
+           (_w (write-bytes-ok sp code))
+           (args (append (list "eval" "--json" "--full") (append extra (list sp))))
+           (repro (cat (cfg-alien cfg) " eval --json --full " (join-strs extra " ")
+                       " <script: " (str-slice-trunc (trim-s code) 120) ">"))
+           (rr (run-cfg cfg (cat cat-n "_" name "_r") (cons (cfg-ref cfg) args) timeout-s))
+           (ar (run-cfg cfg (cat cat-n "_" name "_a") (cons (cfg-alien cfg) args) timeout-s))
+           (p0 (check-p0 cfg ar rss-limit-kb t (runres-timed-out rr))))
+      (cond
+        ((fx> (len p0) 0)
+         (record-fail st cat-n name "P0"
+                      (cat p0 " | ref_rc=" (number-to-string (runres-rc rr))
+                           " aln_ms=" (number-to-string (runres-elapsed-ms ar))
+                           " rss=" (number-to-string (i64-div (runres-max-rss-kb ar) 1024)) "MB")
+                      repro))
+        ((and (runres-timed-out rr) (runres-timed-out ar))
+         (record-pass st cat-n name "both hit timeout cap"))
+        ((runres-timed-out rr)
+         (record-pass st cat-n name (cat "ref timed out; alien rc=" (number-to-string (runres-rc ar)))))
+        (t
+         (let* ((r-nonempty (fx> (len (trim-s (runres-out rr))) 0))
+                (a-nonempty (fx> (len (trim-s (runres-out ar))) 0))
+                (rjp (if r-nonempty (strict-json-parse (runres-out rr)) (cons nil (jv-cast ""))))
+                (ajp (if a-nonempty (strict-json-parse (runres-out ar)) (cons nil (jv-cast "")))))
+           (cond
+             ((not a-nonempty)
+              (record-fail st cat-n name
+                           (if (fx> (len (trim-s (runres-err ar))) 0) "P0" "P2")
+                           (cat "empty stdout with --json (rc=" (number-to-string (runres-rc ar))
+                                ", stderr='" (str-slice-trunc (trim-s (runres-err ar)) 160) "')")
+                           repro))
+             ((not (car ajp))
+              (record-fail st cat-n name "P2"
+                           (cat "invalid JSON from bob-alien: " (jv-cast (cdr ajp))
+                                "; stdout='" (str-slice-trunc (trim-s (runres-out ar)) 180) "'")
+                           repro))
+             (t
+              (let* ((rj (cdr rjp)) (aj (cdr ajp))
+                     (r-fail (or (not (fx= (runres-rc rr) 0))
+                                 (and (car rjp) (jv-is-false (jv-get rj "ok")))))
+                     (a-fail (or (not (fx= (runres-rc ar) 0))
+                                 (jv-is-false (jv-get aj "ok")))))
+                (cond
+                  (r-fail
+                   (cond
+                     ((not a-fail)
+                      (record-fail st cat-n name "P2"
+                                   (cat "error parity miss: ref rejected but bob-alien ACCEPTED (rc="
+                                        (number-to-string (runres-rc ar)) ")")
+                                   repro))
+                     ((fx= (len (jv-str aj "error" "")) 0)
+                      (record-fail st cat-n name "P2" "ok:false missing error message" repro))
+                     (t (record-pass st cat-n name
+                                     (cat "both rejected cleanly (" (number-to-string (runres-elapsed-ms ar)) "ms)")))))
+                  (a-fail
+                   (record-fail st cat-n name "P1"
+                                (cat "ref SUCCEEDED but bob-alien FAILED: rc=" (number-to-string (runres-rc ar))
+                                     " err='" (jv-str aj "error" "") "'")
+                                repro))
+                  ((and r-nonempty (not (car rjp)))
+                   (record-pass st cat-n name "ref non-std JSON; alien valid JSON"))
+                  (t
+                   (let ((diffs (compare-eval-json rj aj rel abs-tol)))
+                     (if (null diffs)
+                       (record-pass st cat-n name
+                                    (cat (number-to-string (runres-elapsed-ms ar)) "ms vs ref "
+                                         (number-to-string (runres-elapsed-ms rr)) "ms"))
+                       (record-fail st cat-n name "P1" (join-strs (take-strs diffs 6 nil) "; ") repro))))))))))))))
+
+;; --------------------------------------------------------------------------
+;; Category 1: CSG Torture (62 cases)
+;; --------------------------------------------------------------------------
+
+(def- build-chain20-mixed ((i i64) (sb !strbuf)) -> str
+  (if (fx>= i 20)
+    (strbuf-to-str sb)
+    (let* ((op (cond ((fx= (i64-mod i 3) 0) "add") ((fx= (i64-mod i 3) 1) "cut") (t "intersect")))
+           (fi (f64 i))
+           (line (if (fx= (i64-mod i 3) 2)
+                   (cat "  | " op "(box(1.8, 1.8, 1.8, at=("
+                        (fmt-fixed (f64* 0.25 (cos-f64 fi)) 3) ", "
+                        (fmt-fixed (f64* 0.25 (sin-f64 fi)) 3) ", "
+                        (fmt-fixed (f64* 0.1 (f64 (fx- (i64-mod i 3) 1))) 2) "), rot=("
+                        (number-to-string (fx* i 7)) ", "
+                        (number-to-string (fx* i 5)) ", "
+                        (number-to-string (fx* i 11)) ")))\n")
+                   (cat "  | " op "(cyl(0.45, 2.6, segs=16, at=("
+                        (fmt-fixed (f64* 0.7 (cos-f64 (f64* fi 0.6))) 3) ", "
+                        (fmt-fixed (f64* 0.7 (sin-f64 (f64* fi 0.6))) 3) ", 0), rot=("
+                        (number-to-string (fx* (i64-mod i 4) 15)) ", 0, "
+                        (number-to-string (fx* i 18)) ")))\n"))))
+      (build-chain20-mixed (fx+ i 1) (strbuf-push-str! sb line)))))
+
+(def- build-chain20-cuts ((i i64) (sb !strbuf)) -> str
+  (if (fx>= i 20)
+    (strbuf-to-str sb)
+    (let* ((line (cat "  | cut(cyl(0.22, 1.6, segs=16, at=("
+                      (fmt-fixed (f64+ -1.5 (f64* 0.3 (f64 (i64-mod i 10)))) 2) ", "
+                      (fmt-fixed (f64+ -0.6 (f64* 1.2 (f64 (i64-div i 10)))) 2) ", 0), rot=("
+                      (number-to-string (fx* (i64-mod i 3) 12)) ", 0, 0)))\n")))
+      (build-chain20-cuts (fx+ i 1) (strbuf-push-str! sb line)))))
+
+(def- run-eval-list ((cfg Cfg) (st State) (cat-n str) (cases (list (tuple str str f64 f64 (list str) f64 i64))))
+  -> State (!io !fs !exec !try)
+  (if (null cases)
+    st
+    (let ((c (car cases)))
+      (run-eval-list cfg
+                     (eval-diff-one cfg st cat-n (at c 0) (at c 1) (at c 4) (at c 2) (at c 3) (at c 5) (at c 6))
+                     cat-n (cdr cases)))))
+
+(def- run-csg-torture ((cfg Cfg) (st State)) -> State (!io !fs !exec !try)
+  (let* ((to (cfg-timeout cfg))
+         (rss 512000)
+         (e nil)
+         (cases
+           (list
+             (vec "coplanar_add_0" "m = box(1,1,1) | add(box(1,1,1, at=(1,0,0)))\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "coplanar_add_1e9" "m = box(1,1,1) | add(box(1,1,1, at=(1-1e-9,0,0)))\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "coplanar_add_1e7" "m = box(1,1,1) | add(box(1,1,1, at=(1-1e-7,0,0)))\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "coplanar_add_1e5" "m = box(1,1,1) | add(box(1,1,1, at=(1-1e-5,0,0)))\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "coplanar_cut_0" "m = box(2,2,2) | cut(box(1,2,2, at=(0.5,0,0)))\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "coplanar_cut_1e9" "m = box(2,2,2) | cut(box(1,2+1e-9,2+1e-9, at=(0.5,0,0)))\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "coplanar_cut_1e7" "m = box(2,2,2) | cut(box(1,2-1e-7,2-1e-7, at=(0.5,0,0)))\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "coplanar_cut_1e5" "m = box(2,2,2) | cut(box(1,2-1e-5,2-1e-5, at=(0.5,0,0)))\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "coplanar_intersect_0" "m = box(2,2,2) | intersect(box(1,2,2, at=(0.5,0,0)))\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "coplanar_z_cyl_0" "m = box(2,2,1, z0=0) | cut(cyl(0.5, 1, z0=0, segs=32))\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "coplanar_z_cyl_1e9" "m = box(2,2,1, z0=0) | cut(cyl(0.5, 1+1e-9, z0=-5e-10, segs=32))\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "coplanar_z_cyl_1e7" "m = box(2,2,1, z0=0) | cut(cyl(0.5, 1-1e-7, z0=5e-8, segs=32))\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "coplanar_z_cyl_1e5" "m = box(2,2,1, z0=0) | cut(cyl(0.5, 1-1e-5, z0=5e-6, segs=32))\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "coplanar_rotated" "a = box(2,2,2) | rot(30,45,60)\nb = box(2,2,2, at=(2,0,0)) | rot(30,45,60)\nm = a | add(b)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "tangent_cyls_add" "m = cyl(0.5, 2, segs=24) | add(cyl(0.5, 2, segs=24, at=(1.0, 0, 0)))\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "tangent_cyl_box_cut" "m = box(2,2,2) | cut(cyl(0.5, 3, segs=24, at=(0.5, 0, 0)))\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "tangent_spheres_add" "m = sphere(0.5, segs=20, rings=10) | add(sphere(0.5, segs=20, rings=10, at=(1.0, 0, 0)))\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "tangent_boxes_edge" "m = box(1,1,1) | add(box(1,1,1, at=(1.0, 1.0, 0)))\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "tangent_boxes_vertex" "m = box(1,1,1) | add(box(1,1,1, at=(1.0, 1.0, 1.0)))\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "tangent_cyl_4walls" "m = box(1,1,1) | cut(cyl(0.5, 1.5, segs=32))\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "identical_cut_box" "m = box(1,1,1) | cut(box(1,1,1))\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "identical_add_box" "m = box(1,1,1) | add(box(1,1,1))\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "identical_intersect_box" "m = box(1,1,1) | intersect(box(1,1,1))\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "identical_cut_cyl" "m = cyl(0.5, 1.0, segs=24) | cut(cyl(0.5, 1.0, segs=24))\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "identical_add_sphere" "m = sphere(0.5, segs=16, rings=8) | add(sphere(0.5, segs=16, rings=8))\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "identical_intersect_sphere" "m = sphere(0.5, segs=16, rings=8) | intersect(sphere(0.5, segs=16, rings=8))\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "disjoint_add" "m = box(1,1,1) | add(box(1,1,1, at=(5,0,0)))\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "disjoint_cut" "m = box(1,1,1) | cut(box(1,1,1, at=(5,0,0)))\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "disjoint_intersect" "m = box(1,1,1) | intersect(box(1,1,1, at=(5,0,0)))\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "contained_add" "m = box(2,2,2) | add(box(0.5,0.5,0.5))\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "contained_cut_cavity" "m = box(2,2,2) | cut(box(0.5,0.5,0.5))\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "contained_cut_erased" "m = box(0.5,0.5,0.5) | cut(box(2,2,2))\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "contained_intersect" "m = box(2,2,2) | intersect(box(0.5,0.5,0.5))\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "sliver_add_1e4" "m = box(1,1,1) | add(box(1,1,1e-4, at=(0.5, 0, 0)))\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "sliver_cut_slot_1e4" "m = box(1,1,1) | cut(box(2, 1e-4, 2))\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "sliver_shave_1e4" "m = box(1,1,1) | cut(box(1,1,1, at=(1-1e-4, 0, 0)))\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "sliver_wafer_1e4" "m = box(1,1,1) | intersect(box(1,1,1, at=(1-1e-4, 0, 0)))\n" 1.0e-2 1.0e-5 e to rss)
+             (vec "grazing_wedge_cut" "w = extrude2d([(0,0),(2,0),(2,0.01)], 0, 1)\nm = box(1,1,1) | cut(w)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "hollow_cut_hollow" "a = box(2,2,2) | shell(0.2, open_top=false)\nb = box(1.5,1.5,1.5, at=(0.6,0,0)) | shell(0.2, open_top=false)\nm = a | cut(b)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "torus_cut_torus" "m = torus(1.0, 0.35, segs=24, rings=12) | cut(torus(1.0, 0.35, segs=24, rings=12, at=(0.5, 0, 0), rot=(90,0,0)))\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "scale_neg_csg" "m = (box(1,1,1) | scale(-1, 1, 1)) | add(box(1,1,1, at=(0.5,0,0)))\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "huge_coords_1e5" "m = box(1,1,1, at=(1e5,1e5,1e5)) | cut(cyl(0.3, 2, at=(1e5,1e5,1e5)))\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "tiny_coords_1e3" "m = box(1e-3,1e-3,1e-3) | cut(cyl(3e-4, 2e-3))\n" 1.0e-3 1.0e-9 e to rss)
+             (vec "chain_20_mixed" (build-chain20-mixed 0 (strbuf-push-str! (strbuf-new 2048) "m = box(3, 3, 2)\n")) 1.0e-3 1.0e-4 e 12.0 rss)
+             (vec "chain_20_cuts" (build-chain20-cuts 0 (strbuf-push-str! (strbuf-new 2048) "m = box(4, 4, 1)\n")) 1.0e-3 1.0e-4 e 12.0 rss)
+             (vec "at_once_16_overlap_miss_at" "pts = [(0.35*i - 1.4, 0.25*sin(i), 0) for i in range(16)] + [(20+i, 0, 0) for i in range(4)]\nm = box(6, 3, 1) | cut(cyl(0.32, 1.6, segs=20), at=pts)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "at_once_16_overlap_miss_list" "tools = [cyl(0.35, 1.6, segs=16, at=(0.32*i - 1.2, 0.2*cos(i), 0)) for i in range(16)] + [box(0.5,0.5,0.5, at=(30+i, 0, 0)) for i in range(4)]\nm = box(6, 3, 1) | cut(tools)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "at_once_16_add_overlap" "pts = [(0.3*i - 1.2, 0.2*sin(i), 0.3) for i in range(16)] + [(15, 0, 0)]\nm = box(5, 2, 0.6) | add(cyl(0.28, 0.8, segs=16), at=pts)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "bisect_thru_vertex" "m = box(2,2,2) | bisect((1,1,1), 0.0)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "bisect_thru_edge" "m = box(2,2,2) | bisect((1,1,0), 0.0)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "bisect_coplanar_top" "m = box(2,2,2) | bisect((0,0,1), 1.0)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "bisect_coplanar_bot" "m = box(2,2,2) | bisect((0,0,1), -1.0)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "bisect_empty_half" "m = box(2,2,2) | bisect((0,0,1), -5.0)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "bisect_full_half" "m = box(2,2,2) | bisect((0,0,1), 5.0)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "bisect_hollow_ring" "m = (cyl(1,2,segs=24) | cut(cyl(0.5,3,segs=24))) | bisect((1,0,0), 0.0)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "bisect_clear_inner" "m = box(2,2,2) | bisect((0,0,1), 0.0, clear_inner=true)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "untangle_overlap_mirror" "m = box(1,1,1, at=(0.25,0,0)) | mirror(x)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "untangle_overlap_radial5" "m = box(1,0.5,0.5, at=(0.2,0,0)) | radial(5, 0.0)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "untangle_bowtie_nostrict" "m = extrude2d([(-1,-1),(1,1),(1,-1),(-1,1)], 0, 1)\n" 1.0e-3 1.0e-4 (list "--no-strict") to rss)
+             (vec "untangle_twisted_add" "m = (box(1,1,2) | deform('twist', axis=z, angle=360, subdivs=8)) | add(box(0.5,0.5,0.5))\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "union_all_30_spheres" "m = sphere(0.35, segs=12, rings=8) | add([sphere(0.35, segs=12, rings=8, at=(0.22*i, 0.15*sin(i), 0.1*cos(i))) for i in range(1, 30)])\n" 1.0e-3 1.0e-4 e 12.0 rss)
+             (vec "union_all_30_cyls" "m = cyl(0.3, 1.4, segs=12) | add([cyl(0.3, 1.4, segs=12, at=(0.2*i, 0.15*cos(i), 0), rot=(10*(i%4), 0, i*15)) for i in range(1, 30)])\n" 1.0e-3 1.0e-4 e 12.0 rss))))
+    (run-eval-list cfg st "csg" cases)))
+
+;; --------------------------------------------------------------------------
+;; Category 2: Modifier Torture (115 cases)
+;; --------------------------------------------------------------------------
+
+(def- build-bevel-sels ((sels (list str)) (base str) (to f64) (rss i64))
+  -> (list (tuple str str f64 f64 (list str) f64 i64))
+  (if (null sels)
+    nil
+    (cons (vec (cat "bevel_sel_" (car sels))
+               (cat base "m = _base | bevel('" (car sels) "', 0.06, segs=2)\n")
+               1.0e-3 1.0e-4 nil to rss)
+          (build-bevel-sels (cdr sels) base to rss))))
+
+(def- run-mod-torture ((cfg Cfg) (st State)) -> State (!io !fs !exec !try)
+  (let* ((to (cfg-timeout cfg))
+         (rss 512000)
+         (e nil)
+         (l-sh "[(0,0),(3,0),(3,1),(1,1),(1,3),(0,3)]")
+         (u-sh "[(0,0),(3,0),(3,3),(2,3),(2,1),(1,1),(1,3),(0,3)]")
+         (stepped (cat "_base = extrude2d(" l-sh ", 0, 1.0, holes=circle2d(0.2, at=(0.5,0.5), segs=12)) | add(box(0.8, 0.8, 0.6, at=(2.2, 0.5, 1.3)))\n"))
+         (sels (list "vertical" "horizontal" "top_rim" "top" "bottom_rim" "bottom"
+                     "outer_rim" "rims" "rim" "sharp" "all" "convex" "concave"))
+         (c1 (list
+               (vec "bevel_w_gt_half" "m = box(1,1,1) | bevel(all, 0.8)\n" 1.0e-3 1.0e-4 e to rss)
+               (vec "bevel_w_huge" "m = box(1,1,1) | bevel(all, 5.0)\n" 1.0e-3 1.0e-4 e to rss)
+               (vec "bevel_w_zero" "m = box(1,1,1) | bevel(all, 0)\n" 1.0e-3 1.0e-4 e to rss)
+               (vec "bevel_w_neg" "m = box(1,1,1) | bevel(all, -0.1)\n" 1.0e-3 1.0e-4 e to rss)
+               (vec "bevel_acute_wedge" "m = extrude2d([(0,0),(2,0),(0.1,0.35)], 0, 1) | bevel(all, 0.05, segs=3)\n" 1.0e-3 1.0e-4 e to rss)
+               (vec "bevel_tri_cyl" "m = cyl(1, 2, segs=3) | bevel(all, 0.1, segs=3)\n" 1.0e-3 1.0e-4 e to rss)
+               (vec "bevel_cone_apex" "m = cone(1, 0, 2, segs=16) | bevel(all, 0.1, segs=2)\n" 1.0e-3 1.0e-4 e to rss)
+               (vec "bevel_after_csg_hole" "m = (box(2,2,1) | cut(cyl(0.4, 2, segs=24))) | bevel(all, 0.08, segs=3)\n" 1.0e-3 1.0e-4 e to rss)
+               (vec "bevel_star_prism" "pts = [(cos(radians(i*36))*(2 if i%2==0 else 0.7), sin(radians(i*36))*(2 if i%2==0 else 0.7)) for i in range(10)]\nm = extrude2d(pts, 0, 1) | bevel(all, 0.05, segs=2)\n" 1.0e-3 1.0e-4 e to rss)
+               (vec "bevel_L_hole_vert" (cat "m = extrude2d(" l-sh ", 0, 1.2, holes=circle2d(0.25, at=(0.5, 0.5), segs=16)) | bevel(vertical, 0.12, segs=4)\n") 1.0e-3 1.0e-4 e to rss)
+               (vec "bevel_L_hole_all" (cat "m = extrude2d(" l-sh ", 0, 1.2, holes=circle2d(0.25, at=(0.5, 0.5), segs=16)) | bevel(all, 0.06, segs=2)\n") 1.0e-3 1.0e-4 e to rss)
+               (vec "bevel_U_hole_all" (cat "m = extrude2d(" u-sh ", 0, 1.2, holes=circle2d(0.2, at=(0.5, 2.2), segs=16)) | bevel(all, 0.05, segs=2)\n") 1.0e-3 1.0e-4 e to rss)
+               (vec "bevel_U_concave" (cat "m = extrude2d(" u-sh ", 0, 1.2) | bevel(concave, 0.08, segs=3)\n") 1.0e-3 1.0e-4 e to rss)))
+         (c2 (build-bevel-sels sels stepped to rss))
+         (c3 (list
+               (vec "shell_too_thick" "m = box(1,1,1) | shell(0.6)\n" 1.0e-3 1.0e-4 e to rss)
+               (vec "shell_ultrathin_1e4" "m = box(2,2,2) | shell(1e-4)\n" 1.0e-3 1.0e-4 e to rss)
+               (vec "shell_nonconvex_L" (cat "m = extrude2d(" l-sh ", 0, 1.2) | shell(0.15)\n") 1.0e-3 1.0e-4 e to rss)
+               (vec "shell_torus_closed" "m = torus(1.0, 0.35, segs=24, rings=12) | shell(0.08, open_top=false)\n" 1.0e-3 1.0e-4 e to rss)
+               (vec "shell_torus_open" "m = torus(1.0, 0.35, segs=24, rings=12) | shell(0.08, open_top=true)\n" 1.0e-3 1.0e-4 e to rss)
+               (vec "shell_open_top_box" "m = box(2,2,1.5) | shell(0.12, open_top=true)\n" 1.0e-3 1.0e-4 e to rss)
+               (vec "shell_after_bevel" "m = box(2,2,1.5) | bevel(all, 0.15, segs=3) | shell(0.12, open_top=true)\n" 1.0e-3 1.0e-4 e to rss)
+               (vec "shell_pipe_genus1" "m = pipe(1.0, 0.5, 2.0, segs=24) | shell(0.05)\n" 1.0e-3 1.0e-4 e to rss)
+               (vec "shell_zero" "m = box(1,1,1) | shell(0)\n" 1.0e-3 1.0e-4 e to rss)
+               (vec "shell_neg" "m = box(1,1,1) | shell(-0.1)\n" 1.0e-3 1.0e-4 e to rss)
+               (vec "inset_concave_L" (cat "m = extrude2d(" l-sh ", 0, 1.0) | inset(top, 0.15, -0.1)\n") 1.0e-3 1.0e-4 e to rss)
+               (vec "inset_all_L" (cat "m = extrude2d(" l-sh ", 0, 1.0) | inset(all, 0.08, -0.05)\n") 1.0e-3 1.0e-4 e to rss)
+               (vec "inset_cyl_top" "m = cyl(1, 2, segs=24) | inset(top, 0.2, -0.3)\n" 1.0e-3 1.0e-4 e to rss)
+               (vec "inset_sides_box" "m = box(2,2,2) | inset(sides, 0.2, -0.15)\n" 1.0e-3 1.0e-4 e to rss)
+               (vec "inset_with_hole" "m = extrude2d(rect2d(3,3), 0, 1.0, holes=circle2d(0.6, segs=16)) | inset(top, 0.15, -0.1)\n" 1.0e-3 1.0e-4 e to rss)
+               (vec "inset_excessive_amt" "m = box(1,1,1) | inset(top, 0.8, -0.1)\n" 1.0e-3 1.0e-4 e to rss)
+               (vec "inset_depth_zero" "m = box(2,2,1) | inset(top, 0.2, 0)\n" 1.0e-3 1.0e-4 e to rss)
+               (vec "inset_pierce" "m = box(2,2,0.5) | inset(top, 0.2, -0.8)\n" 1.0e-3 1.0e-4 e to rss)
+               (vec "inset_neg_amt" "m = box(2,2,1) | inset(top, -0.1, 0.1)\n" 1.0e-3 1.0e-4 e to rss)
+               (vec "subsurf_lvl0" "m = box(1,1,1) | subsurf(0)\n" 1.0e-3 1.0e-4 e to rss)
+               (vec "subsurf_lvl1" "m = box(1,1,1) | subsurf(1)\n" 1.0e-3 1.0e-4 e to rss)
+               (vec "subsurf_lvl3" "m = box(1,1,1) | subsurf(3)\n" 1.0e-3 1.0e-4 e to rss)
+               (vec "subsurf_creased_deg" "m = box(1,1,1) | subsurf(2, crease=30)\n" 1.0e-3 1.0e-4 e to rss)
+               (vec "subsurf_creased_true" "m = box(1,1,1) | subsurf(2, crease=true)\n" 1.0e-3 1.0e-4 e to rss)
+               (vec "subsurf_uncreased_torus" "m = torus(1.0, 0.3, segs=12, rings=8) | subsurf(2, crease=0)\n" 1.0e-3 1.0e-4 e to rss)
+               (vec "subsurf_neg_lvl" "m = box(1,1,1) | subsurf(-1)\n" 1.0e-3 1.0e-4 e to rss)
+               (vec "subsurf_huge_lvl" "m = box(1,1,1) | subsurf(20)\n" 1.0e-3 1.0e-4 e 12.0 rss)
+               (vec "remesh_coarse" "m = box(2,2,2) | remesh(0.8)\n" 5.0e-3 1.0e-3 e to rss)
+               (vec "remesh_fine" "m = box(1,1,1) | remesh(0.06)\n" 5.0e-3 1.0e-3 e to rss)
+               (vec "remesh_auto" "m = sphere(1, segs=16, rings=8) | remesh(0)\n" 5.0e-3 1.0e-3 e to rss)
+               (vec "remesh_disconnected" "m = (box(1,1,1) | add(box(1,1,1, at=(3,0,0)))) | remesh(0.15)\n" 5.0e-3 1.0e-3 e to rss)
+               (vec "remesh_thin_plate" "m = box(2, 2, 0.02) | remesh(0.1)\n" 5.0e-3 1.0e-3 e to rss)
+               (vec "remesh_neg" "m = box(1,1,1) | remesh(-0.1)\n" 1.0e-3 1.0e-4 e to rss)
+               (vec "remesh_tiny_1e5" "m = box(1,1,1) | remesh(1e-5)\n" 1.0e-2 1.0e-3 e 12.0 rss)
+               (vec "decimate_ratio_005" "m = icosphere(1.0, 3) | decimate(0.05)\n" 5.0e-3 5.0e-3 e to rss)
+               (vec "decimate_ratio_099" "m = icosphere(1.0, 2) | decimate(0.99)\n" 1.0e-3 1.0e-4 e to rss)
+               (vec "decimate_faces_4" "m = icosphere(1.0, 2) | decimate(faces=4)\n" 5.0e-2 5.0e-2 e to rss)
+               (vec "decimate_box_tiny" "m = box(1,1,1) | decimate(0.1)\n" 1.0e-3 1.0e-4 e to rss)
+               (vec "decimate_open_plane" "m = plane(2, 2) | decimate(0.5)\n" 1.0e-3 1.0e-4 e to rss)
+               (vec "decimate_ratio_0" "m = icosphere(1.0, 2) | decimate(0.0)\n" 1.0e-3 1.0e-4 e to rss)
+               (vec "decimate_ratio_neg" "m = icosphere(1.0, 2) | decimate(-0.2)\n" 1.0e-3 1.0e-4 e to rss)
+               (vec "decimate_ratio_gt1" "m = icosphere(1.0, 2) | decimate(1.5)\n" 1.0e-3 1.0e-4 e to rss)
+               (vec "decimate_preserve_bind" "r = skeleton('biped', 1.7)\np = pose(r, spine=(20, 0, 0), arm_l=(0, -30, 0))\nm = tube([(0,0,0.8),(0,0,1.5)], [0.15, 0.12], segs=24) | bind(p) | decimate(0.35)\n" 5.0e-3 5.0e-3 e to rss)
+               (vec "blend_add_disjoint" "m = box(1,1,1) | smooth_add(box(1,1,1, at=(4,0,0)), r=0.2, voxel_size=0.1)\n" 5.0e-3 1.0e-3 e to rss)
+               (vec "blend_add_coincident" "m = box(1,1,1) | smooth_add(box(1,1,1), r=0.2, voxel_size=0.1)\n" 5.0e-3 1.0e-3 e to rss)
+               (vec "blend_cut_coincident" "m = box(1,1,1) | smooth_cut(box(1,1,1), r=0.2, voxel_size=0.1)\n" 5.0e-3 1.0e-3 e to rss)
+               (vec "blend_cut_split2" "m = box(3, 1, 1) | smooth_cut(box(0.8, 2, 2), r=0.15, voxel_size=0.08)\n" 5.0e-3 1.0e-3 e to rss)
+               (vec "blend_intersect_disjoint" "m = box(1,1,1) | smooth_intersect(box(1,1,1, at=(4,0,0)), r=0.2, voxel_size=0.1)\n" 5.0e-3 1.0e-3 e to rss)
+               (vec "blend_add_tiny_r" "m = box(1,1,1) | smooth_add(sphere(0.6, at=(0.5,0,0)), r=1e-4, voxel_size=0.1)\n" 5.0e-3 1.0e-3 e to rss)
+               (vec "blend_add_zero_r" "m = box(1,1,1) | smooth_add(sphere(0.6, at=(0.5,0,0)), r=0, voxel_size=0.1)\n" 5.0e-3 1.0e-3 e to rss)
+               (vec "deform_twist_720" "m = box(0.8, 0.8, 4) | deform('twist', axis=z, angle=720, subdivs=16)\n" 1.0e-3 1.0e-4 e to rss)
+               (vec "deform_bend_180" "m = box(0.4, 0.4, 4) | deform('bend', axis=z, angle=180, subdivs=16)\n" 1.0e-3 1.0e-4 e to rss)
+               (vec "deform_bend_0" "m = box(1, 1, 2) | deform('bend', axis=z, angle=0, subdivs=4)\n" 1.0e-3 1.0e-4 e to rss)
+               (vec "deform_curve_zero_len" "m = box(0.5, 0.5, 2) | deform('curve', [(0,0,0),(0,0,0),(0,0,0)], axis=z, subdivs=4)\n" 1.0e-3 1.0e-4 e to rss)
+               (vec "deform_curve_1pt" "m = box(0.5, 0.5, 2) | deform('curve', [(0,0,0)], axis=z)\n" 1.0e-3 1.0e-4 e to rss)
+               (vec "deform_taper_zero" "m = box(1, 1, 2) | deform('taper', axis=z, factor=0.0, subdivs=4)\n" 1.0e-3 1.0e-4 e to rss)
+               (vec "deform_taper_neg" "m = box(1, 1, 2) | deform('taper', axis=z, factor=-0.5, subdivs=4)\n" 1.0e-3 1.0e-4 e to rss)
+               (vec "deform_noise_1e20_panic" "m = box(1,1,1, at=(1e20, 0, 0)) | deform('noise', amount=0.1, scale=1)\n" 1.0e-3 1.0e-4 e to rss)
+               (vec "repair_weld_1e20_panic" "m = box(1,1,1, at=(1e20, 0, 0)) | repair(0.01)\n" 1.0e-3 1.0e-4 e to rss)
+               (vec "weld_fixnum_1048569" "m = (box(1,1,1) | add(box(1,1,1, at=(10485.69, 0, 0)))) | repair(0.01)\n" 1.0e-3 1.0e-4 e to rss)
+               (vec "weld_fixnum_1048575" "m = (box(1,1,1) | add(box(1,1,1, at=(10485.75, 0, 0)))) | repair(0.01)\n" 1.0e-3 1.0e-4 e to rss)
+               (vec "weld_1e7_span" "m = (box(1,1,1, at=(-1e7,0,0)) | add(box(1,1,1, at=(1e7,0,0)))) | repair(0.01)\n" 1.0e-3 1.0e-4 e to rss)
+               (vec "weld_1e12_pos" "m = box(1,1,1, at=(1e12, 0, 0)) | repair(0.01)\n" 1.0e-3 1.0e-4 e to rss)
+               (vec "weld_1e12_neg" "m = box(1,1,1, at=(-1e12, -1e12, -1e12)) | repair(0.01)\n" 1.0e-3 1.0e-4 e to rss)
+               (vec "bevel_distant_1e5" "m = box(2,2,2, at=(1e5,1e5,1e5)) | bevel(all, 0.2, segs=3)\n" 1.0e-3 1.0e-4 e to rss)
+               (vec "shell_distant_1e5" "m = box(2,2,2, at=(1e5,1e5,1e5)) | shell(0.15)\n" 1.0e-3 1.0e-4 e to rss)
+               (vec "flat_self_intersect_union" "m = extrude2d(union2d([(-1,-1),(1,1),(1,-1),(-1,1)], rect2d(1,1)), 0, 1)\n" 1.0e-3 1.0e-4 e to rss)
+               (vec "flat_nested_holes" "m = extrude2d([rect2d(4,4), rect2d(2.5,2.5), rect2d(1,1)], 0, 0.5)\n" 1.0e-3 1.0e-4 e to rss)
+               (vec "flat_nested_holes_offset" "m = extrude2d(offset2d([rect2d(4,4), rect2d(2,2)], -0.3, join='round'), 0, 0.5)\n" 1.0e-3 1.0e-4 e to rss)
+               (vec "flat_huge_neg_offset" "m = extrude2d(offset2d(rect2d(1,1), -5.0), 0, 1)\n" 1.0e-3 1.0e-4 e to rss)
+               (vec "flat_huge_neg_offset_round" "m = extrude2d(offset2d(rect2d(1,1), -5.0, join='round'), 0, 1)\n" 1.0e-3 1.0e-4 e to rss)
+               (vec "flat_cut_disjoint" "m = extrude2d(cut2d(rect2d(2,2), rect2d(1,1, at=(5,0))), 0, 1)\n" 1.0e-3 1.0e-4 e to rss)
+               (vec "flat_intersect_disjoint" "m = extrude2d(intersect2d(rect2d(2,2), rect2d(1,1, at=(5,0))), 0, 1)\n" 1.0e-3 1.0e-4 e to rss)
+               (vec "revolve_self_cross_strict" "m = revolve([(0.2,0),(1,1),(1,0),(0.2,1)], segs=16)\n" 1.0e-3 1.0e-4 e to rss)
+               (vec "revolve_neg_r" "m = revolve([(-0.5,0),(1,0),(1,1),(-0.5,1)], segs=16)\n" 1.0e-3 1.0e-4 e to rss)
+               (vec "sweep_hairpin" "m = sweep(circle2d(0.1, segs=8), [(0,0,0),(1,0,0),(0,0,0)])\n" 1.0e-3 1.0e-4 e to rss)
+               (vec "sweep_closed_2pts" "m = sweep(circle2d(0.1, segs=8), [(0,0,0),(1,0,0)], closed=true)\n" 1.0e-3 1.0e-4 e to rss)
+               (vec "sweep_scale_zero_end" "m = sweep(circle2d(0.2, segs=12), [(0,0,0),(0,0,1),(0,0,2)], scale_end=0)\n" 1.0e-3 1.0e-4 e to rss)
+               (vec "loft_dup_z" "m = loft([(0, rect2d(1,1)), (0, rect2d(2,2))])\n" 1.0e-3 1.0e-4 e to rss)
+               (vec "loft_1pt_tip" "m = loft([[(0,0,0)], [(1,0,1),(0,1,1),(-1,0,1),(0,-1,1)], [(0,0,2)]])\n" 1.0e-3 1.0e-4 e to rss)
+               (vec "offset_huge_neg" "m = box(1,1,1) | offset(-5.0)\n" 1.0e-3 1.0e-4 e to rss)
+               (vec "swing_slide_clear_collision" "a = box(0.5, 0.5, 0.5, at=(1, 0, 0))\nb = box(0.5, 0.5, 0.5, at=(0, 1, 0))\nsc = swing_clear(a, b, origin=(0,0,0), axis=z, deg=90)\nsl_hit = slide_clear(a, b, dir=(-1,1,0), dist=2)\nsl_miss = slide_clear(a, b, dir=x, dist=2)\nassert sc == 0\nassert sl_hit == 0\nassert sl_miss > 0.5\n" 1.0e-3 1.0e-4 e to rss)
+               (vec "text3d_empty" "m = text3d('', size=1.0, depth=0.2)\n" 1.0e-3 1.0e-4 e to rss)
+               (vec "text3d_spaces" "m = text3d('   ', size=1.0, depth=0.2)\n" 1.0e-3 1.0e-4 e to rss)
+               (vec "text3d_punct" "m = text3d(\"-._:&!?',/+()\", size=0.5, depth=0.1)\n" 1.0e-3 1.0e-4 e to rss)
+               (vec "text3d_turkish" "m = text3d('ÇĞİÖŞÜçğıöşü', size=0.5, depth=0.1, lang='tr')\n" 1.0e-3 1.0e-4 e to rss)
+               (vec "text3d_multiword" "m = text3d('HELLO WORLD 2026!', size=0.5, depth=0.1)\n" 1.0e-3 1.0e-4 e to rss)
+               (vec "text3d_unicode_emoji" "m = text3d('日本語🔥', size=0.5, depth=0.1)\n" 1.0e-3 1.0e-4 e to rss)
+               (vec "text3d_too_long" (cat "m = text3d('" (repeat-str "A" 100) "', size=0.5, depth=0.1)\n") 1.0e-3 1.0e-4 e to rss)))
+         (st1 (run-eval-list cfg st "mod" c1))
+         (st2 (run-eval-list cfg st1 "mod" c2)))
+    (run-eval-list cfg st2 "mod" c3)))
+
+;; --------------------------------------------------------------------------
+;; Category 3: Corrupt File & Fuzzing Torture (136 cases: 57x2 + 22)
+;; --------------------------------------------------------------------------
+
+(def- pack-stl-nan-inf () -> str
+  (let* ((nan (f64/ 0.0 0.0)) (inf (f64/ 1.0 0.0)) (ninf (f64/ -1.0 0.0))
+         ((s0 !strbuf) (strbuf-push-str! (strbuf-new 134) (repeat-byte 66 80)))
+         ((s1 !strbuf) (push-u32-le! s0 1))
+         ((s2 !strbuf) (push-f32-list! s1 (list 0.0 0.0 1.0 nan 0.0 0.0 inf 1.0 0.0 0.0 ninf 0.0))))
+    (strbuf-to-str (push-u16-le! s2 0))))
+
+(def- pack-ply-nan-bin () -> str
+  (let* ((nan (f64/ 0.0 0.0))
+         (hdr "ply\nformat binary_little_endian 1.0\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\nelement face 1\nproperty list uchar int vertex_indices\nend_header\n")
+         ((s0 !strbuf) (strbuf-push-str! (strbuf-new 240) hdr))
+         ((s1 !strbuf) (push-f32-list! s0 (list nan 0.0 0.0 1.0 0.0 0.0 0.0 1.0 0.0)))
+         ((s2 !strbuf) (strbuf-push-byte! s1 3))
+         ((s3 !strbuf) (push-u32-le! (push-u32-le! (push-u32-le! s2 0) 1) 2)))
+    (strbuf-to-str s3)))
+
+(def- pack-glb-oob-idx () -> str
+  (let* ((js "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0},\"indices\":1}]}],\"buffers\":[{\"byteLength\":48}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36},{\"buffer\":0,\"byteOffset\":36,\"byteLength\":12}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},{\"bufferView\":1,\"componentType\":5125,\"count\":3,\"type\":\"SCALAR\"}]}")
+         ((b0 !strbuf) (push-f32-list! (strbuf-new 48) (list 0.0 0.0 0.0 1.0 0.0 0.0 0.0 1.0 0.0)))
+         ((b1 !strbuf) (push-u32-le! (push-u32-le! (push-u32-le! b0 0) 1) 99999)))
+    (make-glb-bytes js (strbuf-to-str b1) -1)))
+
+(def- pack-glb-neg-idx () -> str
+  (let* ((js "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0},\"indices\":1}]}],\"buffers\":[{\"byteLength\":44}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36},{\"buffer\":0,\"byteOffset\":36,\"byteLength\":6}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},{\"bufferView\":1,\"componentType\":5122,\"count\":3,\"type\":\"SCALAR\"}]}")
+         ((b0 !strbuf) (push-f32-list! (strbuf-new 42) (list 0.0 0.0 0.0 1.0 0.0 0.0 0.0 1.0 0.0)))
+         ((b1 !strbuf) (push-u16-le! (push-u16-le! (push-u16-le! b0 0) 1) 65535)))
+    (make-glb-bytes js (strbuf-to-str b1) -1)))
+
+(def- pack-glb-nan-verts () -> str
+  (let* ((nan (f64/ 0.0 0.0)) (inf (f64/ 1.0 0.0))
+         (js "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0}}]}],\"buffers\":[{\"byteLength\":36}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"}]}")
+         (bin (strbuf-to-str (push-f32-list! (strbuf-new 36) (list nan 0.0 0.0 inf 1.0 0.0 0.0 1.0 0.0)))))
+    (make-glb-bytes js bin -1)))
+
+(def- run-corrupt-mesh-one ((cfg Cfg) (st0 State) (cdir str) (fix (tuple str str str))) -> State (!io !fs !exec !try)
+  (let* ((name (at fix 0)) (fname (at fix 1)) (payload (at fix 2))
+         (fpath (sh/path-join cdir fname))
+         (plen (len payload))
+         (_w (write-bytes-ok fpath payload))
+         ;; Test A: inspect --json <file>
+         (ti (cat "inspect_" name))
+         (st1
+           (if (not (wanted-p cfg "corrupt" ti))
+             st0
+             (let* ((rr (run-cfg cfg (cat "ci_r_" name) (list (cfg-ref cfg) "inspect" "--json" fpath) (cfg-timeout cfg)))
+                    (ar (run-cfg cfg (cat "ci_a_" name) (list (cfg-alien cfg) "inspect" "--json" fpath) (cfg-timeout cfg)))
+                    (repro (cat (cfg-alien cfg) " inspect --json " fname " (" (number-to-string plen) " bytes)"))
+                    (p0 (check-p0 cfg ar 256000 t (runres-timed-out rr))))
+               (if (fx> (len p0) 0)
+                 (record-fail st0 "corrupt" ti "P0" p0 repro)
+                 (let* ((ajp (if (fx> (len (trim-s (runres-out ar))) 0) (strict-json-parse (runres-out ar)) (cons nil (jv-cast "empty")))))
+                   (if (not (car ajp))
+                     (record-fail st0 "corrupt" ti (if (fx> (len (trim-s (runres-err ar))) 0) "P0" "P2")
+                                  (cat "bad JSON on corrupt file: " (jv-cast (cdr ajp))) repro)
+                     (let ((aj (cdr ajp))
+                           (rss-lim (fx+ (i64-max (runres-max-rss-kb rr) 32000) 80000)))
+                       (cond
+                         ((and (fx< plen 10000) (fx> (runres-max-rss-kb ar) rss-lim))
+                          (record-fail st0 "corrupt" ti "P0"
+                                       (cat "RSS_BLOWUP on " (number-to-string plen) "B corrupt file") repro))
+                         ((and (not (fx= (runres-rc rr) 0)) (or (fx= (runres-rc ar) 0) (not (jv-is-false (jv-get aj "ok")))))
+                          (record-fail st0 "corrupt" ti "P2" "corrupt file ACCEPTED by alien while ref REJECTED" repro))
+                         ((and (not (fx= (runres-rc ar) 0))
+                               (or (not (jv-is-false (jv-get aj "ok"))) (fx= (len (jv-str aj "error" "")) 0)))
+                          (record-fail st0 "corrupt" ti "P2" "nonzero rc without valid error JSON" repro))
+                         ((and (fx= (runres-rc rr) 0) (not (fx= (runres-rc ar) 0)))
+                          (record-fail st0 "corrupt" ti "P2" (cat "parity diff: ref accepted while alien rejected: " (jv-str aj "error" "")) repro))
+                         (t (record-pass st0 "corrupt" ti
+                                         (cat "rc=" (number-to-string (runres-rc ar))
+                                              " rss=" (number-to-string (i64-div (runres-max-rss-kb ar) 1024)) "MB")))))))))))
+         ;; Test B: load("<file>")
+         (tl (cat "load_" name)))
+    (if (not (wanted-p cfg "corrupt" tl))
+      st1
+      (let* ((sp (sh/path-join cdir (cat "load_" name ".pipe")))
+             (_ws (write-bytes-ok sp (cat "m = load(\"" fpath "\")\n")))
+             (rr (run-cfg cfg (cat "cl_r_" name) (list (cfg-ref cfg) "eval" "--json" sp) (cfg-timeout cfg)))
+             (ar (run-cfg cfg (cat "cl_a_" name) (list (cfg-alien cfg) "eval" "--json" sp) (cfg-timeout cfg)))
+             (repro (cat (cfg-alien cfg) " eval --json (m = load(\"" fname "\"))"))
+             (p0 (check-p0 cfg ar 256000 t (runres-timed-out rr))))
+        (if (fx> (len p0) 0)
+          (record-fail st1 "corrupt" tl "P0" p0 repro)
+          (let ((ajp (if (fx> (len (trim-s (runres-out ar))) 0) (strict-json-parse (runres-out ar)) (cons nil (jv-cast "empty")))))
+            (if (not (car ajp))
+              (record-fail st1 "corrupt" tl (if (fx> (len (trim-s (runres-err ar))) 0) "P0" "P2")
+                           (cat "bad JSON: " (jv-cast (cdr ajp))) repro)
+              (let ((aj (cdr ajp))
+                    (rss-lim (fx+ (i64-max (runres-max-rss-kb rr) 32000) 80000)))
+                (cond
+                  ((and (fx< plen 10000) (fx> (runres-max-rss-kb ar) rss-lim))
+                   (record-fail st1 "corrupt" tl "P0" "RSS_BLOWUP on corrupt load()" repro))
+                  ((and (not (fx= (runres-rc rr) 0)) (or (fx= (runres-rc ar) 0) (not (jv-is-false (jv-get aj "ok")))))
+                   (record-fail st1 "corrupt" tl "P2" "corrupt load() ACCEPTED by alien while ref REJECTED" repro))
+                  ((and (fx= (runres-rc rr) 0) (not (fx= (runres-rc ar) 0)))
+                   (record-fail st1 "corrupt" tl "P2" (cat "parity diff on load(): " (jv-str aj "error" "")) repro))
+                  (t (record-pass st1 "corrupt" tl
+                                  (cat "rc=" (number-to-string (runres-rc ar))
+                                       " rss=" (number-to-string (i64-div (runres-max-rss-kb ar) 1024)) "MB"))))))))))))
+
+(def- run-corrupt-meshes ((cfg Cfg) (st State) (cdir str) (fs (list (tuple str str str)))) -> State (!io !fs !exec !try)
+  (if (null fs) st (run-corrupt-meshes cfg (run-corrupt-mesh-one cfg st cdir (car fs)) cdir (cdr fs))))
+
+(def- run-corrupt-tex-one ((cfg Cfg) (st State) (cdir str) (fix (tuple str str str bool))) -> State (!io !fs !exec !try)
+  (let* ((name (at fix 0)) (fname (at fix 1)) (payload (at fix 2)) (is-hdr (at fix 3))
+         (tname (cat "tex_" name)))
+    (if (not (wanted-p cfg "corrupt" tname))
+      st
+      (let* ((fpath (sh/path-join cdir fname))
+             (_w (write-bytes-ok fpath payload))
+             (sp (sh/path-join cdir (cat "tex_" name ".pipe")))
+             (code (if is-hdr
+                     (cat "world(hdri=\"" fpath "\")\nm = box(1)\ncamera((3,-3,2),(0,0,0))\n")
+                     (cat "m = box(1) | mat(texture=\"" fpath "\")\ncamera((3,-3,2),(0,0,0))\n")))
+             (_ws (write-bytes-ok sp code))
+             (out-r (sh/path-join cdir (cat "ref_" name ".png")))
+             (out-a (sh/path-join cdir (cat "aln_" name ".png")))
+             (is-8k (str-contains-p name "8000x8000"))
+             (to (if is-8k 12.0 (cfg-timeout cfg)))
+             (rss-cap (if is-8k 512000 256000))
+             (rr (run-cfg cfg (cat "ct_r_" name) (list (cfg-ref cfg) "eval" "--json" "--render" out-r "--size" "16x16" "--spp" "1" sp) to))
+             (ar (run-cfg cfg (cat "ct_a_" name) (list (cfg-alien cfg) "eval" "--json" "--render" out-a "--size" "16x16" "--spp" "1" sp) to))
+             (repro (cat (cfg-alien cfg) " eval --json --render out.png --size 16x16 --spp 1 (" fname ")"))
+             (p0 (check-p0 cfg ar rss-cap t (runres-timed-out rr)))
+             (rss-lim (fx+ (i64-max (runres-max-rss-kb rr) 32000) 80000)))
+        (cond
+          ((fx> (len p0) 0) (record-fail st "corrupt" tname "P0" p0 repro))
+          ((and (fx< (len payload) 10000) (fx> (runres-max-rss-kb ar) rss-lim))
+           (record-fail st "corrupt" tname "P0" "RSS_BLOWUP on corrupt image" repro))
+          (t
+           (let ((ajp (if (fx> (len (trim-s (runres-out ar))) 0) (strict-json-parse (runres-out ar)) (cons nil (jv-cast "empty")))))
+             (cond
+               ((fx= (len (trim-s (runres-out ar))) 0)
+                (record-fail st "corrupt" tname "P0" "empty stdout on --json" repro))
+               ((not (car ajp))
+                (record-fail st "corrupt" tname (if (fx> (len (trim-s (runres-err ar))) 0) "P0" "P2")
+                             (cat "invalid JSON: " (jv-cast (cdr ajp))) repro))
+               ((and (not (fx= (runres-rc rr) 0)) (or (fx= (runres-rc ar) 0) (not (jv-is-false (jv-get (cdr ajp) "ok")))))
+                (record-fail st "corrupt" tname "P2" "corrupt texture ACCEPTED by alien while ref rejected" repro))
+               ((and (fx= (runres-rc rr) 0) (not (fx= (runres-rc ar) 0)))
+                (record-fail st "corrupt" tname "P2" (cat "ref accepted texture while alien rejected: " (jv-str (cdr ajp) "error" "")) repro))
+               (t (record-pass st "corrupt" tname
+                               (cat "rc=" (number-to-string (runres-rc ar))
+                                    " rss=" (number-to-string (i64-div (runres-max-rss-kb ar) 1024)) "MB")))))))))))
+
+(def- run-corrupt-texs ((cfg Cfg) (st State) (cdir str) (fs (list (tuple str str str bool)))) -> State (!io !fs !exec !try)
+  (if (null fs) st (run-corrupt-texs cfg (run-corrupt-tex-one cfg st cdir (car fs)) cdir (cdr fs))))
+
+(def- run-corrupt-torture ((cfg Cfg) (st State)) -> State (!io !fs !exec !try)
+  (let* ((cdir (sh/path-join (cfg-td cfg) "corrupt_files"))
+         (_md (sh/mkdir-p cdir))
+         (bad-crc-xml "<model unit=\"millimeter\"><resources><object id=\"1\"><mesh><vertices><vertex x=\"0\" y=\"0\" z=\"0\"/><vertex x=\"1\" y=\"0\" z=\"0\"/><vertex x=\"0\" y=\"1\" z=\"0\"/></vertices><triangles><triangle v1=\"0\" v2=\"1\" v3=\"2\"/></triangles></mesh></object></resources><build><item objectid=\"1\"/></build></model>")
+         (mesh-fixtures
+           (list
+             (vec "stl_empty" "empty.stl" "")
+             (vec "stl_truncated_hdr" "trunc_hdr.stl" (repeat-byte 88 40))
+             (vec "stl_u32max_count" "u32max.stl" (strbuf-to-str (strbuf-push-str! (push-u32-le! (strbuf-push-str! (strbuf-new 100) (repeat-byte 65 80)) 4294967295) (repeat-byte 0 16))))
+             (vec "stl_0x7fffffff_count" "i32max.stl" (strbuf-to-str (strbuf-push-str! (push-u32-le! (strbuf-push-str! (strbuf-new 100) (repeat-byte 65 80)) 2147483647) (repeat-byte 0 16))))
+             (vec "stl_0x80000000_count" "i32min.stl" (strbuf-to-str (strbuf-push-str! (push-u32-le! (strbuf-push-str! (strbuf-new 100) (repeat-byte 65 80)) 2147483648) (repeat-byte 0 16))))
+             (vec "stl_truncated_body" "trunc_body.stl" (strbuf-to-str (strbuf-push-str! (push-u32-le! (strbuf-push-str! (strbuf-new 184) (repeat-byte 65 80)) 100) (repeat-byte 0 100))))
+             (vec "stl_nan_inf_verts" "nan_inf.stl" (pack-stl-nan-inf))
+             (vec "stl_ascii_truncated" "ascii_trunc.stl" "solid s\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\n")
+             (vec "stl_ascii_short_loops" "ascii_short.stl" "solid s\nouter loop\nendloop\nouter loop\nvertex 0 0 0\nendloop\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nendloop\nendsolid s\n")
+             (vec "stl_garbage" "garbage.stl" (lcg-bytes 256 73 19))
+             (vec "obj_empty" "empty.obj" "")
+             (vec "obj_oob_pos_idx" "oob_pos.obj" "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 999999\n")
+             (vec "obj_oob_neg_idx" "oob_neg.obj" "v 0 0 0\nv 1 0 0\nv 0 1 0\nf -1 -2 -9999\n")
+             (vec "obj_zero_idx" "zero_idx.obj" "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 0 1 2\n")
+             (vec "obj_huge_idx_overflow" "huge_idx.obj" "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 99999999999999999999999\n")
+             (vec "obj_nan_inf_vert" "nan_inf.obj" "v NaN 0 0\nv Inf 1 0\nv 0 0 1\nf 1 2 3\n")
+             (vec "obj_bad_uv_idx" "bad_uv.obj" "v 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nf 1/1 2/999 3/-50\n")
+             (vec "obj_garbage_bin" "garbage.obj" (lcg-bytes 200 41 7))
+             (vec "ply_bad_magic" "bad_magic.ply" "notply\nformat ascii 1.0\nend_header\n")
+             (vec "ply_huge_verts_ascii" "huge_ascii.ply" "ply\nformat ascii 1.0\nelement vertex 4294967295\nproperty float x\nproperty float y\nproperty float z\nend_header\n0 0 0\n")
+             (vec "ply_huge_verts_bin" "huge_bin.ply" (cat "ply\nformat binary_little_endian 1.0\nelement vertex 100000000\nproperty float x\nproperty float y\nproperty float z\nend_header\n" (repeat-byte 0 24)))
+             (vec "ply_oob_face_idx" "oob_face.ply" "ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\nelement face 1\nproperty list uchar int vertex_indices\nend_header\n0 0 0\n1 0 0\n0 1 0\n3 0 1 99999\n")
+             (vec "ply_huge_list_len" "huge_list.ply" "ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\nelement face 1\nproperty list int int vertex_indices\nend_header\n0 0 0\n1 0 0\n0 1 0\n100000000 0 1 2\n")
+             (vec "ply_truncated_hdr" "trunc_hdr.ply" "ply\nformat ascii 1.0\nelement vertex 3\n")
+             (vec "ply_1500_props" "many_props.ply" (cat "ply\nformat ascii 1.0\nelement vertex 1\n" (repeat-str "property float x\n" 1500) "end_header\n0\n"))
+             (vec "ply_nan_bin" "nan_bin.ply" (pack-ply-nan-bin))
+             (vec "off_bad_magic" "bad_magic.off" "NOPE\n3 1 0\n0 0 0\n1 0 0\n0 1 0\n3 0 1 2\n")
+             (vec "off_huge_counts" "huge.off" "OFF\n999999999 999999999 0\n0 0 0\n")
+             (vec "off_oob_face_idx" "oob.off" "OFF\n3 1 0\n0 0 0\n1 0 0\n0 1 0\n3 0 1 99999\n")
+             (vec "off_neg_counts" "neg.off" "OFF\n-5 -5 0\n")
+             (vec "off_truncated" "trunc.off" "OFF\n10 5 0\n0 0 0\n")
+             (vec "3mf_garbage" "garbage.3mf" (lcg-bytes 256 97 13))
+             (vec "3mf_trunc_zip" "trunc.3mf" (cat (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 10) 80) 75) 3) 4) 20) 0) 0) 0) 8) 0)) (repeat-byte 0 15)))
+             (vec "3mf_bad_crc_deflate" "bad_crc.3mf" (make-crafted-zip "3D/3dmodel.model" 8 10 100 (repeat-byte 255 10) 3735928559))
+             (vec "3mf_bad_crc_valid_xml" "bad_crc_xml.3mf" (make-crafted-zip "3D/3dmodel.model" 0 (len bad-crc-xml) (len bad-crc-xml) bad-crc-xml 3735928559))
+             (vec "3mf_zip_bomb_ratio" "bomb_ratio.3mf" (make-crafted-zip "3D/3dmodel.model" 8 10 200000000 (cat (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 2) 3) 0)) (repeat-byte 0 8)) 0))
+             (vec "3mf_zip_bomb_fake_packed" "bomb_fake_packed.3mf" (make-crafted-zip "3D/3dmodel.model" 8 200000 120000000 (cat (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 2) 3) 0)) (repeat-byte 0 8)) 0))
+             (vec "3mf_zip_bomb_real_deflate" "bomb_real.3mf" (make-3mf-stream-bomb 40))
+             (vec "3mf_zip_bomb_300mb" "bomb_300mb.3mf" (make-3mf-stream-bomb 300))
+             (vec "3mf_malformed_xml" "bad_xml.3mf" (make-3mf-zip-one "3D/3dmodel.model" "<model><resources><object id=\"1\"><mesh><vertices><vertex x=\"nan\" y=\"bad\" z=\"0\"/></vertices><triangles><triangle v1=\"0\" v2=\"1\" v3=\"999999\"/></triangles></mesh></object></resources><build><item objectid=\"1\"/></build>"))
+             (vec "3mf_cyclic_components" "cyclic.3mf" (make-3mf-zip-one "3D/3dmodel.model" "<model><resources><object id=\"1\"><components><component objectid=\"1\"/></components></object></resources><build><item objectid=\"1\"/></build></model>"))
+             (vec "3mf_huge_nentries" "huge_nentries.3mf" (strbuf-to-str (push-u16-le! (push-u32-le! (push-u32-le! (push-u16-le! (push-u16-le! (push-u16-le! (push-u16-le! (push-u32-le! (strbuf-new 22) 101010256) 0) 0) 65535) 65535) 0) 0) 0)))
+             (vec "glb_bad_magic" "bad_magic.glb" (cat "NOPE" (repeat-byte 0 40)))
+             (vec "glb_truncated_hdr" "trunc_hdr.glb" (strbuf-to-str (push-u16-le! (push-u32-le! (strbuf-push-str! (strbuf-new 10) "glTF") 2) 10)))
+             (vec "glb_malformed_json" "bad_json.glb" (make-glb-bytes "{broken json [[[" "" -1))
+             (vec "glb_huge_chunk_len" "huge_chunk.glb" (make-glb-bytes "{}" "" 4294967295))
+             (vec "glb_invalid_accessor_bounds" "bad_acc.glb" (make-glb-bytes "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0}}]}],\"buffers\":[{\"byteLength\":16}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":16}],\"accessors\":[{\"bufferView\":0,\"byteOffset\":999999,\"componentType\":5126,\"count\":1000000,\"type\":\"VEC3\"}]}" (repeat-byte 0 16) -1))
+             (vec "glb_huge_bufferview_len" "huge_bv.glb" (make-glb-bytes "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0}}]}],\"buffers\":[{\"byteLength\":4294967295}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":4294967295,\"byteStride\":1000000000}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":10000000,\"type\":\"VEC3\"}]}" (repeat-byte 0 32) -1))
+             (vec "glb_oob_indices" "oob_idx.glb" (pack-glb-oob-idx))
+             (vec "glb_neg_indices" "neg_idx.glb" (pack-glb-neg-idx))
+             (vec "glb_cyclic_nodes" "cyclic.glb" (make-glb-bytes "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"children\":[0]}]}" "" -1))
+             (vec "glb_nan_verts" "nan_verts.glb" (pack-glb-nan-verts))
+             (vec "glb_draco_ext" "draco.glb" (make-glb-bytes "{\"asset\":{\"version\":\"2.0\"},\"extensionsRequired\":[\"KHR_draco_mesh_compression\"],\"scenes\":[{\"nodes\":[]}]}" "" -1))
+             (vec "glb_strip_1vert" "strip1v.glb" (make-glb-bytes "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0},\"mode\":5}]}],\"buffers\":[{\"byteLength\":12}],\"bufferViews\":[{\"buffer\":0,\"byteLength\":12}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":1,\"type\":\"VEC3\"}]}" (strbuf-to-str (push-f32-list! (strbuf-new 12) (list 0.0 0.0 0.0))) -1))
+             (vec "glb_points_mode0" "points.glb" (make-glb-bytes "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0},\"mode\":0}]}],\"buffers\":[{\"byteLength\":36}],\"bufferViews\":[{\"buffer\":0,\"byteLength\":36}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"}]}" (strbuf-to-str (push-f32-list! (strbuf-new 36) (list 0.0 0.0 0.0 1.0 0.0 0.0 0.0 1.0 0.0))) -1))
+             (vec "gltf_malformed_json" "bad.gltf" "{\"asset\": {\"version\": \"2.0\"")
+             (vec "gltf_bad_b64_uri" "bad_b64.gltf" "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0}}]}],\"buffers\":[{\"uri\":\"data:application/octet-stream;base64,!!!NOT_BASE64!!!\",\"byteLength\":36}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"}]}")))
+         (st1 (run-corrupt-meshes cfg st cdir mesh-fixtures))
+         (z-hdr (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 4) 120) 156) 3) 0)))
+         (z-bad (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 7) 120) 156) 255) 255) 255) 255) 255)))
+         (raw-2x2-bf (dfl/zlib-compress-level (cat (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) 99)) (repeat-byte 128 6) (repeat-byte 0 1) (repeat-byte 128 6)) 6))
+         (raw-2x2-ok (dfl/zlib-compress-level (cat (repeat-byte 0 1) (repeat-byte 128 6) (repeat-byte 0 1) (repeat-byte 128 6)) 6))
+         (bad-adler-sfx (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 4) 222) 173) 190) 239)))
+         (raw-2x2-ba (cat (sub raw-2x2-ok 0 (fx- (len raw-2x2-ok) 4)) bad-adler-sfx))
+         (px16 (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 2) 128) 0)))
+         (raw-16 (dfl/zlib-compress-level (cat (repeat-byte 0 1) (repeat-str px16 6) (repeat-byte 0 1) (repeat-str px16 6)) 6))
+         (ihdr-u32 (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (push-u32-be! (push-u32-be! (strbuf-new 13) 2) 2) 8) 2) 0) 0) 0)))
+         (u32-chunk (strbuf-to-str
+                      (strbuf-push-str!
+                        (strbuf-push-str!
+                          (push-u32-be!
+                            (strbuf-push-str!
+                              (strbuf-push-str!
+                                (strbuf-push-str!
+                                  (push-u32-be!
+                                    (strbuf-push-str! (strbuf-new 64) (png-sig))
+                                    13)
+                                  "IHDR")
+                                ihdr-u32)
+                              (repeat-byte 0 4))
+                            4294967295)
+                          "IDAT")
+                        (repeat-byte 0 8))))
+         (tex-fixtures
+           (list
+             (vec "png_empty" "empty.png" "" nil)
+             (vec "png_truncated" "trunc.png" (cat (png-sig) (strbuf-to-str (push-u32-be! (strbuf-new 4) 13))) nil)
+             (vec "png_garbage" "garbage.png" (lcg-bytes 64 53 11) nil)
+             (vec "png_huge_dims_panic" "huge_panic.png" (make-png-bytes 50000 50000 2 8 0 z-hdr) nil)
+             (vec "png_huge_dims_oom" "huge_oom.png" (make-png-bytes 10000 8000 2 8 0 z-hdr) nil)
+             (vec "png_valid_8000x8000_panic" "valid_8000.png" (make-png-valid-bomb 8000 8000) nil)
+             (vec "png_u32max_dims" "u32max.png" (make-png-bytes 2147483647 2147483647 2 8 0 z-hdr) nil)
+             (vec "png_w0_h0" "w0h0.png" (make-png-bytes 0 0 2 8 0 (dfl/zlib-compress-level "" 6)) nil)
+             (vec "png_chunk_u32max" "chunk_u32max.png" u32-chunk nil)
+             (vec "png_bad_zlib" "bad_zlib.png" (make-png-bytes 4 4 2 8 0 z-bad) nil)
+             (vec "png_bad_adler" "bad_adler.png" (make-png-bytes 2 2 2 8 0 raw-2x2-ba) nil)
+             (vec "png_bad_filter" "bad_filter.png" (make-png-bytes 2 2 2 8 0 raw-2x2-bf) nil)
+             (vec "png_interlaced" "interlaced.png" (make-png-bytes 2 2 2 8 1 raw-2x2-ok) nil)
+             (vec "png_plte_missing" "plte_missing.png" (make-png-bytes 2 2 3 8 0 (dfl/zlib-compress-level (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 6) 0) 0) 1) 0) 2) 3)) 6)) nil)
+             (vec "png_16bit_valid" "bit16.png" (make-png-bytes 2 2 2 16 0 raw-16) nil)
+             (vec "hdr_empty" "empty.hdr" "" t)
+             (vec "hdr_truncated" "trunc.hdr" (cat "#?RADIANCE\n\n-Y 10 +X 10\n" (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 2) 2) 2))) t)
+             (vec "hdr_huge_dims" "huge.hdr" "#?RADIANCE\n\n-Y 99999 +X 99999\nAAAA" t)
+             (vec "hdr_bad_rle" "bad_rle.hdr" (cat "#?RADIANCE\n\n-Y 4 +X 4\n" (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 10) 2) 2) 0) 4) 255) 0) 128) 0) 0) 0))) t)
+             (vec "hdr_rle_overflow" "rle_ovf.hdr" (cat "#?RADIANCE\n\n-Y 4 +X 4\n" (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 14) 2) 2) 0) 4) 255) 64) 255) 64) 255) 64) 255) 64) 2) 2))) t)
+             (vec "hdr_rle_zero_codes" "rle_zero.hdr" (cat "#?RADIANCE\n\n-Y 4 +X 4\n" (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 4) 2) 2) 0) 4)) (repeat-str (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 2) 0) 128)) 12)) t)
+             (vec "hdr_garbage" "garbage.hdr" (cat "#?RADIANCE\nGARBAGE" (repeat-byte 255 64)) t))))
+    (run-corrupt-texs cfg st1 cdir tex-fixtures)))
+
+;; --------------------------------------------------------------------------
+;; Category 4: Parser & Evaluator Fuzzing (64 cases)
+;; --------------------------------------------------------------------------
+
+(def- run-eval-torture ((cfg Cfg) (st State)) -> State (!io !fs !exec !try)
+  (let* ((to (cfg-timeout cfg))
+         (rss 300000)
+         (e nil)
+         (cases
+           (list
+             (vec "nest_parens_35" (cat "x = " (repeat-str "(" 35) "1" (repeat-str ")" 35) "\nm = box(x, 1, 1)\n") 1.0e-3 1.0e-4 e to rss)
+             (vec "nest_parens_150" (cat "x = " (repeat-str "(" 150) "1" (repeat-str ")" 150) "\nm = box(x, 1, 1)\n") 1.0e-3 1.0e-4 e to rss)
+             (vec "nest_parens_500" (cat "x = " (repeat-str "(" 500) "1" (repeat-str ")" 500) "\nm = box(x, 1, 1)\n") 1.0e-3 1.0e-4 e to rss)
+             (vec "nest_lists_80" (cat "x = " (repeat-str "[" 80) "1" (repeat-str "]" 80) "\nm = box(1)\n") 1.0e-3 1.0e-4 e to rss)
+             (vec "nest_lists_400" (cat "x = " (repeat-str "[" 400) "1" (repeat-str "]" 400) "\nm = box(1)\n") 1.0e-3 1.0e-4 e to rss)
+             (vec "nest_pipes_200" (cat "m = box(1)" (repeat-str " | move(0.01, 0, 0)" 200) "\n") 1.0e-3 1.0e-4 e to rss)
+             (vec "recursion_150" "def f(n) = 0 if n <= 0 else f(n - 1)\nx = f(150)\nm = box(1)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "recursion_200" "def f(n) = 0 if n <= 0 else f(n - 1)\nx = f(200)\nm = box(1)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "recursion_infinite" "def f(n) = f(n + 1)\nx = f(0)\nm = box(1)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "recursion_mutual" "def a(n) = b(n + 1)\ndef b(n) = a(n + 1)\nx = a(0)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "math_div0" "x = 1 / 0\nm = box(1)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "math_floordiv0" "x = 1 // 0\nm = box(1)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "math_mod0" "x = 1 % 0\nm = box(1)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "math_sqrt_neg" "x = sqrt(-1)\nm = box(1)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "math_log_neg" "x = log(-1)\nm = box(1)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "math_log_zero" "x = log(0)\nm = box(1)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "math_acos_2" "x = acos(2)\nm = box(1)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "math_asin_neg2" "x = asin(-2)\nm = box(1)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "math_exp_inf" "x = exp(1000)\nm = box(1)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "math_pow_neg_half" "x = (-1) ** 0.5\nm = box(1)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "geom_box_div0" "m = box(1/0, 1, 1)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "geom_box_nan_log" "m = box(log(-1), 1, 1)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "geom_box_inf_exp" "m = box(exp(1000), 1, 1)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "geom_move_nan" "m = box(1) | move(log(-1), 0, 0)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "geom_scale_zero" "m = box(1) | scale(0, 1, 1)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "geom_scale_neg" "m = box(1) | scale(-1, 1, 1)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "f64int_cyl_segs_1e30" "m = cyl(1, 2, segs=1e30)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "f64int_cyl_segs_nan" "m = cyl(1, 2, segs=log(-1))\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "f64int_list_idx_1e30" "xs = [1, 2, 3]\nx = xs[1e30]\nm = box(1)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "f64int_list_idx_nan" "xs = [1, 2, 3]\nx = xs[log(-1)]\nm = box(1)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "f64int_noise_1e30" "x = noise(1e30, 0, 0)\nm = box(1)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "f64int_noise_nan" "x = noise(log(-1), 0, 0)\nm = box(1)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "f64int_render_size_1e30" "render(size=(1e30, 100))\nm = box(1)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "f64int_render_frames_1e30" "render(frames=1e30)\nm = box(1)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "f64int_render_fps_nan" "render(fps=log(-1))\nm = box(1)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "f64int_terrain_nan_seed" "m = terrain(10, 10, res=16, seed=log(-1))\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "f64int_thread_turns_1e30" "m = thread(1, turns=1e30)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "prim_huge_segs_cyl" "m = cyl(1, 2, segs=10000000)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "prim_dense_sphere_256x128" "m = sphere(1, segs=256, rings=128)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "prim_huge_segs_sphere" "m = sphere(1, segs=100000, rings=100000)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "prim_neg_box" "m = box(-1, 1, 1)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "prim_zero_box" "m = box(0, 1, 1)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "prim_neg_cyl" "m = cyl(-1, 2)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "prim_neg_sphere" "m = sphere(-1)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "prim_neg_cone" "m = cone(-1, -2, -3)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "prim_bad_pipe" "m = pipe(0.5, 0.8, 1.0)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "prim_huge_array" "m = box(1) | array(100000, (2, 0, 0))\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "prim_huge_range" "xs = range(50000000)\nm = box(1)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "kwarg_unknown_box" "m = box(1, bogus_kw=5)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "kwarg_unknown_mat" "m = box(1) | mat('steel', bogus_kw=1)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "kwarg_unknown_bevel" "m = box(1) | bevel(all, 0.1, bogus_kw=3)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "type_str_plus_num" "x = \"hello\" + 5\nm = box(1)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "type_num_pipe_move" "m = 42 | move(1, 0, 0)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "type_box_str" "m = box(\"wide\", 1, 1)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "type_ground_bool" "ground(false)\nm = box(1)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "script_empty" "" 1.0e-3 1.0e-4 e to rss)
+             (vec "script_comments_only" "# only comments\n   # another comment\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "script_syntax_garbage" "def ( === ||| [[[\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "set_missing_target" "w = 1\nm = box(w, 1, 1)\n" 1.0e-3 1.0e-4 (list "--set" "nonexistent=5") to rss)
+             (vec "set_div0_expr" "w = 1\nm = box(w, 1, 1)\n" 1.0e-3 1.0e-4 (list "--set" "w=1/0") to rss)
+             (vec "shadow_builtin_func" "def box(x) = sphere(x)\nm = box(0.5)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "shadow_builtin_var" "pi = 3\nm = box(pi, 1, 1)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "shadow_user_redef" "def f(x) = x + 1\ndef f(x) = x * 2\nm = box(f(3), 1, 1)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "unknown_fn_hide" "a = box(1)\nhide(\"a\")\n" 1.0e-3 1.0e-4 e to rss))))
+    (run-eval-list cfg st "eval" cases)))
+
+;; --------------------------------------------------------------------------
+;; Category 5: Rigging, Animation & UV Torture (33 cases)
+;; --------------------------------------------------------------------------
+
+(def- build-many-bones ((i i64) (sb !strbuf)) -> str
+  (if (fx>= i 130)
+    (strbuf-to-str sb)
+    (let* ((sep (if (fx= i 0) "" ", "))
+           (par (if (fx= i 0) "0" (cat "\"b" (number-to-string (fx- i 1)) "\"")))
+           (item (cat sep "(\"b" (number-to-string i) "\", (0,0,"
+                      (fmt-fixed (f64* (f64 i) 0.05) 2) "), (0,0,"
+                      (fmt-fixed (f64* (f64 (fx+ i 1)) 0.05) 2) "), " par ")")))
+      (build-many-bones (fx+ i 1) (strbuf-push-str! sb item)))))
+
+(def- jv-anim-names-loop ((arr (&vec JV)) (i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n)
+    (reverse acc)
+    (jv-anim-names-loop arr (fx+ i 1) n (cons (jv-str (vec-ref arr i) "name" "") acc))))
+
+(def- run-rig-glb-one ((cfg Cfg) (st State) (pair-c (pair str str))) -> State (!io !fs !exec !try)
+  (let ((name (car pair-c)) (code (cdr pair-c)))
+    (if (not (wanted-p cfg "rig" name))
+      st
+      (let* ((sp (sh/path-join (cfg-td cfg) (cat "rig_" name ".pipe")))
+             (_ws (write-bytes-ok sp code))
+             (rf (sh/path-join (cfg-td cfg) (cat "ref_" name ".glb")))
+             (af (sh/path-join (cfg-td cfg) (cat "aln_" name ".glb")))
+             (rr (run-cfg cfg (cat "rg_r_" name) (list (cfg-ref cfg) "eval" "--json" "--out" rf sp) (cfg-timeout cfg)))
+             (ar (run-cfg cfg (cat "rg_a_" name) (list (cfg-alien cfg) "eval" "--json" "--out" af sp) (cfg-timeout cfg)))
+             (repro (cat (cfg-alien cfg) " eval --json --out out.glb " name ".pipe"))
+             (p0 (check-p0 cfg ar 512000 t (runres-timed-out rr))))
+        (cond
+          ((fx> (len p0) 0) (record-fail st "rig" name "P0" p0 repro))
+          ((or (not (fx= (runres-rc rr) 0)) (not (fx= (runres-rc ar) 0)))
+           (if (and (not (fx= (runres-rc rr) 0)) (not (fx= (runres-rc ar) 0)))
+             (record-pass st "rig" name "both rejected")
+             (record-fail st "rig" name "P1"
+                          (cat "rc ref=" (number-to-string (runres-rc rr)) " aln=" (number-to-string (runres-rc ar)))
+                          repro)))
+          (t
+           (let ((rgp (parse-glb-json rf)) (agp (parse-glb-json af)))
+             (cond
+               ((fx> (len (at rgp 0)) 0) (record-fail st "rig" name "P1" (cat "ref invalid GLB: " (at rgp 0)) repro))
+               ((fx> (len (at agp 0)) 0) (record-fail st "rig" name "P1" (cat "invalid GLB: " (at agp 0)) repro))
+               (t
+                (let* ((rg (at rgp 1)) (ag (at agp 1))
+                       (ra-v (jv-vec rg "animations")) (aa-v (jv-vec ag "animations"))
+                       (ra (jv-anim-names-loop ra-v 0 (vec-len ra-v) nil))
+                       (aa (jv-anim-names-loop aa-v 0 (vec-len aa-v) nil))
+                       (rs (vec-len (jv-vec rg "skins"))) (as (vec-len (jv-vec ag "skins"))))
+                  (if (or (not (str-list-eq ra aa)) (not (fx= rs as)))
+                    (record-fail st "rig" name "P1"
+                                 (cat "GLB anim/skin mismatch ref=(" (join-strs ra ",") "," (number-to-string rs)
+                                      ") got=(" (join-strs aa ",") "," (number-to-string as) ")")
+                                 repro)
+                    (record-pass st "rig" name (cat "skins=" (number-to-string as) " anims=[" (join-strs aa ",") "]")))))))))))))
+
+(def- run-rig-glb-list ((cfg Cfg) (st State) (cs (list (pair str str)))) -> State (!io !fs !exec !try)
+  (if (null cs) st (run-rig-glb-list cfg (run-rig-glb-one cfg st (car cs)) (cdr cs))))
+
+(def- run-rig-torture ((cfg Cfg) (st State)) -> State (!io !fs !exec !try)
+  (let* ((tri1 (sh/path-join (cfg-td cfg) "single_tri.stl"))
+         (_wt (write-bytes-ok tri1 "solid t\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0.5\nvertex 0.2 0 0.5\nvertex 0 0.2 0.8\nendloop\nendfacet\nendsolid t\n"))
+         (many (build-many-bones 0 (strbuf-new 4096)))
+         (to (cfg-timeout cfg))
+         (rss 512000)
+         (e nil)
+         (cases
+           (list
+             (vec "cyclic_bone_self" "r = skeleton([(\"a\", (0,0,0), (0,0,1), \"a\")])\nm = box(1)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "cyclic_bone_2node" "r = skeleton([(\"a\", (0,0,0), (0,0,1), \"b\"), (\"b\", (0,0,1), (0,0,2), \"a\")])\nm = box(1)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "missing_parent_bone" "r = skeleton([(\"a\", (0,0,0), (0,0,1), \"ghost\")])\nm = box(1)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "zero_len_bone" "r = skeleton([(\"root\", (0,0,0), (0,0,0), 0)])\nm = box(1)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "empty_skeleton" "r = skeleton([])\nm = box(1)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "too_many_bones_130" (cat "r = skeleton([" many "])\nm = box(1)\n") 1.0e-3 1.0e-4 e to rss)
+             (vec "reach_unreachable" "r = skeleton(\"biped\", 1.7)\np = reach(pose(r), \"foot_l\", (100, 100, 100), bend=(0,-1,0))\nm = box(0.3,0.3,1.5,z0=0.1) | bind(p)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "reach_at_hip_zero" "r = skeleton(\"biped\", 1.7)\np0 = pose(r)\np = reach(p0, \"foot_l\", bone(p0, \"thigh_l\", along=0), bend=(0,-1,0))\nm = box(0.3,0.3,1.5,z0=0.1) | bind(p)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "reach_unknown_bone" "r = skeleton(\"biped\", 1.7)\np = reach(pose(r), \"nosuch\", (0,0,0))\nm = box(1)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "reach_root_no_parents" "r = skeleton(\"biped\", 1.7)\np = reach(pose(r), \"hips\", (0,0,1))\nm = box(1)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "bind_empty_mesh" "r = skeleton(\"biped\", 1.7)\n_e = box(1) | cut(box(2))\nm = _e | bind(pose(r))\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "bind_single_tri" (cat "r = skeleton(\"biped\", 1.7)\n_t = load(\"" tri1 "\")\nm = _t | bind(pose(r, spine=(15,0,0)))\n") 1.0e-3 1.0e-4 e to rss)
+             (vec "bind_unknown_bone" "r = skeleton(\"biped\", 1.7)\nm = box(0.5) | bind(pose(r), \"no_such_bone\")\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "cycle_unknown_gait" "r = skeleton(\"biped\", 1.7)\np = cycle(r, \"moonwalk\", 0.5)\nm = box(1)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "cycle_n_zero" "r = skeleton(\"biped\", 1.7)\np = cycle(r, \"walk\", 0)\nm = box(0.3,0.3,1.5,z0=0.1) | bind(p)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "cycle_n_neg" "r = skeleton(\"biped\", 1.7)\np = cycle(r, \"walk\", -1.5)\nm = box(0.3,0.3,1.5,z0=0.1) | bind(p)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "jiggle_zero_stiff" "render(frames=4, fps=24)\nr = skeleton(\"quadruped\", 1)\np = jiggle(cycle(r, \"walk\", t), [\"tail\"], stiffness=0, damping=0)\nm = box(0.3,0.8,0.3, at=(0,0,0.5)) | bind(p)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "jiggle_loop_1e30_panic" "render(frames=2, fps=24)\nr = skeleton(\"quadruped\", 1)\np = jiggle(cycle(r, \"walk\", t), [\"tail\"], loop=1e30)\nm = box(0.3,0.8,0.3, at=(0,0,0.5)) | bind(p)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "unwrap_angle_0" "m = box(1) | unwrap(angle=0)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "unwrap_angle_1" "m = sphere(0.5, segs=16, rings=8) | unwrap(angle=1)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "unwrap_angle_89" "m = box(1) | unwrap(angle=89)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "unwrap_angle_180" "m = box(1) | unwrap(angle=180)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "unwrap_angle_neg5" "m = box(1) | unwrap(angle=-5)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "unwrap_margin_0" "m = box(1) | unwrap(angle=45, margin=0)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "unwrap_margin_05" "m = box(1) | unwrap(angle=45, margin=0.5)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "unwrap_margin_neg" "m = box(1) | unwrap(angle=45, margin=-0.1)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "unwrap_empty_mesh" "m = (box(1) | cut(box(2))) | unwrap(angle=45, margin=0.01)\n" 1.0e-3 1.0e-4 e to rss)
+             (vec "unwrap_torus" "m = torus(1.0, 0.35, segs=24, rings=12) | unwrap(angle=45, margin=0.02)\n" 1.0e-3 1.0e-4 e to rss)))
+         (st1 (run-eval-list cfg st "rig" cases))
+         (glb-cases
+           (list
+             (cons "glb_frames_1_skinned" "render(frames=1, fps=24)\nr = skeleton(\"biped\", 1.7)\np = cycle(r, \"walk\", t)\nbody = tube([(0,0,0.8),(0,0,1.5)], [0.14,0.12]) | bind(p)\n")
+             (cons "glb_clips_multi_boundary" "clips(\"idle\", \"walk\", \"jump\", tiny=0.05)\nr = skeleton(\"biped\", 1.7)\np = cycle(r, clip) if clip != \"tiny\" else pose(r, spine=(20*t, 0, 0))\nbody = tube([(0,0,0.8),(0,0,1.5)], [0.14,0.12]) | bind(p)\n")
+             (cons "glb_humanoid_root_path" "render(frames=4, fps=24)\nr = skeleton(\"biped\", 1.7, root=true, names=\"humanoid\")\np = cycle(r, \"walk\", path=[(0,0,0),(0,-2,0),(2,-2,0)])\nbody = tube([(0,0,0.8),(0,0,1.5)], [0.14,0.12]) | bind(p)\n")
+             (cons "glb_unreal_socket" "r = skeleton(\"biped\", 1.7, names=\"unreal\", add=[(\"weapon\", (0,0,0), (0,0,0.3), \"hand_r\", \"socket\")])\nbody = box(0.2,0.2,1.5,z0=0.1) | bind(pose(r))\n")
+             (cons "glb_clips_jiggle_cycle" "clips(\"idle\", \"walk\")\nr = skeleton(\"quadruped\", 1.0)\np = jiggle(cycle(r, clip), [\"tail\"], stiffness=3, damping=0.2)\nbody = tube([(0,-0.4,0.5),(0,0.4,0.5)], [0.15,0.13]) | bind(p)\n"))))
+    (run-rig-glb-list cfg st1 glb-cases)))
+
+;; --------------------------------------------------------------------------
+;; Category 6: Path Tracer & Visibility Torture (49 cases)
+;; --------------------------------------------------------------------------
+
+(def- cmp-vis-parts ((names (list str)) (rp JV) (ap JV) (acc (list str))) -> (list str)
+  (if (null names)
+    (reverse acc)
+    (let* ((pn (car names))
+           (rpx (jv-get-i64 (jv-map rp pn) "visible_pixels" -1))
+           (apx (jv-get-i64 (jv-map ap pn) "visible_pixels" -1))
+           (tol (i64-max 4 (f64->int (f64* 0.05 (f64 (i64-max rpx 1)))))))
+      (if (or (not (eq (fx= rpx 0) (fx= apx 0))) (fx> (i64-abs (fx- rpx apx)) tol))
+        (cmp-vis-parts (cdr names) rp ap
+                       (cons (cat pn ".px ref=" (number-to-string rpx) " got=" (number-to-string apx)) acc))
+        (cmp-vis-parts (cdr names) rp ap acc)))))
+
+(def- run-vis-one ((cfg Cfg) (st State) (rdir str) (c (tuple str str (list str)))) -> State (!io !fs !exec !try)
+  (let ((name (at c 0)) (code (at c 1)) (extra (at c 2)))
+    (if (not (wanted-p cfg "render" name))
+      st
+      (let* ((sp (sh/path-join rdir (cat name ".pipe")))
+             (_ws (write-bytes-ok sp code))
+             (args (append (list "eval" "--json") (append extra (list sp))))
+             (rr (run-cfg cfg (cat "rv_r_" name) (cons (cfg-ref cfg) args) (cfg-timeout cfg)))
+             (ar (run-cfg cfg (cat "rv_a_" name) (cons (cfg-alien cfg) args) (cfg-timeout cfg)))
+             (repro (cat (cfg-alien cfg) " eval --json " (join-strs extra " ")))
+             (p0 (check-p0 cfg ar 512000 t (runres-timed-out rr))))
+        (if (fx> (len p0) 0)
+          (record-fail st "render" name "P0" p0 repro)
+          (let ((rjp (strict-json-parse (runres-out rr)))
+                (ajp (strict-json-parse (runres-out ar))))
+            (cond
+              ((not (car ajp)) (record-fail st "render" name "P2" (cat "bad JSON: " (jv-cast (cdr ajp))) repro))
+              ((or (not (fx= (runres-rc rr) (runres-rc ar)))
+                   (not (jv-eq (jv-get (cdr rjp) "ok") (jv-get (cdr ajp) "ok"))))
+               (record-fail st "render" name "P1" "rc/ok mismatch" repro))
+              ((jv-is-true (jv-get (cdr rjp) "ok"))
+               (let* ((rv (jv-map (cdr rjp) "visibility"))
+                      (av (jv-map (cdr ajp) "visibility"))
+                      (rw (jv-get-i64 rv "width" -1)) (rh (jv-get-i64 rv "height" -1))
+                      (aw (jv-get-i64 av "width" -1)) (ah (jv-get-i64 av "height" -1)))
+                 (if (or (not (fx= rw aw)) (not (fx= rh ah)))
+                   (record-fail st "render" name "P1" "vis dims mismatch" repro)
+                   (let* ((rp (jv-map rv "parts")) (ap (jv-map av "parts"))
+                          (rk (sort-str-list (if (mapp rp) (map-keys (jv-cast rp)) nil) nil))
+                          (ak (sort-str-list (if (mapp ap) (map-keys (jv-cast ap)) nil) nil))
+                          (d0 (if (str-list-eq rk ak) nil (list "vis keys mismatch")))
+                          (diffs (append d0 (cmp-vis-parts (str-list-intersect rk ak nil) rp ap nil))))
+                     (if (null diffs)
+                       (record-pass st "render" name
+                                    (cat "vis=" (number-to-string aw) "x" (number-to-string ah)
+                                         " parts=" (number-to-string (length ak))))
+                       (record-fail st "render" name "P1" (join-strs diffs "; ") repro))))))
+              (t (record-pass st "render" name "both rejected")))))))))
+
+(def- run-vis-list ((cfg Cfg) (st State) (rdir str) (cs (list (tuple str str (list str))))) -> State (!io !fs !exec !try)
+  (if (null cs) st (run-vis-list cfg (run-vis-one cfg st rdir (car cs)) rdir (cdr cs))))
+
+(def- run-png-one ((cfg Cfg) (st State) (rdir str) (c (tuple str str (list str) f64))) -> State (!io !fs !exec !try)
+  (let ((name (at c 0)) (code (at c 1)) (flags (at c 2)) (max-mae (at c 3)))
+    (if (not (wanted-p cfg "render" name))
+      st
+      (let* ((sp (sh/path-join rdir (cat name ".pipe")))
+             (_ws (write-bytes-ok sp code))
+             (rf (sh/path-join rdir (cat "ref_" name ".png")))
+             (af (sh/path-join rdir (cat "aln_" name ".png")))
+             (rargs (append (list "eval" "--json" "--render" rf) (append flags (list sp))))
+             (aargs (append (list "eval" "--json" "--render" af) (append flags (list sp))))
+             (rr (run-cfg cfg (cat "rp_r_" name) (cons (cfg-ref cfg) rargs) 12.0))
+             (ar (run-cfg cfg (cat "rp_a_" name) (cons (cfg-alien cfg) aargs) 12.0))
+             (repro (cat (cfg-alien cfg) " eval --json --render out.png " (join-strs flags " ") " (" name ")"))
+             (p0 (check-p0 cfg ar 512000 t (runres-timed-out rr))))
+        (if (fx> (len p0) 0)
+          (record-fail st "render" name "P0" p0 repro)
+          (let ((ajp (strict-json-parse (runres-out ar))))
+            (cond
+              ((not (car ajp)) (record-fail st "render" name "P2" (cat "bad JSON: " (jv-cast (cdr ajp))) repro))
+              ((not (fx= (runres-rc rr) 0))
+               (if (or (fx= (runres-rc ar) 0) (not (jv-is-false (jv-get (cdr ajp) "ok"))))
+                 (record-fail st "render" name "P2" "ref rejected but alien accepted" repro)
+                 (record-pass st "render" name "both rejected cleanly")))
+              ((or (not (fx= (runres-rc ar) 0)) (not (sh/exists-p af)))
+               (record-fail st "render" name "P1" (cat "ref OK but alien failed rc=" (number-to-string (runres-rc ar))) repro))
+              (t
+               (let ((rp (decode-png-file rf)) (ap (decode-png-file af)))
+                 (cond
+                   ((fx> (len (at rp 0)) 0) (record-fail st "render" name "P1" (cat "ref PNG decode: " (at rp 0)) repro))
+                   ((fx> (len (at ap 0)) 0) (record-fail st "render" name "P1" (cat "PNG decode error: " (at ap 0)) repro))
+                   ((or (not (fx= (at rp 1) (at ap 1))) (not (fx= (at rp 2) (at ap 2))) (not (fx= (at rp 3) (at ap 3))))
+                    (record-fail st "render" name "P1" "PNG meta mismatch" repro))
+                   ((and (equal name "render_all_transparent_rgba")
+                         (fx> (rgba-max-alpha-loop (at ap 4) 3 (u8-vec-len (at ap 4)) 0) 0))
+                    (record-fail st "render" name "P1" "all-transparent RGBA has nonzero alpha" repro))
+                   (t
+                    (let ((mae (image-mae (at rp 4) (at ap 4))))
+                      (if (f64> mae max-mae)
+                        (record-fail st "render" name "P1"
+                                     (cat "PNG MAE=" (fmt-fixed mae 2) " > " (fmt-fixed max-mae 2)) repro)
+                        (record-pass st "render" name
+                                     (cat (number-to-string (at ap 1)) "x" (number-to-string (at ap 2))
+                                          " ct=" (number-to-string (at ap 3)) " MAE=" (fmt-fixed mae 2))))))))))))))))
+
+(def- run-png-list ((cfg Cfg) (st State) (rdir str) (cs (list (tuple str str (list str) f64)))) -> State (!io !fs !exec !try)
+  (if (null cs) st (run-png-list cfg (run-png-one cfg st rdir (car cs)) rdir (cdr cs))))
+
+(def- run-video-one ((cfg Cfg) (st State) (rdir str) (c (tuple str str i64 i64 i64 str))) -> State (!io !fs !exec !try)
+  (let ((name (at c 0))
+        (ext (at c 1))
+        (w (at c 2))
+        (hh (at c 3))
+        (nf (at c 4))
+        (sp-v (at c 5)))
+    (if (not (wanted-p cfg "render" name))
+      st
+      (let* ((rf (sh/path-join rdir (cat "ref_" name "." ext)))
+             (af (sh/path-join rdir (cat "aln_" name "." ext)))
+             (flags (list "--size" (cat (number-to-string w) "x" (number-to-string hh))
+                          "--spp" "1" "--frames" (number-to-string nf) "--fps" "12"))
+             (rr (run-cfg cfg (cat "rvd_r_" name) (cons (cfg-ref cfg) (append (list "eval" "--json" "--render" rf) (append flags (list sp-v)))) 12.0))
+             (ar (run-cfg cfg (cat "rvd_a_" name) (cons (cfg-alien cfg) (append (list "eval" "--json" "--render" af) (append flags (list sp-v)))) 12.0))
+             (repro (cat (cfg-alien cfg) " eval --json --render out." ext " " (join-strs flags " ")))
+             (p0 (check-p0 cfg ar 512000 t (runres-timed-out rr))))
+        (cond
+          ((fx> (len p0) 0) (record-fail st "render" name "P0" p0 repro))
+          ((or (not (fx= (runres-rc rr) 0)) (not (fx= (runres-rc ar) 0)) (not (sh/exists-p af)))
+           (if (and (not (fx= (runres-rc rr) 0)) (not (fx= (runres-rc ar) 0)))
+             (record-pass st "render" name "both rejected")
+             (record-fail st "render" name "P1" "video rc mismatch" repro)))
+          (t
+           (let* ((ew (i64-max 8 w))
+                  (eh (i64-max 8 hh))
+                  (err (if (equal ext "gif") (validate-gif af ew eh) (validate-y4m af ew eh nf))))
+             (cond
+               ((fx> (len err) 0)
+                (record-fail st "render" name "P1" (cat "corrupt video: " err) repro))
+               ((and (equal ext "y4m")
+                     (fx= (len (validate-y4m rf ew eh nf)) 0)
+                     (not (fx= (file-size-opt rf) (file-size-opt af))))
+                (record-fail st "render" name "P1" "Y4M size mismatch" repro))
+               (t
+                (record-pass st "render" name
+                             (cat (number-to-string ew) "x" (number-to-string eh) "x"
+                                  (number-to-string nf) " " (number-to-string (file-size-opt af)) "B")))))))))))
+
+(def- run-video-list ((cfg Cfg) (st State) (rdir str) (cs (list (tuple str str i64 i64 i64 str)))) -> State (!io !fs !exec !try)
+  (if (null cs) st (run-video-list cfg (run-video-one cfg st rdir (car cs)) rdir (cdr cs))))
+
+(def- run-fc-one ((cfg Cfg) (st State) (rdir str) (c (tuple str str f64 bool))) -> State (!io !fs !exec !try)
+  (let ((name (at c 0)) (code (at c 1)) (max-mae (at c 2)) (check-chg (at c 3)))
+    (if (not (wanted-p cfg "render" name))
+      st
+      (let* ((sp (sh/path-join rdir (cat name ".pipe")))
+             (_ws (write-bytes-ok sp code))
+             (rp (sh/path-join rdir (cat "ref_" name ".png")))
+             (ap (sh/path-join rdir (cat "aln_" name ".png")))
+             (flags (list "--size" "48x36" "--spp" "4"))
+             (rr (run-cfg cfg (cat "fc_r_" name) (cons (cfg-ref cfg) (append (list "eval" "-q" "--render" rp) (append flags (list sp)))) 12.0))
+             (ar (run-cfg cfg (cat "fc_a_" name) (cons (cfg-alien cfg) (append (list "eval" "-q" "--render" ap) (append flags (list sp)))) 12.0))
+             (repro (cat (cfg-alien cfg) " eval -q --render out.png --size 48x36 --spp 4 (" name ")"))
+             (p0 (check-p0 cfg ar 512000 t (runres-timed-out rr)))
+             (r0f (sh/path-join rdir (cat "ref_" name "_0000.png")))
+             (r2f (sh/path-join rdir (cat "ref_" name "_0002.png")))
+             (a0f (sh/path-join rdir (cat "aln_" name "_0000.png")))
+             (a2f (sh/path-join rdir (cat "aln_" name "_0002.png"))))
+        (cond
+          ((fx> (len p0) 0) (record-fail st "render" name "P0" p0 repro))
+          ((or (not (fx= (runres-rc rr) 0)) (not (fx= (runres-rc ar) 0)) (not (sh/exists-p a2f)))
+           (record-fail st "render" name "P1" "framecache rc/output mismatch" repro))
+          (t
+           (let ((r0 (decode-png-file r0f)) (r2 (decode-png-file r2f))
+                 (a0 (decode-png-file a0f)) (a2 (decode-png-file a2f)))
+             (if (or (fx> (len (at r0 0)) 0) (fx> (len (at r2 0)) 0) (fx> (len (at a0 0)) 0) (fx> (len (at a2 0)) 0))
+               (record-fail st "render" name "P1" "PNG decode err" repro)
+               (let ((f2-mae (image-mae (at r2 4) (at a2 4)))
+                     (r-del (image-mae (at r0 4) (at r2 4)))
+                     (a-del (image-mae (at a0 4) (at a2 4))))
+                 (cond
+                   ((and check-chg (f64> r-del 0.5) (f64< a-del 0.05))
+                    (record-fail st "render" name "P1"
+                                 (cat "STALE FrameCache hit! f2 MAE=" (fmt-fixed f2-mae 2)) repro))
+                   ((f64> f2-mae max-mae)
+                    (record-fail st "render" name "P1"
+                                 (cat "multi-frame divergence f2 MAE=" (fmt-fixed f2-mae 2) " > " (fmt-fixed max-mae 2)) repro))
+                   (t (record-pass st "render" name
+                                   (cat "f2_MAE=" (fmt-fixed f2-mae 2) " delta=(ref " (fmt-fixed r-del 2) ", aln " (fmt-fixed a-del 2) ")")))))))))))))
+
+(def- run-fc-list ((cfg Cfg) (st State) (rdir str) (cs (list (tuple str str f64 bool)))) -> State (!io !fs !exec !try)
+  (if (null cs) st (run-fc-list cfg (run-fc-one cfg st rdir (car cs)) rdir (cdr cs))))
+
+(def- run-render-torture ((cfg Cfg) (st State)) -> State (!io !fs !exec !try)
+  (let* ((rdir (sh/path-join (cfg-td cfg) "render"))
+         (_md (sh/mkdir-p rdir))
+         (vis-cases
+           (list
+             (vec "vis_empty_scene" "" (list "--visibility" "--size" "32x32"))
+             (vec "vis_only_private" "_p = box(1)\n" (list "--visibility" "--size" "32x32"))
+             (vec "vis_cam_at_eq_target" "m = box(1)\ncamera((0,0,0), (0,0,0), fov=40)\n" (list "--visibility" "--size" "32x32"))
+             (vec "vis_cam_straight_down" "m = box(1)\ncamera((0,0,5), (0,0,0), fov=40)\n" (list "--visibility" "--size" "32x32"))
+             (vec "vis_cam_fov_tiny" "m = box(1)\ncamera((3.1,-2.9,2), (0,0,0), fov=0.1)\n" (list "--visibility" "--size" "32x32"))
+             (vec "vis_cam_fov_huge" "m = box(1)\ncamera((3,-3,2), (0,0,0), fov=179)\n" (list "--visibility" "--size" "32x32"))
+             (vec "vis_1x1" "m = box(1)\ncamera((3,-3,2), (0,0,0), fov=40)\n" (list "--visibility" "--size" "1x1"))))
+         (st1 (run-vis-list cfg st rdir vis-cases))
+         (png-cases
+           (list
+             (vec "render_empty_scene" "" (list "--size" "32x32" "--spp" "1") 30.0)
+             (vec "render_only_private" "_p = box(1)\n" (list "--size" "32x32" "--spp" "1") 30.0)
+             (vec "render_nan_box_bvh" "m = box(log(-1), 1, 1)\n" (list "--size" "16x16" "--spp" "1") 30.0)
+             (vec "render_inf_box_bvh" "m = box(exp(1000), 1, 1)\n" (list "--size" "16x16" "--spp" "1") 30.0)
+             (vec "render_cam_at_eq_target" "m = box(1) | mat('red_plastic')\ncamera((0,0,0), (0,0,0), fov=40)\n" (list "--size" "32x32" "--spp" "1") 35.0)
+             (vec "render_cam_straight_down" "m = box(1) | mat('gold')\ncamera((0,0,5), (0,0,0), fov=40)\n" (list "--size" "32x32" "--spp" "2") 35.0)
+             (vec "render_cam_fov_tiny" "m = box(1) | mat('red_plastic')\ncamera((3.1,-2.9,2), (0,0,0), fov=0.1)\n" (list "--size" "32x32" "--spp" "4") 25.0)
+             (vec "render_cam_fov_huge" "m = box(1) | mat('steel')\ncamera((3,-3,2), (0,0,0), fov=179)\n" (list "--size" "32x32" "--spp" "1") 35.0)
+             (vec "render_cam_fov_zero" "m = box(1) | mat('red_plastic')\ncamera((3.1,-2.9,2), (0,0,0), fov=0)\n" (list "--size" "32x32" "--spp" "4") 25.0)
+             (vec "render_cam_fov_neg" "m = box(1)\ncamera((3,-3,2), (0,0,0), fov=-30)\n" (list "--size" "32x32" "--spp" "1") 35.0)
+             (vec "render_cam_fov_200" "m = box(1)\ncamera((3,-3,2), (0,0,0), fov=200)\n" (list "--size" "32x32" "--spp" "1") 35.0)
+             (vec "render_cam_inside_box" "m = box(4,4,4) | mat('ceramic')\ncamera((0,0,0), (1,0,0), fov=60)\n" (list "--size" "32x32" "--spp" "2") 35.0)
+             (vec "render_1x1_spp1" "m = box(1) | mat('red_plastic')\ncamera((3,-3,2),(0,0,0),fov=40)\n" (list "--size" "1x1" "--spp" "1") 50.0)
+             (vec "render_1x1_denoise" "render(denoise=true)\nm = box(1) | mat('gold')\ncamera((3,-3,2),(0,0,0),fov=40)\n" (list "--size" "1x1" "--spp" "2") 50.0)
+             (vec "render_1x8_strip" "m = box(1) | mat('copper')\ncamera((3,-3,2),(0,0,0),fov=40)\n" (list "--size" "1x8" "--spp" "1") 40.0)
+             (vec "render_8x1_strip" "m = box(1) | mat('copper')\ncamera((3,-3,2),(0,0,0),fov=40)\n" (list "--size" "8x1" "--spp" "1") 40.0)
+             (vec "render_all_transparent_rgba" "render(transparent=true)\nm = sphere(0.1, at=(100,100,100))\ncamera((0,-3,0),(0,0,0),fov=40)\n" (list "--size" "32x32" "--spp" "2") 5.0)
+             (vec "render_nested_glass_tir" "render(bounces=12)\nouter = box(1.8, 1.8, 1.8) | mat('glass', ior=1.5)\nmid = sphere(0.65) | mat('glass', ior=1.7)\ncore = box(0.4, 0.4, 0.4) | mat('glass', ior=2.4)\ncamera((2.6, -2.6, 1.6), (0, 0, 0), fov=40)\n" (list "--size" "48x36" "--spp" "4") 40.0)
+             (vec "render_pure_emissive" "world(strength=0)\nrender(ground=false)\nm = sphere(0.8) | mat('neon', emissive=(1.0, 0.5, 0.2), emission=20)\ncamera((0, -3.0, 0), (0, 0, 0), fov=40)\n" (list "--size" "32x32" "--spp" "2") 30.0)
+             (vec "render_spp1_nodenoise" "render(denoise=false)\nm = box(1) | mat('steel')\ncamera((3,-3,2),(0,0,0))\n" (list "--size" "48x36" "--spp" "1") 40.0)
+             (vec "render_spp1_denoise" "render(denoise=true)\nm = box(1) | mat('steel')\ncamera((3,-3,2),(0,0,0))\n" (list "--size" "48x36" "--spp" "1") 40.0)
+             (vec "render_photo_mode" "photo()\nm = box(1) | mat('walnut')\n" (list "--size" "32x24" "--spp" "2") 35.0)
+             (vec "render_weather_windows" "snow(0.5)\nrain(0.5)\nfog(0.05)\nwind((1,0,0))\nm = box(2,2,3,z0=0) | mat('windows')\n" (list "--size" "32x24" "--spp" "2") 40.0)
+             (vec "render_preview_tiny" "render(size=(32, 24), spp=16)\nm = box(1)\ncamera((3,-3,2),(0,0,0))\n" (list "--preview") 35.0)
+             (vec "render_preview_wide" "render(size=(2000, 100), spp=16)\nm = box(1)\ncamera((3,-3,2),(0,0,0))\n" (list "--preview") 35.0)
+             (vec "render_preview_tall" "render(size=(100, 2000), spp=16)\nm = box(1)\ncamera((3,-3,2),(0,0,0))\n" (list "--preview") 35.0)
+             (vec "render_preview_ultrawide" "render(size=(4000, 5), spp=16)\nm = box(1)\ncamera((3,-3,2),(0,0,0))\n" (list "--preview") 35.0)
+             (vec "render_distant_1e5_f32_bvh" "m = box(2,2,2, at=(1e5,1e5,1e5)) | mat('gold')\ncamera((1e5+4,1e5-4,1e5+3),(1e5,1e5,1e5),fov=40)\n" (list "--size" "32x32" "--spp" "2") 25.0)))
+         (st2 (run-png-list cfg st1 rdir png-cases))
+         (anim-pipe (sh/path-join rdir "anim.pipe"))
+         (_wa (write-bytes-ok anim-pipe "m = box(1) | rot(0, 0, 90*t) | mat('gold')\ncamera((3,-3,2),(0,0,0),fov=40)\n"))
+         (noisy-pipe (sh/path-join rdir "noisy_gif.pipe"))
+         (_wn (write-bytes-ok noisy-pipe "m = box(2,2,2) | rot(15*t, 30*t, 45*t) | mat('checker', color=(0.9,0.2,0.1), color2=(0.1,0.8,0.9), scale=6)\ns = sphere(0.7, at=(1.1,0,0.2)) | mat('marble')\ncamera((3,-3,2),(0.3,0,0),fov=42)\n"))
+         (vid-cases
+           (list
+             (vec "gif_odd_33x25" "gif" 33 25 3 anim-pipe)
+             (vec "gif_1x1_min8" "gif" 1 1 2 anim-pipe)
+             (vec "gif_lzw_high_color_4096" "gif" 96 96 2 noisy-pipe)
+             (vec "y4m_odd_33x25" "y4m" 33 25 3 anim-pipe)
+             (vec "y4m_odd_17x19" "y4m" 17 19 3 anim-pipe)
+             (vec "y4m_1x1_min8" "y4m" 1 1 2 anim-pipe)))
+         (st3 (run-video-list cfg st2 rdir vid-cases))
+         (fc-cases
+           (list
+             (vec "fc_smooth_in_cond" "render(frames=3, fps=24, studio=false, exposure=0)\nlight('point', at=(3, -2, 2), power=120)\nsmooth(80) if frame > 0 else flat()\nm = cyl(0.9, 1.4, segs=8)\ncamera((2.2,-2.2,0.5),(0,0,0),fov=40)\n" 0.8 t)
+             (vec "fc_smooth_in_assign" "render(frames=3, fps=24, studio=false, exposure=0)\nlight('point', at=(3, -2, 2), power=120)\n_s = smooth(80) if frame > 0 else flat()\nm = cyl(0.9, 1.4, segs=8)\ncamera((2.2,-2.2,0.5),(0,0,0),fov=40)\n" 0.8 t)
+             (vec "fc_smooth_in_def" "render(frames=3, fps=24, studio=false, exposure=0)\nlight('point', at=(3, -2, 2), power=120)\ndef set_s(a) = smooth(a)\nset_s(80 if frame > 0 else 0)\nm = cyl(0.9, 1.4, segs=8)\ncamera((2.2,-2.2,0.5),(0,0,0),fov=40)\n" 0.8 t)
+             (vec "fc_del_dynamic_fixed_light" "render(frames=3, fps=24, studio=false, exposure=0, ground=false)\nlight('point', at=(3, -3, 4), power=300)\na = box(1.2, 1.2, 1.2) | mat('red_plastic')\nb = sphere(0.4, at=(1.4, 0, 0)) | move(0, 0, t) | mat('gold')\ndel('a') if frame > 0 else 0\ncamera((3,-3,2),(0.5,0,0))\n" 5.0 nil)
+             (vec "fc_del_dynamic_studio_held" "render(frames=3, fps=24)\na = box(1.2, 1.2, 1.2) | mat('red_plastic')\nb = sphere(0.4, at=(1.4, 0, 0)) | move(0, 0, t) | mat('gold')\ndel('a') if frame > 0 else 0\ncamera((3,-3,2),(0.5,0,0))\n" 5.0 nil)
+             (vec "fc_tainted_fn_calls_static" "render(frames=3, fps=24)\ndef mk_base(s) = box(s, s, s)\ndef mk_dyn(s) = mk_base(s) | move(t, 0, 0)\na = mk_dyn(0.8)\ncamera((3,-3,2),(0.5,0,0))\n" 5.0 nil)
+             (vec "fc_tainted_comp" "render(frames=3, fps=24)\na = join([box(0.3, at=(i + t, 0, 0)) for i in range(3)])\ncamera((3,-3,2),(1,0,0))\n" 5.0 nil)
+             (vec "fc_inst_static" "render(frames=3, fps=24)\n_b = box(0.4)\ninst(_b, at=[(0,0,0),(1,0,0)], name='peg')\nmover = sphere(0.3, at=(0, 1, t))\ncamera((3,-3,2),(0.5,0.5,0))\n" 5.0 nil))))
+    (run-fc-list cfg st3 rdir fc-cases)))
+
+;; --------------------------------------------------------------------------
+;; Category 7: Multi-Format Round-Trip & SHA-256 Determinism (18 cases)
+;; --------------------------------------------------------------------------
+
+(def- first-part-map ((doc JV)) -> (pair bool JV)
+  (let* ((ps (jv-map doc "parts"))
+         (ks (if (mapp ps) (map-keys (jv-cast ps)) nil)))
+    (if (null ks) (cons nil (jv-empty)) (cons t (jv-map ps (car ks))))))
+
+(def- run-rt-cycle-one ((cfg Cfg) (st State) (rtdir str) (base-ref JV) (rt-p str) (rt-mm-p str) (ext str))
+  -> State (!io !fs !exec !try)
+  (let ((name (cat "cycle_" ext)))
+    (if (not (wanted-p cfg "roundtrip" name))
+      st
+      (let* ((src-p (if (equal ext "3mf") rt-mm-p rt-p))
+             (f1 (sh/path-join rtdir (cat "step1." ext)))
+             (f2 (sh/path-join rtdir (cat "step2." ext)))
+             (repro (cat (cfg-alien cfg) " eval -> " ext " -> inspect -> load -> re-export " ext))
+             (r1 (run-cfg cfg (cat "rtc1_" ext) (list (cfg-alien cfg) "eval" "--json" "--out" f1 src-p) (cfg-timeout cfg)))
+             (p01 (check-p0 cfg r1 512000 nil nil)))
+        (if (or (fx> (len p01) 0) (not (fx= (runres-rc r1) 0)) (not (sh/exists-p f1)))
+          (record-fail st "roundtrip" name (if (fx> (len p01) 0) "P0" "P1") "export1 failed" repro)
+          (let* ((i1a (run-cfg cfg (cat "rti1a_" ext) (list (cfg-alien cfg) "inspect" "--json" f1) (cfg-timeout cfg)))
+                 (i1r (run-cfg cfg (cat "rti1r_" ext) (list (cfg-ref cfg) "inspect" "--json" f1) (cfg-timeout cfg)))
+                 (p0i1 (check-p0 cfg i1a 512000 t (runres-timed-out i1r))))
+            (if (or (fx> (len p0i1) 0) (not (fx= (runres-rc i1a) 0)) (not (fx= (runres-rc i1r) 0)))
+              (record-fail st "roundtrip" name (if (fx> (len p0i1) 0) "P0" "P1") "inspect1 failed" repro)
+              (let* ((lp (sh/path-join rtdir (cat "reload_" ext ".pipe")))
+                     (pfx (if (equal ext "3mf") "units(\"mm\")\n" ""))
+                     (_wl (write-bytes-ok lp (cat pfx "part = load(\"" f1 "\")\n")))
+                     (r2 (run-cfg cfg (cat "rtc2_" ext) (list (cfg-alien cfg) "eval" "--json" "--out" f2 lp) (cfg-timeout cfg)))
+                     (p02 (check-p0 cfg r2 512000 nil nil)))
+                (if (or (fx> (len p02) 0) (not (fx= (runres-rc r2) 0)) (not (sh/exists-p f2)))
+                  (record-fail st "roundtrip" name (if (fx> (len p02) 0) "P0" "P1") "reload+export2 failed" repro)
+                  (let* ((i2a (run-cfg cfg (cat "rti2a_" ext) (list (cfg-alien cfg) "inspect" "--json" f2) (cfg-timeout cfg)))
+                         (i2r (run-cfg cfg (cat "rti2r_" ext) (list (cfg-ref cfg) "inspect" "--json" f2) (cfg-timeout cfg)))
+                         (p0i2 (check-p0 cfg i2a 512000 t (runres-timed-out i2r))))
+                    (if (or (fx> (len p0i2) 0) (not (fx= (runres-rc i2a) 0)) (not (fx= (runres-rc i2r) 0)))
+                      (record-fail st "roundtrip" name (if (fx> (len p0i2) 0) "P0" "P1") "inspect2 failed" repro)
+                      (let* ((j1a (strict-json-parse (runres-out i1a)))
+                             (j1r (strict-json-parse (runres-out i1r)))
+                             (j2a (strict-json-parse (runres-out i2a)))
+                             (j2r (strict-json-parse (runres-out i2r)))
+                             (p1a (if (car j1a) (first-part-map (cdr j1a)) (cons nil (jv-empty))))
+                             (p1r (if (car j1r) (first-part-map (cdr j1r)) (cons nil (jv-empty))))
+                             (p2a (if (car j2a) (first-part-map (cdr j2a)) (cons nil (jv-empty))))
+                             (p2r (if (car j2r) (first-part-map (cdr j2r)) (cons nil (jv-empty)))))
+                        (if (not (and (car p1a) (car p1r) (car p2a) (car p2r)))
+                          (record-fail st "roundtrip" name "P1" "inspect JSON parse err" repro)
+                          (let ((diffs (append (compare-part-metrics "step1_aln_vs_ref" (cdr p1r) (cdr p1a) 1.0e-3 1.0e-3)
+                                               (append (compare-part-metrics "step2_aln_vs_ref" (cdr p2r) (cdr p2a) 1.0e-3 1.0e-3)
+                                                       (compare-part-metrics "step2_vs_orig" base-ref (cdr p2r) 2.0e-3 1.0e-3)))))
+                            (if (null diffs)
+                              (record-pass st "roundtrip" name
+                                           (cat "wt=" (jv-repr (jv-get (cdr p2r) "watertight"))
+                                                " g=" (jv-repr (jv-get (cdr p2r) "genus"))
+                                                " vol=" (fmt-fixed (jv-to-f64 (jv-get (cdr p2r) "volume") 0.0) 4)))
+                              (record-fail st "roundtrip" name "P1" (join-strs (take-strs diffs 6 nil) "; ") repro))))))))))))))))
+
+(def- run-rt-cycles ((cfg Cfg) (st State) (rtdir str) (base-ref JV) (rt-p str) (rt-mm-p str) (exts (list str)))
+  -> State (!io !fs !exec !try)
+  (if (null exts) st (run-rt-cycles cfg (run-rt-cycle-one cfg st rtdir base-ref rt-p rt-mm-p (car exts)) rtdir base-ref rt-p rt-mm-p (cdr exts))))
+
+(def- run-det-one ((cfg Cfg) (st State) (rtdir str) (det-p str) (c (tuple str (list str) str (list str))))
+  -> State (!io !fs !exec !try)
+  (let ((name (at c 0)) (oflags (at c 1)) (ext (at c 2)) (extra (at c 3)))
+    (if (not (wanted-p cfg "roundtrip" name))
+      st
+      (let* ((f1 (sh/path-join rtdir (cat "run1_" name "." ext)))
+             (f2 (sh/path-join rtdir (cat "run2_" name "." ext)))
+             (a1 (cons (cfg-alien cfg) (append (list "eval" "-q") (append oflags (cons f1 (append extra (list det-p)))))))
+             (a2 (cons (cfg-alien cfg) (append (list "eval" "-q") (append oflags (cons f2 (append extra (list det-p)))))))
+             (r1 (run-cfg cfg (cat "det1_" name) a1 12.0))
+             (r2 (run-cfg cfg (cat "det2_" name) a2 12.0))
+             (repro (cat "2x isolated " (cfg-alien cfg) " eval -q " (join-strs oflags " ") " out." ext))
+             (p01 (check-p0 cfg r1 512000 nil nil))
+             (p02 (check-p0 cfg r2 512000 nil nil))
+             (p0 (if (fx> (len p01) 0) p01 p02)))
+        (cond
+          ((fx> (len p0) 0) (record-fail st "roundtrip" name "P0" p0 repro))
+          ((or (not (fx= (runres-rc r1) 0)) (not (fx= (runres-rc r2) 0)) (not (sh/exists-p f1)) (not (sh/exists-p f2)))
+           (record-fail st "roundtrip" name "P1" "det run failed" repro))
+          (t
+           (let ((h1 (sha256-file f1)) (h2 (sha256-file f2)))
+             (if (or (not (car h1)) (not (car h2)) (not (equal (cdr h1) (cdr h2))))
+               (record-fail st "roundtrip" name "P1"
+                            (cat "NON-DETERMINISTIC SHA-256: " (str-slice-trunc (cdr h1) 16) " vs " (str-slice-trunc (cdr h2) 16))
+                            repro)
+               (record-pass st "roundtrip" name
+                            (cat "sha256=" (str-slice-trunc (cdr h1) 12) " (" (number-to-string (file-size-opt f1)) "B)"))))))))))
+
+(def- run-det-list ((cfg Cfg) (st State) (rtdir str) (det-p str) (cs (list (tuple str (list str) str (list str)))))
+  -> State (!io !fs !exec !try)
+  (if (null cs) st (run-det-list cfg (run-det-one cfg st rtdir det-p (car cs)) rtdir det-p (cdr cs))))
+
+(def- run-pmap-render-one ((cfg Cfg) (st State) (rtdir str) (name str) (pipe-p str)) -> State (!io !fs !exec !try)
+  (if (not (wanted-p cfg "roundtrip" name))
+    st
+    (let* ((f0 (sh/path-join rtdir (cat name "_0.png")))
+           (f1 (sh/path-join rtdir (cat name "_1.png")))
+           (f2 (sh/path-join rtdir (cat name "_2.png")))
+           (r0 (run-cfg cfg (cat "pm0_" name) (list (cfg-alien cfg) "eval" "-q" "--render" f0 "--size" "160x120" "--spp" "4" pipe-p) 12.0))
+           (r1 (run-cfg cfg (cat "pm1_" name) (list (cfg-alien cfg) "eval" "-q" "--render" f1 "--size" "160x120" "--spp" "4" pipe-p) 12.0))
+           (r2 (run-cfg cfg (cat "pm2_" name) (list (cfg-alien cfg) "eval" "-q" "--render" f2 "--size" "160x120" "--spp" "4" pipe-p) 12.0))
+           (repro (cat "3x " (cfg-alien cfg) " eval -q --render out.png --size 160x120 --spp 4 (" name ")"))
+           (p0 (let ((a (check-p0 cfg r0 512000 nil nil))
+                     (b (check-p0 cfg r1 512000 nil nil))
+                     (c (check-p0 cfg r2 512000 nil nil)))
+                 (cond ((fx> (len a) 0) a) ((fx> (len b) 0) b) (t c)))))
+      (cond
+        ((fx> (len p0) 0) (record-fail st "roundtrip" name "P0" p0 repro))
+        ((or (not (fx= (runres-rc r0) 0)) (not (fx= (runres-rc r1) 0)) (not (fx= (runres-rc r2) 0))
+             (not (sh/exists-p f0)) (not (sh/exists-p f1)) (not (sh/exists-p f2)))
+         (record-fail st "roundtrip" name "P1" "pmap run failed" repro))
+        (t
+         (let ((h0 (cdr (sha256-file f0)))
+               (h1 (cdr (sha256-file f1)))
+               (h2 (cdr (sha256-file f2))))
+           (if (or (not (equal h0 h1)) (not (equal h0 h2)))
+             (record-fail st "roundtrip" name "P1" "NON-DETERMINISTIC 4-core pmap render" repro)
+             (let* ((rf (sh/path-join rtdir (cat "ref_" name ".png")))
+                    (rr (run-cfg cfg (cat "pmr_" name) (list (cfg-ref cfg) "eval" "-q" "--render" rf "--size" "160x120" "--spp" "4" pipe-p) 12.0)))
+               (if (and (fx= (runres-rc rr) 0) (sh/exists-p rf))
+                 (let* ((rp (decode-png-file rf))
+                        (ap (decode-png-file f2))
+                        (mae (image-mae (at rp 4) (at ap 4))))
+                   (if (f64> mae 10.0)
+                     (record-fail st "roundtrip" name "P1" (cat "4-core pmap render MAE=" (fmt-fixed mae 2) " > 10.0") repro)
+                     (record-pass st "roundtrip" name (cat "3x sha256=" (str-slice-trunc h0 12) " MAE=" (fmt-fixed mae 2)))))
+                 (record-pass st "roundtrip" name (cat "3x sha256=" (str-slice-trunc h0 12))))))))))))
+
+(def- run-roundtrip-torture ((cfg Cfg) (st State)) -> State (!io !fs !exec !try)
+  (let* ((rtdir (sh/path-join (cfg-td cfg) "roundtrip"))
+         (_md (sh/mkdir-p rtdir))
+         (rt-code "part = box(2.0, 1.4, 0.6)\n  | bevel(vertical, 0.2, segs=4)\n  | cut(cyl(0.35, 1.0, segs=24))\n  | add(box(0.5, 0.5, 0.3, at=(0.55, 0, 0.45)))\n")
+         (rt-p (sh/path-join rtdir "rt_model.pipe"))
+         (rt-mm-p (sh/path-join rtdir "rt_model_mm.pipe"))
+         (_w1 (write-bytes-ok rt-p rt-code))
+         (_w2 (write-bytes-ok rt-mm-p (cat "units(\"mm\")\n" rt-code)))
+         (base-rr (run-cfg cfg "rt_base" (list (cfg-ref cfg) "eval" "--json" "--full" rt-p) (cfg-timeout cfg)))
+         (base-jp (strict-json-parse (runres-out base-rr)))
+         (base-ref (if (car base-jp) (jv-map (jv-map (cdr base-jp) "parts") "part") (jv-empty)))
+         (st1 (run-rt-cycles cfg st rtdir base-ref rt-p rt-mm-p (list "stl" "obj" "glb" "3mf" "ply" "off")))
+         (det-code "base = box(2.4, 1.6, 0.8)\n  | bevel(all, 0.1, segs=3)\n  | cut(cyl(0.35, 1.2, segs=24), at=[(-0.6, 0, 0), (0.6, 0, 0)])\n  | add(torus(0.4, 0.12, segs=20, rings=10, at=(0, 0, 0.5)))\n  | mat('steel')\nlens = sphere(0.35, at=(0, -0.4, 0.4)) | mat('glass')\nknob = box(0.4, 0.4, 0.4, at=(0, 0.6, 0.4)) | subsurf(2) | mat('wood')\nlight('area', at=(-2,-3,4), look=(0,0,0), power=500, size=2)\ncamera((3.2, -3.5, 2.4), (0, 0, 0.2), fov=38)\n")
+         (det-p (sh/path-join rtdir "det_scene.pipe"))
+         (_wd (write-bytes-ok det-p det-code))
+         (det-targets
+           (list
+             (vec "det_glb" (list "--scene" "--out") "glb" nil)
+             (vec "det_stl" (list "--out") "stl" nil)
+             (vec "det_3mf" (list "--scene" "--out") "3mf" nil)
+             (vec "det_obj" (list "--scene" "--out") "obj" nil)
+             (vec "det_step" (list "--scene" "--out") "step" nil)
+             (vec "det_render_png" (list "--render") "png" (list "--size" "48x36" "--spp" "4"))
+             (vec "det_render_gif" (list "--render") "gif" (list "--size" "32x24" "--spp" "1" "--frames" "3"))
+             (vec "det_render_y4m" (list "--render") "y4m" (list "--size" "33x25" "--spp" "1" "--frames" "3"))))
+         (st2 (run-det-list cfg st1 rtdir det-p det-targets))
+         (st3
+           (if (not (wanted-p cfg "roundtrip" "det_eval_json"))
+             st2
+             (let* ((r1 (run-cfg cfg "dj1" (list (cfg-alien cfg) "eval" "--json" "--full" det-p) (cfg-timeout cfg)))
+                    (r2 (run-cfg cfg "dj2" (list (cfg-alien cfg) "eval" "--json" "--full" det-p) (cfg-timeout cfg)))
+                    (p0 (let ((a (check-p0 cfg r1 512000 nil nil))) (if (fx> (len a) 0) a (check-p0 cfg r2 512000 nil nil))))
+                    (repro (cat "2x " (cfg-alien cfg) " eval --json --full det_scene.pipe")))
+               (if (fx> (len p0) 0)
+                 (record-fail st2 "roundtrip" "det_eval_json" "P0" p0 repro)
+                 (let ((p1 (strict-json-parse (runres-out r1))) (p2 (strict-json-parse (runres-out r2))))
+                   (if (or (not (car p1)) (not (car p2)))
+                     (record-fail st2 "roundtrip" "det_eval_json" "P2" "JSON error" repro)
+                     (let ((j1 (jv-map-del (jv-map-del (cdr p1) "elapsed_ms") "eval_ms"))
+                           (j2 (jv-map-del (jv-map-del (cdr p2) "elapsed_ms") "eval_ms")))
+                       (if (jv-eq j1 j2)
+                         (record-pass st2 "roundtrip" "det_eval_json" "exact JSON match")
+                         (record-fail st2 "roundtrip" "det_eval_json" "P1" "NON-DETERMINISTIC JSON" repro)))))))))
+         (par-code "a = box(1.2, 0.8, 0.6) | bevel(all, 0.08, segs=3) | mat('gold')\nb = sphere(0.45, at=(1.1, 0, 0.1)) | mat('glass')\nc = cyl(0.3, 1.0, at=(-1.1, 0.2, 0)) | mat('wood')\ncamera((3.2, -3.5, 2.2), (0, 0, 0), fov=40)\n")
+         (par-on (sh/path-join rtdir "par_on.pipe"))
+         (par-off (sh/path-join rtdir "par_off.pipe"))
+         (_wo1 (write-bytes-ok par-on par-code))
+         (_wo2 (write-bytes-ok par-off (cat "render(denoise=false)\n" par-code)))
+         (st4 (run-pmap-render-one cfg st3 rtdir "det_pmap_render_160x120_dn_on" par-on))
+         (st5 (run-pmap-render-one cfg st4 rtdir "det_pmap_render_160x120_dn_off" par-off)))
+    (if (not (wanted-p cfg "roundtrip" "det_pmap_vis_400x320_128k"))
+      st5
+      (let* ((k0 (run-cfg cfg "pv0" (list (cfg-alien cfg) "eval" "--json" "--visibility" "--size" "400x320" par-on) 12.0))
+             (k1 (run-cfg cfg "pv1" (list (cfg-alien cfg) "eval" "--json" "--visibility" "--size" "400x320" par-on) 12.0))
+             (k2 (run-cfg cfg "pv2" (list (cfg-alien cfg) "eval" "--json" "--visibility" "--size" "400x320" par-on) 12.0))
+             (repro (cat "3x " (cfg-alien cfg) " eval --json --visibility --size 400x320 par_on.pipe"))
+             (p0 (let ((a (check-p0 cfg k0 512000 nil nil))
+                       (b (check-p0 cfg k1 512000 nil nil))
+                       (c (check-p0 cfg k2 512000 nil nil)))
+                   (cond ((fx> (len a) 0) a) ((fx> (len b) 0) b) (t c)))))
+        (cond
+          ((fx> (len p0) 0) (record-fail st5 "roundtrip" "det_pmap_vis_400x320_128k" "P0" p0 repro))
+          ((or (not (fx= (runres-rc k0) 0)) (not (fx= (runres-rc k1) 0)) (not (fx= (runres-rc k2) 0)))
+           (record-fail st5 "roundtrip" "det_pmap_vis_400x320_128k" "P1" "pmap vis rc != 0" repro))
+          (t
+           (let ((j0 (strict-json-parse (runres-out k0)))
+                 (j1 (strict-json-parse (runres-out k1)))
+                 (j2 (strict-json-parse (runres-out k2))))
+             (if (or (not (car j0)) (not (car j1)) (not (car j2)))
+               (record-fail st5 "roundtrip" "det_pmap_vis_400x320_128k" "P1" "bad JSON" repro)
+               (let ((v0 (jv-map-del (cdr j0) "elapsed_ms"))
+                     (v1 (jv-map-del (cdr j1) "elapsed_ms"))
+                     (v2 (jv-map-del (cdr j2) "elapsed_ms")))
+                 (if (or (not (jv-eq v0 v1)) (not (jv-eq v0 v2)))
+                   (record-fail st5 "roundtrip" "det_pmap_vis_400x320_128k" "P1" "NON-DETERMINISTIC parallel visibility JSON" repro)
+                   (let* ((rr (run-cfg cfg "pvr" (list (cfg-ref cfg) "eval" "--json" "--visibility" "--size" "400x320" par-on) 12.0))
+                          (rj (strict-json-parse (runres-out rr))))
+                     (if (and (car rj) (jv-eq (jv-map (cdr rj) "visibility") (jv-map v0 "visibility")))
+                       (record-pass st5 "roundtrip" "det_pmap_vis_400x320_128k" "3x exact + 0px diff vs ref")
+                       (record-fail st5 "roundtrip" "det_pmap_vis_400x320_128k" "P1" "400x320 parallel visibility mismatch" repro)))))))))))))
+
+;; --------------------------------------------------------------------------
+;; CLI parser, summary reporting, and main entrypoint
+;; --------------------------------------------------------------------------
+
+(def- usage-text () -> str
+  (cat "usage: redteam_suite [--bob-alien PATH] [--bob-ref PATH] [--ref-repo PATH] [--only FILTERS] [--timeout SECS]\n"
+       "Pure native Alien Red Team adversarial test suite (477 cases).\n"))
+
+(def- split-filters ((s str)) -> (list str)
+  (if (fx= (len (trim-s s)) 0)
+    nil
+    (clean-filters (split-byte-loop s 44 0 0 (len s) nil) nil)))
+
+(def- clean-filters ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs)
+    (reverse acc)
+    (let ((t0 (str-lower (trim-s (car xs)))))
+      (clean-filters (cdr xs) (if (fx> (len t0) 0) (cons t0 acc) acc)))))
+
+(def- parse-args ((args (list str)) (al str) (rf str) (repo str) (only str) (to f64))
+  -> (tuple i64 str str str str f64 str)
+  (if (null args)
+    (vec 0 al rf repo only to "")
+    (let ((a (car args)) (rest (cdr args)))
+      (cond
+        ((or (equal a "-h") (equal a "--help")) (vec 1 al rf repo only to ""))
+        ((equal a "--bob-alien") (if (null rest) (vec 2 al rf repo only to "missing --bob-alien") (parse-args (cdr rest) (car rest) rf repo only to)))
+        ((str-starts-p a "--bob-alien=") (parse-args rest (sub a 12 (len a)) rf repo only to))
+        ((equal a "--bob-ref") (if (null rest) (vec 2 al rf repo only to "missing --bob-ref") (parse-args (cdr rest) al (car rest) repo only to)))
+        ((str-starts-p a "--bob-ref=") (parse-args rest al (sub a 10 (len a)) repo only to))
+        ((equal a "--ref-repo") (if (null rest) (vec 2 al rf repo only to "missing --ref-repo") (parse-args (cdr rest) al rf (car rest) only to)))
+        ((str-starts-p a "--ref-repo=") (parse-args rest al rf (sub a 11 (len a)) only to))
+        ((equal a "--only") (if (null rest) (vec 2 al rf repo only to "missing --only") (parse-args (cdr rest) al rf repo (car rest) to)))
+        ((str-starts-p a "--only=") (parse-args rest al rf repo (sub a 7 (len a)) to))
+        ((equal a "--timeout") (if (null rest) (vec 2 al rf repo only to "missing --timeout") (parse-args (cdr rest) al rf repo only (parse-pos-f64-def (car rest) to))))
+        ((str-starts-p a "--timeout=") (parse-args rest al rf repo only (parse-pos-f64-def (sub a 10 (len a)) to)))
+        (t (vec 2 al rf repo only to (cat "unknown argument: " a)))))))
+
+(def- pad-right ((s str) (w i64)) -> str
+  (if (fx>= (len s) w) s (pad-right (cat s " ") w)))
+
+(def- pad-left ((s str) (w i64)) -> str
+  (if (fx>= (len s) w) s (pad-left (cat " " s) w)))
+
+(def- print-cats ((cats (list CatCnt))) -> i64 !io
+  (if (null cats)
+    0
+    (let* ((c (car cats))
+           (_ (write-out (cat "  " (pad-right (catcnt-name c) 12) ": "
+                              (pad-left (number-to-string (catcnt-passed c)) 3) " passed, "
+                              (pad-left (number-to-string (catcnt-failed c)) 3) " failed\n"))))
+      (print-cats (cdr cats)))))
+
+(def- filter-sev ((fs (list Finding)) (sev str) (acc (list Finding))) -> (list Finding)
+  (cond
+    ((null fs) (reverse acc))
+    ((equal (finding-sev (car fs)) sev) (filter-sev (cdr fs) sev (cons (car fs) acc)))
+    (t (filter-sev (cdr fs) sev acc))))
+
+(def- print-finding-items ((fs (list Finding))) -> i64 !io
+  (if (null fs)
+    0
+    (let* ((f (car fs))
+           (_1 (write-out (cat "  [" (finding-sev f) "] " (finding-name f) "\n")))
+           (_2 (write-out (cat "       detail: " (finding-detail f) "\n")))
+           (_3 (if (fx> (len (finding-repro f)) 0)
+                 (write-out (cat "       repro : " (finding-repro f) "\n"))
+                 0)))
+      (print-finding-items (cdr fs)))))
+
+(def- print-sev-group ((all-f (list Finding)) (sev str)) -> i64 !io
+  (let ((g (filter-sev all-f sev nil)))
+    (if (null g)
+      0
+      (let ((_ (write-out (cat "\n--- " sev " FINDINGS (" (number-to-string (length g)) ") ---\n"))))
+        (print-finding-items g)))))
+
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((raw (sys-argv))
+         (tail (if (null raw) nil (cdr raw)))
+         (pa (parse-args tail "build/bob-alien" "/home/antigravity/ref/bin/bob-v1.3" "/home/antigravity/ref/bob" "" 8.0))
+         (code (at pa 0)))
+    (cond
+      ((fx= code 1) (let ((_ (write-out (usage-text)))) 0))
+      ((fx= code 2) (let ((_ (write-out (cat "error: " (at pa 6) "\n")))) 2))
+      (t
+       (let* ((gt-opt (sh/find-gnu-time))
+              (gt (if (stringp gt-opt) (jv-cast gt-opt) ""))
+              (td-opt (sh/mktemp-dir "p2c_rt_suite"))
+              (td (if (stringp td-opt) (jv-cast td-opt) "/tmp/p2c_rt_suite"))
+              (cfg (make-cfg (sh/abs-path (at pa 1))
+                             (sh/abs-path (at pa 2))
+                             (sh/abs-path (at pa 3))
+                             (split-filters (at pa 4))
+                             (at pa 5)
+                             gt
+                             td))
+              (t0 (sys-time-ns))
+              (st0 (empty-state))
+              (st1 (run-csg-torture cfg st0))
+              (st2 (run-mod-torture cfg st1))
+              (st3 (run-corrupt-torture cfg st2))
+              (st4 (run-eval-torture cfg st3))
+              (st5 (run-rig-torture cfg st4))
+              (st6 (run-render-torture cfg st5))
+              (st7 (run-roundtrip-torture cfg st6))
+              (_u (sh/rm-rf td))
+              (t1 (sys-time-ns))
+              (dt-ms (if (> t1 t0) (/ (- t1 t0) 1000000) 0))
+              (dt-s (f64/ (f64 (if (fixnump dt-ms) (jv-cast dt-ms) 0)) 1000.0))
+              (passed (state-passed st7))
+              (failed (state-failed st7))
+              (fs (reverse (state-findings st7)))
+              (_h (write-out (cat "\n" (repeat-str "=" 78) "\n"
+                                  "RED TEAM SUMMARY (" (fmt-fixed dt-s 2) "s): "
+                                  (number-to-string passed) " PASSED, "
+                                  (number-to-string failed) " FAILED (total "
+                                  (number-to-string (fx+ passed failed)) ")\n"
+                                  (repeat-str "-" 78) "\n")))
+              (_c (print-cats (state-cats st7)))
+              (_p0 (print-sev-group fs "P0"))
+              (_p1 (print-sev-group fs "P1"))
+              (_p2 (print-sev-group fs "P2"))
+              (_e (write-out (cat (repeat-str "=" 78) "\n"))))
+         (if (fx= failed 0) 0 1))))))

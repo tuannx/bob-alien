@@ -1,0 +1,577 @@
+{
+  "schema_version": "1.0.0",
+  "project": "bob-alien",
+  "score_scale": 100.0,
+  "units": {
+    "rss_mb": "decimal_mb_from_kb (peak_rss_kb / 1000.0, matching perf_full_suite.py reporting)",
+    "binary_size_mb": "decimal_mb_from_bytes (file_bytes / 1_000_000.0)",
+    "time_ms": "milliseconds (median wall-clock real_ms unless noted)"
+  },
+  "kernel": {
+    "path": "src/bob_kernel.aln",
+    "expected_sha256": "c0a99f8b5bfa4dc2828ef9bab52046916f3d72f78178c0435a38c72f496a484d"
+  },
+  "check_policy": {
+    "max_allowed_score_drop": 0.0,
+    "hard_gates": [
+      "P1.kernel_immutable_and_verified",
+      "P1.pure_caps_none",
+      "P1.unit_tests",
+      "P1.diff_tests",
+      "P1.examples_parity",
+      "P2.zero_crashes_panics",
+      "P2.zero_p0",
+      "P4.zero_swaps",
+      "P4.zero_majflt",
+      "P5.audit_bench_fidelity",
+      "P5.zero_determinism_failures",
+      "P5.vis_max_px_diff",
+      "P6.zero_vec_append",
+      "P6.zero_raw_f64_to_int",
+      "P6.zero_stray_temp_files"
+    ],
+    "regression_keys": [
+      { "path": "redteam.p0", "direction": "lower_is_better" },
+      { "path": "redteam.p1", "direction": "lower_is_better" },
+      { "path": "redteam.p2", "direction": "lower_is_better" },
+      { "path": "redteam.crashes", "direction": "lower_is_better" },
+      { "path": "redteam.panics", "direction": "lower_is_better" },
+      { "path": "memory.swaps", "direction": "lower_is_better" },
+      { "path": "memory.majflt", "direction": "lower_is_better" },
+      { "path": "fidelity.determinism_failures", "direction": "lower_is_better" },
+      { "path": "fidelity.vis_max_px_diff", "direction": "lower_is_better" },
+      { "path": "correctness.unit_failed", "direction": "lower_is_better" },
+      { "path": "correctness.diff_failed", "direction": "lower_is_better" },
+      { "path": "correctness.examples_failed", "direction": "lower_is_better" }
+    ]
+  },
+  "pillars": [
+    {
+      "id": "P1",
+      "name": "Correctness & Formal Verification",
+      "max_points": 25.0,
+      "metrics": [
+        {
+          "id": "kernel_immutable_and_verified",
+          "label": "bob_kernel.aln SHA-256 immutable & verify-kernel PASS",
+          "path": "correctness.kernel_ok",
+          "kind": "bool_eq",
+          "target": true,
+          "weight": 6.0,
+          "hard_gate": true
+        },
+        {
+          "id": "pure_caps_none",
+          "label": "Non-CLI modules --strict-types --caps none (22/22)",
+          "path": "correctness.caps_none_pct",
+          "kind": "ratio_min",
+          "target": 100.0,
+          "fail": 0.0,
+          "unit": "%",
+          "weight": 4.0,
+          "hard_gate": true
+        },
+        {
+          "id": "unit_tests",
+          "label": "Unit tests (136/136: phase1 55 + phase2 40 + phase34 41)",
+          "path": "correctness.unit_pass_pct",
+          "kind": "ratio_min",
+          "target": 100.0,
+          "fail": 0.0,
+          "unit": "%",
+          "min_total_path": "correctness.unit_total",
+          "min_total": 136,
+          "weight": 5.0,
+          "hard_gate": true
+        },
+        {
+          "id": "diff_tests",
+          "label": "Differential tests (206/206 incl. 32/32 bench/tasks)",
+          "path": "correctness.diff_pass_pct",
+          "kind": "ratio_min",
+          "target": 100.0,
+          "fail": 0.0,
+          "unit": "%",
+          "min_total_path": "correctness.diff_total",
+          "min_total": 206,
+          "weight": 6.0,
+          "hard_gate": true
+        },
+        {
+          "id": "examples_parity",
+          "label": "Examples parity (42/42 examples/*.pipe)",
+          "path": "correctness.examples_pass_pct",
+          "kind": "ratio_min",
+          "target": 100.0,
+          "fail": 0.0,
+          "unit": "%",
+          "min_total_path": "correctness.examples_total",
+          "min_total": 42,
+          "weight": 4.0,
+          "hard_gate": true
+        }
+      ]
+    },
+    {
+      "id": "P2",
+      "name": "Red-Team Resilience",
+      "max_points": 20.0,
+      "metrics": [
+        {
+          "id": "redteam_pass_rate",
+          "label": "redteam_suite.py pass rate (477/477)",
+          "path": "redteam.pass_pct",
+          "kind": "ratio_min",
+          "target": 100.0,
+          "fail": 0.0,
+          "unit": "%",
+          "weight": 6.0,
+          "hard_gate": false,
+          "issue": "ISSUE-01"
+        },
+        {
+          "id": "zero_crashes_panics",
+          "label": "Zero OS crashes/signals & zero runtime panics",
+          "path": "redteam.crashes_and_panics",
+          "kind": "zero_or_linear",
+          "target": 0,
+          "fail": 5,
+          "unit": "count",
+          "weight": 5.0,
+          "hard_gate": true
+        },
+        {
+          "id": "zero_p0",
+          "label": "Zero P0 findings (crashes/hangs/OOM)",
+          "path": "redteam.p0",
+          "kind": "exact_zero",
+          "target": 0,
+          "unit": "count",
+          "weight": 5.0,
+          "hard_gate": true,
+          "issue": "ISSUE-01"
+        },
+        {
+          "id": "zero_p1",
+          "label": "Zero P1 findings (geometry/correctness/determinism)",
+          "path": "redteam.p1",
+          "kind": "zero_or_linear",
+          "target": 0,
+          "fail": 5,
+          "unit": "count",
+          "weight": 2.5,
+          "hard_gate": false
+        },
+        {
+          "id": "zero_p2",
+          "label": "Zero P2 findings (edge-case/error parity)",
+          "path": "redteam.p2",
+          "kind": "zero_or_linear",
+          "target": 0,
+          "fail": 6,
+          "unit": "count",
+          "weight": 1.5,
+          "hard_gate": false
+        }
+      ]
+    },
+    {
+      "id": "P3",
+      "name": "Speed & Scaling",
+      "max_points": 20.0,
+      "metrics": [
+        {
+          "id": "mp_16x_eval_only_ms",
+          "label": "mp_16x_eval-only wall time",
+          "path": "speed.mp_16x_eval_only_ms",
+          "kind": "max_linear",
+          "target": 24.0,
+          "fail": 56.0,
+          "unit": "ms",
+          "weight": 2.0,
+          "hard_gate": false,
+          "issue": "ISSUE-05"
+        },
+        {
+          "id": "mp_16x_eval_glb_ms",
+          "label": "mp_16x_eval+glb wall time",
+          "path": "speed.mp_16x_eval_glb_ms",
+          "kind": "max_linear",
+          "target": 24.0,
+          "fail": 72.0,
+          "unit": "ms",
+          "weight": 1.5,
+          "hard_gate": false
+        },
+        {
+          "id": "bench_tasks_total_ms",
+          "label": "32/32 bench/tasks total wall time",
+          "path": "speed.bench_tasks_total_ms",
+          "kind": "max_linear",
+          "target": 140.0,
+          "fail": 240.0,
+          "unit": "ms",
+          "weight": 2.5,
+          "hard_gate": false,
+          "issue": "ISSUE-05"
+        },
+        {
+          "id": "examples_total_ms",
+          "label": "42/42 examples total wall time",
+          "path": "speed.examples_total_ms",
+          "kind": "max_linear",
+          "target": 5000.0,
+          "fail": 9000.0,
+          "unit": "ms",
+          "weight": 2.5,
+          "hard_gate": false,
+          "issue": "ISSUE-05"
+        },
+        {
+          "id": "mod_shell_nonconvex_ms",
+          "label": "mod_shell_nonconvex wall time",
+          "path": "speed.mod_shell_nonconvex_ms",
+          "kind": "max_linear",
+          "target": 16.0,
+          "fail": 56.0,
+          "unit": "ms",
+          "weight": 1.5,
+          "hard_gate": false
+        },
+        {
+          "id": "mod_decimate_8k_1k_ms",
+          "label": "mod_decimate_8k_1k wall time",
+          "path": "speed.mod_decimate_8k_1k_ms",
+          "kind": "max_linear",
+          "target": 140.0,
+          "fail": 360.0,
+          "unit": "ms",
+          "weight": 1.5,
+          "hard_gate": false
+        },
+        {
+          "id": "mod_blend_smooth_add_ms",
+          "label": "mod_blend_smooth_add wall time",
+          "path": "speed.mod_blend_smooth_add_ms",
+          "kind": "max_linear",
+          "target": 60.0,
+          "fail": 150.0,
+          "unit": "ms",
+          "weight": 1.5,
+          "hard_gate": false
+        },
+        {
+          "id": "load_16k_3mf_ms",
+          "label": "load_16k_3mf wall time",
+          "path": "speed.load_16k_3mf_ms",
+          "kind": "max_linear",
+          "target": 28.0,
+          "fail": 70.0,
+          "unit": "ms",
+          "weight": 1.0,
+          "hard_gate": false
+        },
+        {
+          "id": "rig_walk_cycle_glb_ms",
+          "label": "rig_walk_cycle_glb wall time",
+          "path": "speed.rig_walk_cycle_glb_ms",
+          "kind": "max_linear",
+          "target": 900.0,
+          "fail": 3600.0,
+          "unit": "ms",
+          "weight": 1.5,
+          "hard_gate": false
+        },
+        {
+          "id": "render_studio_160x120_spp16_dn_on_ms",
+          "label": "render_studio_160x120_spp16_dn_on wall time",
+          "path": "speed.render_studio_160x120_spp16_dn_on_ms",
+          "kind": "max_linear",
+          "target": 300.0,
+          "fail": 600.0,
+          "unit": "ms",
+          "weight": 2.5,
+          "hard_gate": false,
+          "issue": "ISSUE-04"
+        },
+        {
+          "id": "render_studio_320x240_spp8_dn_on_ms",
+          "label": "render_studio_320x240_spp8_dn_on wall time",
+          "path": "speed.render_studio_320x240_spp8_dn_on_ms",
+          "kind": "max_linear",
+          "target": 650.0,
+          "fail": 1300.0,
+          "unit": "ms",
+          "weight": 2.0,
+          "hard_gate": false,
+          "issue": "ISSUE-04"
+        }
+      ]
+    },
+    {
+      "id": "P4",
+      "name": "Memory & Hardware Vitals",
+      "max_points": 15.0,
+      "metrics": [
+        {
+          "id": "zero_swaps",
+          "label": "Zero OS page swaps across all runs",
+          "path": "memory.swaps",
+          "kind": "exact_zero",
+          "target": 0,
+          "unit": "count",
+          "weight": 2.0,
+          "hard_gate": true
+        },
+        {
+          "id": "zero_majflt",
+          "label": "Zero major page faults across all runs",
+          "path": "memory.majflt",
+          "kind": "exact_zero",
+          "target": 0,
+          "unit": "count",
+          "weight": 1.5,
+          "hard_gate": true
+        },
+        {
+          "id": "denoiser_delta_rss_kb",
+          "label": "Denoiser Peak RSS delta (160x120 spp=16)",
+          "path": "memory.denoiser_delta_rss_kb",
+          "kind": "max_linear",
+          "target": 3072.0,
+          "fail": 15360.0,
+          "unit": "KB",
+          "weight": 2.0,
+          "hard_gate": false
+        },
+        {
+          "id": "walk_cycle_rss_mb",
+          "label": "walk_cycle.pipe Peak RSS",
+          "path": "memory.walk_cycle_rss_mb",
+          "kind": "max_linear",
+          "target": 65.0,
+          "fail": 260.0,
+          "unit": "MB",
+          "weight": 1.5,
+          "hard_gate": false
+        },
+        {
+          "id": "mod_decimate_rss_mb",
+          "label": "mod_decimate_8k_1k Peak RSS",
+          "path": "memory.mod_decimate_rss_mb",
+          "kind": "max_linear",
+          "target": 60.0,
+          "fail": 240.0,
+          "unit": "MB",
+          "weight": 1.5,
+          "hard_gate": false
+        },
+        {
+          "id": "sketch_hinge_rss_mb",
+          "label": "sketch_hinge.pipe Peak RSS",
+          "path": "memory.sketch_hinge_rss_mb",
+          "kind": "max_linear",
+          "target": 75.0,
+          "fail": 225.0,
+          "unit": "MB",
+          "weight": 1.5,
+          "hard_gate": false,
+          "issue": "ISSUE-03"
+        },
+        {
+          "id": "bicycle_rss_mb",
+          "label": "bicycle.pipe Peak RSS",
+          "path": "memory.bicycle_rss_mb",
+          "kind": "max_linear",
+          "target": 100.0,
+          "fail": 300.0,
+          "unit": "MB",
+          "weight": 1.5,
+          "hard_gate": false,
+          "issue": "ISSUE-03"
+        },
+        {
+          "id": "pond_real_med_rss_mb",
+          "label": "pond_real.pipe median Peak RSS",
+          "path": "memory.pond_real_med_rss_mb",
+          "kind": "max_linear",
+          "target": 180.0,
+          "fail": 360.0,
+          "unit": "MB",
+          "weight": 1.5,
+          "hard_gate": false,
+          "issue": "ISSUE-03"
+        },
+        {
+          "id": "render_studio_320x240_rss_mb",
+          "label": "render_studio_320x240_spp8_dn_on Peak RSS",
+          "path": "memory.render_studio_320x240_rss_mb",
+          "kind": "max_linear",
+          "target": 60.0,
+          "fail": 180.0,
+          "unit": "MB",
+          "weight": 1.0,
+          "hard_gate": false
+        },
+        {
+          "id": "render_studio_product_rss_mb",
+          "label": "render_studio_product_160x120_spp8 Peak RSS",
+          "path": "memory.render_studio_product_rss_mb",
+          "kind": "max_linear",
+          "target": 80.0,
+          "fail": 180.0,
+          "unit": "MB",
+          "weight": 1.0,
+          "hard_gate": false,
+          "issue": "ISSUE-03"
+        }
+      ]
+    },
+    {
+      "id": "P5",
+      "name": "Fidelity & Determinism",
+      "max_points": 10.0,
+      "metrics": [
+        {
+          "id": "audit_bench_fidelity",
+          "label": "audit_bench geometry fidelity (15/15)",
+          "path": "fidelity.audit_bench_pass_pct",
+          "kind": "ratio_min",
+          "target": 100.0,
+          "fail": 0.0,
+          "unit": "%",
+          "min_total_path": "fidelity.audit_bench_total",
+          "min_total": 15,
+          "weight": 3.0,
+          "hard_gate": true
+        },
+        {
+          "id": "zero_determinism_failures",
+          "label": "Zero SHA-256 determinism failures",
+          "path": "fidelity.determinism_failures",
+          "kind": "exact_zero",
+          "target": 0,
+          "unit": "count",
+          "weight": 3.0,
+          "hard_gate": true
+        },
+        {
+          "id": "vis_max_px_diff",
+          "label": "Visibility max pixel diff vs bob-v1.3",
+          "path": "fidelity.vis_max_px_diff",
+          "kind": "exact_zero",
+          "target": 0,
+          "unit": "px",
+          "weight": 2.0,
+          "hard_gate": true
+        },
+        {
+          "id": "render_max_mae",
+          "label": "Path tracer max MAE vs bob-v1.3 (< 0.25)",
+          "path": "fidelity.render_max_mae",
+          "kind": "strict_lt_linear",
+          "target": 0.25,
+          "fail": 1.0,
+          "unit": "MAE",
+          "weight": 1.0,
+          "hard_gate": false
+        },
+        {
+          "id": "render_min_psnr_db",
+          "label": "Path tracer min PSNR vs bob-v1.3 (> 45 dB)",
+          "path": "fidelity.render_min_psnr_db",
+          "kind": "strict_gt_linear",
+          "target": 45.0,
+          "fail": 35.0,
+          "unit": "dB",
+          "weight": 1.0,
+          "hard_gate": false
+        }
+      ]
+    },
+    {
+      "id": "P6",
+      "name": "Binary Footprint & Code Hygiene",
+      "max_points": 10.0,
+      "metrics": [
+        {
+          "id": "binary_size_mb",
+          "label": "build/bob-alien binary size (<= 5.5 MB full, linear 5.5-8.5 MB)",
+          "path": "hygiene.binary_size_mb",
+          "kind": "max_linear",
+          "target": 5.5,
+          "fail": 8.5,
+          "unit": "MB",
+          "weight": 3.5,
+          "hard_gate": false,
+          "issue": "ISSUE-02"
+        },
+        {
+          "id": "cold_start_ms",
+          "label": "Cold start `bob version` wall time",
+          "path": "hygiene.cold_start_ms",
+          "kind": "max_linear",
+          "target": 0.50,
+          "fail": 1.50,
+          "unit": "ms",
+          "weight": 1.0,
+          "hard_gate": false,
+          "issue": "ISSUE-02"
+        },
+        {
+          "id": "cold_start_rss_mb",
+          "label": "Cold start `bob version` vfork() Peak RSS",
+          "path": "hygiene.cold_start_rss_mb",
+          "kind": "max_linear",
+          "target": 4.5,
+          "fail": 9.0,
+          "unit": "MB",
+          "weight": 1.5,
+          "hard_gate": false,
+          "issue": "ISSUE-02"
+        },
+        {
+          "id": "zero_vec_append",
+          "label": "Zero O(N^2) vec-append-* calls in src/*.aln",
+          "path": "hygiene.vec_append_count",
+          "kind": "exact_zero",
+          "target": 0,
+          "unit": "count",
+          "weight": 1.0,
+          "hard_gate": true
+        },
+        {
+          "id": "zero_raw_f64_to_int",
+          "label": "Zero raw (f64->int ...) outside src/bob_base.aln",
+          "path": "hygiene.raw_f64_to_int_outside_base",
+          "kind": "exact_zero",
+          "target": 0,
+          "unit": "count",
+          "weight": 1.0,
+          "hard_gate": true
+        },
+        {
+          "id": "unique_vec_set_pct",
+          "label": "Unique !-owned *-vec-set share (>= 99.5%)",
+          "path": "hygiene.unique_vec_set_pct",
+          "kind": "min_linear",
+          "target": 99.5,
+          "fail": 95.0,
+          "unit": "%",
+          "weight": 1.0,
+          "hard_gate": false
+        },
+        {
+          "id": "zero_stray_temp_files",
+          "label": "Zero stray temp/artifact files in repo",
+          "path": "hygiene.stray_temp_files",
+          "kind": "exact_zero",
+          "target": 0,
+          "unit": "count",
+          "weight": 1.0,
+          "hard_gate": true
+        }
+      ]
+    }
+  ]
+}

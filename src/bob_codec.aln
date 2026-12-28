@@ -1,0 +1,1500 @@
+;;; bob_codec.aln -- Shared hardware-accelerated checksums, RFC 1950/1951 DEFLATE/INFLATE,
+;;; fuzz-hardened PNG/HDR decoders, PNG/GIF/Y4M encoders, and ZIP archive/reader helpers.
+;;; Pure --caps none --strict-types leaf module importing only bob_base and bob_math.
+
+(module bob_codec
+  (export CODEC-MAX-BYTES
+          crc32 crc32-range crc32-str adler32 adler32-range
+          srgb-chan-to-lin srgb-to-lin lin-to-srgb srgb-u8-lut
+          deflate-raw deflate-zlib
+          inflate-raw-at inflate-raw inflate-zlib
+          PngImg make-pngimg pngimg-p pngimg-w pngimg-h pngimg-srgb pngimg-rgb
+          pngimg-pixel-lin pngimg-to-v3-vec
+          encode-png decode-png
+          HdrImg make-hdrimg hdrimg-p hdrimg-w hdrimg-h hdrimg-px
+          hdrimg-pixel hdrimg-to-v3-vec
+          decode-hdr
+          encode-y4m-frame encode-y4m
+          encode-gif-frame encode-gif
+          zip-archive
+          ZipEntry make-zipentry zipentry-p
+          zipentry-name zipentry-method zipentry-packed zipentry-size
+          zipentry-doff zipentry-crc zipentry-next-at
+          zip-find-eocd zip-read-cd-entry zip-extract-entry)
+
+  (import bob_base :as bb)
+  (import bob_math :as bm)
+
+  ;; Hard byte allocation ceiling matching Alien's u8-vec-make limit (256 MiB).
+  (def CODEC-MAX-BYTES () -> i64 268435456)
+
+  ;; --------------------------------------------------------------------------
+  ;; Low-level safe byte helpers & integer division
+  ;; --------------------------------------------------------------------------
+
+  (def- i64-div ((a i64) (b i64)) -> i64
+    (if (fx= b 0)
+      0
+      (let ((q (/ a b)))
+        (if (fixnump q) q 0))))
+
+  (def- u8-at ((b &u8-vec) (i i64)) -> i64
+    (if (and (fx>= i 0) (fx< i (u8-vec-len b)))
+      (u8-vec-ref b i)
+      0))
+
+  (def- read-u16-le ((b &u8-vec) (i i64)) -> i64
+    (fxor (u8-at b i) (fxshl (u8-at b (fx+ i 1)) 8)))
+
+  (def- read-u32-le ((b &u8-vec) (i i64)) -> i64
+    (fxor (fxor (u8-at b i) (fxshl (u8-at b (fx+ i 1)) 8))
+          (fxor (fxshl (u8-at b (fx+ i 2)) 16) (fxshl (u8-at b (fx+ i 3)) 24))))
+
+  (def- read-u32-be ((b &u8-vec) (i i64)) -> i64
+    (fxor (fxor (fxshl (u8-at b i) 24) (fxshl (u8-at b (fx+ i 1)) 16))
+          (fxor (fxshl (u8-at b (fx+ i 2)) 8) (u8-at b (fx+ i 3)))))
+
+  (def- u8-put4 ((dst !u8-vec) (off i64) (a i64) (b i64) (c i64) (d i64)) -> !u8-vec
+    (if (fx< off 0)
+      (u8-put4 dst 0 a b c d)
+      (let* (((o1 !u8-vec) (u8-vec-set dst off a))
+             ((o2 !u8-vec) (u8-vec-set o1 (fx+ off 1) b))
+             ((o3 !u8-vec) (u8-vec-set o2 (fx+ off 2) c)))
+        (u8-vec-set o3 (fx+ off 3) d))))
+
+  (def- u8-put-be32 ((dst !u8-vec) (off i64) (v i64)) -> !u8-vec
+    (if (fx< off 0)
+      (u8-put-be32 dst 0 v)
+      (u8-put4 dst off
+        (fxand (fxshr v 24) 255)
+        (fxand (fxshr v 16) 255)
+        (fxand (fxshr v 8) 255)
+        (fxand v 255))))
+
+  (def- u8-copy-range ((dst !u8-vec) (doff i64) (src &u8-vec) (soff i64) (n i64)) -> !u8-vec
+    (if (fx<= n 0)
+      dst
+      (u8-vec-copy dst doff src soff n)))
+
+  (def- u8-copy-str-at ((dst !u8-vec) (doff i64) (s str) (i i64) (n i64)) -> !u8-vec
+    (if (fx>= i n)
+      dst
+      (u8-copy-str-at (u8-vec-set dst (fx+ doff i) (byte s i)) doff s (fx+ i 1) n)))
+
+  (def- u8-slice-copy ((src &u8-vec) (off i64) (n i64)) -> !u8-vec
+    (let* ((sl (u8-vec-len src))
+           (f0
+             (cond
+               ((fx< off 0) 0)
+               ((fx> off sl) sl)
+               (t off)))
+           (avail (fx- sl f0))
+           (c0
+             (cond
+               ((fx< n 0) 0)
+               ((fx< n avail) n)
+               (t avail))))
+      (if (fx<= c0 0)
+        (u8-vec-make 0 0)
+        (u8-vec-copy (u8-vec-make c0 0) 0 src f0 c0))))
+
+  (def- sb-push-u8-range! ((sb !strbuf) (v &u8-vec) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n)
+      sb
+      (sb-push-u8-range! (strbuf-push-byte! sb (u8-vec-ref v i)) v (fx+ i 1) n)))
+
+  (def- sb-push-zeros! ((sb !strbuf) (k i64)) -> !strbuf
+    (if (fx<= k 0) sb (sb-push-zeros! (strbuf-push-byte! sb 0) (fx- k 1))))
+
+  (def- i64-abs-diff ((a i64) (b i64)) -> i64
+    (if (fx>= a b) (fx- a b) (fx- b a)))
+
+  ;; --------------------------------------------------------------------------
+  ;; Hardware-accelerated IEEE CRC-32 (PCLMULQDQ) and RFC 1950 Adler-32 (AVX2)
+  ;; --------------------------------------------------------------------------
+
+  ;; IEEE 802.3 CRC-32 over full u8-vec.
+  (def crc32 ((data &u8-vec)) -> i64
+    (crc32-ieee-u8-vec 0 data 0 (u8-vec-len data)))
+
+  ;; IEEE 802.3 CRC-32 over clamped u8-vec range [off .. off + n).
+  (def crc32-range ((data &u8-vec) (off i64) (n i64)) -> i64
+    (let* ((dl (u8-vec-len data))
+           (f0
+             (cond
+               ((fx< off 0) 0)
+               ((fx> off dl) dl)
+               (t off)))
+           (avail (fx- dl f0))
+           (c0
+             (cond
+               ((fx< n 0) 0)
+               ((fx< n avail) n)
+               (t avail))))
+      (crc32-ieee-u8-vec 0 data f0 c0)))
+
+  ;; IEEE 802.3 CRC-32 over immutable byte string.
+  (def crc32-str ((s str)) -> i64
+    (crc32-ieee-str 0 s 0 (len s)))
+
+  ;; RFC 1950 Adler-32 over full u8-vec.
+  (def adler32 ((data &u8-vec)) -> i64
+    (adler32-update 1 data 0 (u8-vec-len data)))
+
+  ;; RFC 1950 Adler-32 over clamped u8-vec range [off .. off + n).
+  (def adler32-range ((data &u8-vec) (off i64) (n i64)) -> i64
+    (let* ((dl (u8-vec-len data))
+           (f0
+             (cond
+               ((fx< off 0) 0)
+               ((fx> off dl) dl)
+               (t off)))
+           (avail (fx- dl f0))
+           (c0
+             (cond
+               ((fx< n 0) 0)
+               ((fx< n avail) n)
+               (t avail))))
+      (adler32-update 1 data f0 c0)))
+
+  ;; --------------------------------------------------------------------------
+  ;; Exact sRGB <-> Linear RGB Conversion & 256-entry LUT
+  ;; --------------------------------------------------------------------------
+
+  ;; Single-channel sRGB [0, 1] -> linear [0, 1] matching lang.rt::lin.
+  (def srgb-chan-to-lin ((x f64)) -> f64
+    (if (not (f64> x 0.04045))
+      (f64/ x 12.92)
+      (bm/m-pow (f64/ (f64+ x 0.055) 1.055) 2.4)))
+
+  ;; V3 sRGB -> linear RGB.
+  (def srgb-to-lin ((c bm/V3)) -> bm/V3
+    (bm/v3 (srgb-chan-to-lin (bm/v3-x c))
+           (srgb-chan-to-lin (bm/v3-y c))
+           (srgb-chan-to-lin (bm/v3-z c))))
+
+  ;; Single-channel linear [0, 1] -> sRGB [0, 1] matching render.rt::srgb.
+  (def lin-to-srgb ((x f64)) -> f64
+    (if (not (f64> x 0.0031308))
+      (f64* 12.92 x)
+      (f64- (f64* 1.055 (bm/m-pow x (f64/ 1.0 2.4))) 0.055)))
+
+  (def- fill-srgb-lut ((i i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i 256)
+      out
+      (fill-srgb-lut (fx+ i 1) (f64-vec-set out i (srgb-chan-to-lin (f64/ (f64 i) 255.0))))))
+
+  ;; Precomputed 256-entry sRGB u8 -> linear f64 lookup table.
+  (def srgb-u8-lut () -> f64-vec
+    (fill-srgb-lut 0 (f64-vec-make 256 0.0)))
+
+  ;; --------------------------------------------------------------------------
+  ;; Shared DEFLATE/INFLATE tables (RFC 1951)
+  ;; --------------------------------------------------------------------------
+
+  (def- defl-lbase ((i i64)) -> i64
+    (cond
+      ((fx= i 0) 3) ((fx= i 1) 4) ((fx= i 2) 5) ((fx= i 3) 6) ((fx= i 4) 7)
+      ((fx= i 5) 8) ((fx= i 6) 9) ((fx= i 7) 10) ((fx= i 8) 11) ((fx= i 9) 13)
+      ((fx= i 10) 15) ((fx= i 11) 17) ((fx= i 12) 19) ((fx= i 13) 23) ((fx= i 14) 27)
+      ((fx= i 15) 31) ((fx= i 16) 35) ((fx= i 17) 43) ((fx= i 18) 51) ((fx= i 19) 59)
+      ((fx= i 20) 67) ((fx= i 21) 83) ((fx= i 22) 99) ((fx= i 23) 115) ((fx= i 24) 131)
+      ((fx= i 25) 163) ((fx= i 26) 195) ((fx= i 27) 227) ((fx= i 28) 258)
+      (t 0)))
+
+  (def- defl-dbase ((i i64)) -> i64
+    (cond
+      ((fx= i 0) 1) ((fx= i 1) 2) ((fx= i 2) 3) ((fx= i 3) 4) ((fx= i 4) 5)
+      ((fx= i 5) 7) ((fx= i 6) 9) ((fx= i 7) 13) ((fx= i 8) 17) ((fx= i 9) 25)
+      ((fx= i 10) 33) ((fx= i 11) 49) ((fx= i 12) 65) ((fx= i 13) 97) ((fx= i 14) 129)
+      ((fx= i 15) 193) ((fx= i 16) 257) ((fx= i 17) 385) ((fx= i 18) 513) ((fx= i 19) 769)
+      ((fx= i 20) 1025) ((fx= i 21) 1537) ((fx= i 22) 2049) ((fx= i 23) 3073) ((fx= i 24) 4097)
+      ((fx= i 25) 6145) ((fx= i 26) 8193) ((fx= i 27) 12289) ((fx= i 28) 16385) ((fx= i 29) 24577)
+      (t 0)))
+
+  (def- defl-extra ((i i64) (per i64)) -> i64
+    (if (or (fx< i 0) (and (fx> per 2) (fx> i 27)))
+      0
+      (let* ((im (if (fx< i 29) i 29))
+             (q (if (fx> per 2) (fxshr im 2) (fxshr im 1))))
+        (if (fx> q 1) (fx- q 1) 0))))
+
+  ;; --------------------------------------------------------------------------
+  ;; RFC 1951 Fixed-Huffman LZ77 DEFLATE Encoder (zero-list !strbuf + !i32-vec)
+  ;; --------------------------------------------------------------------------
+
+  (def- rev-bits-k ((v i64) (k i64) (acc i64)) -> i64
+    (if (fx<= k 0)
+      acc
+      (rev-bits-k (fxshr v 1) (fx- k 1) (fxor (fxshl acc 1) (fxand v 1)))))
+
+  (def- bw-drain-sb ((sb !strbuf) (acc i64) (nb i64)) -> !strbuf
+    (if (fx< nb 8)
+      sb
+      (bw-drain-sb (strbuf-push-byte! sb (fxand acc 255)) (fxshr acc 8) (fx- nb 8))))
+
+  (def- bw-drain-acc ((acc i64) (nb i64)) -> i64
+    (if (fx< nb 8) acc (bw-drain-acc (fxshr acc 8) (fx- nb 8))))
+
+  (def- bw-drain-nb ((nb i64)) -> i64
+    (fxand nb 7))
+
+  (def- defl-lit-code ((v i64)) -> i64
+    (cond
+      ((fx< v 144) (rev-bits-k (fx+ 48 v) 8 0))
+      ((fx< v 256) (rev-bits-k (fx+ 400 (fx- v 144)) 9 0))
+      ((fx< v 280) (rev-bits-k (fx- v 256) 7 0))
+      (t (rev-bits-k (fx+ 192 (fx- v 280)) 8 0))))
+
+  (def- defl-lit-len ((v i64)) -> i64
+    (cond
+      ((fx< v 144) 8)
+      ((fx< v 256) 9)
+      ((fx< v 280) 7)
+      (t 8)))
+
+  (def- defl-hash3 ((data &u8-vec) (k i64)) -> i64
+    (fxand (fxxor (fxshl (u8-vec-ref data k) 10)
+                  (fxxor (fxshl (u8-vec-ref data (fx+ k 1)) 5) (u8-vec-ref data (fx+ k 2))))
+           32767))
+
+  (def- defl-match-len ((data &u8-vec) (a i64) (b i64) (l i64) (maxl i64)) -> i64
+    (if (and (fx< l maxl) (fx= (u8-vec-ref data (fx+ a l)) (u8-vec-ref data (fx+ b l))))
+      (defl-match-len data a b (fx+ l 1) maxl)
+      l))
+
+  (def- defl-search-chain ((data &u8-vec) (ht &i32-vec) (i i64) (maxl i64)
+                           (cand i64) (chain i64) (best-len i64) (best-d i64)) -> (tuple i64 i64)
+    (if (or (fx< cand 0) (fx>= chain 32) (fx> (fx- i cand) 32768))
+      (vec best-len best-d)
+      (let ((l (defl-match-len data cand i 0 maxl)))
+        (if (fx> l best-len)
+          (let ((bd (fx- i cand)))
+            (if (fx= l maxl)
+              (vec l bd)
+              (defl-search-chain data ht i maxl (i32-vec-ref ht (fx+ 32768 cand)) (fx+ chain 1) l bd)))
+          (defl-search-chain data ht i maxl (i32-vec-ref ht (fx+ 32768 cand)) (fx+ chain 1) best-len best-d)))))
+
+  (def- defl-find-li ((best-len i64) (li i64)) -> i64
+    (if (and (fx< li 28) (fx<= (defl-lbase (fx+ li 1)) best-len))
+      (defl-find-li best-len (fx+ li 1))
+      li))
+
+  (def- defl-find-di ((best-d i64) (di i64)) -> i64
+    (if (and (fx< di 29) (fx<= (defl-dbase (fx+ di 1)) best-d))
+      (defl-find-di best-d (fx+ di 1))
+      di))
+
+  (def- defl-index-skip ((data &u8-vec) (n i64) (k i64) (end i64) (ht !i32-vec)) -> !i32-vec
+    (cond
+      ((fx>= k end) ht)
+      ((fx<= (fx+ k 3) n)
+       (let* ((h (defl-hash3 data k))
+              (old-h (i32-vec-ref ht h))
+              ((h1 !i32-vec) (i32-vec-set ht (fx+ 32768 k) old-h)))
+         (defl-index-skip data n (fx+ k 1) end (i32-vec-set h1 h k))))
+      (t (defl-index-skip data n (fx+ k 1) end ht))))
+
+  ;; Main DEFLATE loop; ht layout is [head (32768) | prev (n)] in packed i32-vec.
+  (def- deflate-loop ((data &u8-vec) (i i64) (n i64) (ht !i32-vec)
+                      (sb !strbuf) (acc i64) (nb i64)) -> !strbuf
+    (if (fx>= i n)
+      (let* ((a1 (fxor acc (fxshl (defl-lit-code 256) nb)))
+             (nb1 (fx+ nb (defl-lit-len 256)))
+             ((sb1 !strbuf) (bw-drain-sb sb a1 nb1))
+             (a2 (bw-drain-acc a1 nb1))
+             (nb2 (bw-drain-nb nb1)))
+        (if (fx> nb2 0) (strbuf-push-byte! sb1 (fxand a2 255)) sb1))
+      (let* ((can-m (fx<= (fx+ i 3) n))
+             (h (if can-m (defl-hash3 data i) 0))
+             (sr (if can-m
+                   (let ((maxl (let ((rem (fx- n i))) (if (fx< rem 258) rem 258))))
+                     (defl-search-chain data ht i maxl (i32-vec-ref ht h) 0 0 0))
+                   (vec 0 0)))
+             (best-len (at sr 0))
+             (best-d (at sr 1))
+             ((ht1 !i32-vec)
+              (if can-m
+                (let* ((old-h (i32-vec-ref ht h))
+                       ((h1 !i32-vec) (i32-vec-set ht (fx+ 32768 i) old-h)))
+                  (i32-vec-set h1 h i))
+                ht)))
+        (if (fx>= best-len 3)
+          (let* ((li (defl-find-li best-len 0))
+                 (sym (fx+ 257 li))
+                 (a1 (fxor acc (fxshl (defl-lit-code sym) nb)))
+                 (nb1 (fx+ nb (defl-lit-len sym)))
+                 (lb (defl-extra li 4))
+                 (a2 (if (fx> lb 0) (fxor a1 (fxshl (fx- best-len (defl-lbase li)) nb1)) a1))
+                 (nb2 (fx+ nb1 lb))
+                 ((sb1 !strbuf) (bw-drain-sb sb a2 nb2))
+                 (a3 (bw-drain-acc a2 nb2))
+                 (nb3 (bw-drain-nb nb2))
+                 (di (defl-find-di best-d 0))
+                 (a4 (fxor a3 (fxshl (rev-bits-k di 5 0) nb3)))
+                 (nb4 (fx+ nb3 5))
+                 (db (defl-extra di 2))
+                 (a5 (if (fx> db 0) (fxor a4 (fxshl (fx- best-d (defl-dbase di)) nb4)) a4))
+                 (nb5 (fx+ nb4 db))
+                 ((sb2 !strbuf) (bw-drain-sb sb1 a5 nb5))
+                 ((ht2 !i32-vec) (defl-index-skip data n (fx+ i 1) (fx+ i best-len) ht1)))
+            (deflate-loop data (fx+ i best-len) n ht2 sb2 (bw-drain-acc a5 nb5) (bw-drain-nb nb5)))
+          (let* ((v (u8-vec-ref data i))
+                 (a1 (fxor acc (fxshl (defl-lit-code v) nb)))
+                 (nb1 (fx+ nb (defl-lit-len v)))
+                 ((sb1 !strbuf) (bw-drain-sb sb a1 nb1)))
+            (deflate-loop data (fx+ i 1) n ht1 sb1 (bw-drain-acc a1 nb1) (bw-drain-nb nb1)))))))
+
+  ;; Fallback uncompressed RFC 1951 stored blocks for oversized inputs (> 33.5M bytes).
+  (def- deflate-stored-loop ((data &u8-vec) (i i64) (n i64) (sb !strbuf)) -> !strbuf
+    (let* ((rem (fx- n i))
+           (blk (if (fx< rem 65535) rem 65535))
+           (fin (if (fx<= rem 65535) 1 0))
+           (nblk (fxxor blk 65535))
+           ((s1 !strbuf) (strbuf-push-byte! sb fin))
+           ((s2 !strbuf) (strbuf-push-u16! s1 blk))
+           ((s3 !strbuf) (strbuf-push-u16! s2 nblk))
+           ((s4 !strbuf) (sb-push-u8-range! s3 data i (fx+ i blk))))
+      (if (fx= fin 1) s4 (deflate-stored-loop data (fx+ i blk) n s4))))
+
+  ;; Raw RFC 1951 DEFLATE stream (fixed-Huffman LZ77 with stored fallback).
+  (def deflate-raw ((data &u8-vec)) -> u8-vec
+    (with-arena
+      (let ((n (u8-vec-len data)))
+        (if (fx> (fx+ 32768 n) 33554432)
+          (bb/str->u8-vec (strbuf-to-str (deflate-stored-loop data 0 n (strbuf-new (fx+ n 1024)))))
+          (let* (((ht !i32-vec) (i32-vec-make (fx+ 32768 n) -1))
+                 ((sb0 !strbuf) (strbuf-new (fx+ (fxshr n 2) 64)))
+                 ;; Final block (1 bit = 1) + fixed Huffman (2 bits = 1) => 0b011 = 3, nb = 3.
+                 (out-s (strbuf-to-str (deflate-loop data 0 n ht sb0 3 3))))
+            (bb/str->u8-vec out-s))))))
+
+  ;; RFC 1950 zlib-wrapped DEFLATE stream (0x78 0x01 + raw deflate + BE Adler-32).
+  (def deflate-zlib ((data &u8-vec)) -> u8-vec
+    (with-arena
+      (let* ((defb (deflate-raw data))
+             (dlen (u8-vec-len defb))
+             (zlen (fx+ (fx+ 2 dlen) 4))
+             (adl (adler32 data))
+             ((z0 !u8-vec) (u8-vec-make zlen 0))
+             ((z1 !u8-vec) (u8-vec-set (u8-vec-set z0 0 120) 1 1))
+             ((z2 !u8-vec) (u8-copy-range z1 2 defb 0 dlen)))
+        (u8-put-be32 z2 (fx+ 2 dlen) adl))))
+
+  ;; --------------------------------------------------------------------------
+  ;; Fuzz-Hardened RFC 1950/1951 INFLATE Decoder (zero panics on corrupt input)
+  ;; --------------------------------------------------------------------------
+
+  (def- inf-cl-order ((s i64)) -> i64
+    (cond
+      ((fx= s 0) 3) ((fx= s 1) 17) ((fx= s 2) 15) ((fx= s 3) 13) ((fx= s 4) 11)
+      ((fx= s 5) 9) ((fx= s 6) 7) ((fx= s 7) 5) ((fx= s 8) 4) ((fx= s 9) 6)
+      ((fx= s 10) 8) ((fx= s 11) 10) ((fx= s 12) 12) ((fx= s 13) 14) ((fx= s 14) 16)
+      ((fx= s 15) 18) ((fx= s 16) 0) ((fx= s 17) 1) ((fx= s 18) 2)
+      (t 19)))
+
+  (def- inf-bits-loop ((b &u8-vec) (pos i64) (k i64) (acc i64)) -> i64
+    (if (fx<= k 0)
+      acc
+      (let* ((k1 (fx- k 1))
+             (at (fx+ pos k1))
+             (bit (fxand (fxshr (u8-at b (fxshr at 3)) (fxand at 7)) 1)))
+        (inf-bits-loop b pos k1 (fxor (fxshl acc 1) bit)))))
+
+  (def- inf-bits ((b &u8-vec) (pos i64) (n i64)) -> i64
+    (if (fx<= n 0) 0 (inf-bits-loop b pos n 0)))
+
+  (def- huff-count-lens ((lens &i64-vec) (off i64) (cnt i64) (i i64) (tab !i64-vec)) -> !i64-vec
+    (if (fx>= i cnt)
+      tab
+      (let ((l (i64-vec-ref lens (fx+ off i))))
+        (if (and (fx> l 0) (fx< l 16))
+          (huff-count-lens lens off cnt (fx+ i 1) (i64-vec-set tab l (fx+ (i64-vec-ref tab l) 1)))
+          (huff-count-lens lens off cnt (fx+ i 1) tab)))))
+
+  (def- huff-offsets ((tab &i64-vec) (offs !i64-vec) (l i64) (acc i64)) -> !i64-vec
+    (if (fx>= l 16)
+      offs
+      (let ((c (i64-vec-ref tab l)))
+        (huff-offsets tab (i64-vec-set offs l acc) (fx+ l 1) (fx+ acc c)))))
+
+  (def- huff-place-syms ((lens &i64-vec) (off i64) (cnt i64) (i i64)
+                         (tab !i64-vec) (offs !i64-vec)) -> !i64-vec
+    (if (fx>= i cnt)
+      tab
+      (let ((l (i64-vec-ref lens (fx+ off i))))
+        (if (and (fx> l 0) (fx< l 16))
+          (let* ((slot (i64-vec-ref offs l))
+                 ((t1 !i64-vec) (i64-vec-set tab slot i))
+                 ((o1 !i64-vec) (i64-vec-set offs l (fx+ slot 1))))
+            (huff-place-syms lens off cnt (fx+ i 1) t1 o1))
+          (huff-place-syms lens off cnt (fx+ i 1) tab offs)))))
+
+  (def- huff-build ((lens &i64-vec) (off i64) (cnt i64)) -> i64-vec
+    (let* (((t0 !i64-vec) (huff-count-lens lens off cnt 0 (i64-vec-make (fx+ 16 cnt) 0)))
+           ((o0 !i64-vec) (huff-offsets t0 (i64-vec-make 16 16) 0 16)))
+      (huff-place-syms lens off cnt 0 t0 o0)))
+
+  ;; Returns -1 on error, else (pos << 10) | sym (sym in 0..319, zero tuple alloc per symbol!).
+  (def- huff-sym-loop ((tab &i64-vec) (b &u8-vec) (end-bit i64) (pos i64) (l i64)
+                       (code i64) (first i64) (from i64)) -> i64
+    (if (fx>= l 16)
+      -1
+      (let ((n (i64-vec-ref tab l)))
+        (cond
+          ((and (fx> l 0) (fx< code (fx+ first n)))
+           (let ((idx (fx+ from (fx- code first))))
+             (if (and (fx>= idx 16) (fx< idx (i64-vec-len tab)))
+               (fxor (fxshl pos 10) (fxand (i64-vec-ref tab idx) 1023))
+               -1)))
+          ((fx>= pos end-bit) -1)
+          (t
+           (let ((bit (fxand (fxshr (u8-vec-ref b (fxshr pos 3)) (fxand pos 7)) 1)))
+             (huff-sym-loop tab b end-bit (fx+ pos 1) (fx+ l 1)
+               (fxor (fxshl code 1) bit)
+               (fxshl (fx+ first n) 1)
+               (fx+ from n))))))))
+
+  (def- huff-sym ((tab &i64-vec) (b &u8-vec) (end-bit i64) (pos i64)) -> i64
+    (huff-sym-loop tab b end-bit pos 0 0 0 16))
+
+  (def- inf-fixed-lens ((v !i64-vec) (k i64)) -> !i64-vec
+    (if (fx>= k 320)
+      v
+      (let ((lv (cond
+                  ((fx< k 144) 8)
+                  ((fx< k 256) 9)
+                  ((fx< k 280) 7)
+                  ((fx< k 288) 8)
+                  (t 5))))
+        (inf-fixed-lens (i64-vec-set v k lv) (fx+ k 1)))))
+
+  (def- inf-read-cl-lens ((b &u8-vec) (pos i64) (n i64) (s i64) (cl !i64-vec)) -> !i64-vec
+    (if (fx>= s 19)
+      cl
+      (let* ((k (inf-cl-order s))
+             (v (if (fx< k n) (inf-bits b (fx+ pos (fx* k 3)) 3) 0)))
+        (inf-read-cl-lens b pos n (fx+ s 1) (i64-vec-set cl s v)))))
+
+  (def- inf-fill-run ((lens !i64-vec) (idx i64) (end i64) (val i64)) -> !i64-vec
+    (if (fx>= idx end)
+      lens
+      (inf-fill-run (i64-vec-set lens idx val) (fx+ idx 1) end val)))
+
+  ;; Reads dynamic Huffman code lengths; stores final bit pos (or -1 on error) in lens[pos-slot].
+  (def- inf-read-dyn-lens ((ctab &i64-vec) (b &u8-vec) (end-bit i64) (pos i64) (idx i64) (all i64)
+                           (lens !i64-vec) (pos-slot i64)) -> !i64-vec
+    (if (fx>= idx all)
+      (i64-vec-set lens pos-slot pos)
+      (let ((sr (huff-sym ctab b end-bit pos)))
+        (if (fx< sr 0)
+          (i64-vec-set lens pos-slot -1)
+          (let ((s (fxand sr 1023))
+                (p1 (fxshr sr 10)))
+            (cond
+              ((fx< s 16)
+               (inf-read-dyn-lens ctab b end-bit p1 (fx+ idx 1) all (i64-vec-set lens idx s) pos-slot))
+              ((fx= s 16)
+               (if (or (fx<= idx 0) (fx> (fx+ p1 2) end-bit))
+                 (i64-vec-set lens pos-slot -1)
+                 (let* ((rep (fx+ (inf-bits b p1 2) 3))
+                        (val (i64-vec-ref lens (fx- idx 1)))
+                        (end (let ((e (fx+ idx rep))) (if (fx< e all) e all))))
+                   (inf-read-dyn-lens ctab b end-bit (fx+ p1 2) end all (inf-fill-run lens idx end val) pos-slot))))
+              ((fx= s 17)
+               (if (fx> (fx+ p1 3) end-bit)
+                 (i64-vec-set lens pos-slot -1)
+                 (let* ((rep (fx+ (inf-bits b p1 3) 3))
+                        (end (let ((e (fx+ idx rep))) (if (fx< e all) e all))))
+                   (inf-read-dyn-lens ctab b end-bit (fx+ p1 3) end all (inf-fill-run lens idx end 0) pos-slot))))
+              ((fx= s 18)
+               (if (fx> (fx+ p1 7) end-bit)
+                 (i64-vec-set lens pos-slot -1)
+                 (let* ((rep (fx+ (inf-bits b p1 7) 11))
+                        (end (let ((e (fx+ idx rep))) (if (fx< e all) e all))))
+                   (inf-read-dyn-lens ctab b end-bit (fx+ p1 7) end all (inf-fill-run lens idx end 0) pos-slot))))
+              (t (i64-vec-set lens pos-slot -1))))))))
+
+  (def- inf-copy-back ((out !u8-vec) (olen i64) (back i64) (rem i64)) -> !u8-vec
+    (if (fx<= rem 0)
+      out
+      (inf-copy-back (u8-vec-set out olen (u8-vec-ref out (fx- olen back))) (fx+ olen 1) back (fx- rem 1))))
+
+  ;; Mutual tail-recursive Huffman block decoder returning (Opt u8-vec).
+  (def- inf-decode-huff ((ltab &i64-vec) (dtab &i64-vec) (b &u8-vec) (end-bit i64) (size i64)
+                         (bfinal i64) (pos i64) (olen i64) (out !u8-vec)) -> (bb/Opt u8-vec)
+    (if (fx> pos end-bit)
+      (bb/None)
+      (let ((sr (huff-sym ltab b end-bit pos)))
+        (if (fx< sr 0)
+          (bb/None)
+          (let ((s (fxand sr 1023))
+                (p1 (fxshr sr 10)))
+            (cond
+              ((fx> s 285) (bb/None))
+              ((fx< s 256)
+               (if (fx>= olen size)
+                 (bb/None)
+                 (inf-decode-huff ltab dtab b end-bit size bfinal p1 (fx+ olen 1) (u8-vec-set out olen s))))
+              ((fx= s 256)
+               (if (fx= bfinal 1)
+                 (bb/Some (if (fx= olen size) out (u8-slice-copy out 0 olen)))
+                 (inf-block-loop b end-bit size p1 olen out)))
+              (t
+               (let* ((li (fx- s 257))
+                      (leb (defl-extra li 4)))
+                 (if (fx> (fx+ p1 leb) end-bit)
+                   (bb/None)
+                   (let* ((mlen (fx+ (defl-lbase li) (inf-bits b p1 leb)))
+                          (p2 (fx+ p1 leb))
+                          (dr (huff-sym dtab b end-bit p2)))
+                     (if (fx< dr 0)
+                       (bb/None)
+                       (let ((ds (fxand dr 1023))
+                             (p3 (fxshr dr 10)))
+                         (if (fx> ds 29)
+                           (bb/None)
+                           (let ((deb (defl-extra ds 2)))
+                             (if (fx> (fx+ p3 deb) end-bit)
+                               (bb/None)
+                               (let* ((back (fx+ (defl-dbase ds) (inf-bits b p3 deb)))
+                                      (p4 (fx+ p3 deb)))
+                                 (if (or (fx<= back 0) (fx> back olen) (fx> mlen (fx- size olen)))
+                                   (bb/None)
+                                   (let (((o1 !u8-vec) (inf-copy-back out olen back mlen)))
+                                     (inf-decode-huff ltab dtab b end-bit size bfinal p4 (fx+ olen mlen) o1)))))))))))))))))))
+
+  (def- inf-block-loop ((b &u8-vec) (end-bit i64) (size i64) (pos i64) (olen i64) (out !u8-vec)) -> (bb/Opt u8-vec)
+    (if (fx> (fx+ pos 3) end-bit)
+      (bb/None)
+      (let* ((hdr (inf-bits b pos 3))
+             (p0 (fx+ pos 3))
+             (bfinal (fxand hdr 1))
+             (kind (fxshr hdr 1)))
+        (cond
+          ((fx= kind 0)
+           (let ((p1 (fxand (fx+ p0 7) -8)))
+             (if (fx> (fx+ p1 32) end-bit)
+               (bb/None)
+               (let* ((bi0 (fxshr p1 3))
+                      (blen (read-u16-le b bi0))
+                      (nlen (read-u16-le b (fx+ bi0 2)))
+                      (bi (fx+ bi0 4))
+                      (end-byte (fxshr end-bit 3)))
+                 (if (or (not (fx= (fxxor blen nlen) 65535))
+                         (fx> blen (fx- end-byte bi))
+                         (fx> blen (fx- size olen)))
+                   (bb/None)
+                   (let* (((o1 !u8-vec) (u8-copy-range out olen b bi blen))
+                          (olen1 (fx+ olen blen))
+                          (p2 (fxshl (fx+ bi blen) 3)))
+                     (if (fx= bfinal 1)
+                       (bb/Some (if (fx= olen1 size) o1 (u8-slice-copy o1 0 olen1)))
+                       (inf-block-loop b end-bit size p2 olen1 o1))))))))
+          ((fx= kind 1)
+           (let* ((lens (inf-fixed-lens (i64-vec-make 320 0) 0))
+                  (ltab (huff-build lens 0 288))
+                  (dtab (huff-build lens 288 32)))
+             (inf-decode-huff ltab dtab b end-bit size bfinal p0 olen out)))
+          ((fx= kind 2)
+           (if (fx> (fx+ p0 14) end-bit)
+             (bb/None)
+             (let* ((nl (fx+ (inf-bits b p0 5) 257))
+                    (nd (fx+ (inf-bits b (fx+ p0 5) 5) 1))
+                    (nc (fx+ (inf-bits b (fx+ p0 10) 4) 4))
+                    (all (fx+ nl nd))
+                    (p1 (fx+ p0 14))
+                    (p2 (fx+ p1 (fx* nc 3))))
+               (if (or (fx> nl 286) (fx> nd 30) (fx> p2 end-bit))
+                 (bb/None)
+                 (let* ((cl (inf-read-cl-lens b p1 nc 0 (i64-vec-make 19 0)))
+                        (ctab (huff-build cl 0 19))
+                        (dl (inf-read-dyn-lens ctab b end-bit p2 0 all (i64-vec-make (fx+ all 1) 0) all))
+                        (p-data (i64-vec-ref dl all)))
+                   (if (fx< p-data 0)
+                     (bb/None)
+                     (let ((ltab (huff-build dl 0 nl))
+                           (dtab (huff-build dl nl nd)))
+                       (inf-decode-huff ltab dtab b end-bit size bfinal p-data olen out))))))))
+          (t (bb/None))))))
+
+  ;; Safe raw RFC 1951 inflate over b[start-byte .. end-byte) with strict output cap `size`.
+  (def inflate-raw-at ((b &u8-vec) (start-byte i64) (end-byte i64) (size i64)) -> (bb/Opt u8-vec)
+    (let ((bl (u8-vec-len b)))
+      (cond
+        ((or (fx< size 0) (fx> size 268435456)
+             (fx< start-byte 0) (fx> end-byte bl) (fx< end-byte start-byte))
+         (bb/None))
+        ((fx= size 0) (bb/Some (u8-vec-make 0 0)))
+        (t
+         (with-arena
+           (inf-block-loop b (fxshl end-byte 3) size (fxshl start-byte 3) 0 (u8-vec-make size 0)))))))
+
+  ;; Safe raw RFC 1951 inflate over full u8-vec.
+  (def inflate-raw ((b &u8-vec) (size i64)) -> (bb/Opt u8-vec)
+    (inflate-raw-at b 0 (u8-vec-len b) size))
+
+  ;; Safe RFC 1950 zlib inflate (validates CMF/FLG header and trailing HW Adler-32).
+  (def inflate-zlib ((b &u8-vec) (size i64)) -> (bb/Opt u8-vec)
+    (let ((bl (u8-vec-len b)))
+      (if (fx< bl 6)
+        (bb/None)
+        (let* ((cmf (u8-vec-ref b 0))
+               (flg (u8-vec-ref b 1))
+               (hdr-ok (and (fx= (fxand cmf 15) 8)
+                            (fx<= (fxshr cmf 4) 7)
+                            (fx= (fxmod (fx+ (fxshl cmf 8) flg) 31) 0)
+                            (fx= (fxand flg 32) 0))))
+          (if (not hdr-ok)
+            (bb/None)
+            (match (inflate-raw-at b 2 (fx- bl 4) size)
+              (bb/None (bb/None))
+              ((bb/Some out)
+               (if (fx= (adler32 out) (read-u32-be b (fx- bl 4)))
+                 (bb/Some out)
+                 (bb/None)))))))))
+
+  ;; --------------------------------------------------------------------------
+  ;; Compact PNG Image Struct, Fuzz-Hardened Decoder, and HW-CRC32 Encoder
+  ;; --------------------------------------------------------------------------
+
+  ;; Compact 3 bytes/pixel RGB image (handles up to 8000x8000 = 192 MB <= 256 MB u8-vec cap).
+  (struct PngImg
+    (w i64)
+    (h i64)
+    (srgb bool)
+    (rgb u8-vec))
+
+  ;; Sample linear RGB V3 at clamped (x, y) using prebuilt srgb-u8-lut when srgb=t.
+  (def pngimg-pixel-lin ((im PngImg) (x i64) (y i64) (lut &f64-vec)) -> bm/V3
+    (let* ((w (pngimg-w im))
+           (h (pngimg-h im))
+           (xx (cond ((fx< x 0) 0) ((fx>= x w) (fx- w 1)) (t x)))
+           (yy (cond ((fx< y 0) 0) ((fx>= y h) (fx- h 1)) (t y)))
+           (o (fx* (fx+ (fx* yy w) xx) 3))
+           (rgb (pngimg-rgb im))
+           (r0 (u8-at rgb o))
+           (g0 (u8-at rgb (fx+ o 1)))
+           (b0 (u8-at rgb (fx+ o 2))))
+      (if (pngimg-srgb im)
+        (bm/v3 (f64-vec-ref lut r0) (f64-vec-ref lut g0) (f64-vec-ref lut b0))
+        (bm/v3 (f64/ (f64 r0) 255.0) (f64/ (f64 g0) 255.0) (f64/ (f64 b0) 255.0)))))
+
+  (def- pngimg-v3-fill ((rgb &u8-vec) (srgb bool) (lut &f64-vec) (i i64) (n i64) (out (!vec bm/V3))) -> (!vec bm/V3)
+    (if (fx>= i n)
+      out
+      (let* ((o (fx* i 3))
+             (r0 (u8-vec-ref rgb o))
+             (g0 (u8-vec-ref rgb (fx+ o 1)))
+             (b0 (u8-vec-ref rgb (fx+ o 2)))
+             (c (if srgb
+                  (bm/v3 (f64-vec-ref lut r0) (f64-vec-ref lut g0) (f64-vec-ref lut b0))
+                  (bm/v3 (f64/ (f64 r0) 255.0) (f64/ (f64 g0) 255.0) (f64/ (f64 b0) 255.0)))))
+        (pngimg-v3-fill rgb srgb lut (fx+ i 1) n (vec-set out i c)))))
+
+  ;; Convert compact PngImg to (vec bm/V3) for callers requiring V3 vectors (None if w*h > 33.5M).
+  (def pngimg-to-v3-vec ((im PngImg)) -> (bb/Opt (vec bm/V3))
+    (let* ((w (pngimg-w im))
+           (h (pngimg-h im))
+           (n (fx* w h)))
+      (if (or (fx<= w 0) (fx<= h 0) (fx> n 33554432))
+        (bb/None)
+        (let ((lut (if (pngimg-srgb im) (srgb-u8-lut) (f64-vec-make 0 0.0))))
+          (bb/Some (pngimg-v3-fill (pngimg-rgb im) (pngimg-srgb im) lut 0 n (vec-make n (bm/v3-zero))))))))
+
+  (def- png-chan-count ((kind i64)) -> i64
+    (cond
+      ((fx= kind 0) 1)
+      ((fx= kind 2) 3)
+      ((fx= kind 3) 1)
+      ((fx= kind 4) 2)
+      ((fx= kind 6) 4)
+      (t 0)))
+
+  (def- png-magic-ok ((b &u8-vec)) -> bool
+    (and (fx>= (u8-vec-len b) 33)
+         (fx= (read-u32-be b 0) 2303741511) ;; \x89PNG
+         (fx= (read-u32-be b 4) 218765834)  ;; \r\n\x1a\n
+         (fx= (read-u32-be b 8) 13)
+         (fx= (read-u32-be b 12) 1229472850))) ;; IHDR
+
+  ;; Pass 1 chunk scan: returns (ok, zlen, pal-off, pal-len) with strict bounds validation.
+  (def- png-scan-meta ((b &u8-vec) (i i64) (blen i64) (zlen i64) (pal i64) (plen i64)) -> (tuple bool i64 i64 i64)
+    (cond
+      ((fx>= i blen) (vec t zlen pal plen))
+      ((fx> (fx+ i 12) blen) (vec nil 0 0 0))
+      (t
+       (let* ((n (read-u32-be b i))
+              (tag (read-u32-be b (fx+ i 4)))
+              (dstart (fx+ i 8))
+              (rem (fx- blen dstart)))
+         (if (or (fx< n 0) (fx> (fx+ n 4) rem))
+           (vec nil 0 0 0)
+           (let ((next-i (fx+ (fx+ dstart n) 4)))
+             (cond
+               ((fx= tag 1229278788) (vec t zlen pal plen)) ;; IEND
+               ((fx= tag 1229209940) ;; IDAT
+                (if (fx> n (fx- blen zlen))
+                  (vec nil 0 0 0)
+                  (png-scan-meta b next-i blen (fx+ zlen n) pal plen)))
+               ((fx= tag 1347179589) ;; PLTE
+                (png-scan-meta b next-i blen zlen dstart n))
+               (t (png-scan-meta b next-i blen zlen pal plen)))))))))
+
+  ;; Pass 2 chunk scan: bulk-copies IDAT payloads into pre-sized z !u8-vec.
+  (def- png-copy-idat ((b &u8-vec) (i i64) (blen i64) (zoff i64) (z !u8-vec)) -> !u8-vec
+    (if (fx> (fx+ i 12) blen)
+      z
+      (let* ((n (read-u32-be b i))
+             (tag (read-u32-be b (fx+ i 4)))
+             (dstart (fx+ i 8))
+             (next-i (fx+ (fx+ dstart n) 4)))
+        (cond
+          ((fx= tag 1229278788) z) ;; IEND
+          ((fx= tag 1229209940)
+           (png-copy-idat b next-i blen (fx+ zoff n) (u8-copy-range z zoff b dstart n)))
+          (t (png-copy-idat b next-i blen zoff z))))))
+
+  ;; Fast per-row PNG unfilter (no per-byte fxmod division).
+  (def- png-unfilter-row ((d !u8-vec) (row-start i64) (prev-start i64) (f i64) (bpp i64)
+                          (x i64) (stride i64)) -> !u8-vec
+    (if (fx>= x stride)
+      d
+      (let* ((i (fx+ (fx+ row-start 1) x))
+             (a (if (fx>= x bpp) (u8-vec-ref d (fx- i bpp)) 0))
+             (u (if (fx>= prev-start 0) (u8-vec-ref d (fx+ (fx+ prev-start 1) x)) 0))
+             (c (if (and (fx>= x bpp) (fx>= prev-start 0))
+                  (u8-vec-ref d (fx+ (fx+ prev-start 1) (fx- x bpp)))
+                  0))
+             (v (cond
+                  ((fx= f 0) 0)
+                  ((fx= f 1) a)
+                  ((fx= f 2) u)
+                  ((fx= f 3) (fxshr (fx+ a u) 1))
+                  (t
+                   (let ((p (i64-abs-diff u c))
+                         (q (i64-abs-diff a c))
+                         (s (i64-abs-diff (fx+ a u) (fxshl c 1))))
+                     (cond
+                       ((and (fx<= p q) (fx<= p s)) a)
+                       ((fx<= q s) u)
+                       (t c))))))
+             (nv (fxand (fx+ (u8-vec-ref d i) v) 255)))
+        (png-unfilter-row (u8-vec-set d i nv) row-start prev-start f bpp (fx+ x 1) stride))))
+
+  (def- png-unfilter-rows ((d !u8-vec) (y i64) (h i64) (row i64) (stride i64) (bpp i64)) -> !u8-vec
+    (if (fx>= y h)
+      d
+      (let* ((rs (fx* y row))
+             (ps (if (fx> y 0) (fx- rs row) -1))
+             (f (u8-vec-ref d rs)))
+        (if (fx= f 0)
+          (png-unfilter-rows d (fx+ y 1) h row stride bpp)
+          (png-unfilter-rows (png-unfilter-row d rs ps f bpp 0 stride) (fx+ y 1) h row stride bpp)))))
+
+  ;; Fast per-row RGB byte extraction into compact 3*w*h u8-vec (zero V3 boxing!).
+  (def- png-extract-row-direct ((d &u8-vec) (rs i64) (bpp i64) (k i64) (x i64) (w i64)
+                                (doff i64) (out !u8-vec)) -> !u8-vec
+    (if (fx>= x w)
+      out
+      (let* ((at (fx+ (fx+ rs 1) (fx* x bpp)))
+             (r (u8-vec-ref d at))
+             (g (u8-vec-ref d (fx+ at k)))
+             (bl (u8-vec-ref d (fx+ at (fxshl k 1))))
+             ((o1 !u8-vec) (u8-vec-set out doff r))
+             ((o2 !u8-vec) (u8-vec-set o1 (fx+ doff 1) g)))
+        (png-extract-row-direct d rs bpp k (fx+ x 1) w (fx+ doff 3) (u8-vec-set o2 (fx+ doff 2) bl)))))
+
+  (def- png-extract-row-pal ((b &u8-vec) (d &u8-vec) (rs i64) (bpp i64) (pal i64) (plen i64)
+                             (x i64) (w i64) (doff i64) (out !u8-vec)) -> !u8-vec
+    (if (fx>= x w)
+      out
+      (let* ((idx (u8-vec-ref d (fx+ (fx+ rs 1) (fx* x bpp))))
+             (po (fx* idx 3))
+             (ok (and (fx> pal 0) (fx<= (fx+ po 3) plen)))
+             (r (if ok (u8-vec-ref b (fx+ pal po)) 0))
+             (g (if ok (u8-vec-ref b (fx+ (fx+ pal po) 1)) 0))
+             (bl (if ok (u8-vec-ref b (fx+ (fx+ pal po) 2)) 0))
+             ((o1 !u8-vec) (u8-vec-set out doff r))
+             ((o2 !u8-vec) (u8-vec-set o1 (fx+ doff 1) g)))
+        (png-extract-row-pal b d rs bpp pal plen (fx+ x 1) w (fx+ doff 3) (u8-vec-set o2 (fx+ doff 2) bl)))))
+
+  (def- png-extract-all ((b &u8-vec) (d &u8-vec) (w i64) (h i64) (row i64) (bpp i64)
+                         (kind i64) (pal i64) (plen i64) (k i64) (y i64) (out !u8-vec)) -> !u8-vec
+    (if (fx>= y h)
+      out
+      (let* ((rs (fx* y row))
+             (doff (fx* (fx* y w) 3))
+             ((o1 !u8-vec)
+              (cond
+                ((fx= kind 3) (png-extract-row-pal b d rs bpp pal plen 0 w doff out))
+                ((and (fx= kind 2) (fx= bpp 3)) (u8-copy-range out doff d (fx+ rs 1) (fx* w 3)))
+                (t (png-extract-row-direct d rs bpp k 0 w doff out)))))
+        (png-extract-all b d w h row bpp kind pal plen k (fx+ y 1) o1))))
+
+  ;; Fuzz-hardened PNG decoder returning compact PngImg (3 bytes/px RGB u8-vec).
+  ;; Handles up to 8000x8000 valid PNGs cleanly and rejects corrupt/huge dimensions with None.
+  (def decode-png ((b u8-vec) (srgb bool)) -> (bb/Opt PngImg)
+    (if (not (png-magic-ok b))
+      (bb/None)
+      (let* ((blen (u8-vec-len b))
+             (w (read-u32-be b 16))
+             (h (read-u32-be b 20))
+             (depth (u8-vec-ref b 24))
+             (kind (u8-vec-ref b 25))
+             (comp (u8-vec-ref b 26))
+             (filt (u8-vec-ref b 27))
+             (interlace (u8-vec-ref b 28))
+             (size (fxshr depth 3))
+             (ch (png-chan-count kind))
+             (bpp (fx* ch size)))
+        (if (or (fx<= bpp 0) (not (fx= depth (fxshl size 3))) (fx>= size 3)
+                (not (fx= comp 0)) (not (fx= filt 0)) (not (fx= interlace 0))
+                (fx<= w 0) (fx<= h 0)
+                (fx> w (i64-div 268435455 bpp)))
+          (bb/None)
+          (let* ((stride (fx* w bpp))
+                 (row (fx+ stride 1)))
+            (if (or (fx> h (i64-div 268435456 row))
+                    (fx> w (i64-div 89478485 h)))
+              (bb/None)
+              (let* ((need (fx* row h))
+                     (sc (png-scan-meta b 8 blen 0 0 0))
+                     (ok (at sc 0))
+                     (zlen (at sc 1))
+                     (pal (at sc 2))
+                     (plen (at sc 3)))
+                (if (or (not ok) (fx< zlen 6))
+                  (bb/None)
+                  (let* ((z (png-copy-idat b 8 blen 0 (u8-vec-make zlen 0))))
+                    (match (inflate-zlib z need)
+                      (bb/None (bb/None))
+                      ((bb/Some d0)
+                       (if (not (fx= (u8-vec-len d0) need))
+                         (bb/None)
+                         (let* (((d1 !u8-vec) (u8-slice-copy d0 0 need))
+                                ((du !u8-vec) (png-unfilter-rows d1 0 h row stride bpp))
+                                (k (if (fx< ch 3) 0 size))
+                                ((rgb !u8-vec) (png-extract-all b du w h row bpp kind pal plen k 0
+                                                 (u8-vec-make (fx* (fx* w h) 3) 0))))
+                           (bb/Some (make-pngimg w h srgb rgb)))))))))))))))
+
+  ;; PNG Sub-filter row pass for encoding.
+  (def- png-sub-row ((px &u8-vec) (ro i64) (doff i64) (ch i64) (x i64) (stride i64) (raw !u8-vec)) -> !u8-vec
+    (if (fx>= x stride)
+      raw
+      (let* ((cur (u8-at px (fx+ ro x)))
+             (left (if (fx>= x ch) (u8-at px (fx+ ro (fx- x ch))) 0)))
+        (png-sub-row px ro doff ch (fx+ x 1) stride
+          (u8-vec-set raw (fx+ doff x) (fxand (fx- cur left) 255))))))
+
+  (def- png-sub-all ((px &u8-vec) (y i64) (h i64) (stride i64) (ch i64) (raw !u8-vec)) -> !u8-vec
+    (if (fx>= y h)
+      raw
+      (let* ((doff (fx* y (fx+ stride 1)))
+             ((r1 !u8-vec) (u8-vec-set raw doff 1))
+             ((r2 !u8-vec) (png-sub-row px (fx* y stride) (fx+ doff 1) ch 0 stride r1)))
+        (png-sub-all px (fx+ y 1) h stride ch r2))))
+
+  ;; Encode 8-bit RGB (channels=3) or RGBA (channels=4) pixels into a PNG u8-vec using HW CRC32/Adler32.
+  (def encode-png ((w i64) (h i64) (channels i64) (px u8-vec)) -> u8-vec
+    (if (or (fx<= w 0) (fx<= h 0) (and (not (fx= channels 3)) (not (fx= channels 4))))
+      (u8-vec-make 0 0)
+      (with-arena
+        (let* ((stride (fx* w channels))
+               (rlen (fx* (fx+ stride 1) h))
+               (raw (png-sub-all px 0 h stride channels (u8-vec-make rlen 0)))
+               (z (deflate-zlib raw))
+               (zlen (u8-vec-len z))
+               ;; 8 sig + (12+13) IHDR + (12+zlen) IDAT + 12 IEND = 57 + zlen
+               (tot (fx+ 57 zlen))
+               ((o0 !u8-vec) (u8-vec-make tot 0))
+               ((o1 !u8-vec) (u8-put4 o0 0 137 80 78 71))
+               ((o2 !u8-vec) (u8-put4 o1 4 13 10 26 10))
+               ((o3 !u8-vec) (u8-put-be32 o2 8 13))
+               ((o4 !u8-vec) (u8-copy-str-at o3 12 "IHDR" 0 4))
+               ((o5 !u8-vec) (u8-put-be32 o4 16 w))
+               ((o6 !u8-vec) (u8-put-be32 o5 20 h))
+               ((o7 !u8-vec) (u8-put4 o6 24 8 (if (fx= channels 4) 6 2) 0 0))
+               ((o8 !u8-vec) (u8-vec-set o7 28 0))
+               (ihdr-crc (crc32-ieee-u8-vec 0 o8 12 17))
+               ((o9 !u8-vec) (u8-put-be32 o8 29 ihdr-crc))
+               ((o10 !u8-vec) (u8-put-be32 o9 33 zlen))
+               ((o11 !u8-vec) (u8-copy-str-at o10 37 "IDAT" 0 4))
+               ((o12 !u8-vec) (u8-copy-range o11 41 z 0 zlen))
+               (idat-end (fx+ 41 zlen))
+               (idat-crc (crc32-ieee-u8-vec 0 o12 37 (fx+ zlen 4)))
+               ((o13 !u8-vec) (u8-put-be32 o12 idat-end idat-crc))
+               (iend-off (fx+ idat-end 4))
+               ((o14 !u8-vec) (u8-put-be32 o13 iend-off 0))
+               ((o15 !u8-vec) (u8-copy-str-at o14 (fx+ iend-off 4) "IEND" 0 4))
+               (iend-crc (crc32-ieee-u8-vec 0 o15 (fx+ iend-off 4) 4)))
+          (u8-put-be32 o15 (fx+ iend-off 8) iend-crc)))))
+
+  ;; --------------------------------------------------------------------------
+  ;; Compact Radiance HDR (.hdr) Decoder (f32-vec RGB, overflow & bounds safe)
+  ;; --------------------------------------------------------------------------
+
+  ;; Compact 3*w*h linear RGB float32 HDR image.
+  (struct HdrImg
+    (w i64)
+    (h i64)
+    (px f32-vec))
+
+  ;; Sample clamped linear RGB V3 from HdrImg.
+  (def hdrimg-pixel ((im HdrImg) (x i64) (y i64)) -> bm/V3
+    (let* ((w (hdrimg-w im))
+           (h (hdrimg-h im))
+           (xx (cond ((fx< x 0) 0) ((fx>= x w) (fx- w 1)) (t x)))
+           (yy (cond ((fx< y 0) 0) ((fx>= y h) (fx- h 1)) (t y)))
+           (o (fx* (fx+ (fx* yy w) xx) 3))
+           (px (hdrimg-px im)))
+      (bm/v3 (f32-vec-ref px o) (f32-vec-ref px (fx+ o 1)) (f32-vec-ref px (fx+ o 2)))))
+
+  (def- hdrimg-v3-fill ((px &f32-vec) (i i64) (n i64) (out (!vec bm/V3))) -> (!vec bm/V3)
+    (if (fx>= i n)
+      out
+      (let ((o (fx* i 3)))
+        (hdrimg-v3-fill px (fx+ i 1) n
+          (vec-set out i (bm/v3 (f32-vec-ref px o) (f32-vec-ref px (fx+ o 1)) (f32-vec-ref px (fx+ o 2))))))))
+
+  ;; Convert HdrImg to (vec bm/V3) (returns None if w*h > 33.5M).
+  (def hdrimg-to-v3-vec ((im HdrImg)) -> (bb/Opt (vec bm/V3))
+    (let* ((w (hdrimg-w im))
+           (h (hdrimg-h im))
+           (n (fx* w h)))
+      (if (or (fx<= w 0) (fx<= h 0) (fx> n 33554432))
+        (bb/None)
+        (bb/Some (hdrimg-v3-fill (hdrimg-px im) 0 n (vec-make n (bm/v3-zero)))))))
+
+  (def- hdr-find-blank ((b &u8-vec) (i i64) (blen i64)) -> i64
+    (cond
+      ((fx>= (fx+ i 1) blen) blen)
+      ((and (fx= (u8-vec-ref b i) 10) (fx= (u8-vec-ref b (fx+ i 1)) 10)) i)
+      (t (hdr-find-blank b (fx+ i 1) blen))))
+
+  (def- hdr-parse-dims ((b &u8-vec) (i i64) (blen i64) (k i64) (n0 i64) (n1 i64)) -> (tuple i64 i64 i64)
+    (if (or (fx>= k 2) (fx>= i blen))
+      (vec n0 n1 (fx+ i 1))
+      (let* ((c (u8-vec-ref b i))
+             (i1 (fx+ i 1))
+             (cur (if (fx= k 0) n0 n1)))
+        (if (and (fx>= c 48) (fx<= c 57) (fx< cur 100000))
+          (let* ((nc (fx+ (fx* cur 10) (fx- c 48)))
+                 (d (if (fx< i1 blen) (u8-vec-ref b i1) 0))
+                 (done-num (or (fx< d 48) (fx> d 57)))
+                 (nn0 (if (fx= k 0) nc n0))
+                 (nn1 (if (fx= k 1) nc n1)))
+            (hdr-parse-dims b i1 blen (if done-num (fx+ k 1) k) nn0 nn1))
+          (hdr-parse-dims b i1 blen k n0 n1)))))
+
+  (def- hdr-read-flat ((b &u8-vec) (blen i64) (w i64) (x i64) (i i64) (sl !i64-vec) (meta-slot i64)) -> !i64-vec
+    (cond
+      ((fx>= x w) (i64-vec-set sl meta-slot i))
+      ((or (fx> (fx+ i 4) blen)
+           (and (fx= (u8-vec-ref b i) 1) (fx= (u8-vec-ref b (fx+ i 1)) 1) (fx= (u8-vec-ref b (fx+ i 2)) 1)))
+       (i64-vec-set sl meta-slot -1))
+      (t
+       (let* (((s1 !i64-vec) (i64-vec-set sl x (u8-vec-ref b i)))
+              ((s2 !i64-vec) (i64-vec-set s1 (fx+ w x) (u8-vec-ref b (fx+ i 1))))
+              ((s3 !i64-vec) (i64-vec-set s2 (fx+ (fxshl w 1) x) (u8-vec-ref b (fx+ i 2))))
+              ((s4 !i64-vec) (i64-vec-set s3 (fx+ (fx* w 3) x) (u8-vec-ref b (fx+ i 3)))))
+         (hdr-read-flat b blen w (fx+ x 1) (fx+ i 4) s4 meta-slot)))))
+
+  (def- hdr-fill-rle-run ((sl !i64-vec) (j i64) (end i64) (val i64)) -> !i64-vec
+    (if (fx>= j end) sl (hdr-fill-rle-run (i64-vec-set sl j val) (fx+ j 1) end val)))
+
+  (def- hdr-copy-rle-lit ((b &u8-vec) (i i64) (sl !i64-vec) (j i64) (end i64)) -> !i64-vec
+    (if (fx>= j end) sl (hdr-copy-rle-lit b (fx+ i 1) (i64-vec-set sl j (u8-vec-ref b i)) (fx+ j 1) end)))
+
+  (def- hdr-read-rle ((b &u8-vec) (blen i64) (slen i64) (j i64) (i i64) (sl !i64-vec) (meta-slot i64)) -> !i64-vec
+    (cond
+      ((fx>= j slen) (i64-vec-set sl meta-slot i))
+      ((fx>= i blen) (i64-vec-set sl meta-slot -1))
+      (t
+       (let* ((c (u8-vec-ref b i))
+              (i1 (fx+ i 1))
+              (is-run (fx> c 128))
+              (n (if is-run (fx- c 128) c)))
+         (if (fx<= n 0)
+           (i64-vec-set sl meta-slot -1)
+           (let* ((rem (fx- slen j))
+                  (take (if (fx< n rem) n rem)))
+             (cond
+               (is-run
+                (if (fx>= i1 blen)
+                  (i64-vec-set sl meta-slot -1)
+                  (hdr-read-rle b blen slen (fx+ j take) (fx+ i1 1)
+                    (hdr-fill-rle-run sl j (fx+ j take) (u8-vec-ref b i1)) meta-slot)))
+               ((fx> (fx+ i1 take) blen) (i64-vec-set sl meta-slot -1))
+               (t
+                (hdr-read-rle b blen slen (fx+ j take) (fx+ i1 take)
+                  (hdr-copy-rle-lit b i1 sl j (fx+ j take)) meta-slot)))))))))
+
+  (def- f32-set-ni! ((px !f32-vec) (o i64) (v f64)) -> !f32-vec
+    (if (fx< o 0) (f32-set-ni! px 0 v) (f32-vec-set px o v)))
+
+  (def- hdr-emit-row ((sl &i64-vec) (w i64) (base3 i64) (x i64) (px !f32-vec)) -> !f32-vec
+    (if (fx>= x w)
+      px
+      (let* ((e (i64-vec-ref sl (fx+ (fx* w 3) x)))
+             (em (if (fx< e 255) e 255))
+             (f (if (fx= e 0) 0.0 (bits->f64 (* (fx+ em 887) 4503599627370496))))
+             (r (f64* f (f64 (i64-vec-ref sl x))))
+             (g (f64* f (f64 (i64-vec-ref sl (fx+ w x)))))
+             (bl (f64* f (f64 (i64-vec-ref sl (fx+ (fxshl w 1) x)))))
+             (o (fx+ base3 (fx* x 3)))
+             ((p1 !f32-vec) (f32-set-ni! px o r))
+             ((p2 !f32-vec) (f32-set-ni! p1 (fx+ o 1) g)))
+        (hdr-emit-row sl w base3 (fx+ x 1) (f32-set-ni! p2 (fx+ o 2) bl)))))
+
+  (def- hdr-scanlines ((b &u8-vec) (blen i64) (w i64) (h i64) (y i64) (i i64)
+                       (sl !i64-vec) (px !f32-vec)) -> (bb/Opt HdrImg)
+    (cond
+      ((fx>= y h) (bb/Some (make-hdrimg w h px)))
+      ((fx>= i blen) (bb/None))
+      (t
+       (let* ((slen (fxshl w 2))
+              (is-rle (and (fx<= (fx+ i 4) blen)
+                           (fx= (u8-vec-ref b i) 2)
+                           (fx= (u8-vec-ref b (fx+ i 1)) 2)
+                           (fx<= (u8-vec-ref b (fx+ i 2)) 127)
+                           (fx= (fxor (fxshl (u8-vec-ref b (fx+ i 2)) 8) (u8-vec-ref b (fx+ i 3))) w)))
+              ((sl1 !i64-vec) (if is-rle
+                                (hdr-read-rle b blen slen 0 (fx+ i 4) sl slen)
+                                (hdr-read-flat b blen w 0 i sl slen)))
+              (ni (i64-vec-ref sl1 slen)))
+         (if (fx< ni 0)
+           (bb/None)
+           (let (((px1 !f32-vec) (hdr-emit-row sl1 w (fx* (fx* y w) 3) 0 px)))
+             (hdr-scanlines b blen w h (fx+ y 1) ni sl1 px1)))))))
+
+  ;; Fuzz-hardened Radiance RGBE .hdr decoder returning compact HdrImg (f32-vec).
+  (def decode-hdr ((b u8-vec)) -> (bb/Opt HdrImg)
+    (let ((blen (u8-vec-len b)))
+      (if (or (fx< blen 16) (not (fx= (u8-vec-ref b 0) 35)))
+        (bb/None)
+        (with-arena
+          (let* ((bi (hdr-find-blank b 2 blen)))
+            (if (fx>= bi blen)
+              (bb/None)
+              (let* ((dm (hdr-parse-dims b (fx+ bi 2) blen 0 0 0))
+                     (h (at dm 0))
+                     (w (at dm 1))
+                     (start (at dm 2)))
+                (if (or (fx< w 2) (fx< h 2)
+                        (fx> w 16384) (fx> h 16384)
+                        (fx> h (i64-div (fxshl blen 4) w))
+                        (fx> w (i64-div 11184810 h))
+                        (fx>= start blen))
+                  (bb/None)
+                  (let* (((sl !i64-vec) (i64-vec-make (fx+ (fxshl w 2) 1) 0))
+                         ((px !f32-vec) (f32-vec-make (fx* (fx* w h) 3) 0.0)))
+                    (hdr-scanlines b blen w h 0 start sl px))))))))))
+
+  ;; --------------------------------------------------------------------------
+  ;; YUV4MPEG2 (Y4M) Encoder (export.rt:1698-1737, safe for odd dimensions!)
+  ;; --------------------------------------------------------------------------
+
+  ;; Scalarized 1x1 or 2x2 block plane fill (zero tuple allocations per pixel).
+  (def- y4m-plane-fill ((px &u8-vec) (w i64) (h i64) (s i64)
+                        (c0 i64) (c1 i64) (c2 i64) (c3 i64) (c4 i64) (c5 i64) (c6 i64)
+                        (y i64) (x i64) (pos i64) (out !u8-vec)) -> !u8-vec
+    (cond
+      ((fx>= y h) out)
+      ((fx>= x w) (y4m-plane-fill px w h s c0 c1 c2 c3 c4 c5 c6 (fx+ y s) 0 pos out))
+      (t
+       (let* ((ss (fx* s s))
+              (x1 (if (fx< (fx+ x 1) w) (fx+ x 1) (fx- w 1)))
+              (y1 (if (fx< (fx+ y 1) h) (fx+ y 1) (fx- h 1)))
+              (o00 (fx* (fx+ (fx* y w) x) 3))
+              (r0 (u8-at px o00))
+              (g0 (u8-at px (fx+ o00 1)))
+              (b0 (u8-at px (fx+ o00 2)))
+              (r (if (fx= s 1)
+                   r0
+                   (let ((o01 (fx* (fx+ (fx* y w) x1) 3))
+                         (o10 (fx* (fx+ (fx* y1 w) x) 3))
+                         (o11 (fx* (fx+ (fx* y1 w) x1) 3)))
+                     (fx+ (fx+ r0 (u8-at px o01)) (fx+ (u8-at px o10) (u8-at px o11))))))
+              (g (if (fx= s 1)
+                   g0
+                   (let ((o01 (fx* (fx+ (fx* y w) x1) 3))
+                         (o10 (fx* (fx+ (fx* y1 w) x) 3))
+                         (o11 (fx* (fx+ (fx* y1 w) x1) 3)))
+                     (fx+ (fx+ g0 (u8-at px (fx+ o01 1))) (fx+ (u8-at px (fx+ o10 1)) (u8-at px (fx+ o11 1)))))))
+              (b (if (fx= s 1)
+                   b0
+                   (let ((o01 (fx* (fx+ (fx* y w) x1) 3))
+                         (o10 (fx* (fx+ (fx* y1 w) x) 3))
+                         (o11 (fx* (fx+ (fx* y1 w) x1) 3)))
+                     (fx+ (fx+ b0 (u8-at px (fx+ o01 2))) (fx+ (u8-at px (fx+ o10 2)) (u8-at px (fx+ o11 2)))))))
+              (v0 (fx+ (fx+ (fx+ (fx* (fx+ (fx* c0 256) 128) ss) (fx* c1 r)) (fx* c2 g)) (fx* c3 b)))
+              (v1 (fx- v0 (fx+ (fx+ (fx* c4 r) (fx* c5 g)) (fx* c6 b))))
+              (v2 (i64-div v1 (fx* ss 256)))
+              (v3 (cond ((fx< v2 0) 0) ((fx> v2 255) 255) (t v2))))
+         (y4m-plane-fill px w h s c0 c1 c2 c3 c4 c5 c6 y (fx+ x s) (fx+ pos 1) (u8-vec-set out pos v3))))))
+
+  (def- y4m-header-str ((w i64) (h i64) (fps i64)) -> str
+    (let* (((sb0 !strbuf) (strbuf-new 96))
+           ((sb1 !strbuf) (strbuf-push-str! sb0 "YUV4MPEG2 W"))
+           ((sb2 !strbuf) (strbuf-push-str! sb1 (number-to-string w)))
+           ((sb3 !strbuf) (strbuf-push-str! sb2 " H"))
+           ((sb4 !strbuf) (strbuf-push-str! sb3 (number-to-string h)))
+           ((sb5 !strbuf) (strbuf-push-str! sb4 " F"))
+           ((sb6 !strbuf) (strbuf-push-str! sb5 (number-to-string (if (fx> fps 0) fps 1))))
+           ((sb7 !strbuf) (strbuf-push-str! sb6 ":1 Ip A1:1 C420jpeg XCOLORRANGE=FULL\nFRAME\n")))
+      (strbuf-to-str sb7)))
+
+  ;; Encode one RGB24 frame into YUV4MPEG2 C420jpeg (handles arbitrary/odd WxH cleanly).
+  (def encode-y4m-frame ((w i64) (h i64) (fps i64) (px u8-vec) (head bool)) -> u8-vec
+    (if (or (fx<= w 0) (fx<= h 0))
+      (u8-vec-make 0 0)
+      (let* ((hdr (if head (y4m-header-str w h fps) "FRAME\n"))
+             (hlen (len hdr))
+             (yn (fx* w h))
+             (cn (fx* (fxshr (fx+ w 1) 1) (fxshr (fx+ h 1) 1)))
+             ((o0 !u8-vec) (u8-vec-make (fx+ (fx+ hlen yn) (fxshl cn 1)) 0))
+             ((o1 !u8-vec) (u8-copy-str-at o0 0 hdr 0 hlen))
+             ((o2 !u8-vec) (y4m-plane-fill px w h 1 0 77 150 29 0 0 0 0 0 hlen o1))
+             ((o3 !u8-vec) (y4m-plane-fill px w h 2 128 0 0 128 43 85 0 0 0 (fx+ hlen yn) o2)))
+        (y4m-plane-fill px w h 2 128 128 0 0 0 107 21 0 0 (fx+ (fx+ hlen yn) cn) o3))))
+
+  (def- concat-u8-chunks-len ((cs (list u8-vec)) (acc i64)) -> i64
+    (if (null cs) acc (concat-u8-chunks-len (cdr cs) (fx+ acc (u8-vec-len (car cs))))))
+
+  (def- concat-u8-chunks-fill ((cs (list u8-vec)) (off i64) (out !u8-vec)) -> !u8-vec
+    (if (null cs)
+      out
+      (let* ((c (car cs))
+             (n (u8-vec-len c)))
+        (concat-u8-chunks-fill (cdr cs) (fx+ off n) (u8-copy-range out off c 0 n)))))
+
+  (def- y4m-frames-loop ((w i64) (h i64) (fps i64) (frames (&vec u8-vec)) (k i64) (nf i64)
+                         (acc (list u8-vec))) -> (list u8-vec)
+    (if (fx>= k nf)
+      (reverse acc)
+      (y4m-frames-loop w h fps frames (fx+ k 1) nf
+        (cons (encode-y4m-frame w h fps (vec-ref frames k) (fx= k 0)) acc))))
+
+  ;; Encode vector of RGB24 frames into a complete YUV4MPEG2 stream.
+  (def encode-y4m ((w i64) (h i64) (fps i64) (frames (vec u8-vec))) -> u8-vec
+    (with-arena
+      (let* ((chunks (y4m-frames-loop w h fps frames 0 (vec-len frames) nil))
+             (tot (concat-u8-chunks-len chunks 0)))
+        (concat-u8-chunks-fill chunks 0 (u8-vec-make tot 0)))))
+
+  ;; --------------------------------------------------------------------------
+  ;; GIF89a Animated Encoder (compact 64 KB open-addressed LZW hash table!)
+  ;; --------------------------------------------------------------------------
+
+  (def- bayer-at ((i i64)) -> i64
+    (cond
+      ((fx= i 0) 0) ((fx= i 1) 8) ((fx= i 2) 2) ((fx= i 3) 10)
+      ((fx= i 4) 12) ((fx= i 5) 4) ((fx= i 6) 14) ((fx= i 7) 6)
+      ((fx= i 8) 3) ((fx= i 9) 11) ((fx= i 10) 1) ((fx= i 11) 9)
+      ((fx= i 12) 15) ((fx= i 13) 7) ((fx= i 14) 13) (t 5)))
+
+  (def- gif-cube ((px &u8-vec) (w i64) (i i64)) -> i64
+    (let* ((bi (fx+ (fxshl (fxand (i64-div i w) 3) 2) (fxand (fxmod i w) 3)))
+           (b (fx+ (fx* (bayer-at bi) 510) 255))
+           (o (fx* i 3))
+           (q0 (i64-div (fx+ (fx* (u8-at px o) 160) b) 8160))
+           (q1 (i64-div (fx+ (fx* (u8-at px (fx+ o 1)) 192) b) 8160))
+           (q2 (i64-div (fx+ (fx* (u8-at px (fx+ o 2)) 160) b) 8160))
+           (idx (fx+ (fx+ (fx* q0 42) (fx* q1 6)) q2)))
+      (if (fx> idx 255) 255 idx)))
+
+  ;; 8,192-slot open-addressed LZW hash table (64 KB vs 8 MB!):
+  ;; Entry layout: (era << 32) | (key << 12) | code (60-bit positive fixnum, key = (cur<<8)|c).
+  (def- gif-ht-probe ((dict &i64-vec) (slot i64) (era-key i64) (era i64)) -> i64
+    (let ((e (i64-vec-ref dict slot)))
+      (cond
+        ((not (fx= (fxshr e 32) era)) (fx- -1 slot)) ;; empty slot -> encoded as -(slot + 1)
+        ((fx= (fxshr e 12) era-key) (fxand e 4095))  ;; hit -> code >= 0
+        (t (gif-ht-probe dict (fxand (fx+ slot 1) 8191) era-key era)))))
+
+  (def- gif-lzw-loop ((px &u8-vec) (w i64) (wh i64) (i i64) (cur i64) (era i64)
+                      (nxt i64) (width i64) (sb !strbuf) (acc i64) (nb i64)
+                      (dict !i64-vec)) -> u8-vec
+    (if (fx>= i wh)
+      (let* ((a1 (fxor acc (fxshl cur nb)))
+             (nb1 (fx+ nb width))
+             ((sb1 !strbuf) (bw-drain-sb sb a1 nb1))
+             (a2 (bw-drain-acc a1 nb1))
+             (nb2 (bw-drain-nb nb1))
+             (w1 (if (fx= nxt (fxshl 1 width)) (fx+ width 1) width))
+             (a3 (fxor a2 (fxshl 257 nb2)))
+             (nb3 (fx+ nb2 w1))
+             ((sb2 !strbuf) (bw-drain-sb sb1 a3 nb3))
+             (a4 (bw-drain-acc a3 nb3))
+             (nb4 (bw-drain-nb nb3))
+             ((sb3 !strbuf) (if (fx> nb4 0) (strbuf-push-byte! sb2 (fxand a4 255)) sb2)))
+        (bb/str->u8-vec (strbuf-to-str sb3)))
+      (let* ((c (gif-cube px w i))
+             (key (fxor (fxshl cur 8) c))
+             (era-key (fxor (fxshl era 20) key))
+             (h0 (fxand (fxshr (fx* key 2654435761) 19) 8191))
+             (res (gif-ht-probe dict h0 era-key era)))
+        (if (fx>= res 0)
+          (gif-lzw-loop px w wh (fx+ i 1) res era nxt width sb acc nb dict)
+          (let* ((slot (fx- -1 res))
+                 (a1 (fxor acc (fxshl cur nb)))
+                 (nb1 (fx+ nb width))
+                 ((sb1 !strbuf) (bw-drain-sb sb a1 nb1))
+                 (a2 (bw-drain-acc a1 nb1))
+                 (nb2 (bw-drain-nb nb1))
+                 ((d1 !i64-vec) (i64-vec-set dict slot (fxor (fxshl era-key 12) (fxand nxt 4095))))
+                 (w1 (if (fx= nxt (fxshl 1 width)) (fx+ width 1) width))
+                 (nxt1 (fx+ nxt 1)))
+            (if (fx= nxt1 4096)
+              (let* ((a3 (fxor a2 (fxshl 256 nb2)))
+                     (nb3 (fx+ nb2 w1))
+                     ((sb2 !strbuf) (bw-drain-sb sb1 a3 nb3)))
+                (gif-lzw-loop px w wh (fx+ i 1) c (fx+ era 1) 258 9 sb2 (bw-drain-acc a3 nb3) (bw-drain-nb nb3) d1))
+              (gif-lzw-loop px w wh (fx+ i 1) c era nxt1 w1 sb1 a2 nb2 d1)))))))
+
+  (def- gif-palette-fill ((i i64) (off i64) (out !u8-vec)) -> !u8-vec
+    (if (fx>= i 256)
+      out
+      (let* ((r0 (i64-div i 42))
+             (r (fx* (if (fx< r0 5) r0 5) 51))
+             (g (fxshr (fx* (fxmod (i64-div i 6) 7) 85) 1))
+             (b (fx* (fxmod i 6) 51))
+             ((o1 !u8-vec) (u8-vec-set out off r))
+             ((o2 !u8-vec) (u8-vec-set o1 (fx+ off 1) g)))
+        (gif-palette-fill (fx+ i 1) (fx+ off 3) (u8-vec-set o2 (fx+ off 2) b)))))
+
+  (def- gif-subblocks ((lzw &u8-vec) (so i64) (llen i64) (do i64) (out !u8-vec)) -> !u8-vec
+    (if (fx>= so llen)
+      (u8-vec-set out do 0)
+      (let* ((rem (fx- llen so))
+             (ch (if (fx< rem 255) rem 255))
+             ((o1 !u8-vec) (u8-vec-set out do ch))
+             ((o2 !u8-vec) (u8-copy-range o1 (fx+ do 1) lzw so ch)))
+        (gif-subblocks lzw (fx+ so ch) llen (fx+ (fx+ do 1) ch) o2))))
+
+  (def- u8-put3-ni ((dst !u8-vec) (off i64) (a i64) (b i64) (c i64)) -> !u8-vec
+    (if (fx< off 0)
+      (u8-put3-ni dst 0 a b c)
+      (u8-vec-set (u8-vec-set (u8-vec-set dst off a) (fx+ off 1) b) (fx+ off 2) c)))
+
+  ;; Encode one RGB24 frame k into GIF89a (k=0 includes header + 6x7x6 palette + NETSCAPE loop).
+  (def encode-gif-frame ((w i64) (h i64) (fps i64) (px u8-vec) (k i64)) -> u8-vec
+    (if (or (fx<= w 0) (fx<= h 0))
+      (u8-vec-make 0 0)
+      (with-arena
+        (let* ((w0 (fxand w 255)) (w1 (fxand (fxshr w 8) 255))
+               (h0 (fxand h 255)) (h1 (fxand (fxshr h 8) 255))
+               (fps1 (if (fx> fps 1) fps 1))
+               (d0 (fx- (i64-div (fx* (fx+ k 1) 100) fps1) (i64-div (fx* k 100) fps1)))
+               (d (if (fx> d0 2) d0 2))
+               (wh (fx* w h))
+               ((sb0 !strbuf) (strbuf-push-byte! (strbuf-new (fx+ (fxshr wh 1) 64)) 0))
+               ;; Initial 9-bit clear code 256 = low byte 0 (pushed above), remaining 1 bit = 1.
+               (lzw (gif-lzw-loop px w wh 1 (if (fx> wh 0) (gif-cube px w 0) 0) 1 258 9
+                      sb0 1 1 (i64-vec-make 8192 0)))
+               (llen (u8-vec-len lzw))
+               (nchunks (i64-div (fx+ llen 254) 255))
+               (hdr-len (if (fx= k 0) 800 0))
+               (tot (fx+ (fx+ (fx+ hdr-len 19) (fx+ llen nchunks)) 1))
+               ((o0 !u8-vec) (u8-vec-make tot 0))
+               ((o1 !u8-vec)
+                (if (fx= k 0)
+                  (let* (((a1 !u8-vec) (u8-copy-str-at o0 0 "GIF89a" 0 6))
+                         ((a2 !u8-vec) (u8-put4 a1 6 w0 w1 h0 h1))
+                         ((a3 !u8-vec) (u8-put3-ni a2 10 247 0 0))
+                         ((a4 !u8-vec) (gif-palette-fill 0 13 a3))
+                         ((a5 !u8-vec) (u8-put3-ni a4 781 33 255 11))
+                         ((a6 !u8-vec) (u8-copy-str-at a5 784 "NETSCAPE2.0" 0 11))
+                         ((a7 !u8-vec) (u8-put4 a6 795 3 1 0 0)))
+                    (u8-vec-set a7 799 0))
+                  o0))
+               ((o2 !u8-vec) (u8-put4 o1 hdr-len 33 249 4 4))
+               ((o3 !u8-vec) (u8-put4 o2 (fx+ hdr-len 4) (fxand d 255) 0 0 0))
+               ((o4 !u8-vec) (u8-put4 o3 (fx+ hdr-len 8) 44 0 0 0))
+               ((o5 !u8-vec) (u8-put4 o4 (fx+ hdr-len 12) 0 w0 w1 h0))
+               ((o6 !u8-vec) (u8-put3-ni o5 (fx+ hdr-len 16) h1 0 8)))
+          (gif-subblocks lzw 0 llen (fx+ hdr-len 19) o6)))))
+
+  (def- gif-frames-loop ((w i64) (h i64) (fps i64) (frames (&vec u8-vec)) (k i64) (nf i64)
+                         (acc (list u8-vec))) -> (list u8-vec)
+    (if (fx>= k nf)
+      (reverse acc)
+      (gif-frames-loop w h fps frames (fx+ k 1) nf
+        (cons (encode-gif-frame w h fps (vec-ref frames k) k) acc))))
+
+  ;; Encode vector of RGB24 frames into a complete GIF89a animation.
+  (def encode-gif ((w i64) (h i64) (fps i64) (frames (vec u8-vec))) -> u8-vec
+    (with-arena
+      (let* ((chunks (gif-frames-loop w h fps frames 0 (vec-len frames) nil))
+             (tot (concat-u8-chunks-len chunks 0)))
+        (if (fx= tot 0)
+          (u8-vec-make 0 0)
+          (let* (((o0 !u8-vec) (u8-vec-make (fx+ tot 1) 0))
+                 ((o1 !u8-vec) (concat-u8-chunks-fill chunks 0 o0)))
+            (u8-vec-set o1 tot 59))))))
+
+  ;; --------------------------------------------------------------------------
+  ;; ZIP Archive Builder (3MF deflated / USDZ 64B-aligned stored) & Safe Reader
+  ;; --------------------------------------------------------------------------
+
+  (def- sb-byte-ni! ((sb !strbuf) (b i64)) -> !strbuf
+    (if (fx< b -9999) (sb-byte-ni! sb 0) (strbuf-push-byte! sb b)))
+
+  (def- sb-u16-ni! ((sb !strbuf) (v i64)) -> !strbuf
+    (if (fx< v -999999) (sb-u16-ni! sb 0) (strbuf-push-u16! sb v)))
+
+  (def- sb-u32-ni! ((sb !strbuf) (v i64)) -> !strbuf
+    (if (fx< v -999999) (sb-u32-ni! sb 0) (strbuf-push-u32! sb v)))
+
+  (def- sb-push-usdz-gap! ((sb !strbuf) (pad i64)) -> !strbuf
+    (if (fx<= pad 0)
+      sb
+      (sb-push-zeros!
+        (sb-byte-ni!
+          (sb-byte-ni!
+            (sb-byte-ni! sb 134)
+            25)
+          (fxand (fx- pad 4) 255))
+        (fx- pad 3))))
+
+  (def- zip-build-loop ((files str) (flen i64) (small bool) (sep str) (i i64) (cnt i64)
+                        (out !strbuf) (dir !strbuf)) -> str
+    (if (fx>= i flen)
+      (let* ((at (strbuf-len out))
+             (dstr (strbuf-to-str dir))
+             (dlen (len dstr))
+             ((o1 !strbuf) (strbuf-push-str! out dstr))
+             ((o2 !strbuf) (sb-u32-ni! o1 101010256))
+             ((o3 !strbuf) (sb-push-zeros! o2 4))
+             ((o4 !strbuf) (sb-u32-ni! o3 (fx* cnt 65537)))
+             ((o5 !strbuf) (sb-u32-ni! o4 dlen))
+             ((o6 !strbuf) (sb-u32-ni! o5 at))
+             ((o7 !strbuf) (sb-push-zeros! o6 2)))
+        (strbuf-to-str o7))
+      (let* ((a0 (bb/str-find-from files sep i))
+             (a (if (fx>= a0 0) a0 flen))
+             (b0 (if (fx< (fx+ a 1) flen) (bb/str-find-from files sep (fx+ a 1)) -1))
+             (b (if (fx>= b0 0) b0 flen))
+             (name (sub files i a))
+             (dstr (if (fx<= (fx+ a 1) b) (sub files (fx+ a 1) b) ""))
+             (data (bb/str->u8-vec dstr))
+             (dlen (u8-vec-len data))
+             (nlen (len name))
+             (at (strbuf-len out))
+             (pad (if small 0 (fxor (fxand (fx- 98 (fxand (fx+ at nlen) 63)) 63) 64)))
+             (z (if small (deflate-raw data) data))
+             (zlen (u8-vec-len z))
+             (cv (crc32 data))
+             (method (if small 8 0))
+             ((o1 !strbuf) (sb-u32-ni! out 67324752))
+             ((o2 !strbuf) (sb-u16-ni! o1 20))
+             ((o3 !strbuf) (sb-u16-ni! o2 0))
+             ((o4 !strbuf) (sb-u16-ni! o3 method))
+             ((o5 !strbuf) (sb-u16-ni! o4 0))
+             ((o6 !strbuf) (sb-u16-ni! o5 33))
+             ((o7 !strbuf) (sb-u32-ni! o6 cv))
+             ((o8 !strbuf) (sb-u32-ni! o7 zlen))
+             ((o9 !strbuf) (sb-u32-ni! o8 dlen))
+             ((o10 !strbuf) (sb-u16-ni! o9 nlen))
+             ((o11 !strbuf) (sb-u16-ni! o10 pad))
+             ((o12 !strbuf) (strbuf-push-str! o11 name))
+             ((o13 !strbuf) (sb-push-usdz-gap! o12 pad))
+             ((o14 !strbuf) (sb-push-u8-range! o13 z 0 zlen))
+             ((d1 !strbuf) (sb-u32-ni! dir 33639248))
+             ((d2 !strbuf) (sb-u16-ni! d1 20))
+             ((d3 !strbuf) (sb-u16-ni! d2 20))
+             ((d4 !strbuf) (sb-u16-ni! d3 0))
+             ((d5 !strbuf) (sb-u16-ni! d4 method))
+             ((d6 !strbuf) (sb-u16-ni! d5 0))
+             ((d7 !strbuf) (sb-u16-ni! d6 33))
+             ((d8 !strbuf) (sb-u32-ni! d7 cv))
+             ((d9 !strbuf) (sb-u32-ni! d8 zlen))
+             ((d10 !strbuf) (sb-u32-ni! d9 dlen))
+             ((d11 !strbuf) (sb-u16-ni! d10 nlen))
+             ((d12 !strbuf) (sb-u16-ni! d11 pad))
+             ((d13 !strbuf) (sb-push-zeros! d12 10))
+             ((d14 !strbuf) (sb-u32-ni! d13 at))
+             ((d15 !strbuf) (strbuf-push-str! d14 name))
+             ((d16 !strbuf) (sb-push-usdz-gap! d15 pad)))
+        (zip-build-loop files flen small sep (fx+ b 1) (fx+ cnt 1) o14 d16))))
+
+  ;; Build a ZIP archive from \x01-delimited name/payload pairs (matching export.rt:480).
+  (def zip-archive ((files str) (small bool)) -> str
+    (with-arena
+      (zip-build-loop files (len files) small (bb/u8-vec->str (u8-vec-make 1 1))
+        0 0 (strbuf-new 4096) (strbuf-new 512))))
+
+  ;; Validated ZIP central-directory entry with resolved local payload offset.
+  (struct ZipEntry
+    (name str)
+    (method i64)
+    (packed i64)
+    (size i64)
+    (doff i64)
+    (crc i64)
+    (next-at i64))
+
+  (def- zip-eocd-scan ((b &u8-vec) (i i64) (lo i64)) -> i64
+    (cond
+      ((fx< i lo) -1)
+      ((fx= (read-u32-le b i) 101010256) i) ;; 0x06054b50
+      (t (zip-eocd-scan b (fx- i 1) lo))))
+
+  ;; Locate ZIP End-Of-Central-Directory record in last 65557 bytes, or -1 if absent.
+  (def zip-find-eocd ((b &u8-vec)) -> i64
+    (let ((bl (u8-vec-len b)))
+      (if (fx< bl 22)
+        -1
+        (let* ((hi (fx- bl 22))
+               (lo0 (fx- bl 65557))
+               (lo (if (fx> lo0 0) lo0 0)))
+          (zip-eocd-scan b hi lo)))))
+
+  ;; Parse and bounds-validate one ZIP central-directory entry + local header at offset `at`.
+  (def zip-read-cd-entry ((b &u8-vec) (at i64)) -> (bb/Opt ZipEntry)
+    (let ((bl (u8-vec-len b)))
+      (if (or (fx< at 0) (fx> (fx+ at 46) bl) (not (fx= (read-u32-le b at) 33639248)))
+        (bb/None)
+        (let* ((method (read-u16-le b (fx+ at 10)))
+               (crc (read-u32-le b (fx+ at 16)))
+               (packed (read-u32-le b (fx+ at 20)))
+               (size (read-u32-le b (fx+ at 24)))
+               (nlen (read-u16-le b (fx+ at 28)))
+               (xlen (read-u16-le b (fx+ at 30)))
+               (clen (read-u16-le b (fx+ at 32)))
+               (lhoff (read-u32-le b (fx+ at 42)))
+               (next-at (fx+ (fx+ (fx+ (fx+ at 46) nlen) xlen) clen)))
+          (if (or (fx> next-at bl)
+                  (fx< lhoff 0)
+                  (fx> (fx+ lhoff 30) bl)
+                  (not (fx= (read-u32-le b lhoff) 67324752))) ;; 0x04034b50
+            (bb/None)
+            (let* ((lnlen (read-u16-le b (fx+ lhoff 26)))
+                   (lxlen (read-u16-le b (fx+ lhoff 28)))
+                   (doff (fx+ (fx+ (fx+ lhoff 30) lnlen) lxlen)))
+              (if (or (fx< packed 0) (fx< size 0) (fx> size 268435456)
+                      (fx> doff bl) (fx> packed (fx- bl doff))
+                      (and (not (fx= method 0)) (not (fx= method 8)))
+                      (and (fx= method 0) (not (fx= packed size)))
+                      (fx> (i64-div size 1032) packed))
+                (bb/None)
+                (let ((name (strbuf-to-str (sb-push-u8-range! (strbuf-new nlen) b (fx+ at 46) (fx+ (fx+ at 46) nlen)))))
+                  (bb/Some (make-zipentry name method packed size doff crc next-at))))))))))
+
+  ;; Extract and verify payload for a validated ZipEntry (matches read.rt:558 exact-size check; callers may also check zipentry-crc).
+  (def zip-extract-entry ((b &u8-vec) (e ZipEntry)) -> (bb/Opt u8-vec)
+    (let ((method (zipentry-method e))
+          (doff (zipentry-doff e))
+          (packed (zipentry-packed e))
+          (size (zipentry-size e)))
+      (let ((raw-opt (if (fx= method 0)
+                       (bb/Some (u8-slice-copy b doff size))
+                       (inflate-raw-at b doff (fx+ doff packed) size))))
+        (match raw-opt
+          (bb/None (bb/None))
+          ((bb/Some d)
+           (if (fx= (u8-vec-len d) size)
+             (bb/Some d)
+             (bb/None))))))))

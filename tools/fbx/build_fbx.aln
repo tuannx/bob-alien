@@ -1,0 +1,677 @@
+;;; build_fbx.aln -- Pure-Alien builder for build/bob-alien-fbx (replaces tools/fbx/build.py).
+;;;
+;;; Stages a temporary copy of src/ in /tmp/bob_fbx_build/ so stock src/ stays untouched,
+;;; copies the FBX overlay modules (bob_fbx_bin.aln, bob_fbx_anim.aln, bob_fbx_shape.aln,
+;;; bob_fbx.aln), wires bob_fbx_cli.aln into bob_cli.aln, exports the needed helpers from
+;;; bob_export_core.aln, adds the @fbx topic to bob_spec_data.aln, applies conditional #306
+;;; parity patches in staging only, and invokes Alien to check or compile build/bob-alien-fbx.
+;;; Zero Python calls.
+
+(import path :as p)
+(import sh :as sh)
+
+(data (Res ok err)
+  (Ok (val ok))
+  (Err (msg err)))
+
+(struct Opts
+  (alien-home str)
+  (opt str)
+  (out str)
+  (out-set bool)
+  (check-only bool)
+  (keep-stage bool)
+  (show-help bool))
+
+(def stage-dir () -> str
+  "/tmp/bob_fbx_build")
+
+(def default-alien-home () -> str
+  "/home/antigravity/.alien/v0.1.1/alien")
+
+(def fbx-modules () -> (list str)
+  (list "bob_fbx_bin.aln" "bob_fbx_anim.aln" "bob_fbx_shape.aln" "bob_fbx.aln"))
+
+(def export-helper-names () -> (list str)
+  (list "part-pivot" "group-of-loop" "parent-path" "origin-of-loop" "glb-unit-mm" "level-u8"))
+
+(def fbx-shade-code () -> str
+  (cat "\n"
+       "  (def- unpack-raw-corner-nrms ((vs (&vec bm/V3)) (ts &i64-vec) (fn4 &f64-vec) (use-smooth bool)\n"
+       "                                (roots &i64-vec) (raw &f64-vec) (i i64) (nc i64) (acc (list bm/V3))) -> (vec bm/V3)\n"
+       "    (if (fx>= i nc)\n"
+       "      (bb/list-to-vec (reverse acc))\n"
+       "      (let* ((r (if use-smooth (i64-vec-ref roots i) i))\n"
+       "             (rn0 (if use-smooth\n"
+       "                    (let ((ro (fx* r 3))) (f64-vec-ref raw ro))\n"
+       "                    (let ((fo (fxshl (i64-div3 i) 2))) (f64-vec-ref fn4 fo))))\n"
+       "             (rn1 (if use-smooth\n"
+       "                    (let ((ro (fx* r 3))) (f64-vec-ref raw (fx+ ro 1)))\n"
+       "                    (let ((fo (fxshl (i64-div3 i) 2))) (f64-vec-ref fn4 (fx+ fo 1)))))\n"
+       "             (rn2 (if use-smooth\n"
+       "                    (let ((ro (fx* r 3))) (f64-vec-ref raw (fx+ ro 2)))\n"
+       "                    (let ((fo (fxshl (i64-div3 i) 2))) (f64-vec-ref fn4 (fx+ fo 2)))))\n"
+       "             (rl (f64sqrt (f64+ (f64+ (f64* rn0 rn0) (f64* rn1 rn1)) (f64* rn2 rn2))))\n"
+       "             (n (if (f64> rl 0.0)\n"
+       "                  (let ((inv (f64/ 1.0 rl))) (bm/v3 (f64* rn0 inv) (f64* rn1 inv) (f64* rn2 inv)))\n"
+       "                  (bm/v3 0.0 0.0 1.0))))\n"
+       "        (unpack-raw-corner-nrms vs ts fn4 use-smooth roots raw (fx+ i 1) nc (cons n acc)))))\n"
+       "\n"
+       "  ;; Unwelded crease-aware corner shading preserving Bob control-point indices (and fan centroids when UVs exist).\n"
+       "  (def fbx-shade-mesh ((m bms/Mesh) (uvs (vec bm/V3))) -> (tuple (vec bm/V3) (vec bm/V3) (vec i64))\n"
+       "    (with-arena\n"
+       "      (let* ((has-uv (fx> (vec-len uvs) 0))\n"
+       "             (tm (if has-uv (bms/tri-mesh m) (bms/even-mesh m)))\n"
+       "             (vs (bms/trimesh-verts tm))\n"
+       "             (ts (bms/trimesh-tris tm))\n"
+       "             (nc (i64-vec-len ts))\n"
+       "             (nt (i64-div3 nc)))\n"
+       "        (if (fx= nt 0)\n"
+       "          (vec vs (vec) (vec))\n"
+       "          (let* ((nv (vec-len vs))\n"
+       "                 (fn4 (build-fnorms-fill vs ts (f64-vec-make (fxshl nt 2) 0.0) 0 nt))\n"
+       "                 (crease (bms/mesh-crease m))\n"
+       "                 (use-smooth (f64> crease 0.0))\n"
+       "                 (nrms (if (not use-smooth)\n"
+       "                         (unpack-raw-corner-nrms vs ts fn4 nil (i64-vec-make 0 0) (f64-vec-make 0 0.0) 0 nc nil)\n"
+       "                         (let ((sm (shade-build-smooth vs ts fn4 nv nt nc crease (bms/mesh-smooth m))))\n"
+       "                           (unpack-raw-corner-nrms vs ts fn4 t (at sm 0) (at sm 1) 0 nc nil))))\n"
+       "                 (idx (unpack-i64-vec ts 0 nc nil)))\n"
+       "            (vec vs nrms idx))))))\n"))
+
+(def write-stdout ((s str)) -> i64 !io
+  (sys-fd-write-bytes 1 s 0 (len s)))
+
+(def write-stderr ((s str)) -> i64 !io
+  (sys-fd-write-bytes 2 s 0 (len s)))
+
+(def print-line ((s str)) -> i64 !io
+  (write-stdout (cat s "\n")))
+
+(def fail-line ((s str)) -> i64 !io
+  (write-stderr (cat s "\n")))
+
+(def opt-str ((v (? str))) -> str
+  (if (stringp v) v ""))
+
+(def safe-abs-path ((path str)) -> str !fs-ro
+  (let ((r (sh/abs-path path)))
+    (if (stringp r) r "")))
+
+(def safe-realpath ((path str)) -> str !exec
+  (let ((r (sh/realpath-existing path)))
+    (if (stringp r) r "")))
+
+(def safe-cwd () -> str !fs-ro
+  (opt-str (sh/cwd)))
+
+(def usage-text () -> str
+  (cat "usage: bob-fbx-build [-h] [--alien-home ALIEN_HOME] [--opt {-O2,-Os}]\n"
+       "                     [--out OUT] [--check-only] [--keep-stage]\n"
+       "\n"
+       "Build a separate bob-alien binary with FBX 7.4 support (build/bob-alien-fbx).\n"
+       "\n"
+       "options:\n"
+       "  -h, --help            show this help message and exit\n"
+       "  --alien-home PATH     Alien toolchain home (default: $ALIEN_HOME or /home/antigravity/.alien/v0.1.1/alien)\n"
+       "  --opt {-O2,-Os}       Optimization flag (default: -O2)\n"
+       "  --out PATH            Output ELF binary path (default: <repo>/build/bob-alien-fbx)\n"
+       "  --check-only          Run --check-only --strict-types --warn=all on staged overlay\n"
+       "  --keep-stage          Keep /tmp/bob_fbx_build after finishing\n"))
+
+(def str-find-loop ((hay str) (needle str) (first-b i64) (i i64) (limit i64)) -> i64
+  (if (fx> i limit)
+    -1
+    (let ((pos (bytes-find-byte hay i first-b)))
+      (cond
+        ((or (fx< pos 0) (fx> pos limit)) -1)
+        ((string-eq-at hay pos needle) pos)
+        (t (str-find-loop hay needle first-b (fx+ pos 1) limit))))))
+
+(def str-find-from ((hay str) (needle str) (from i64)) -> i64
+  (let* ((hn (len hay))
+         (nn (len needle))
+         (start (if (fx< from 0) 0 from)))
+    (cond
+      ((fx= nn 0) (if (fx<= start hn) start -1))
+      ((fx> nn hn) -1)
+      ((fx> start (fx- hn nn)) -1)
+      (t (str-find-loop hay needle (char-code-at needle 0) start (fx- hn nn))))))
+
+(def str-rfind-byte ((s str) (b i64) (i i64)) -> i64
+  (cond
+    ((fx< i 0) -1)
+    ((fx= (char-code-at s i) b) i)
+    (t (str-rfind-byte s b (fx- i 1)))))
+
+(def str-prefix ((s str) (n i64)) -> str
+  (if (fx<= (len s) n) s (sub s 0 n)))
+
+(def count-non-overlap ((text str) (needle str) (from i64) (acc i64)) -> i64
+  (let ((pos (str-find-from text needle from)))
+    (if (fx< pos 0)
+      acc
+      (count-non-overlap text needle (fx+ pos (len needle)) (fx+ acc 1)))))
+
+(def word-char-p ((c i64)) -> bool
+  (or (and (fx>= c 65) (fx<= c 90))
+      (and (fx>= c 97) (fx<= c 122))
+      (and (fx>= c 48) (fx<= c 57))
+      (fx= c 95)))
+
+(def find-def-priv-loop ((text str) (pat str) (pn i64) (tn i64) (from i64) (hits (list i64))) -> (list i64)
+  (let ((pos (str-find-from text pat from)))
+    (if (fx< pos 0)
+      (reverse hits)
+      (let* ((at-bol (or (fx= pos 0) (fx= (char-code-at text (fx- pos 1)) 10)))
+             (after (fx+ pos pn))
+             (at-end (or (fx>= after tn) (not (word-char-p (char-code-at text after)))))
+             (next-hits (if (and at-bol at-end) (cons pos hits) hits)))
+        (if (and at-bol at-end (fx>= (len next-hits) 2))
+          (reverse next-hits)
+          (find-def-priv-loop text pat pn tn (fx+ pos 1) next-hits))))))
+
+(def escape-spec-loop ((sb !strbuf) (s str) (i i64) (n i64)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let ((b (char-code-at s i)))
+      (cond
+        ((fx= b 92) (escape-spec-loop (strbuf-push-byte! (strbuf-push-byte! sb 92) 92) s (fx+ i 1) n))
+        ((fx= b 34) (escape-spec-loop (strbuf-push-byte! (strbuf-push-byte! sb 92) 34) s (fx+ i 1) n))
+        ((fx= b 10) (escape-spec-loop (strbuf-push-byte! (strbuf-push-byte! sb 92) 110) s (fx+ i 1) n))
+        (t (escape-spec-loop (strbuf-push-byte! sb b) s (fx+ i 1) n))))))
+
+(def escape-alien-str ((s str)) -> str
+  (let ((n (len s)))
+    (escape-spec-loop (strbuf-new (fx+ n 64)) s 0 n)))
+
+(def replace-at ((text str) (pos i64) (old-len i64) (repl str)) -> str
+  (cat (sub text 0 pos) repl (sub text (fx+ pos old-len) (len text))))
+
+(def replace-once-str ((label str) (text str) (old str) (repl str)) -> (Res str str)
+  (if (fx= (len old) 0)
+    (Err (cat label ": empty search anchor"))
+    (let ((pos (str-find-from text old 0)))
+      (if (fx< pos 0)
+        (Err (cat label ": expected anchor once, found 0: " (str-prefix old 80)))
+        (let ((cnt (count-non-overlap text old 0 0)))
+          (if (not (fx= cnt 1))
+            (Err (cat label ": expected anchor once, found " (str cnt) ": " (str-prefix old 80)))
+            (Ok (replace-at text pos (len old) repl))))))))
+
+(def try-read-text ((path str)) -> (Res str str) (!fs-ro !try)
+  (if (p/has-nul-p path)
+    (Err (cat "invalid path with NUL byte: " path))
+    (let ((tr (xa-try (lambda () -> str (read-file path)))))
+      (if (eq (at tr 0) 'ok)
+        (Ok (at tr 1))
+        (Err (cat "cannot read " path ": " (str (at tr 1))))))))
+
+(def try-write-text ((path str) (data str)) -> (Res bool str) (!fs !try)
+  (if (p/has-nul-p path)
+    (Err (cat "invalid path with NUL byte: " path))
+    (let ((tr (xa-try (lambda () -> bool (bytes-write-file data path 420)))))
+      (if (eq (at tr 0) 'ok)
+        (Ok t)
+        (Err (cat "cannot write " path ": " (str (at tr 1))))))))
+
+(def file-size-i64 ((path str)) -> i64 !fs-ro
+  (if (p/has-nul-p path)
+    -1
+    (let ((st (sys-stat path)))
+      (if (null st) -1 (car st)))))
+
+(def replace-once-file ((path str) (old str) (repl str)) -> (Res bool str) (!fs !fs-ro !try)
+  (match (try-read-text path)
+    ((Err e) (Err e))
+    ((Ok text)
+     (match (replace-once-str (sh/basename path) text old repl)
+       ((Err e) (Err e))
+       ((Ok next) (try-write-text path next))))))
+
+(def replace-export-anchor-file ((path str)) -> (Res bool str) (!fs !fs-ro !try)
+  (let ((suffix "\n          glb-unit-mm part-pivot group-of-loop parent-path origin-of-loop level-u8 fbx-shade-mesh)"))
+    (match (try-read-text path)
+      ((Err e) (Err e))
+      ((Ok text)
+       (let* ((a1 "step-brep-stats)")
+              (a2 "encode-gif)")
+              (c1 (count-non-overlap text a1 0 0))
+              (c2 (count-non-overlap text a2 0 0))
+              (tot (fx+ c1 c2)))
+         (if (not (fx= tot 1))
+           (Err (cat (sh/basename path) ": expected regex once, found " (str tot) ": '(step-brep-stats|encode-gif)\\)'"))
+           (let* ((old (if (fx= c1 1) a1 a2))
+                  (repl (if (fx= c1 1) (cat "step-brep-stats" suffix) (cat "encode-gif" suffix)))
+                  (pos (str-find-from text old 0)))
+             (try-write-text path (replace-at text pos (len old) repl)))))))))
+
+(def export-helpers-loop ((path str) (text str) (fns (list str))) -> (Res str str)
+  (if (null fns)
+    (Ok text)
+    (let* ((fn-name (car fns))
+           (pat (cat "  (def- " fn-name))
+           (repl (cat "  (def " fn-name))
+           (hits (find-def-priv-loop text pat (len pat) (len text) 0 nil)))
+      (if (not (fx= (len hits) 1))
+        (Err (cat (sh/basename path) ": expected regex once, found " (str (len hits)) ": '^(  )\\(def- " fn-name "\\b'"))
+        (export-helpers-loop path (replace-at text (car hits) (len pat) repl) (cdr fns))))))
+
+(def append-before-last-paren ((path str) (insert str) (tail str)) -> (Res bool str) (!fs !fs-ro !try)
+  (match (try-read-text path)
+    ((Err e) (Err e))
+    ((Ok text)
+     (let ((ridx (str-rfind-byte text 41 (fx- (len text) 1))))
+       (if (fx< ridx 0)
+         (Err (cat (sh/basename path) ": missing closing paren"))
+         (try-write-text path (cat (sub text 0 ridx) insert tail)))))))
+
+(def copy-modules-loop ((here str) (dst-src str) (mods (list str))) -> (Res bool str) !exec
+  (if (null mods)
+    (Ok t)
+    (let* ((m (car mods))
+           (from (sh/path-join here m))
+           (to (sh/path-join dst-src m)))
+      (if (sh/cp-file from to)
+        (copy-modules-loop here dst-src (cdr mods))
+        (Err (cat "failed to copy " from " to " to))))))
+
+(def patch-export-core ((exp-path str)) -> (Res bool str) (!fs !fs-ro !try)
+  (match (replace-export-anchor-file exp-path)
+    ((Err e) (Err e))
+    ((Ok _)
+     (match (try-read-text exp-path)
+       ((Err e) (Err e))
+       ((Ok text)
+        (match (export-helpers-loop exp-path text (export-helper-names))
+          ((Err e) (Err e))
+          ((Ok text2)
+           (match (try-write-text exp-path text2)
+             ((Err e) (Err e))
+             ((Ok _) (append-before-last-paren exp-path (fbx-shade-code) ")\n"))))))))))
+
+(def patch-spec-data ((spec-path str) (here str)) -> (Res bool str) (!fs !fs-ro !try)
+  (let ((help-path (sh/path-join here "spec_fbx.txt")))
+    (match (try-read-text help-path)
+      ((Err e) (Err e))
+      ((Ok help-raw)
+       (let ((escaped (escape-alien-str help-raw)))
+         (match (replace-once-file spec-path "\\n@cli\\n" (cat "\\n" escaped "@cli\\n"))
+           ((Err e) (Err e))
+           ((Ok _)
+            (match (replace-once-file spec-path "|sculta|cli|all" "|sculta|fbx|cli|all")
+              ((Err e) (Err e))
+              ((Ok _)
+               (replace-once-file
+                 spec-path
+                 "\\\"topics\\\":[\\\"core\\\",\\\"materials\\\",\\\"scene\\\",\\\"anim\\\",\\\"rig\\\",\\\"sculta\\\",\\\"cli\\\"]"
+                 "\\\"topics\\\":[\\\"core\\\",\\\"materials\\\",\\\"scene\\\",\\\"anim\\\",\\\"rig\\\",\\\"sculta\\\",\\\"fbx\\\",\\\"cli\\\"]"))))))))))
+
+(def old-prepare-outs-anchor () -> str
+  (cat "  (def- prepare-outs-loop ((fc ev/FrameCache) (env ev/EvalEnv) (outs (vec str)) (i i64) (n-outs i64) (fmt-override str)\n"
+       "                           (step-mode str) (chosen (vec (pair str bms/Mesh))) (sc ev/Scene) (n-frames i64) (fps i64)\n"
+       "                           (bufs (list (pair str str))) (step-js str))\n"
+       "                           -> (bb/Res (tuple (list (pair str str)) ev/FrameCache str) str) (!fs-ro !try)\n"
+       "    (if (fx>= i n-outs)\n"
+       "      (bb/Ok (vec (reverse bufs) fc step-js))\n"
+       "      (let* ((path (vec-ref outs i))\n"
+       "             (ext (if (fx> (len fmt-override) 0) fmt-override (bb/str-ext-lower path)))\n"
+       "             (to (fl/format-index-of ext))\n"
+       "             (use-brep (and (or (fx= to 4) (fx= to 5)) (not (equal step-mode \"faceted\"))))\n"
+       "             (data (cond\n"
+       "                     ((fx= to 0) (bb/Ok (vec (bex/export-stl (extract-meshes chosen 0 (vec-len chosen) nil)) fc step-js)))\n"
+       "                     ((fx= to 1) (bb/Ok (vec (bex/export-obj chosen) fc step-js)))\n"
+       "                     ((fx= to 2)\n"
+       "                      (match (export-glb-smart fc env sc chosen n-frames fps)\n"
+       "                        ((bb/Err e) (bb/Err e))\n"
+       "                        ((bb/Ok gr) (bb/Ok (vec (at gr 0) (at gr 1) step-js)))))\n"
+       "                     (use-brep\n"
+       "                      (match (bex/export-step-with-stats chosen (ev/scene-units sc) step-mode)\n"
+       "                        ((bb/Err e) (bb/Err e))\n"
+       "                        ((bb/Ok sr) (bb/Ok (vec (at sr 0) fc (bex/stepbrepstats-to-json (at sr 1)))))))\n"
+       "                     ((and (fx>= to 3) (fx<= to 14))\n"
+       "                      (match (fl/write-format to chosen (ev/scene-units sc))\n"
+       "                        ((bb/Err e) (bb/Err e))\n"
+       "                        ((bb/Ok bs) (bb/Ok (vec bs fc step-js)))))"))
+
+(def new-prepare-outs-repl () -> str
+  (cat "  (def- prepare-outs-loop ((fc ev/FrameCache) (env ev/EvalEnv) (outs (vec str)) (i i64) (n-outs i64) (fmt-override str)\n"
+       "                           (step-mode str) (chosen (vec (pair str bms/Mesh))) (sc ev/Scene) (n-frames i64) (fps i64)\n"
+       "                           (src str) (o Opts) (fbx-fmt bool) (shapes (vec str))\n"
+       "                           (flogs (list str)) (fwarns (list str))\n"
+       "                           (bufs (list (pair str str))) (step-js str))\n"
+       "                           -> (bb/Res (tuple (list (pair str str)) ev/FrameCache str (vec str) (vec str)) str) (!fs-ro !try)\n"
+       "    (if (fx>= i n-outs)\n"
+       "      (bb/Ok (vec (reverse bufs) fc step-js (bb/list-to-vec flogs) (bb/list-to-vec fwarns)))\n"
+       "      (let* ((path (vec-ref outs i))\n"
+       "             (ext (if (fx> (len fmt-override) 0) fmt-override (bb/str-ext-lower path)))\n"
+       "             (to (fl/format-index-of ext))\n"
+       "             (want-fbx (fbx-wanted-p fmt-override path fbx-fmt))\n"
+       "             (use-brep (and (or (fx= to 4) (fx= to 5)) (not (equal step-mode \"faceted\"))))\n"
+       "             (data (cond\n"
+       "                     (want-fbx\n"
+       "                      (match (fbx-prepare-one fc env sc chosen n-frames fps src o outs shapes)\n"
+       "                        ((bb/Err e) (bb/Err e))\n"
+       "                        ((bb/Ok fr) (bb/Ok (vec (at fr 0) (at fr 1) step-js (at fr 2) (at fr 3))))))\n"
+       "                     ((fx= to 0) (bb/Ok (vec (bex/export-stl (extract-meshes chosen 0 (vec-len chosen) nil)) fc step-js (vec) (vec))))\n"
+       "                     ((fx= to 1) (bb/Ok (vec (bex/export-obj chosen) fc step-js (vec) (vec))))\n"
+       "                     ((fx= to 2)\n"
+       "                      (match (export-glb-smart fc env sc chosen n-frames fps)\n"
+       "                        ((bb/Err e) (bb/Err e))\n"
+       "                        ((bb/Ok gr) (bb/Ok (vec (at gr 0) (at gr 1) step-js (vec) (vec))))))\n"
+       "                     (use-brep\n"
+       "                      (match (bex/export-step-with-stats chosen (ev/scene-units sc) step-mode)\n"
+       "                        ((bb/Err e) (bb/Err e))\n"
+       "                        ((bb/Ok sr) (bb/Ok (vec (at sr 0) fc (bex/stepbrepstats-to-json (at sr 1)) (vec) (vec))))))\n"
+       "                     ((and (fx>= to 3) (fx<= to 14))\n"
+       "                      (match (fl/write-format to chosen (ev/scene-units sc))\n"
+       "                        ((bb/Err e) (bb/Err e))\n"
+       "                        ((bb/Ok bs) (bb/Ok (vec bs fc step-js (vec) (vec))))))"))
+
+(def old-prepare-outs-rec () -> str
+  (cat "           (prepare-outs-loop (at dr 1) env outs (fx+ i 1) n-outs fmt-override step-mode chosen sc n-frames fps\n"
+       "             (cons (cons path (at dr 0)) bufs) (at dr 2)))))))"))
+
+(def new-prepare-outs-rec () -> str
+  (cat "           (prepare-outs-loop (at dr 1) env outs (fx+ i 1) n-outs fmt-override step-mode chosen sc n-frames fps\n"
+       "             src o fbx-fmt shapes\n"
+       "             (append (bb/vec-to-list (at dr 3)) flogs)\n"
+       "             (append (bb/vec-to-list (at dr 4)) fwarns)\n"
+       "             (cons (cons path (at dr 0)) bufs) (at dr 2)))))))"))
+
+(def old-prepare-outs-call () -> str
+  (cat "                     (match (prepare-outs-loop fc1 env1 outs 0 (vec-len outs) (opts-format o)\n"
+       "                              (dxopts-step-mode (opts-dx o)) chosen sc n-frames fps nil \"\")\n"
+       "                       ((bb/Err e) (report-err o tag e t-eval nil))\n"
+       "                       ((bb/Ok po)\n"
+       "                        (let* ((out-bufs (at po 0))\n"
+       "                               (fc2 (at po 1))\n"
+       "                               (step-js (at po 2))\n"))
+
+(def new-prepare-outs-call () -> str
+  (cat "                     (match (let ((ai (fbx-raw-args-info)))\n"
+       "                              (prepare-outs-loop fc1 env1 outs 0 (vec-len outs) (opts-format o)\n"
+       "                                (dxopts-step-mode (opts-dx o)) chosen sc n-frames fps\n"
+       "                                src o (at ai 2) (at ai 1) nil nil nil \"\"))\n"
+       "                       ((bb/Err e) (report-err o tag e t-eval nil))\n"
+       "                       ((bb/Ok po)\n"
+       "                        (let* ((out-bufs (at po 0))\n"
+       "                               (fc2 (at po 1))\n"
+       "                               (step-js (at po 2))\n"
+       "                               (fbx-logs (at po 3))\n"
+       "                               (fbx-warns (at po 4))\n"))
+
+(def old-warns-logs () -> str
+  (cat "                                    (warns (if (and (fx> (vec-len outs) 0) (chosen-has-fur sc chosen 0 (vec-len chosen)))\n"
+       "                                             (append-str warns2 \"fur() shows in renders only: the file has the part without its strands\")\n"
+       "                                             warns2))\n"
+       "                                    (logs (ev/scene-log sc))"))
+
+(def new-warns-logs () -> str
+  (cat "                                    (warns3 (if (and (fx> (vec-len outs) 0) (chosen-has-fur sc chosen 0 (vec-len chosen)))\n"
+       "                                              (append-str warns2 \"fur() shows in renders only: the file has the part without its strands\")\n"
+       "                                              warns2))\n"
+       "                                    (warns (bb/list-to-vec (append (bb/vec-to-list warns3) (bb/vec-to-list fbx-warns))))\n"
+       "                                    (logs (bb/list-to-vec (append (bb/vec-to-list (ev/scene-log sc)) (bb/vec-to-list fbx-logs))))"))
+
+(def old-run-cli-hdr () -> str
+  (cat "  (def run-cli () -> i64 (!io !fs !fs-ro !try)\n"
+       "    (let* ((raw-args (sys-argv))\n"
+       "           (tail1 (if (null raw-args) nil (cdr raw-args))))"))
+
+(def new-run-cli-hdr () -> str
+  (cat "  (def run-cli () -> i64 (!io !fs !fs-ro !try)\n"
+       "    (let* ((fi (fbx-raw-args-info))\n"
+       "           (raw-args (at fi 0))\n"
+       "           (fshapes (at fi 1))\n"
+       "           (has-fbx (at fi 3))\n"
+       "           (tail1 (if (null raw-args) nil (cdr raw-args))))\n"
+       "      (if (and (fx> (vec-len fshapes) 0) (not has-fbx))\n"
+       "        (let ((_ (complain \"--shape needs an FBX output\"))) 1)\n"
+       "        (let ((_ 0))"))
+
+(def old-cam-anchor () -> str
+  (cat "                (c1 (make-evalcam at0 look (evalcam-up c0) fov ap foc t orth))\n"
+       "                (nsc (sc-set-env sc (bex/make-glbcamera t at0 look fov)\n"
+       "                       (scene-sun-dir sc) (scene-sun-color sc) (scene-sun-strength sc)\n"
+       "                       (renderopts-with-cam ro c1))))\n"
+       "           (ok-none-st (st-set-scene st nsc))))"))
+
+(def new-cam-repl () -> str
+  (cat "                (c1 (make-evalcam at0 look (evalcam-up c0) fov ap foc t orth))\n"
+       "                (nsc (sc-set-env sc (bex/make-glbcamera t at0 look fov)\n"
+       "                       (scene-sun-dir sc) (scene-sun-color sc) (scene-sun-strength sc)\n"
+       "                       (renderopts-with-cam ro c1))))\n"
+       "           (if (or (not (f64> fov 0.0)) (not (f64< fov 180.0)))\n"
+       "             (bb/Err \"camera: fov must be between 0 and 180 degrees\")\n"
+       "             (ok-none-st (st-set-scene st nsc)))))"))
+
+(def patch-cli ((cli-path str) (here str)) -> (Res bool str) (!fs !fs-ro !try)
+  (let ((new-imports (cat "  (import bob_render_draw :as brd)\n"
+                          "  (import bob_fbx_bin :as fb)\n"
+                          "  (import bob_fbx_shape :as fs)\n"
+                          "  (import bob_fbx :as fbx)")))
+    (match (replace-once-file cli-path "  (import bob_render_draw :as brd)" new-imports)
+      ((Err e) (Err e))
+      ((Ok _)
+       (match (replace-once-file cli-path (old-prepare-outs-anchor) (new-prepare-outs-repl))
+         ((Err e) (Err e))
+         ((Ok _)
+          (match (replace-once-file cli-path (old-prepare-outs-rec) (new-prepare-outs-rec))
+            ((Err e) (Err e))
+            ((Ok _)
+             (match (replace-once-file cli-path (old-prepare-outs-call) (new-prepare-outs-call))
+               ((Err e) (Err e))
+               ((Ok _)
+                (match (replace-once-file cli-path (old-warns-logs) (new-warns-logs))
+                  ((Err e) (Err e))
+                  ((Ok _)
+                   (match (replace-once-file cli-path (old-run-cli-hdr) (new-run-cli-hdr))
+                     ((Err e) (Err e))
+                     ((Ok _)
+                      (match (try-read-text (sh/path-join here "bob_fbx_cli.aln"))
+                        ((Err e) (Err e))
+                        ((Ok fbx-cli-code)
+                         (append-before-last-paren cli-path (cat "))\n\n" fbx-cli-code) ")\n")))))))))))))))))
+
+(def patch-conditional-parity ((cli-path str) (ev-path str)) -> (Res bool str) (!fs !fs-ro !try)
+  ;; Conditional #306 parity patches in staged overlay only (safe if stock src/ already has them).
+  (let ((old-stem "(stem (if (equal script \"-\") \"stdin\" (path-stem script)))")
+        (new-stem "(stem (if (equal script \"-\") \"-\" (path-stem script)))"))
+    (match (try-read-text cli-path)
+      ((Err e) (Err e))
+      ((Ok cli-text)
+       (let ((r1 (let ((pos (str-find-from cli-text old-stem 0)))
+                   (if (fx>= pos 0)
+                     (try-write-text cli-path (replace-at cli-text pos (len old-stem) new-stem))
+                     (Ok t)))))
+         (match r1
+           ((Err e) (Err e))
+           ((Ok _)
+            (match (try-read-text ev-path)
+              ((Err e) (Err e))
+              ((Ok ev-text)
+               (if (fx>= (str-find-from ev-text "fov must be" 0) 0)
+                 (Ok t)
+                 (let ((old-cam (old-cam-anchor)))
+                   (if (fx= (count-non-overlap ev-text old-cam 0 0) 1)
+                     (let ((cpos (str-find-from ev-text old-cam 0)))
+                       (try-write-text ev-path (replace-at ev-text cpos (len old-cam) (new-cam-repl))))
+                     (Ok t)))))))))))))
+
+(def cleanup-stage ((stage str)) -> bool (!fs-ro !exec)
+  (if (or (sh/exists-p stage) (sh/symlink-p stage))
+    (sh/rm-rf stage)
+    t))
+
+(def prepare-stage ((root str) (here str) (stage str)) -> (Res bool str) (!fs !fs-ro !exec !try)
+  (let* ((stage-src (sh/path-join stage "src"))
+         (pycache (sh/path-join stage-src "__pycache__"))
+         (cleared (cleanup-stage stage)))
+    (cond
+      ((not cleared) (Err (cat "failed to remove existing staging dir: " stage)))
+      ((not (sh/mkdir-p stage)) (Err (cat "failed to create staging dir: " stage)))
+      ((not (sh/copy-tree (sh/path-join root "src") stage-src))
+       (Err (cat "failed to copy src/ into " stage-src)))
+      (t
+       (let ((_pc (if (or (sh/exists-p pycache) (sh/symlink-p pycache)) (sh/rm-rf pycache) t)))
+         (match (copy-modules-loop here stage-src (fbx-modules))
+           ((Err e) (Err e))
+           ((Ok _)
+            (match (patch-export-core (sh/path-join stage-src "bob_export_core.aln"))
+              ((Err e) (Err e))
+              ((Ok _)
+               (match (patch-spec-data (sh/path-join stage-src "bob_spec_data.aln") here)
+                 ((Err e) (Err e))
+                 ((Ok _)
+                  (match (patch-cli (sh/path-join stage-src "bob_cli.aln") here)
+                    ((Err e) (Err e))
+                    ((Ok _)
+                     (patch-conditional-parity
+                       (sh/path-join stage-src "bob_cli.aln")
+                       (sh/path-join stage-src "bob_lang_eval.aln")))))))))))))))
+
+(def repo-root-p ((cand str)) -> bool !fs-ro
+  (and (fx> (len cand) 0)
+       (sh/file-p (sh/path-join cand "src/bob_main.aln"))
+       (sh/file-p (sh/path-join cand "tools/fbx/bob_fbx.aln"))))
+
+(def detect-root ((argv0 str)) -> (Res str str) (!fs-ro !exec)
+  (let* ((rp (safe-realpath argv0))
+         (exe (if (fx> (len rp) 0) rp (safe-abs-path argv0)))
+         (c1 (if (fx> (len exe) 0) (sh/dirname (sh/dirname exe)) ""))
+         (c2 (if (fx> (len exe) 0) (sh/dirname (sh/dirname (sh/dirname exe))) ""))
+         (c3 (safe-cwd)))
+    (cond
+      ((repo-root-p c1) (Ok (p/strip-trailing-slash c1)))
+      ((repo-root-p c2) (Ok (p/strip-trailing-slash c2)))
+      ((repo-root-p c3) (Ok (p/strip-trailing-slash c3)))
+      (t (Err "cannot locate repository root containing src/bob_main.aln and tools/fbx/bob_fbx.aln")))))
+
+(def make-default-opts () -> Opts !exec
+  (let* ((env-home (sh/getenv "ALIEN_HOME"))
+         (home (if (and (stringp env-home) (fx> (len env-home) 0)) env-home (default-alien-home))))
+    (make-opts home "-O2" "" nil nil nil nil)))
+
+(def set-opt-val ((o Opts) (flag str) (val str)) -> (Res Opts str)
+  (cond
+    ((equal flag "--alien-home")
+     (Ok (make-opts val (opts-opt o) (opts-out o) (opts-out-set o) (opts-check-only o) (opts-keep-stage o) (opts-show-help o))))
+    ((equal flag "--opt")
+     (if (or (equal val "-O2") (equal val "-Os"))
+       (Ok (make-opts (opts-alien-home o) val (opts-out o) (opts-out-set o) (opts-check-only o) (opts-keep-stage o) (opts-show-help o)))
+       (Err (cat "invalid --opt value (expected -O2 or -Os): " val))))
+    ((equal flag "--out")
+     (Ok (make-opts (opts-alien-home o) (opts-opt o) val t (opts-check-only o) (opts-keep-stage o) (opts-show-help o))))
+    (t (Err (cat "unrecognized option: " flag)))))
+
+(def parse-args-loop ((args (list str)) (o Opts)) -> (Res Opts str)
+  (if (null args)
+    (Ok o)
+    (let ((a (car args))
+          (rest (cdr args)))
+      (cond
+        ((or (equal a "-h") (equal a "--help"))
+         (Ok (make-opts (opts-alien-home o) (opts-opt o) (opts-out o) (opts-out-set o) (opts-check-only o) (opts-keep-stage o) t)))
+        ((equal a "--check-only")
+         (parse-args-loop rest (make-opts (opts-alien-home o) (opts-opt o) (opts-out o) (opts-out-set o) t (opts-keep-stage o) (opts-show-help o))))
+        ((equal a "--keep-stage")
+         (parse-args-loop rest (make-opts (opts-alien-home o) (opts-opt o) (opts-out o) (opts-out-set o) (opts-check-only o) t (opts-show-help o))))
+        ((or (equal a "--alien-home") (equal a "--opt") (equal a "--out"))
+         (if (null rest)
+           (Err (cat "option " a " requires a value"))
+           (match (set-opt-val o a (car rest))
+             ((Err e) (Err e))
+             ((Ok o2) (parse-args-loop (cdr rest) o2)))))
+        ((p/starts-with-p a "--alien-home=")
+         (match (set-opt-val o "--alien-home" (sub a 13 (len a)))
+           ((Err e) (Err e))
+           ((Ok o2) (parse-args-loop rest o2))))
+        ((p/starts-with-p a "--opt=")
+         (match (set-opt-val o "--opt" (sub a 6 (len a)))
+           ((Err e) (Err e))
+           ((Ok o2) (parse-args-loop rest o2))))
+        ((p/starts-with-p a "--out=")
+         (match (set-opt-val o "--out" (sub a 6 (len a)))
+           ((Err e) (Err e))
+           ((Ok o2) (parse-args-loop rest o2))))
+        (t (Err (cat "unrecognized argument: " a)))))))
+
+(def build-alien-argv ((alien str) (alien-lib str) (stage str) (out str) (opt str) (check-only bool)) -> (list (? str))
+  (let* ((stage-src (sh/path-join stage "src"))
+         (main-file (sh/path-join stage-src "bob_main.aln"))
+         (common (list "--lib-dir" stage-src "--lib-dir" alien-lib "--file" main-file)))
+    (if check-only
+      (cons alien (append (list "--check-only" "--strict-types" "--warn=all") common))
+      (cons alien (append (list opt "--strict-types" "--verify-ir") (append common (list "--out-elf" out)))))))
+
+(def run-build-inner ((o Opts) (root str) (here str) (stage str)) -> (Res i64 str) (!io !fs !fs-ro !exec !try)
+  (let* ((alien-home (p/strip-trailing-slash (opts-alien-home o)))
+         (alien (sh/path-join alien-home "bin/alien"))
+         (alien-lib (sh/path-join alien-home "lib"))
+         (raw-out (if (opts-out-set o) (opts-out o) (sh/path-join root "build/bob-alien-fbx")))
+         (out (if (fx> (len raw-out) 0) (p/normalize-lexical raw-out) ""))
+         (out-dir (sh/dirname out)))
+    (cond
+      ((or (fx= (len alien-home) 0) (p/has-nul-p alien-home))
+       (Err (cat "invalid --alien-home: " alien-home)))
+      ((not (sh/file-p alien))
+       (Err (cat "alien compiler not found: " alien)))
+      ((not (sh/dir-p alien-lib))
+       (Err (cat "alien lib dir not found: " alien-lib)))
+      ((or (fx= (len out) 0) (p/has-nul-p out))
+       (Err (cat "invalid --out path: " raw-out)))
+      ((not (sh/mkdir-p out-dir))
+       (Err (cat "failed to create output directory: " out-dir)))
+      (t
+       (match (prepare-stage root here stage)
+         ((Err e) (Err e))
+         ((Ok _)
+           (let* ((argv (build-alien-argv alien alien-lib stage out (opts-opt o) (opts-check-only o)))
+                  (ex (sh/exec-cmd argv ""))
+                  (rc (at ex 0))
+                  (out-s (at ex 1))
+                  (err-s (at ex 2))
+                  (_o (if (fx> (len out-s) 0) (write-stdout out-s) 0))
+                  (_e (if (fx> (len err-s) 0) (write-stderr err-s) 0)))
+             (cond
+               ((not (fx= rc 0))
+                (Err (cat alien " exited with status " (str rc))))
+               ((opts-check-only o)
+                (let ((_ (print-line "FBX overlay check: OK")))
+                  (Ok 0)))
+               (t
+                (let* ((sz (file-size-i64 out))
+                       (_ (print-line (cat "FBX build: " out " (" (str sz) " bytes)"))))
+                  (Ok 0)))))))))))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((raw-args (sys-argv))
+         (argv0 (if (null raw-args) "" (car raw-args)))
+         (tail (if (null raw-args) nil (cdr raw-args)))
+         (dflt (make-default-opts)))
+    (match (parse-args-loop tail dflt)
+      ((Err e)
+       (let ((_ (fail-line (cat "bob-fbx-build: error: " e))))
+         2))
+      ((Ok o)
+       (if (opts-show-help o)
+         (let ((_ (write-stdout (usage-text))))
+           0)
+         (match (detect-root argv0)
+           ((Err e)
+            (let ((_ (fail-line (cat "FBX build failed: " e))))
+              1))
+           ((Ok root)
+            (let* ((here (sh/path-join root "tools/fbx"))
+                   (stage (stage-dir))
+                   (tr (xa-try (lambda () -> (Res i64 str) (run-build-inner o root here stage))))
+                   (_cl (if (opts-keep-stage o) t (cleanup-stage stage))))
+              (if (not (eq (at tr 0) 'ok))
+                (let ((_ (fail-line (cat "FBX build failed: " (str (at tr 1))))))
+                  1)
+                (match (at tr 1)
+                  ((Err e)
+                   (let ((_ (fail-line (cat "FBX build failed: " e))))
+                     1))
+                  ((Ok rc) rc)))))))))))

@@ -1,0 +1,881 @@
+;;; test_glb_shapes.aln -- Pure-Alien test suite for build/bob-glb-shapes.
+;;; Ports all 10 tests from tools/test_glb_shapes.py with pure-Alien GLB structural validation
+;;; and morph-target math verification (zero Python calls, zero check_glb.py dependency).
+;;; Run: alien-run --lib-dir src --lib-dir $ALIEN_LIB tools/test_glb_shapes.aln
+
+(import bob_base :as bb)
+(import bob_math :as bm)
+(import json :as json)
+(import sh :as sh)
+
+(def- (jraw a b) ((v a)) -> b
+  (get (map 0 v) 0))
+
+(def- (jhas a) ((obj a) (k str)) -> bool
+  (and (mapp obj) (not (null (get (jraw obj) k)))))
+
+(def- (jget a b) ((obj a) (k str)) -> b
+  (jraw (get (jraw obj) k)))
+
+(def- (jval->f64 a) ((v a)) -> f64
+  (cond
+    ((f64p v) (jraw v))
+    ((fixnump v) (f64 (jraw v)))
+    (t 0.0)))
+
+(def- (jval->i64 a) ((v a)) -> i64
+  (cond
+    ((fixnump v) (jraw v))
+    ((f64p v) (bb/safe-f64->i64 (jraw v)))
+    (t 0)))
+
+(def- write-stdout ((s str)) -> i64 !io
+  (sys-fd-write-bytes 1 s 0 (len s)))
+
+(def- bin-shapes () -> str !exec
+  (let ((e (sh/getenv-or "BOB_GLB_SHAPES" "")))
+    (if (fx> (len e) 0) e "build/bob-glb-shapes")))
+
+(def- bin-uv () -> str !exec
+  (let ((e (sh/getenv-or "BOB_GLB_UV" "")))
+    (if (fx> (len e) 0) e "build/bob-glb-uv")))
+
+(def- make-tmp () -> str (!exec !fs-ro !fs-rw !io)
+  (let* ((dir (cat "/tmp/p2c_tools_glbshapes_" (sh/rand-hex 4)))
+         (_ (sh/mkdir-p dir)))
+    dir))
+
+(def- try-write-raw ((path str) (data str)) -> bool (!fs !try)
+  (let ((tr (xa-try (lambda () -> bool (bytes-write-file data path 420)))))
+    (and (eq (at tr 0) 'ok) (at tr 1))))
+
+(def- try-read-raw ((path str)) -> (? str) (!fs-ro !try)
+  (let ((tr (xa-try (lambda () -> str (read-file path)))))
+    (if (eq (at tr 0) 'ok) (at tr 1) nil)))
+
+(def- rd-u16-le ((s str) (off i64)) -> i64
+  (fxor (byte s off) (fxshl (byte s (fx+ off 1)) 8)))
+
+(def- rd-u32-le ((s str) (off i64)) -> i64
+  (fxor (byte s off)
+    (fxor (fxshl (byte s (fx+ off 1)) 8)
+      (fxor (fxshl (byte s (fx+ off 2)) 16)
+            (fxshl (byte s (fx+ off 3)) 24)))))
+
+(def- rd-f32-le ((s str) (off i64)) -> f64
+  (f32-bits->f64 (rd-u32-le s off)))
+
+(def- push-u16-le ((sb !strbuf) (v i64)) -> !strbuf
+  (strbuf-push-byte! (strbuf-push-byte! sb (fxand v 255)) (fxand (fxshr v 8) 255)))
+
+(def- push-u32-le ((sb !strbuf) (v i64)) -> !strbuf
+  (let* (((s1 !strbuf) (strbuf-push-byte! sb (fxand v 255)))
+         ((s2 !strbuf) (strbuf-push-byte! s1 (fxand (fxshr v 8) 255)))
+         ((s3 !strbuf) (strbuf-push-byte! s2 (fxand (fxshr v 16) 255))))
+    (strbuf-push-byte! s3 (fxand (fxshr v 24) 255))))
+
+(def- push-f32-le ((sb !strbuf) (x f64)) -> !strbuf
+  (push-u32-le sb (fxand (f64->f32-bits x) 4294967295)))
+
+(def- push-pad ((sb !strbuf) (cnt i64) (b i64)) -> !strbuf
+  (if (fx<= cnt 0) sb (push-pad (strbuf-push-byte! sb b) (fx- cnt 1) b)))
+
+(def- write-glb ((path str) (doc-json str) (bin str)) -> bool (!fs !try)
+  (let* ((jpad (fxand (fx- 4 (fxand (len doc-json) 3)) 3))
+         (jlen (fx+ (len doc-json) jpad))
+         (has-bin (fx> (len bin) 0))
+         (bpad (if has-bin (fxand (fx- 4 (fxand (len bin) 3)) 3) 0))
+         (blen (fx+ (len bin) bpad))
+         (total (if has-bin (fx+ 28 (fx+ jlen blen)) (fx+ 20 jlen)))
+         ((s0 !strbuf) (strbuf-new total))
+         ((s1 !strbuf) (push-u32-le s0 1179937895))
+         ((s2 !strbuf) (push-u32-le s1 2))
+         ((s3 !strbuf) (push-u32-le s2 total))
+         ((s4 !strbuf) (push-u32-le s3 jlen))
+         ((s5 !strbuf) (push-u32-le s4 1313821514))
+         ((s6 !strbuf) (strbuf-push-str! s5 doc-json))
+         ((s7 !strbuf) (push-pad s6 jpad 32))
+         ((s8 !strbuf) (if has-bin
+                         (push-pad (strbuf-push-str! (push-u32-le (push-u32-le s7 blen) 5130562) bin) bpad 0)
+                         s7)))
+    (try-write-raw path (strbuf-to-str s8))))
+
+(def- read-glb ((path str)) -> (tuple bool str str) (!fs-ro !try)
+  (if-some (data (try-read-raw path))
+    (let ((n (len data)))
+      (if (or (fx< n 20)
+              (not (fx= (rd-u32-le data 0) 1179937895))
+              (not (fx= (rd-u32-le data 4) 2))
+              (not (fx= (rd-u32-le data 8) n)))
+        (vec nil "bad hdr" "")
+        (let ((jlen (rd-u32-le data 12))
+              (jkind (rd-u32-le data 16)))
+          (if (or (not (fx= jkind 1313821514)) (fx> (fx+ 20 jlen) n))
+            (vec nil "bad json" "")
+            (let ((jstr (sub data 20 (fx+ 20 jlen)))
+                  (boff (fx+ 20 jlen)))
+              (cond
+                ((fx= boff n) (vec t jstr ""))
+                ((fx> (fx+ boff 8) n) (vec nil "trunc bin" ""))
+                (t
+                 (let ((blen (rd-u32-le data boff))
+                       (bkind (rd-u32-le data (fx+ boff 4))))
+                   (if (or (not (fx= bkind 5130562)) (not (fx= (fx+ boff (fx+ 8 blen)) n)))
+                     (vec nil "bad bin" "")
+                     (vec t jstr (sub data (fx+ boff 8) n)))))))))))
+    (vec nil "unreadable" "")))
+
+;; Sheet generators matching test_glb_shapes.py (N=6).
+(def- dist3 ((ax f64) (ay f64) (az f64) (bx f64) (by f64) (bz f64)) -> f64
+  (let ((dx (f64- ax bx)) (dy (f64- ay by)) (dz (f64- az bz)))
+    (bm/m-sqrt (f64+ (f64* dx dx) (f64+ (f64* dy dy) (f64* dz dz))))))
+
+(def- place-fn ((kind i64) (x f64) (y f64)) -> (tuple f64 f64 f64)
+  (cond
+    ((fx= kind 0) (vec x y 0.0)) ;; flat
+    ((fx= kind 1) (vec (f64+ x (f64* 0.3 y)) y (f64* 0.4 (f64* (bm/m-sin (f64* 3.0 x)) (bm/m-cos (f64* 2.0 y)))))) ;; wave
+    ((fx= kind 2) (vec x y (f64* 0.5 (f64* x y)))) ;; tilt
+    ((fx= kind 3) (vec x y (f64* 0.3 x))) ;; slope
+    ((fx= kind 4) (let ((tx (if (f64> (f64+ x y) 0.4) x (f64- x (f64* 0.5 y)))))
+                    (vec tx y (f64* 0.5 (f64* x y))))) ;; turn+tilt
+    (t (vec x y (f64* 0.5 (f64* x (f64- 1.0 y))))))) ;; bent
+
+(def- gen-sheet-loop ((kind i64) (n i64) (j i64) (i i64)
+                      (spots (list (tuple f64 f64 f64)))
+                      (grid (list (pair i64 i64)))) -> (pair (vec (tuple f64 f64 f64)) (vec (pair i64 i64)))
+  (cond
+    ((fx>= j n) (cons (bb/list-to-vec (reverse spots)) (bb/list-to-vec (reverse grid))))
+    ((fx>= i n) (gen-sheet-loop kind n (fx+ j 1) 0 spots grid))
+    (t
+     (let* ((nf (f64 n))
+            (g0 (cons i j))
+            (g1 (cons (fx+ i 1) j))
+            (g2 (cons (fx+ i 1) (fx+ j 1)))
+            (g3 (cons i (fx+ j 1)))
+            (a0 (place-fn kind (f64/ (f64 (car g0)) nf) (f64/ (f64 (cdr g0)) nf)))
+            (a1 (place-fn kind (f64/ (f64 (car g1)) nf) (f64/ (f64 (cdr g1)) nf)))
+            (a2 (place-fn kind (f64/ (f64 (car g2)) nf) (f64/ (f64 (cdr g2)) nf)))
+            (a3 (place-fn kind (f64/ (f64 (car g3)) nf) (f64/ (f64 (cdr g3)) nf)))
+            (d13 (dist3 (at a1 0) (at a1 1) (at a1 2) (at a3 0) (at a3 1) (at a3 2)))
+            (d02 (dist3 (at a0 0) (at a0 1) (at a0 2) (at a2 0) (at a2 1) (at a2 2)))
+            (s (if (f64< d13 (f64- d02 1.0e-9)) 1 0))
+            (ring-a (vec a0 a1 a2 a3))
+            (ring-g (vec g0 g1 g2 g3))
+            (ks (vec 0 1 2 0 2 3))
+            (c0 (fxand (fx+ (vec-ref ks 0) s) 3))
+            (c1 (fxand (fx+ (vec-ref ks 1) s) 3))
+            (c2 (fxand (fx+ (vec-ref ks 2) s) 3))
+            (c3 (fxand (fx+ (vec-ref ks 3) s) 3))
+            (c4 (fxand (fx+ (vec-ref ks 4) s) 3))
+            (c5 (fxand (fx+ (vec-ref ks 5) s) 3))
+            (sp1 (cons (vec-ref ring-a c5) (cons (vec-ref ring-a c4) (cons (vec-ref ring-a c3)
+                   (cons (vec-ref ring-a c2) (cons (vec-ref ring-a c1) (cons (vec-ref ring-a c0) spots)))))))
+            (gr1 (cons (vec-ref ring-g c5) (cons (vec-ref ring-g c4) (cons (vec-ref ring-g c3)
+                   (cons (vec-ref ring-g c2) (cons (vec-ref ring-g c1) (cons (vec-ref ring-g c0) grid))))))))
+       (gen-sheet-loop kind n j (fx+ i 1) sp1 gr1)))))
+
+(def- f32-bits-canon ((x f64)) -> i64
+  (let ((b (fxand (f64->f32-bits x) 4294967295)))
+    (if (fx= b 2147483648) 0 b)))
+
+(def- tri-normal ((a (tuple f64 f64 f64)) (b (tuple f64 f64 f64)) (c (tuple f64 f64 f64))) -> (tuple f64 f64 f64)
+  (let* ((ux (f64- (at b 0) (at a 0))) (uy (f64- (at b 1) (at a 1))) (uz (f64- (at b 2) (at a 2)))
+         (vx (f64- (at c 0) (at a 0))) (vy (f64- (at c 1) (at a 1))) (vz (f64- (at c 2) (at a 2)))
+         (wx (f64- (f64* uy vz) (f64* uz vy)))
+         (wy (f64- (f64* uz vx) (f64* ux vz)))
+         (wz (f64- (f64* ux vy) (f64* uy vx)))
+         (ln (bm/m-sqrt (f64+ (f64* wx wx) (f64+ (f64* wy wy) (f64* wz wz))))))
+    (if (f64> ln 0.0) (vec (f64/ wx ln) (f64/ wy ln) (f64/ wz ln)) (vec 0.0 0.0 1.0))))
+
+(def- corner-hash ((p (tuple f64 f64 f64)) (q (tuple f64 f64 f64))) -> str
+  (cat (number-to-string (f32-bits-canon (at p 0))) ","
+       (number-to-string (f32-bits-canon (at p 1))) ","
+       (number-to-string (f32-bits-canon (at p 2))) ","
+       (number-to-string (f32-bits-canon (at q 0))) ","
+       (number-to-string (f32-bits-canon (at q 1))) ","
+       (number-to-string (f32-bits-canon (at q 2)))))
+
+(def- dedup-corners ((spots (vec (tuple f64 f64 f64))) (sharp bool) (i i64) (n i64)
+                     (seen (map str i64)) (pos (list (tuple f64 f64 f64)))
+                     (nrm (list (tuple f64 f64 f64))) (ord (list i64)))
+  -> (tuple (vec (tuple f64 f64 f64)) (vec (tuple f64 f64 f64)) (vec i64))
+  (if (fx>= i n)
+    (vec (bb/list-to-vec (reverse pos)) (bb/list-to-vec (reverse nrm)) (bb/list-to-vec (reverse ord)))
+    (let* ((base (fx* (fx/ i 3) 3))
+           (p (vec-ref spots i))
+           (q (if sharp
+                (tri-normal (vec-ref spots base) (vec-ref spots (fx+ base 1)) (vec-ref spots (fx+ base 2)))
+                (vec 0.0 0.0 1.0)))
+           (k (corner-hash p q))
+           (hit (get seen k)))
+      (if (not (null hit))
+        (dedup-corners spots sharp (fx+ i 1) n seen pos nrm (cons hit ord))
+        (let ((idx (length pos)))
+          (dedup-corners spots sharp (fx+ i 1) n (put seen k idx) (cons p pos) (cons q nrm) (cons idx ord)))))))
+
+(def- align4-pad ((cur i64)) -> i64
+  (fxand (fx- 4 (fxand cur 3)) 3))
+
+(def- push-f32-triples ((sb !strbuf) (vs (vec (tuple f64 f64 f64))) (i i64) (n i64)) -> !strbuf
+  (if (fx>= i n)
+    sb
+    (let* ((v (vec-ref vs i))
+           ((s1 !strbuf) (push-f32-le sb (at v 0)))
+           ((s2 !strbuf) (push-f32-le s1 (at v 1)))
+           ((s3 !strbuf) (push-f32-le s2 (at v 2))))
+      (push-f32-triples s3 vs (fx+ i 1) n))))
+
+(def- push-colors ((sb !strbuf) (i i64) (n i64)) -> !strbuf
+  (if (fx>= i n)
+    sb
+    (let* ((r (fx- i (fx* (fx/ i 251) 251)))
+           (g (fxand (fx/ i 251) 255))
+           ((s1 !strbuf) (strbuf-push-byte! sb r))
+           ((s2 !strbuf) (strbuf-push-byte! s1 g))
+           ((s3 !strbuf) (strbuf-push-byte! s2 7))
+           ((s4 !strbuf) (strbuf-push-byte! s3 255)))
+      (push-colors s4 (fx+ i 1) n))))
+
+(def- push-u16s ((sb !strbuf) (xs (vec i64)) (i i64) (n i64)) -> !strbuf
+  (if (fx>= i n)
+    sb
+    (push-u16s (push-u16-le sb (vec-ref xs i)) xs (fx+ i 1) n)))
+
+(def- pos-minmax ((ps (vec (tuple f64 f64 f64))) (i i64) (n i64)
+                  (lox f64) (loy f64) (loz f64) (hix f64) (hiy f64) (hiz f64)) -> str
+  (if (fx>= i n)
+    (cat "\"min\":[" (bb/fmt-f64-json lox) "," (bb/fmt-f64-json loy) "," (bb/fmt-f64-json loz) "],"
+         "\"max\":[" (bb/fmt-f64-json hix) "," (bb/fmt-f64-json hiy) "," (bb/fmt-f64-json hiz) "]")
+    (let* ((p (vec-ref ps i))
+           (x (f32-bits->f64 (f64->f32-bits (at p 0))))
+           (y (f32-bits->f64 (f64->f32-bits (at p 1))))
+           (z (f32-bits->f64 (f64->f32-bits (at p 2)))))
+      (pos-minmax ps (fx+ i 1) n
+                  (bb/f64-min lox x) (bb/f64-min loy y) (bb/f64-min loz z)
+                  (bb/f64-max hix x) (bb/f64-max hiy y) (bb/f64-max hiz z)))))
+
+(def- build-parts-glb ((path str) (parts (list (pair str (vec (tuple f64 f64 f64))))) (sharp bool) (inst-second bool))
+  -> bool (!fs !try)
+  (let* ((res (build-parts-loop parts sharp (strbuf-new 4096) 0 0 nil nil nil nil 0))
+         (bin (at res 0))
+         (blen (at res 1))
+         (bvs-js (str-join-rev (at res 2) ","))
+         (accs-js (str-join-rev (at res 3) ","))
+         (meshes-js (str-join-rev (at res 4) ","))
+         (nodes0 (at res 5))
+         (nmeshes (at res 6))
+         (nodes-js (if inst-second
+                     (cat (str-join-rev nodes0 ",") ",{\"mesh\":0,\"translation\":[10,0,0]}")
+                     (str-join-rev nodes0 ",")))
+         (sc-nodes (if inst-second "[0,1]" (gen-idx-list 0 nmeshes "")))
+         (doc (cat "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":" sc-nodes "}],"
+                   "\"nodes\":[" nodes-js "],\"meshes\":[" meshes-js "],"
+                   "\"materials\":[{\"name\":\"m\",\"pbrMetallicRoughness\":{}}],"
+                   "\"buffers\":[{\"byteLength\":" (number-to-string blen) "}],"
+                   "\"bufferViews\":[" bvs-js "],\"accessors\":[" accs-js "]}")))
+    (write-glb path doc bin)))
+
+(def- str-join-rev ((xs (list str)) (sep str)) -> str
+  (str-join-loop (reverse xs) sep (strbuf-new 256) t))
+
+(def- str-join-loop ((xs (list str)) (sep str) (sb !strbuf) (first bool)) -> str
+  (if (null xs)
+    (strbuf-to-str sb)
+    (let* (((s1 !strbuf) (if first sb (strbuf-push-str! sb sep)))
+           ((s2 !strbuf) (strbuf-push-str! s1 (car xs))))
+      (str-join-loop (cdr xs) sep s2 nil))))
+
+(def- gen-idx-list ((i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n)
+    (cat "[" acc "]")
+    (gen-idx-list (fx+ i 1) n (if (fx= i 0) (number-to-string i) (cat acc "," (number-to-string i))))))
+
+(def- build-parts-loop ((parts (list (pair str (vec (tuple f64 f64 f64))))) (sharp bool)
+                        (sb !strbuf) (boff i64) (acc-n i64)
+                        (bvs (list str)) (accs (list str)) (meshes (list str))
+                        (nodes (list str)) (mi i64))
+  -> (tuple str i64 (list str) (list str) (list str) (list str) i64)
+  (if (null parts)
+    (vec (strbuf-to-str sb) boff bvs accs meshes nodes mi)
+    (let* ((name (car (car parts)))
+           (spots (cdr (car parts)))
+           (dd (dedup-corners spots sharp 0 (vec-len spots) (map) nil nil nil))
+           (pos (at dd 0))
+           (nrm (at dd 1))
+           (ord (at dd 2))
+           (np (vec-len pos))
+           (ni (vec-len ord))
+           ;; POSITION
+           (pd0 (align4-pad boff))
+           (poff (fx+ boff pd0))
+           (pbytes (fx* np 12))
+           ((sb1 !strbuf) (push-f32-triples (push-pad sb pd0 0) pos 0 np))
+           (p0 (vec-ref pos 0))
+           (mm (pos-minmax pos 0 np (f32-bits->f64 (f64->f32-bits (at p0 0)))
+                           (f32-bits->f64 (f64->f32-bits (at p0 1)))
+                           (f32-bits->f64 (f64->f32-bits (at p0 2)))
+                           (f32-bits->f64 (f64->f32-bits (at p0 0)))
+                           (f32-bits->f64 (f64->f32-bits (at p0 1)))
+                           (f32-bits->f64 (f64->f32-bits (at p0 2)))))
+           (bv-p (cat "{\"buffer\":0,\"byteOffset\":" (number-to-string poff) ",\"byteLength\":" (number-to-string pbytes) "}"))
+           (ac-p (cat "{\"bufferView\":" (number-to-string acc-n) ",\"componentType\":5126,\"count\":" (number-to-string np) ",\"type\":\"VEC3\"," mm "}"))
+           ;; NORMAL
+           (cur1 (fx+ poff pbytes))
+           (pd1 (align4-pad cur1))
+           (noff (fx+ cur1 pd1))
+           (nbytes (fx* np 12))
+           ((sb2 !strbuf) (push-f32-triples (push-pad sb1 pd1 0) nrm 0 np))
+           (bv-n (cat "{\"buffer\":0,\"byteOffset\":" (number-to-string noff) ",\"byteLength\":" (number-to-string nbytes) "}"))
+           (ac-n (cat "{\"bufferView\":" (number-to-string (fx+ acc-n 1)) ",\"componentType\":5126,\"count\":" (number-to-string np) ",\"type\":\"VEC3\"}"))
+           ;; COLOR_0
+           (cur2 (fx+ noff nbytes))
+           (pd2 (align4-pad cur2))
+           (coff (fx+ cur2 pd2))
+           (cbytes (fx* np 4))
+           ((sb3 !strbuf) (push-colors (push-pad sb2 pd2 0) 0 np))
+           (bv-c (cat "{\"buffer\":0,\"byteOffset\":" (number-to-string coff) ",\"byteLength\":" (number-to-string cbytes) "}"))
+           (ac-c (cat "{\"bufferView\":" (number-to-string (fx+ acc-n 2)) ",\"componentType\":5121,\"count\":" (number-to-string np) ",\"type\":\"VEC4\",\"normalized\":true}"))
+           ;; indices
+           (cur3 (fx+ coff cbytes))
+           (pd3 (align4-pad cur3))
+           (ioff (fx+ cur3 pd3))
+           (ibytes (fx* ni 2))
+           ((sb4 !strbuf) (push-u16s (push-pad sb3 pd3 0) ord 0 ni))
+           (bv-i (cat "{\"buffer\":0,\"byteOffset\":" (number-to-string ioff) ",\"byteLength\":" (number-to-string ibytes) "}"))
+           (ac-i (cat "{\"bufferView\":" (number-to-string (fx+ acc-n 3)) ",\"componentType\":5123,\"count\":" (number-to-string ni) ",\"type\":\"SCALAR\"}"))
+           (mj (cat "{\"name\":" (json/quote-str name) ",\"primitives\":[{\"attributes\":{\"POSITION\":" (number-to-string acc-n)
+                    ",\"NORMAL\":" (number-to-string (fx+ acc-n 1))
+                    ",\"COLOR_0\":" (number-to-string (fx+ acc-n 2))
+                    "},\"indices\":" (number-to-string (fx+ acc-n 3)) ",\"material\":0}]}"))
+           (nj (cat "{\"name\":" (json/quote-str name) ",\"mesh\":" (number-to-string mi) "}")))
+      (build-parts-loop (cdr parts) sharp sb4 (fx+ ioff ibytes) (fx+ acc-n 4)
+                        (cons bv-i (cons bv-c (cons bv-n (cons bv-p bvs))))
+                        (cons ac-i (cons ac-c (cons ac-n (cons ac-p accs))))
+                        (cons mj meshes) (cons nj nodes) (fx+ mi 1)))))
+
+;; Structural GLB check (pure Alien).
+(def- check-glb-file ((path str)) -> bool (!fs-ro !try)
+  (let ((rd (read-glb path)))
+    (if (not (at rd 0))
+      nil
+      (let* ((pr (json/parse (at rd 1)))
+             (bin (at rd 2)))
+        (if (not (car pr))
+          nil
+          (let* ((doc (jraw (cdr pr)))
+                 (ver (if (and (jhas doc "asset") (stringp (get (jget doc "asset") "version")))
+                        (jget (jget doc "asset") "version") ""))
+                 (bvs (if (jhas doc "bufferViews") (jget doc "bufferViews") (vec)))
+                 (bufs (if (jhas doc "buffers") (jget doc "buffers") (vec))))
+            (and (equal ver "2.0")
+                 (if (fx> (vec-len bufs) 0)
+                   (fx<= (jval->i64 (get (at bufs 0) "byteLength")) (len bin))
+                   t)
+                 (check-bviews bvs (len bin) 0 (vec-len bvs)))))))))
+
+(def- check-bviews ((bvs (vec (map str str))) (blen i64) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let* ((bv (at bvs i))
+           (off (if (jhas bv "byteOffset") (jval->i64 (get bv "byteOffset")) 0))
+           (bl (if (jhas bv "byteLength") (jval->i64 (get bv "byteLength")) -1)))
+      (and (fx>= off 0) (fx>= bl 0) (fx<= (fx+ off bl) blen)
+           (check-bviews bvs blen (fx+ i 1) n)))))
+
+;; Accessor readers for deformed morph checks.
+(def- acc-start ((doc (map str str)) (ai i64)) -> (pair i64 i64)
+  (let* ((ac (at (jget doc "accessors") ai))
+         (bv (at (jget doc "bufferViews") (jval->i64 (get ac "bufferView"))))
+         (st (fx+ (if (jhas bv "byteOffset") (jval->i64 (get bv "byteOffset")) 0)
+                  (if (jhas ac "byteOffset") (jval->i64 (get ac "byteOffset")) 0))))
+    (cons st (jval->i64 (get ac "count")))))
+
+(def- read-idx-val ((bin str) (st i64) (ct i64) (i i64)) -> i64
+  (cond
+    ((fx= ct 5121) (byte bin (fx+ st i)))
+    ((fx= ct 5123) (rd-u16-le bin (fx+ st (fx* i 2))))
+    (t (rd-u32-le bin (fx+ st (fx* i 4))))))
+
+(def- shown-attr ((doc (map str str)) (bin str) (mesh-i i64) (attr str) (ws (list f64)))
+  -> (vec (tuple f64 f64 f64))
+  (let* ((prim (at (jget (at (jget doc "meshes") mesh-i) "primitives") 0))
+         (base-ai (jval->i64 (get (jget prim "attributes") attr)))
+         (bp (acc-start doc base-ai))
+         (cnt (cdr bp))
+         (vals (load-vec3-f32 bin (car bp) 0 cnt nil))
+         (tgts (if (jhas prim "targets") (jget prim "targets") (vec)))
+         (deformed (apply-targets doc bin tgts attr ws 0 vals))
+         (i-ai (jval->i64 (get prim "indices")))
+         (iac (at (jget doc "accessors") i-ai))
+         (ip (acc-start doc i-ai))
+         (ict (jval->i64 (get iac "componentType"))))
+    (gather-idx deformed bin (car ip) ict 0 (cdr ip) nil)))
+
+(def- load-vec3-f32 ((bin str) (st i64) (i i64) (n i64) (acc (list (tuple f64 f64 f64)))) -> (vec (tuple f64 f64 f64))
+  (if (fx>= i n)
+    (bb/list-to-vec (reverse acc))
+    (let ((o (fx+ st (fx* i 12))))
+      (load-vec3-f32 bin st (fx+ i 1) n
+                     (cons (vec (rd-f32-le bin o) (rd-f32-le bin (fx+ o 4)) (rd-f32-le bin (fx+ o 8))) acc)))))
+
+(def- apply-targets ((doc (map str str)) (bin str) (tgts (vec (map str str)))
+                     (attr str) (ws (list f64)) (ti i64) (cur (vec (tuple f64 f64 f64))))
+  -> (vec (tuple f64 f64 f64))
+  (if (or (null ws) (fx>= ti (vec-len tgts)))
+    cur
+    (let* ((w (car ws))
+           (tai (jval->i64 (get (at tgts ti) attr)))
+           (tp (acc-start doc tai))
+           (deltas (load-vec3-f32 bin (car tp) 0 (cdr tp) nil))
+           (nxt (add-scaled cur deltas w 0 (vec-len cur) nil)))
+      (apply-targets doc bin tgts attr (cdr ws) (fx+ ti 1) nxt))))
+
+(def- add-scaled ((a (vec (tuple f64 f64 f64))) (d (vec (tuple f64 f64 f64))) (w f64)
+                  (i i64) (n i64) (acc (list (tuple f64 f64 f64)))) -> (vec (tuple f64 f64 f64))
+  (if (fx>= i n)
+    (bb/list-to-vec (reverse acc))
+    (let ((va (vec-ref a i)) (vd (vec-ref d i)))
+      (add-scaled a d w (fx+ i 1) n
+                  (cons (vec (f64+ (at va 0) (f64* w (at vd 0)))
+                             (f64+ (at va 1) (f64* w (at vd 1)))
+                             (f64+ (at va 2) (f64* w (at vd 2)))) acc)))))
+
+(def- gather-idx ((vs (vec (tuple f64 f64 f64))) (bin str) (st i64) (ct i64) (i i64) (n i64)
+                  (acc (list (tuple f64 f64 f64)))) -> (vec (tuple f64 f64 f64))
+  (if (fx>= i n)
+    (bb/list-to-vec (reverse acc))
+    (gather-idx vs bin st ct (fx+ i 1) n (cons (vec-ref vs (read-idx-val bin st ct i)) acc))))
+
+(def- near-pts ((got (vec (tuple f64 f64 f64))) (want (vec (tuple f64 f64 f64))) (tol f64)) -> bool
+  (and (fx= (vec-len got) (vec-len want))
+       (near-pts-loop got want 0 (vec-len got) tol)))
+
+(def- near-pts-loop ((got (vec (tuple f64 f64 f64))) (want (vec (tuple f64 f64 f64)))
+                     (i i64) (n i64) (tol f64)) -> bool
+  (if (fx>= i n)
+    t
+    (let ((a (vec-ref got i)) (b (vec-ref want i)))
+      (and (f64< (dist3 (at a 0) (at a 1) (at a 2) (at b 0) (at b 1) (at b 2)) tol)
+           (near-pts-loop got want (fx+ i 1) n tol)))))
+
+(def- unit-normals-p ((ns (vec (tuple f64 f64 f64))) (i i64) (n i64) (tol f64)) -> bool
+  (if (fx>= i n)
+    t
+    (let* ((v (vec-ref ns i))
+           (ln (bm/m-sqrt (f64+ (f64* (at v 0) (at v 0))
+                                (f64+ (f64* (at v 1) (at v 1))
+                                      (f64* (at v 2) (at v 2)))))))
+      (and (f64< (bb/f64-abs (f64- ln 1.0)) tol)
+           (unit-normals-p ns (fx+ i 1) n tol)))))
+
+(def- map-grid-pts ((grid (vec (pair i64 i64))) (kind i64) (n i64) (i i64)
+                    (acc (list (tuple f64 f64 f64)))) -> (vec (tuple f64 f64 f64))
+  (if (fx>= i (vec-len grid))
+    (bb/list-to-vec (reverse acc))
+    (let* ((g (vec-ref grid i))
+           (nf (f64 n)))
+      (map-grid-pts grid kind n (fx+ i 1) (cons (place-fn kind (f64/ (f64 (car g)) nf) (f64/ (f64 (cdr g)) nf)) acc)))))
+
+(def- target-names-of ((doc (map str str)) (mi i64)) -> (list str)
+  (let* ((m (at (jget doc "meshes") mi))
+         (ex (if (jhas m "extras") (jget m "extras") (map)))
+         (tn (if (jhas ex "targetNames") (jget ex "targetNames") (vec))))
+    (vec-str-list tn 0 (vec-len tn) nil)))
+
+(def- vec-str-list ((v (vec str)) (i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n)
+    (reverse acc)
+    (vec-str-list v (fx+ i 1) n (cons (at v i) acc))))
+
+(def- str-list-eq ((a (list str)) (b (list str))) -> bool
+  (cond
+    ((and (null a) (null b)) t)
+    ((or (null a) (null b)) nil)
+    ((equal (car a) (car b)) (str-list-eq (cdr a) (cdr b)))
+    (t nil)))
+
+(def- colors-of ((doc (map str str)) (bin str) (mi i64)) -> (vec i64)
+  (let* ((prim (at (jget (at (jget doc "meshes") mi) "primitives") 0))
+         (cp (acc-start doc (jval->i64 (get (jget prim "attributes") "COLOR_0"))))
+         (ip (acc-start doc (jval->i64 (get prim "indices"))))
+         (ict (jval->i64 (get (at (jget doc "accessors") (jval->i64 (get prim "indices"))) "componentType"))))
+    (gather-colors bin (car cp) (car ip) ict 0 (cdr ip) nil)))
+
+(def- gather-colors ((bin str) (cst i64) (ist i64) (ict i64) (i i64) (n i64) (acc (list i64))) -> (vec i64)
+  (if (fx>= i n)
+    (bb/list-to-vec (reverse acc))
+    (let ((vi (read-idx-val bin ist ict i)))
+      (gather-colors bin cst ist ict (fx+ i 1) n (cons (rd-u32-le bin (fx+ cst (fx* vi 4))) acc)))))
+
+(def- uvs-of ((doc (map str str)) (bin str) (mi i64)) -> (vec (tuple f64 f64 f64))
+  (let* ((prim (at (jget (at (jget doc "meshes") mi) "primitives") 0))
+         (up (acc-start doc (jval->i64 (get (jget prim "attributes") "TEXCOORD_0"))))
+         (ip (acc-start doc (jval->i64 (get prim "indices"))))
+         (ict (jval->i64 (get (at (jget doc "accessors") (jval->i64 (get prim "indices"))) "componentType"))))
+    (gather-uvs bin (car up) (car ip) ict 0 (cdr ip) nil)))
+
+(def- gather-uvs ((bin str) (ust i64) (ist i64) (ict i64) (i i64) (n i64) (acc (list (tuple f64 f64 f64)))) -> (vec (tuple f64 f64 f64))
+  (if (fx>= i n)
+    (bb/list-to-vec (reverse acc))
+    (let* ((vi (read-idx-val bin ist ict i))
+           (o (fx+ ust (fx* vi 8))))
+      (gather-uvs bin ust ist ict (fx+ i 1) n (cons (vec (rd-f32-le bin o) (rd-f32-le bin (fx+ o 4)) 0.0) acc)))))
+
+(def- check-case ((counts (pair i64 i64)) (label str) (ok bool)) -> (pair i64 i64) !io
+  (if ok
+    (let ((_ (write-stdout (cat "ok   " label "\n"))))
+      (cons (fx+ (car counts) 1) (cdr counts)))
+    (let ((_ (write-stdout (cat "FAIL " label "\n"))))
+      (cons (car counts) (fx+ (cdr counts) 1)))))
+
+;; 1. same mesh name with different shapes
+(def- test-same-name-diff-shapes ((bin str) (dir str) (c (pair i64 i64))) -> (pair i64 i64) (!io !exec !fs !fs-ro !try)
+  (let* ((flat (gen-sheet-loop 0 6 0 0 nil nil))
+         (tilt (gen-sheet-loop 2 6 0 0 nil nil))
+         (slope (gen-sheet-loop 3 6 0 0 nil nil))
+         (fbase (sh/path-join dir "t1_base.glb"))
+         (fbend (sh/path-join dir "t1_bend.glb"))
+         (fraise (sh/path-join dir "t1_raise.glb"))
+         (fout (sh/path-join dir "t1_out.glb"))
+         (_w1 (build-parts-glb fbase (list (cons "panel" (car flat)) (cons "panel" (car flat))) nil nil))
+         (_w2 (build-parts-glb fbend (list (cons "panel" (car tilt)) (cons "panel" (car flat))) nil nil))
+         (_w3 (build-parts-glb fraise (list (cons "panel" (car flat)) (cons "panel" (car slope))) nil nil))
+         (r (sh/exec-cmd (list bin fbase fout (cat "bend=" fbend) (cat "raise=" fraise)) nil))
+         (rd (read-glb fout))
+         (pr (if (at rd 0) (json/parse (at rd 1)) (cons nil "bad")))
+         (ok (if (and (fx= (at r 0) 0) (car pr))
+               (let* ((doc (jraw (cdr pr)))
+                      (b (at rd 2))
+                      (want0 (map-grid-pts (cdr flat) 2 6 0 nil))
+                      (want1 (map-grid-pts (cdr flat) 3 6 0 nil)))
+                 (and (str-list-eq (target-names-of doc 0) (list "bend"))
+                      (str-list-eq (target-names-of doc 1) (list "raise"))
+                      (near-pts (shown-attr doc b 0 "POSITION" (list 1.0)) want0 1.0e-5)
+                      (near-pts (shown-attr doc b 1 "POSITION" (list 1.0)) want1 1.0e-5)))
+               nil)))
+    (check-case c "test_same_mesh_name_with_different_shapes" ok)))
+
+;; 2. partners follow the other diagonal (flat -> wave)
+(def- test-partners-diagonal ((bin str) (dir str) (c (pair i64 i64))) -> (pair i64 i64) (!io !exec !fs !fs-ro !try)
+  (let* ((flat (gen-sheet-loop 0 6 0 0 nil nil))
+         (wave (gen-sheet-loop 1 6 0 0 nil nil))
+         (fbase (sh/path-join dir "t2_base.glb"))
+         (fver (sh/path-join dir "t2_wave.glb"))
+         (fout (sh/path-join dir "t2_out.glb"))
+         (_w1 (build-parts-glb fbase (list (cons "face" (car flat))) nil nil))
+         (_w2 (build-parts-glb fver (list (cons "face" (car wave))) nil nil))
+         (r (sh/exec-cmd (list bin fbase fout (cat "wave=" fver)) nil))
+         (rd (read-glb fout))
+         (pr (if (at rd 0) (json/parse (at rd 1)) (cons nil "bad")))
+         (ok (and (fx= (at r 0) 0) (car pr)
+                  (near-pts (shown-attr (jraw (cdr pr)) (at rd 2) 0 "POSITION" (list 1.0))
+                            (map-grid-pts (cdr flat) 1 6 0 nil) 1.0e-5))))
+    (check-case c "test_partners_follow_the_other_diagonal" ok)))
+
+;; 3. partners when first quad changes (tilt -> turn+tilt)
+(def- test-partners-first-quad ((bin str) (dir str) (c (pair i64 i64))) -> (pair i64 i64) (!io !exec !fs !fs-ro !try)
+  (let* ((tilt (gen-sheet-loop 2 6 0 0 nil nil))
+         (turn (gen-sheet-loop 4 6 0 0 nil nil))
+         (fbase (sh/path-join dir "t3_base.glb"))
+         (fver (sh/path-join dir "t3_turn.glb"))
+         (fout (sh/path-join dir "t3_out.glb"))
+         (_w1 (build-parts-glb fbase (list (cons "face" (car tilt))) nil nil))
+         (_w2 (build-parts-glb fver (list (cons "face" (car turn))) nil nil))
+         (r (sh/exec-cmd (list bin fbase fout (cat "turn=" fver)) nil))
+         (rd (read-glb fout))
+         (pr (if (at rd 0) (json/parse (at rd 1)) (cons nil "bad")))
+         (ok (and (fx= (at r 0) 0) (car pr)
+                  (near-pts (shown-attr (jraw (cdr pr)) (at rd 2) 0 "POSITION" (list 1.0))
+                            (map-grid-pts (cdr tilt) 4 6 0 nil) 1.0e-5))))
+    (check-case c "test_partners_when_the_first_quad_changes" ok)))
+
+;; 4. another mesh has no partners (5x5 and swapped triangles refused)
+(def- swap-tris ((base (vec (tuple f64 f64 f64))) (i i64) (n i64) (acc (list (tuple f64 f64 f64))))
+  -> (vec (tuple f64 f64 f64))
+  (if (fx>= i n)
+    (bb/list-to-vec (reverse acc))
+    (let ((src (cond
+                 ((and (fx>= i 30) (fx< i 33)) (fx+ 90 (fx- i 30)))
+                 ((and (fx>= i 90) (fx< i 93)) (fx+ 30 (fx- i 90)))
+                 (t i))))
+      (swap-tris base (fx+ i 1) n (cons (vec-ref base src) acc)))))
+
+(def- test-no-partners ((bin str) (dir str) (c (pair i64 i64))) -> (pair i64 i64) (!io !exec !fs !fs-ro !try)
+  (let* ((flat6 (car (gen-sheet-loop 0 6 0 0 nil nil)))
+         (flat5 (car (gen-sheet-loop 0 5 0 0 nil nil)))
+         (mixed (swap-tris flat6 0 (vec-len flat6) nil))
+         (fb (sh/path-join dir "t4_b.glb"))
+         (f5 (sh/path-join dir "t4_5.glb"))
+         (fm (sh/path-join dir "t4_m.glb"))
+         (fo1 (sh/path-join dir "t4_o1.glb"))
+         (fo2 (sh/path-join dir "t4_o2.glb"))
+         (_w1 (build-parts-glb fb (list (cons "face" flat6)) nil nil))
+         (_w2 (build-parts-glb f5 (list (cons "face" flat5)) nil nil))
+         (_w3 (build-parts-glb fm (list (cons "face" mixed)) nil nil))
+         (r1 (sh/exec-cmd (list bin fb fo1 (cat "a=" f5)) nil))
+         (r2 (sh/exec-cmd (list bin fb fo2 (cat "a=" fm)) nil))
+         (ok (and (not (fx= (at r1 0) 0)) (not (sh/exists-p fo1))
+                  (not (fx= (at r2 0) 0)) (not (sh/exists-p fo2)))))
+    (check-case c "test_another_mesh_has_no_partners" ok)))
+
+;; 5. shape moves every corner to its place (smooth and sharp)
+(def- check-target-bounds ((doc (map str str)) (bin str) (prim (map str str))) -> bool
+  (let ((tgts (jget prim "targets")))
+    (check-tb-loop doc bin tgts 0 (vec-len tgts))))
+
+(def- check-tb-loop ((doc (map str str)) (bin str) (tgts (vec (map str str))) (ti i64) (n i64)) -> bool
+  (if (fx>= ti n)
+    t
+    (let* ((ai (jval->i64 (get (at tgts ti) "POSITION")))
+           (ac (at (jget doc "accessors") ai))
+           (ap (acc-start doc ai))
+           (ds (load-vec3-f32 bin (car ap) 0 (cdr ap) nil))
+           (d0 (vec-ref ds 0))
+           (mm (check-mm-vals ds 1 (vec-len ds) (at d0 0) (at d0 1) (at d0 2) (at d0 0) (at d0 1) (at d0 2)))
+           (mn (jget ac "min"))
+           (mx (jget ac "max")))
+      (and (f64= (jval->f64 (at mn 0)) (at mm 0))
+           (f64= (jval->f64 (at mn 1)) (at mm 1))
+           (f64= (jval->f64 (at mn 2)) (at mm 2))
+           (f64= (jval->f64 (at mx 0)) (at mm 3))
+           (f64= (jval->f64 (at mx 1)) (at mm 4))
+           (f64= (jval->f64 (at mx 2)) (at mm 5))
+           (check-tb-loop doc bin tgts (fx+ ti 1) n)))))
+
+(def- check-mm-vals ((ds (vec (tuple f64 f64 f64))) (i i64) (n i64)
+                     (lx f64) (ly f64) (lz f64) (hx f64) (hy f64) (hz f64))
+  -> (tuple f64 f64 f64 f64 f64 f64)
+  (if (fx>= i n)
+    (vec lx ly lz hx hy hz)
+    (let ((v (vec-ref ds i)))
+      (check-mm-vals ds (fx+ i 1) n
+                     (bb/f64-min lx (at v 0)) (bb/f64-min ly (at v 1)) (bb/f64-min lz (at v 2))
+                     (bb/f64-max hx (at v 0)) (bb/f64-max hy (at v 1)) (bb/f64-max hz (at v 2))))))
+
+(def- check-moves-mode ((bin str) (dir str) (sharp bool)) -> bool (!exec !fs !fs-ro !try)
+  (let* ((sfx (if sharp "s" "m"))
+         (flat (gen-sheet-loop 0 6 0 0 nil nil))
+         (wave (gen-sheet-loop 1 6 0 0 nil nil))
+         (tilt (gen-sheet-loop 2 6 0 0 nil nil))
+         (fb (sh/path-join dir (cat "t5_b_" sfx ".glb")))
+         (fw (sh/path-join dir (cat "t5_w_" sfx ".glb")))
+         (ft (sh/path-join dir (cat "t5_t_" sfx ".glb")))
+         (fo (sh/path-join dir (cat "t5_o_" sfx ".glb")))
+         (_w1 (build-parts-glb fb (list (cons "still" (car flat)) (cons "face" (car flat))) sharp nil))
+         (_w2 (build-parts-glb fw (list (cons "still" (car flat)) (cons "face" (car wave))) sharp nil))
+         (_w3 (build-parts-glb ft (list (cons "still" (car flat)) (cons "face" (car tilt))) sharp nil))
+         (r (sh/exec-cmd (list bin fb fo (cat "wave=" fw) (cat "tilt=" ft)) nil))
+         (rdb (read-glb fb))
+         (rdo (read-glb fo))
+         (pb (if (at rdb 0) (json/parse (at rdb 1)) (cons nil "bad")))
+         (po (if (at rdo 0) (json/parse (at rdo 1)) (cons nil "bad"))))
+    (if (and (fx= (at r 0) 0) (car pb) (car po))
+      (let* ((db (jraw (cdr pb)))
+             (doc (jraw (cdr po)))
+             (bb (at rdb 2))
+             (bo (at rdo 2))
+             (gw (map-grid-pts (cdr flat) 1 6 0 nil))
+             (gt (map-grid-pts (cdr flat) 2 6 0 nil))
+             (gf (map-grid-pts (cdr flat) 0 6 0 nil))
+             (gh (mid-pts gf gw 0 (vec-len gf) nil))
+             (p0 (at (jget (at (jget doc "meshes") 0) "primitives") 0))
+             (p1 (at (jget (at (jget doc "meshes") 1) "primitives") 0))
+             (ws (jget (at (jget doc "meshes") 1) "weights")))
+        (and (near-pts (shown-attr doc bo 1 "POSITION" (list 0.0 0.0)) (shown-attr db bb 1 "POSITION" nil) 1.0e-6)
+             (near-pts (shown-attr doc bo 1 "POSITION" (list 1.0 0.0)) gw 1.0e-5)
+             (near-pts (shown-attr doc bo 1 "POSITION" (list 0.0 1.0)) gt 1.0e-5)
+             (near-pts (shown-attr doc bo 1 "POSITION" (list 0.5 0.0)) gh 1.0e-5)
+             (unit-normals-p (shown-attr doc bo 1 "NORMAL" (list 1.0 0.0)) 0 (vec-len gw) 1.0e-5)
+             (unit-normals-p (shown-attr doc bo 1 "NORMAL" (list 0.0 1.0)) 0 (vec-len gw) 1.0e-5)
+             (check-target-bounds doc bo p1)
+             (not (jhas p0 "targets"))
+             (str-list-eq (target-names-of doc 1) (list "wave" "tilt"))
+             (fx= (vec-len ws) 2)
+             (f64= (jval->f64 (at ws 0)) 0.0)
+             (f64= (jval->f64 (at ws 1)) 0.0)))
+      nil)))
+
+(def- mid-pts ((a (vec (tuple f64 f64 f64))) (b (vec (tuple f64 f64 f64))) (i i64) (n i64)
+               (acc (list (tuple f64 f64 f64)))) -> (vec (tuple f64 f64 f64))
+  (if (fx>= i n)
+    (bb/list-to-vec (reverse acc))
+    (let ((pa (vec-ref a i)) (pb (vec-ref b i)))
+      (mid-pts a b (fx+ i 1) n
+               (cons (vec (f64* 0.5 (f64+ (at pa 0) (at pb 0)))
+                          (f64* 0.5 (f64+ (at pa 1) (at pb 1)))
+                          (f64* 0.5 (f64+ (at pa 2) (at pb 2)))) acc)))))
+
+(def- test-moves-every-corner ((bin str) (dir str) (c (pair i64 i64))) -> (pair i64 i64) (!io !exec !fs !fs-ro !try)
+  (check-case c "test_a_shape_moves_every_corner_to_its_place"
+              (and (check-moves-mode bin dir nil) (check-moves-mode bin dir t))))
+
+;; 6. normals are the version's
+(def- test-normals ((bin str) (dir str) (c (pair i64 i64))) -> (pair i64 i64) (!io !exec !fs !fs-ro !try)
+  (let* ((flat (car (gen-sheet-loop 0 6 0 0 nil nil)))
+         (slope (car (gen-sheet-loop 3 6 0 0 nil nil)))
+         (fb (sh/path-join dir "t6_b.glb"))
+         (fs (sh/path-join dir "t6_s.glb"))
+         (fo (sh/path-join dir "t6_o.glb"))
+         (_w1 (build-parts-glb fb (list (cons "face" flat)) t nil))
+         (_w2 (build-parts-glb fs (list (cons "face" slope)) t nil))
+         (r (sh/exec-cmd (list bin fb fo (cat "slope=" fs)) nil))
+         (rds (read-glb fs))
+         (rdo (read-glb fo))
+         (ps (if (at rds 0) (json/parse (at rds 1)) (cons nil "bad")))
+         (po (if (at rdo 0) (json/parse (at rdo 1)) (cons nil "bad")))
+         (ok (if (and (fx= (at r 0) 0) (car ps) (car po))
+               (let ((want (shown-attr (jraw (cdr ps)) (at rds 2) 0 "NORMAL" nil))
+                     (got (shown-attr (jraw (cdr po)) (at rdo 2) 0 "NORMAL" (list 1.0))))
+                 (near-pts got want 1.0e-5))
+               nil)))
+    (check-case c "test_normals_are_the_version_s" ok)))
+
+;; 7. other attributes stay with their corner
+(def- test-other-attrs ((bin str) (dir str) (c (pair i64 i64))) -> (pair i64 i64) (!io !exec !fs !fs-ro !try)
+  (let* ((flat (car (gen-sheet-loop 0 6 0 0 nil nil)))
+         (tilt (car (gen-sheet-loop 2 6 0 0 nil nil)))
+         (fb (sh/path-join dir "t7_b.glb"))
+         (ft (sh/path-join dir "t7_t.glb"))
+         (fo (sh/path-join dir "t7_o.glb"))
+         (_w1 (build-parts-glb fb (list (cons "face" flat)) nil nil))
+         (_w2 (build-parts-glb ft (list (cons "face" tilt)) t nil))
+         (r (sh/exec-cmd (list bin fb fo (cat "tilt=" ft)) nil))
+         (rdb (read-glb fb))
+         (rdo (read-glb fo))
+         (pb (if (at rdb 0) (json/parse (at rdb 1)) (cons nil "bad")))
+         (po (if (at rdo 0) (json/parse (at rdo 1)) (cons nil "bad")))
+         (ok (if (and (fx= (at r 0) 0) (car pb) (car po))
+               (let* ((db (jraw (cdr pb)))
+                      (doc (jraw (cdr po)))
+                      (cb (colors-of db (at rdb 2) 0))
+                      (co (colors-of doc (at rdo 2) 0))
+                      (pb0 (jval->i64 (get (jget (at (jget (at (jget db "meshes") 0) "primitives") 0) "attributes") "POSITION")))
+                      (po0 (jval->i64 (get (jget (at (jget (at (jget doc "meshes") 0) "primitives") 0) "attributes") "POSITION")))
+                      (c-old (jval->i64 (get (at (jget db "accessors") pb0) "count")))
+                      (c-new (jval->i64 (get (at (jget doc "accessors") po0) "count"))))
+                 (and (fx> c-new c-old) (vec-i64-eq cb co 0 (vec-len cb))))
+               nil)))
+    (check-case c "test_other_attributes_stay_with_their_corner" ok)))
+
+(def- vec-i64-eq ((a (vec i64)) (b (vec i64)) (i i64) (n i64)) -> bool
+  (cond
+    ((not (fx= (vec-len a) (vec-len b))) nil)
+    ((fx>= i n) t)
+    ((fx= (vec-ref a i) (vec-ref b i)) (vec-i64-eq a b (fx+ i 1) n))
+    (t nil)))
+
+;; 8. shapes after uvs on instances
+(def- test-shapes-after-uvs ((uv-bin str) (sh-bin str) (dir str) (c (pair i64 i64))) -> (pair i64 i64) (!io !exec !fs !fs-ro !try)
+  (let* ((flat1 (car (gen-sheet-loop 0 1 0 0 nil nil)))
+         (bent1 (car (gen-sheet-loop 5 1 0 0 nil nil)))
+         (fb0 (sh/path-join dir "t8_b0.glb"))
+         (ft0 (sh/path-join dir "t8_t0.glb"))
+         (fb (sh/path-join dir "t8_b.glb"))
+         (ft (sh/path-join dir "t8_t.glb"))
+         (fo (sh/path-join dir "t8_o.glb"))
+         (_w1 (build-parts-glb fb0 (list (cons "panel" flat1)) t t))
+         (_w2 (build-parts-glb ft0 (list (cons "panel" bent1)) t t))
+         (u1 (sh/exec-cmd (list uv-bin fb0 fb) nil))
+         (u2 (sh/exec-cmd (list uv-bin ft0 ft) nil))
+         (rs (sh/exec-cmd (list sh-bin fb fo (cat "bend=" ft)) nil))
+         (rdb (read-glb fb))
+         (rdt (read-glb ft))
+         (rdo (read-glb fo))
+         (pb (if (at rdb 0) (json/parse (at rdb 1)) (cons nil "bad")))
+         (pt (if (at rdt 0) (json/parse (at rdt 1)) (cons nil "bad")))
+         (po (if (at rdo 0) (json/parse (at rdo 1)) (cons nil "bad")))
+         (ok (if (and (fx= (at u1 0) 0) (fx= (at u2 0) 0) (fx= (at rs 0) 0) (car pb) (car pt) (car po))
+               (let* ((db (jraw (cdr pb)))
+                      (dt (jraw (cdr pt)))
+                      (doc (jraw (cdr po)))
+                      (bb (at rdb 2))
+                      (bt (at rdt 2))
+                      (bo (at rdo 2)))
+                 (and (str-list-eq (target-names-of doc 0) (list "bend"))
+                      (str-list-eq (target-names-of doc 1) (list "bend"))
+                      (not (near-pts (uvs-of db bb 0) (uvs-of db bb 1) 1.0e-5))
+                      (near-pts (uvs-of doc bo 0) (uvs-of db bb 0) 1.0e-7)
+                      (near-pts (uvs-of doc bo 1) (uvs-of db bb 1) 1.0e-7)
+                      (near-pts (shown-attr doc bo 0 "POSITION" nil) (shown-attr db bb 0 "POSITION" nil) 1.0e-7)
+                      (near-pts (shown-attr doc bo 1 "POSITION" nil) (shown-attr db bb 1 "POSITION" nil) 1.0e-7)
+                      (near-pts (shown-attr doc bo 0 "POSITION" (list 1.0)) (shown-attr dt bt 0 "POSITION" nil) 1.0e-5)
+                      (near-pts (shown-attr doc bo 1 "POSITION" (list 1.0)) (shown-attr dt bt 1 "POSITION" nil) 1.0e-5)
+                      (near-pts (shown-attr doc bo 0 "NORMAL" (list 1.0)) (shown-attr dt bt 0 "NORMAL" nil) 1.0e-5)
+                      (near-pts (shown-attr doc bo 1 "NORMAL" (list 1.0)) (shown-attr dt bt 1 "NORMAL" nil) 1.0e-5)))
+               nil)))
+    (check-case c "test_shapes_after_uvs_on_instances" ok)))
+
+;; 9. refusals (4 subtests)
+(def- test-refusals ((bin str) (dir str) (c (pair i64 i64))) -> (pair i64 i64) (!io !exec !fs !fs-ro !try)
+  (let* ((flat6 (car (gen-sheet-loop 0 6 0 0 nil nil)))
+         (tilt6 (car (gen-sheet-loop 2 6 0 0 nil nil)))
+         (tilt5 (car (gen-sheet-loop 2 5 0 0 nil nil)))
+         (fb (sh/path-join dir "t9_b.glb"))
+         (f5 (sh/path-join dir "t9_5.glb"))
+         (fn (sh/path-join dir "t9_nose.glb"))
+         (fm (sh/path-join dir "t9_moved.glb"))
+         (ff (sh/path-join dir "t9_flat.glb"))
+         (fo (sh/path-join dir "t9_bad.glb"))
+         (_w1 (build-parts-glb fb (list (cons "face" flat6)) nil nil))
+         (_w2 (build-parts-glb f5 (list (cons "face" tilt5)) nil nil))
+         (_w3 (build-parts-glb fn (list (cons "nose" tilt6)) nil nil))
+         (_w4 (build-parts-glb fm (list (cons "face" tilt6)) nil nil))
+         (_w5 (build-parts-glb ff (list (cons "face" flat6)) nil nil))
+         (r1 (sh/exec-cmd (list bin fb fo (cat "a=" f5)) nil))
+         (r2 (sh/exec-cmd (list bin fb fo (cat "a=" fn)) nil))
+         (r3 (sh/exec-cmd (list bin fb fo (cat "b=" fm) (cat "a=" ff)) nil))
+         (r4 (sh/exec-cmd (list bin fb fo (cat "a=" fm) (cat "a=" fm)) nil))
+         (ok (and (not (fx= (at r1 0) 0)) (bb/str-has (at r1 2) "not the same")
+                  (not (fx= (at r2 0) 0)) (bb/str-has (at r2 2) "not the same parts")
+                  (not (fx= (at r3 0) 0)) (bb/str-has (at r3 2) "moves nothing")
+                  (not (fx= (at r4 0) 0)) (bb/str-has (at r4 2) "one name")
+                  (not (sh/exists-p fo)))))
+    (check-case c "test_refusals" ok)))
+
+;; 10. command
+(def- test-command ((bin str) (dir str) (c (pair i64 i64))) -> (pair i64 i64) (!io !exec !fs !fs-ro !try)
+  (let* ((flat6 (car (gen-sheet-loop 0 6 0 0 nil nil)))
+         (wave6 (car (gen-sheet-loop 1 6 0 0 nil nil)))
+         (wave5 (car (gen-sheet-loop 1 5 0 0 nil nil)))
+         (fb (sh/path-join dir "t10_base.glb"))
+         (fw (sh/path-join dir "t10_wave.glb"))
+         (fo5 (sh/path-join dir "t10_other.glb"))
+         (fout (sh/path-join dir "t10_out.glb"))
+         (fbad (sh/path-join dir "t10_bad.glb"))
+         (_w1 (build-parts-glb fb (list (cons "face" flat6)) t nil))
+         (_w2 (build-parts-glb fw (list (cons "face" wave6)) t nil))
+         (_w3 (build-parts-glb fo5 (list (cons "face" wave5)) t nil))
+         (r1 (sh/exec-cmd (list bin fb fout (cat "wave=" fw)) nil))
+         (r2 (sh/exec-cmd (list bin fb fbad (cat "wave=" fo5)) nil))
+         (rd (read-glb fout))
+         (pr (if (at rd 0) (json/parse (at rd 1)) (cons nil "bad")))
+         (ok (and (fx= (at r1 0) 0)
+                  (fx= (at r2 0) 1)
+                  (not (sh/exists-p fbad))
+                  (car pr)
+                  (str-list-eq (target-names-of (jraw (cdr pr)) 0) (list "wave"))
+                  (check-glb-file fout))))
+    (check-case c "test_command" ok)))
+
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
+  (let* ((sh-bin (bin-shapes))
+         (uv-bin (bin-uv))
+         (dir (make-tmp))
+         (c0 (cons 0 0))
+         (c1 (test-same-name-diff-shapes sh-bin dir c0))
+         (c2 (test-partners-diagonal sh-bin dir c1))
+         (c3 (test-partners-first-quad sh-bin dir c2))
+         (c4 (test-no-partners sh-bin dir c3))
+         (c5 (test-moves-every-corner sh-bin dir c4))
+         (c6 (test-normals sh-bin dir c5))
+         (c7 (test-other-attrs sh-bin dir c6))
+         (c8 (test-shapes-after-uvs uv-bin sh-bin dir c7))
+         (c9 (test-refusals sh-bin dir c8))
+         (c10 (test-command sh-bin dir c9))
+         (_ (sh/rm-rf dir))
+         (pass (car c10))
+         (fail (cdr c10))
+         (_p (write-stdout (cat "test_glb_shapes: " (number-to-string pass) "/"
+                                (number-to-string (fx+ pass fail)) " passed, "
+                                (number-to-string fail) " failed\n"))))
+    (if (fx= fail 0) 0 1)))

@@ -1,0 +1,627 @@
+;;; test_glb_uv.aln -- Pure-Alien test suite for build/bob-glb-uv.
+;;; Ports all 8 tests from tools/test_glb_uv.py with pure-Alien GLB structural validation
+;;; (zero Python calls, zero check_glb.py dependency).
+;;; Run: alien-run --lib-dir src --lib-dir $ALIEN_LIB tools/test_glb_uv.aln
+
+(import bob_base :as bb)
+(import json :as json)
+(import sh :as sh)
+
+(def- (jraw a b) ((v a)) -> b
+  (get (map 0 v) 0))
+
+(def- (jval->i64 a) ((v a)) -> i64
+  (cond
+    ((fixnump v) (jraw v))
+    ((f64p v) (bb/safe-f64->i64 (jraw v)))
+    (t 0)))
+
+(def- write-stdout ((s str)) -> i64 !io
+  (sys-fd-write-bytes 1 s 0 (len s)))
+
+(def- bin-uv () -> str !exec
+  (let ((e (sh/getenv-or "BOB_GLB_UV" "")))
+    (if (fx> (len e) 0) e "build/bob-glb-uv")))
+
+(def- bin-bob () -> str (!exec !fs-ro)
+  (let ((e (sh/getenv-or "BOB" "")))
+    (cond
+      ((fx> (len e) 0) e)
+      ((sh/file-p "build/bob-alien") "build/bob-alien")
+      ((sh/file-p "dist/bob-linux-x86_64") "dist/bob-linux-x86_64")
+      (t ""))))
+
+(def- make-tmp () -> str (!exec !fs-ro !fs-rw !io)
+  (let* ((dir (cat "/tmp/p2c_tools_glbuv_" (sh/rand-hex 4)))
+         (_ (sh/mkdir-p dir)))
+    dir))
+
+(def- try-write-raw ((path str) (data str)) -> bool (!fs !try)
+  (let ((tr (xa-try (lambda () -> bool (bytes-write-file data path 420)))))
+    (and (eq (at tr 0) 'ok) (at tr 1))))
+
+(def- try-read-raw ((path str)) -> (? str) (!fs-ro !try)
+  (let ((tr (xa-try (lambda () -> str (read-file path)))))
+    (if (eq (at tr 0) 'ok) (at tr 1) nil)))
+
+(def- rd-u16-le ((s str) (off i64)) -> i64
+  (fxor (byte s off) (fxshl (byte s (fx+ off 1)) 8)))
+
+(def- rd-u32-le ((s str) (off i64)) -> i64
+  (fxor (byte s off)
+    (fxor (fxshl (byte s (fx+ off 1)) 8)
+      (fxor (fxshl (byte s (fx+ off 2)) 16)
+            (fxshl (byte s (fx+ off 3)) 24)))))
+
+(def- rd-f32-le ((s str) (off i64)) -> f64
+  (f32-bits->f64 (rd-u32-le s off)))
+
+(def- push-u16-le ((sb !strbuf) (v i64)) -> !strbuf
+  (let* (((s1 !strbuf) (strbuf-push-byte! sb (fxand v 255))))
+    (strbuf-push-byte! s1 (fxand (fxshr v 8) 255))))
+
+(def- push-u32-le ((sb !strbuf) (v i64)) -> !strbuf
+  (let* (((s1 !strbuf) (strbuf-push-byte! sb (fxand v 255)))
+         ((s2 !strbuf) (strbuf-push-byte! s1 (fxand (fxshr v 8) 255)))
+         ((s3 !strbuf) (strbuf-push-byte! s2 (fxand (fxshr v 16) 255))))
+    (strbuf-push-byte! s3 (fxand (fxshr v 24) 255))))
+
+(def- push-f32-le ((sb !strbuf) (x f64)) -> !strbuf
+  (push-u32-le sb (fxand (f64->f32-bits x) 4294967295)))
+
+(def- push-zeros ((sb !strbuf) (cnt i64)) -> !strbuf
+  (if (fx<= cnt 0)
+    sb
+    (push-zeros (strbuf-push-byte! sb 0) (fx- cnt 1))))
+
+(def- push-spaces ((sb !strbuf) (cnt i64)) -> !strbuf
+  (if (fx<= cnt 0)
+    sb
+    (push-spaces (strbuf-push-byte! sb 32) (fx- cnt 1))))
+
+(def- push-bin-chunk ((sb !strbuf) (has-bin bool) (blen i64) (bpad i64) (bdata str)) -> !strbuf
+  (if has-bin
+    (let* (((b1 !strbuf) (push-u32-le sb blen))
+           ((b2 !strbuf) (push-u32-le b1 5130562))
+           ((b3 !strbuf) (strbuf-push-str! b2 bdata)))
+      (push-zeros b3 bpad))
+    sb))
+
+(def- write-glb ((path str) (doc-json str) (bdata str)) -> bool (!fs !try)
+  (let* ((jpad (fxand (fx- 4 (fxand (len doc-json) 3)) 3))
+         (jlen (fx+ (len doc-json) jpad))
+         (blen-raw (len bdata))
+         (has-bin (fx> blen-raw 0))
+         (bpad (if has-bin (fxand (fx- 4 (fxand blen-raw 3)) 3) 0))
+         (blen (fx+ blen-raw bpad))
+         (total (if has-bin (fx+ 28 (fx+ jlen blen)) (fx+ 20 jlen)))
+         ((s0 !strbuf) (strbuf-new total))
+         ((s1 !strbuf) (push-u32-le s0 1179937895))
+         ((s2 !strbuf) (push-u32-le s1 2))
+         ((s3 !strbuf) (push-u32-le s2 total))
+         ((s4 !strbuf) (push-u32-le s3 jlen))
+         ((s5 !strbuf) (push-u32-le s4 1313821514))
+         ((s6 !strbuf) (strbuf-push-str! s5 doc-json))
+         ((s7 !strbuf) (push-spaces s6 jpad))
+         ((s8 !strbuf) (push-bin-chunk s7 has-bin blen bpad bdata)))
+    (try-write-raw path (strbuf-to-str s8))))
+
+(def- read-glb ((path str)) -> (tuple bool str str) (!fs-ro !try)
+  (if-some (data (try-read-raw path))
+    (let ((n (len data)))
+      (if (or (fx< n 20)
+              (not (fx= (rd-u32-le data 0) 1179937895))
+              (not (fx= (rd-u32-le data 4) 2))
+              (not (fx= (rd-u32-le data 8) n)))
+        (vec nil "bad glb header" "")
+        (let ((jlen (rd-u32-le data 12))
+              (jkind (rd-u32-le data 16)))
+          (if (or (not (fx= jkind 1313821514)) (fx> (fx+ 20 jlen) n))
+            (vec nil "bad json chunk" "")
+            (let ((jstr (sub data 20 (fx+ 20 jlen)))
+                  (boff (fx+ 20 jlen)))
+              (cond
+                ((fx= boff n) (vec t jstr ""))
+                ((fx> (fx+ boff 8) n) (vec nil "truncated bin chunk hdr" ""))
+                (t
+                 (let ((blen (rd-u32-le data boff))
+                       (bkind (rd-u32-le data (fx+ boff 4))))
+                   (if (or (not (fx= bkind 5130562)) (not (fx= (fx+ boff (fx+ 8 blen)) n)))
+                     (vec nil "bad bin chunk" "")
+                     (vec t jstr (sub data (fx+ boff 8) n)))))))))))
+    (vec nil "cannot read file" "")))
+
+(def- (jhas a) ((obj a) (k str)) -> bool
+  (and (mapp obj) (not (null (get (jraw obj) k)))))
+
+(def- (jget a b) ((obj a) (k str)) -> b
+  (jraw (get (jraw obj) k)))
+
+(def- (jvec-at a b) ((arr a) (idx i64)) -> b
+  (jraw (at (jraw arr) idx)))
+
+;; Pure-Alien structural GLB validator (replaces bench/check_glb.py).
+(def- type-comps ((tname str)) -> i64
+  (cond
+    ((equal tname "SCALAR") 1)
+    ((equal tname "VEC2") 2)
+    ((equal tname "VEC3") 3)
+    ((equal tname "VEC4") 4)
+    ((equal tname "MAT2") 4)
+    ((equal tname "MAT3") 9)
+    ((equal tname "MAT4") 16)
+    (t 0)))
+
+(def- comp-bytes ((ctype i64)) -> i64
+  (cond
+    ((or (fx= ctype 5120) (fx= ctype 5121)) 1)
+    ((or (fx= ctype 5122) (fx= ctype 5123)) 2)
+    ((or (fx= ctype 5125) (fx= ctype 5126)) 4)
+    (t 0)))
+
+(def- check-bviews-loop ((bvs (vec (map str str))) (buf-len i64) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let* ((bv (at bvs i))
+           (off (if (jhas bv "byteOffset") (jval->i64 (get bv "byteOffset")) 0))
+           (bl (if (jhas bv "byteLength") (jval->i64 (get bv "byteLength")) -1)))
+      (if (and (fx>= off 0) (fx>= bl 0) (fx<= (fx+ off bl) buf-len))
+        (check-bviews-loop bvs buf-len (fx+ i 1) n)
+        nil))))
+
+(def- check-accs-loop ((accs (vec (map str str))) (bvs (vec (map str str))) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let* ((ac (at accs i))
+           (bvi (if (jhas ac "bufferView") (jval->i64 (get ac "bufferView")) -1))
+           (ct (if (jhas ac "componentType") (jval->i64 (get ac "componentType")) 0))
+           (cnt (if (jhas ac "count") (jval->i64 (get ac "count")) -1))
+           (tname (if (and (jhas ac "type") (stringp (get ac "type"))) (jget ac "type") ""))
+           (nc (type-comps tname))
+           (cb (comp-bytes ct))
+           (aoff (if (jhas ac "byteOffset") (jval->i64 (get ac "byteOffset")) 0)))
+      (if (or (fx< bvi 0) (fx>= bvi (vec-len bvs)) (fx<= nc 0) (fx<= cb 0) (fx< cnt 0) (fx< aoff 0))
+        nil
+        (let* ((bv (at bvs bvi))
+               (bvl (if (jhas bv "byteLength") (jval->i64 (get bv "byteLength")) 0))
+               (need (fx* cnt (fx* nc cb))))
+          (if (fx<= (fx+ aoff need) bvl)
+            (check-accs-loop accs bvs (fx+ i 1) n)
+            nil))))))
+
+(def- check-idx-vals ((bdata str) (start i64) (cnt i64) (ct i64) (lim i64) (i i64)) -> bool
+  (if (fx>= i cnt)
+    t
+    (let ((v (cond
+               ((fx= ct 5121) (byte bdata (fx+ start i)))
+               ((fx= ct 5123) (rd-u16-le bdata (fx+ start (fx* i 2))))
+               ((fx= ct 5125) (rd-u32-le bdata (fx+ start (fx* i 4))))
+               (t -1))))
+      (if (and (fx>= v 0) (fx< v lim))
+        (check-idx-vals bdata start cnt ct lim (fx+ i 1))
+        nil))))
+
+(def- check-f32-finite ((bdata str) (start i64) (nfloats i64) (i i64)) -> bool
+  (cond
+    ((fx>= i nfloats) t)
+    ((bb/f64-finite-p (rd-f32-le bdata (fx+ start (fx* i 4))))
+     (check-f32-finite bdata start nfloats (fx+ i 1)))
+    (t nil)))
+
+(def- check-prims-loop ((prims (vec (map str str))) (accs (vec (map str str)))
+                        (bvs (vec (map str str))) (bdata str) (nmats i64) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let* ((pr (at prims i))
+           (attrs (if (jhas pr "attributes") (jget pr "attributes") (map)))
+           (pos-i (if (jhas attrs "POSITION") (jval->i64 (get attrs "POSITION")) -1))
+           (ok-mat (if (jhas pr "material")
+                     (let ((mi (jval->i64 (get pr "material")))) (and (fx>= mi 0) (fx< mi nmats)))
+                     t)))
+      (if (or (not ok-mat) (fx< pos-i 0) (fx>= pos-i (vec-len accs)))
+        nil
+        (let* ((pacc (at accs pos-i))
+               (pcnt (jval->i64 (get pacc "count")))
+               (pbv (at bvs (jval->i64 (get pacc "bufferView"))))
+               (poff (fx+ (if (jhas pbv "byteOffset") (jval->i64 (get pbv "byteOffset")) 0)
+                          (if (jhas pacc "byteOffset") (jval->i64 (get pacc "byteOffset")) 0)))
+               (ok-pos (check-f32-finite bdata poff (fx* pcnt 3) 0))
+               (ok-uv (if (jhas attrs "TEXCOORD_0")
+                        (let ((ui (jval->i64 (get attrs "TEXCOORD_0"))))
+                          (and (fx>= ui 0) (fx< ui (vec-len accs))
+                               (fx= (jval->i64 (get (at accs ui) "count")) pcnt)))
+                        t))
+               (ok-nrm (if (jhas attrs "NORMAL")
+                         (let ((ni (jval->i64 (get attrs "NORMAL"))))
+                           (and (fx>= ni 0) (fx< ni (vec-len accs))
+                                (fx= (jval->i64 (get (at accs ni) "count")) pcnt)))
+                         t))
+               (ok-idx (if (jhas pr "indices")
+                         (let* ((ii (jval->i64 (get pr "indices"))))
+                           (if (or (fx< ii 0) (fx>= ii (vec-len accs)))
+                             nil
+                             (let* ((iacc (at accs ii))
+                                    (ict (jval->i64 (get iacc "componentType")))
+                                    (icnt (jval->i64 (get iacc "count")))
+                                    (ibv (at bvs (jval->i64 (get iacc "bufferView"))))
+                                    (ioff (fx+ (if (jhas ibv "byteOffset") (jval->i64 (get ibv "byteOffset")) 0)
+                                               (if (jhas iacc "byteOffset") (jval->i64 (get iacc "byteOffset")) 0))))
+                               (check-idx-vals bdata ioff icnt ict pcnt 0))))
+                         t)))
+          (if (and ok-pos ok-uv ok-nrm ok-idx)
+            (check-prims-loop prims accs bvs bdata nmats (fx+ i 1) n)
+            nil))))))
+
+(def- check-meshes-loop ((meshes (vec (map str str))) (accs (vec (map str str)))
+                         (bvs (vec (map str str))) (bdata str) (nmats i64) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let* ((ms (at meshes i))
+           (prims (if (jhas ms "primitives") (jget ms "primitives") (vec))))
+      (if (check-prims-loop prims accs bvs bdata nmats 0 (vec-len prims))
+        (check-meshes-loop meshes accs bvs bdata nmats (fx+ i 1) n)
+        nil))))
+
+(def- check-glb-file ((path str)) -> bool (!fs-ro !try)
+  (let ((rd (read-glb path)))
+    (if (not (at rd 0))
+      nil
+      (let* ((pr (json/parse (at rd 1)))
+             (bin (at rd 2)))
+        (if (not (car pr))
+          nil
+          (let* ((doc (jraw (cdr pr))))
+            (if (not (mapp doc))
+              nil
+              (let* ((asset (if (jhas doc "asset") (jget doc "asset") (map)))
+                     (ver (if (and (jhas asset "version") (stringp (get asset "version"))) (jget asset "version") ""))
+                     (bvs (if (jhas doc "bufferViews") (jget doc "bufferViews") (vec)))
+                     (accs (if (jhas doc "accessors") (jget doc "accessors") (vec)))
+                     (meshes (if (jhas doc "meshes") (jget doc "meshes") (vec)))
+                     (mats (if (jhas doc "materials") (jget doc "materials") (vec)))
+                     (bufs (if (jhas doc "buffers") (jget doc "buffers") (vec)))
+                     (ok-buf (if (fx> (vec-len bufs) 0)
+                               (fx<= (jval->i64 (get (at bufs 0) "byteLength")) (len bin))
+                               t)))
+                (and (equal ver "2.0")
+                     ok-buf
+                     (check-bviews-loop bvs (len bin) 0 (vec-len bvs))
+                     (check-accs-loop accs bvs 0 (vec-len accs))
+                     (check-meshes-loop meshes accs bvs bin (vec-len mats) 0 (vec-len meshes)))))))))))
+
+;; --- Tiny GLB fixture builder ---
+
+(def- push-vec3-list ((sb !strbuf) (pts (list (tuple f64 f64 f64)))) -> !strbuf
+  (if (null pts)
+    sb
+    (let* ((p (car pts))
+           ((s1 !strbuf) (push-f32-le sb (at p 0)))
+           ((s2 !strbuf) (push-f32-le s1 (at p 1)))
+           ((s3 !strbuf) (push-f32-le s2 (at p 2))))
+      (push-vec3-list s3 (cdr pts)))))
+
+(def- push-u16-list ((sb !strbuf) (xs (list i64))) -> !strbuf
+  (if (null xs)
+    sb
+    (push-u16-list (push-u16-le sb (car xs)) (cdr xs))))
+
+(def- push-zero-f32s ((sb !strbuf) (cnt i64)) -> !strbuf
+  (if (fx<= cnt 0)
+    sb
+    (push-zero-f32s (push-f32-le sb 0.0) (fx- cnt 1))))
+
+(def- make-tiny-glb ((path str) (tscale f64) (with-tscale bool) (with-uv bool)) -> bool (!fs !try)
+  (let* ((pos (list (vec 0.5 2.0 -0.25) (vec 1.5 2.0 -0.25) (vec 0.5 2.0 -1.25)
+                    (vec 3.0 0.4 -0.6) (vec 3.0 1.4 -0.6) (vec 3.0 0.4 -1.6)))
+         (nrm (list (vec 0.0 1.0 0.0) (vec 0.0 1.0 0.0) (vec 0.0 1.0 0.0)
+                    (vec 1.0 0.0 0.0) (vec 1.0 0.0 0.0) (vec 1.0 0.0 0.0)))
+         (idx (list 0 2 1 3 4 5))
+         ((b0 !strbuf) (strbuf-new 256))
+         ((b1 !strbuf) (push-vec3-list b0 pos))
+         ((b2 !strbuf) (push-vec3-list b1 nrm))
+         ((b3 !strbuf) (push-u16-list b2 idx))
+         ((b4 !strbuf) (push-zeros b3 0))
+         ((b5 !strbuf) (if with-uv (push-zero-f32s b4 12) b4))
+         (bin (strbuf-to-str b5))
+         (mat-js (if with-tscale
+                   (cat "{\"name\":\"m\",\"pbrMetallicRoughness\":{\"baseColorFactor\":[1,1,1,1]},\"extras\":{\"bob_tscale\":" (bb/fmt-f64-json tscale) "}}")
+                   "{\"name\":\"m\",\"pbrMetallicRoughness\":{\"baseColorFactor\":[1,1,1,1]}}"))
+         (attrs-js (if with-uv
+                     "{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":3}"
+                     "{\"POSITION\":0,\"NORMAL\":1}"))
+         (bv-extra (if with-uv ",{\"buffer\":0,\"byteOffset\":156,\"byteLength\":48,\"target\":34962}" ""))
+         (acc-extra (if with-uv ",{\"bufferView\":3,\"componentType\":5126,\"count\":6,\"type\":\"VEC2\",\"min\":[0,0],\"max\":[0,0]}" ""))
+         (doc (cat "{\"asset\":{\"version\":\"2.0\",\"generator\":\"test\"},"
+                   "\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0,\"name\":\"p\"}],"
+                   "\"meshes\":[{\"name\":\"p\",\"primitives\":[{\"attributes\":" attrs-js ",\"indices\":2,\"material\":0}]}],"
+                   "\"materials\":[" mat-js "],"
+                   "\"buffers\":[{\"byteLength\":" (number-to-string (len bin)) "}],"
+                   "\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":72,\"target\":34962},"
+                   "{\"buffer\":0,\"byteOffset\":72,\"byteLength\":72,\"target\":34962},"
+                   "{\"buffer\":0,\"byteOffset\":144,\"byteLength\":12,\"target\":34963}" bv-extra "],"
+                   "\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":6,\"type\":\"VEC3\",\"min\":[0.5,0.4,-1.6],\"max\":[3.0,2.0,-0.25]},"
+                   "{\"bufferView\":1,\"componentType\":5126,\"count\":6,\"type\":\"VEC3\",\"min\":[0,0,0],\"max\":[1,1,0]},"
+                   "{\"bufferView\":2,\"componentType\":5123,\"count\":6,\"type\":\"SCALAR\",\"min\":[0],\"max\":[5]}" acc-extra "]}")))
+    (write-glb path doc bin)))
+
+(def- read-uvs-loop ((bdata str) (start i64) (cnt i64) (i i64) (acc (list (pair f64 f64)))) -> (vec (pair f64 f64))
+  (if (fx>= i cnt)
+    (bb/list-to-vec (reverse acc))
+    (let ((o (fx+ start (fx* i 8))))
+      (read-uvs-loop bdata start cnt (fx+ i 1) (cons (cons (rd-f32-le bdata o) (rd-f32-le bdata (fx+ o 4))) acc)))))
+
+(def- read-uvs-of-mesh ((doc (map str str)) (bdata str) (mesh-idx i64)) -> (vec (pair f64 f64))
+  (let* ((meshes (jget doc "meshes"))
+         (prims (jget (at meshes mesh-idx) "primitives"))
+         (attrs (jget (at prims 0) "attributes"))
+         (ui (jval->i64 (get attrs "TEXCOORD_0")))
+         (accs (jget doc "accessors"))
+         (uacc (at accs ui))
+         (bvs (jget doc "bufferViews"))
+         (bv (at bvs (jval->i64 (get uacc "bufferView"))))
+         (start (fx+ (if (jhas bv "byteOffset") (jval->i64 (get bv "byteOffset")) 0)
+                     (if (jhas uacc "byteOffset") (jval->i64 (get uacc "byteOffset")) 0)))
+         (cnt (jval->i64 (get uacc "count"))))
+    (read-uvs-loop bdata start cnt 0 nil)))
+
+(def- near-f ((a f64) (b f64) (tol f64)) -> bool
+  (let ((d (bb/f64-abs (f64- a b))))
+    (or (f64< d tol) (f64= d tol))))
+
+(def- uv-near-p ((uv (pair f64 f64)) (u f64) (v f64) (tol f64)) -> bool
+  (and (near-f (car uv) u tol) (near-f (cdr uv) v tol)))
+
+(def- check-case ((counts (pair i64 i64)) (label str) (ok bool)) -> (pair i64 i64) !io
+  (if ok
+    (let ((_ (write-stdout (cat "ok   " label "\n"))))
+      (cons (fx+ (car counts) 1) (cdr counts)))
+    (let ((_ (write-stdout (cat "FAIL " label "\n"))))
+      (cons (car counts) (fx+ (cdr counts) 1)))))
+
+(def- test-projection ((uv-bin str) (dir str) (c (pair i64 i64))) -> (pair i64 i64) (!io !exec !fs !fs-ro !try)
+  (let* ((src (sh/path-join dir "p1.glb"))
+         (dst (sh/path-join dir "p1_out.glb"))
+         (_w (make-tiny-glb src 1.0 nil nil))
+         (r (sh/exec-cmd (list uv-bin src dst) nil))
+         (rd (read-glb dst))
+         (pr (if (at rd 0) (json/parse (at rd 1)) (cons nil "bad")))
+         (ok (if (and (fx= (at r 0) 0) (car pr))
+               (let* ((doc (jraw (cdr pr)))
+                      (uvs (read-uvs-of-mesh doc (at rd 2) 0))
+                      (mat0 (jvec-at (jget doc "materials") 0)))
+                 (and (fx= (vec-len uvs) 6)
+                      (uv-near-p (vec-ref uvs 0) 0.5 -0.25 1.0e-7)
+                      (uv-near-p (vec-ref uvs 1) 1.5 -0.25 1.0e-7)
+                      (uv-near-p (vec-ref uvs 2) 0.5 -1.25 1.0e-7)
+                      (uv-near-p (vec-ref uvs 3) (f32-bits->f64 (f64->f32-bits 0.6)) (f32-bits->f64 (f64->f32-bits -0.4)) 1.0e-7)
+                      (uv-near-p (vec-ref uvs 4) (f32-bits->f64 (f64->f32-bits 0.6)) (f32-bits->f64 (f64->f32-bits -1.4)) 1.0e-7)
+                      (uv-near-p (vec-ref uvs 5) (f32-bits->f64 (f64->f32-bits 1.6)) (f32-bits->f64 (f64->f32-bits -0.4)) 1.0e-7)
+                      (not (jhas mat0 "doubleSided"))))
+               nil)))
+    (check-case c "test_projection_matches_renderer_axes" ok)))
+
+(def- test-tile-scale ((uv-bin str) (dir str) (c (pair i64 i64))) -> (pair i64 i64) (!io !exec !fs !fs-ro !try)
+  (let* ((src (sh/path-join dir "p2.glb"))
+         (dst (sh/path-join dir "p2_out.glb"))
+         (_w (make-tiny-glb src 0.5 t nil))
+         (r (sh/exec-cmd (list uv-bin src dst) nil))
+         (rd (read-glb dst))
+         (pr (if (at rd 0) (json/parse (at rd 1)) (cons nil "bad")))
+         (ok (if (and (fx= (at r 0) 0) (car pr))
+               (let ((uvs (read-uvs-of-mesh (jraw (cdr pr)) (at rd 2) 0)))
+                 (uv-near-p (vec-ref uvs 1) 3.0 -0.5 1.0e-7))
+               nil)))
+    (check-case c "test_tile_scale_from_material" ok)))
+
+(def- test-mm-script ((uv-bin str) (dir str) (c (pair i64 i64))) -> (pair i64 i64) (!io !exec !fs !fs-ro !try)
+  (let* ((src (sh/path-join dir "p3.glb"))
+         (dst (sh/path-join dir "p3_out.glb"))
+         (_w (make-tiny-glb src 0.5 t nil))
+         (rd0 (read-glb src))
+         (doc0 (at rd0 1))
+         (bin0 (at rd0 2))
+         (pat1 "\"scenes\":[{\"nodes\":[0]}]")
+         (pat2 "\"nodes\":[{\"mesh\":0,\"name\":\"p\"}]")
+         (s1 (bb/str-find doc0 pat1))
+         (s2 (bb/str-find doc0 pat2))
+         (patched (if (and (fx>= s1 0) (fx>= s2 0))
+                    (let* ((p1 (cat (sub doc0 0 s1) "\"scenes\":[{\"nodes\":[1]}]" (sub doc0 (fx+ s1 (len pat1)) (len doc0))))
+                           (q2 (bb/str-find p1 pat2)))
+                      (cat (sub p1 0 q2) "\"nodes\":[{\"mesh\":0,\"name\":\"p\"},{\"name\":\"units\",\"scale\":[0.001,0.001,0.001],\"children\":[0]}]" (sub p1 (fx+ q2 (len pat2)) (len p1))))
+                    doc0))
+         (_w2 (write-glb src patched bin0))
+         (r (sh/exec-cmd (list uv-bin src dst) nil))
+         (rd (read-glb dst))
+         (pr (if (at rd 0) (json/parse (at rd 1)) (cons nil "bad")))
+         (ok (if (and (fx= (at r 0) 0) (car pr))
+               (let ((uvs (read-uvs-of-mesh (jraw (cdr pr)) (at rd 2) 0)))
+                 (uv-near-p (vec-ref uvs 1) 3.0 -0.5 1.0e-5))
+               nil)))
+    (check-case c "test_tiles_of_a_script_in_millimetres" ok)))
+
+(def- check-node-uv ((doc (map str str)) (bdata str) (name str) (u0 f64) (v0 f64) (u3 f64) (v3 f64)) -> bool
+  (let* ((nodes (jget doc "nodes"))
+         (meshes (jget doc "meshes"))
+         (accs (jget doc "accessors"))
+         (bvs (jget doc "bufferViews")))
+    (find-node-uv nodes meshes accs bvs bdata name 0 (vec-len nodes) u0 v0 u3 v3)))
+
+(def- find-node-uv ((nodes (vec (map str str))) (meshes (vec (map str str)))
+                    (accs (vec (map str str))) (bvs (vec (map str str))) (bdata str)
+                    (name str) (i i64) (n i64) (u0 f64) (v0 f64) (u3 f64) (v3 f64)) -> bool
+  (if (fx>= i n)
+    nil
+    (let ((nd (at nodes i)))
+      (if (and (jhas nd "name") (equal (jget nd "name") name) (jhas nd "mesh"))
+        (let* ((mi (jval->i64 (get nd "mesh")))
+               (attrs (jget (jvec-at (jget (at meshes mi) "primitives") 0) "attributes"))
+               (pi (jval->i64 (get attrs "POSITION")))
+               (ni (jval->i64 (get attrs "NORMAL")))
+               (ui (jval->i64 (get attrs "TEXCOORD_0")))
+               (uacc (at accs ui))
+               (bv (at bvs (jval->i64 (get uacc "bufferView"))))
+               (st (fx+ (if (jhas bv "byteOffset") (jval->i64 (get bv "byteOffset")) 0)
+                        (if (jhas uacc "byteOffset") (jval->i64 (get uacc "byteOffset")) 0)))
+               (g0u (rd-f32-le bdata st))
+               (g0v (rd-f32-le bdata (fx+ st 4)))
+               (g3u (rd-f32-le bdata (fx+ st 24)))
+               (g3v (rd-f32-le bdata (fx+ st 28))))
+          (and (fx= pi 0) (fx= ni 1)
+               (near-f g0u u0 1.0e-5) (near-f g0v v0 1.0e-5)
+               (near-f g3u u3 1.0e-5) (near-f g3v v3 1.0e-5)))
+        (find-node-uv nodes meshes accs bvs bdata name (fx+ i 1) n u0 v0 u3 v3)))))
+
+(def- test-nodes-place ((uv-bin str) (dir str) (c (pair i64 i64))) -> (pair i64 i64) (!io !exec !fs !fs-ro !try)
+  (let* ((src (sh/path-join dir "p4.glb"))
+         (dst (sh/path-join dir "p4_out.glb"))
+         (_w (make-tiny-glb src 1.0 nil nil))
+         (rd0 (read-glb src))
+         (bin0 (at rd0 2))
+         (half "0.7071067811865476")
+         (nodes-js (cat "[{\"name\":\"group\",\"translation\":[10,0,0],\"children\":[1]},"
+                        "{\"name\":\"a\",\"mesh\":0,\"translation\":[0,0,-2]},"
+                        "{\"name\":\"b\",\"mesh\":0,\"matrix\":[0,0,-1,0,0,1,0,0,1,0,0,0,5,0,0,1]},"
+                        "{\"name\":\"c\",\"mesh\":0,\"rotation\":[0," half ",0," half "],\"translation\":[5,0,0]},"
+                        "{\"name\":\"d\",\"mesh\":0,\"scale\":[2,1,1]},"
+                        "{\"name\":\"e\",\"mesh\":0,\"translation\":[9,9,9],\"skin\":0}]"))
+         (doc (cat "{\"asset\":{\"version\":\"2.0\",\"generator\":\"test\"},"
+                   "\"scene\":0,\"scenes\":[{\"nodes\":[0,2,3,4,5]}],\"nodes\":" nodes-js ","
+                   "\"meshes\":[{\"name\":\"p\",\"primitives\":[{\"attributes\":{\"POSITION\":0,\"NORMAL\":1},\"indices\":2,\"material\":0}]}],"
+                   "\"materials\":[{\"name\":\"m\",\"pbrMetallicRoughness\":{\"baseColorFactor\":[1,1,1,1]}}],"
+                   "\"buffers\":[{\"byteLength\":" (number-to-string (len bin0)) "}],"
+                   "\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":72,\"target\":34962},"
+                   "{\"buffer\":0,\"byteOffset\":72,\"byteLength\":72,\"target\":34962},"
+                   "{\"buffer\":0,\"byteOffset\":144,\"byteLength\":12,\"target\":34963}],"
+                   "\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":6,\"type\":\"VEC3\",\"min\":[0.5,0.4,-1.6],\"max\":[3.0,2.0,-0.25]},"
+                   "{\"bufferView\":1,\"componentType\":5126,\"count\":6,\"type\":\"VEC3\",\"min\":[0,0,0],\"max\":[1,1,0]},"
+                   "{\"bufferView\":2,\"componentType\":5123,\"count\":6,\"type\":\"SCALAR\",\"min\":[0],\"max\":[5]}]}"))
+         (_w2 (write-glb src doc bin0))
+         (r (sh/exec-cmd (list uv-bin src dst) nil))
+         (rd (read-glb dst))
+         (pr (if (at rd 0) (json/parse (at rd 1)) (cons nil "bad")))
+         (ok (if (and (fx= (at r 0) 0) (car pr))
+               (let ((d1 (jraw (cdr pr)))
+                     (b1 (at rd 2)))
+                 (and (check-node-uv d1 b1 "a" 10.5 -2.25 2.6 -0.4)
+                      (check-node-uv d1 b1 "b" 4.75 -0.5 4.4 -0.4)
+                      (check-node-uv d1 b1 "c" 4.75 -0.5 4.4 -0.4)
+                      (check-node-uv d1 b1 "d" 1.0 -0.25 0.6 -0.4)
+                      (check-node-uv d1 b1 "e" 0.5 -0.25 0.6 -0.4)))
+               nil)))
+    (check-case c "test_nodes_place_the_projection" ok)))
+
+(def- test-double-sided ((uv-bin str) (dir str) (c (pair i64 i64))) -> (pair i64 i64) (!io !exec !fs !fs-ro !try)
+  (let* ((src (sh/path-join dir "p5.glb"))
+         (dst (sh/path-join dir "p5_out.glb"))
+         (_w (make-tiny-glb src 1.0 nil t))
+         (r (sh/exec-cmd (list uv-bin src dst "--double-sided") nil))
+         (rd (read-glb dst))
+         (pr (if (at rd 0) (json/parse (at rd 1)) (cons nil "bad")))
+         (ok (if (and (fx= (at r 0) 0) (car pr))
+               (let* ((doc (jraw (cdr pr)))
+                      (mat0 (jvec-at (jget doc "materials") 0))
+                      (uvs (read-uvs-of-mesh doc (at rd 2) 0)))
+                 (and (json/json-true-p (get mat0 "doubleSided"))
+                      (fx= (vec-len (jget doc "accessors")) 4)
+                      (fx= (vec-len uvs) 6)
+                      (uv-near-p (vec-ref uvs 0) 0.0 0.0 0.0)
+                      (uv-near-p (vec-ref uvs 5) 0.0 0.0 0.0)))
+               nil)))
+    (check-case c "test_double_sided_and_existing_uvs_kept" ok)))
+
+(def- test-camera-only ((uv-bin str) (dir str) (c (pair i64 i64))) -> (pair i64 i64) (!io !exec !fs !fs-ro !try)
+  (let* ((src (sh/path-join dir "p6.glb"))
+         (dst (sh/path-join dir "p6_out.glb"))
+         (cam-doc "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"camera\":0,\"translation\":[0,1,2]}],\"cameras\":[{\"type\":\"perspective\",\"perspective\":{\"yfov\":0.8,\"znear\":0.1}}]}")
+         (_w (write-glb src cam-doc ""))
+         (r (sh/exec-cmd (list uv-bin src dst) nil))
+         (rd (read-glb dst))
+         (p-want (json/parse cam-doc))
+         (p-got (if (at rd 0) (json/parse (at rd 1)) (cons nil "bad")))
+         (ok (and (fx= (at r 0) 0)
+                  (at rd 0)
+                  (fx= (len (at rd 2)) 0)
+                  (car p-want) (car p-got)
+                  (equal (json/stringify (jraw (cdr p-got))) (json/stringify (jraw (cdr p-want))))
+                  (check-glb-file dst))))
+    (check-case c "test_camera_only_scene_stays_json_only" ok)))
+
+(def- test-structural ((uv-bin str) (dir str) (c (pair i64 i64))) -> (pair i64 i64) (!io !exec !fs !fs-ro !try)
+  (let* ((src (sh/path-join dir "p7.glb"))
+         (dst (sh/path-join dir "p7_out.glb"))
+         (_w (make-tiny-glb src 2.0 t nil))
+         (r (sh/exec-cmd (list uv-bin src dst "--double-sided") nil))
+         (ok (and (fx= (at r 0) 0) (check-glb-file dst))))
+    (check-case c "test_output_passes_structural_check" ok)))
+
+(def- count-distinct-i64 ((xs (list i64)) (seen (map i64 bool)) (acc i64)) -> i64
+  (if (null xs)
+    acc
+    (let ((v (car xs)))
+      (if (not (null (get seen v)))
+        (count-distinct-i64 (cdr xs) seen acc)
+        (count-distinct-i64 (cdr xs) (put seen v t) (fx+ acc 1))))))
+
+(def- collect-mesh-attrs ((nodes (vec (map str str))) (meshes (vec (map str str)))
+                          (i i64) (n i64) (uvs (list i64)) (pos (list i64))) -> (pair (list i64) (list i64))
+  (if (fx>= i n)
+    (cons uvs pos)
+    (let ((nd (at nodes i)))
+      (if (jhas nd "mesh")
+        (let* ((mi (jval->i64 (get nd "mesh")))
+               (attrs (jget (jvec-at (jget (at meshes mi) "primitives") 0) "attributes"))
+               (ui (jval->i64 (get attrs "TEXCOORD_0")))
+               (pi (jval->i64 (get attrs "POSITION"))))
+          (collect-mesh-attrs nodes meshes (fx+ i 1) n (cons ui uvs) (cons pi pos)))
+        (collect-mesh-attrs nodes meshes (fx+ i 1) n uvs pos)))))
+
+(def- test-bob-glb ((uv-bin str) (dir str) (c (pair i64 i64))) -> (pair i64 i64) (!io !exec !fs !fs-ro !try)
+  (let ((bob (bin-bob)))
+    (if (fx= (len bob) 0)
+      (check-case c "test_bob_glb_if_binary_present" nil)
+      (let* ((pipe (sh/path-join dir "p8.pipe"))
+             (raw (sh/path-join dir "raw.glb"))
+             (dst (sh/path-join dir "p8_out.glb"))
+             (_w1 (try-write-raw pipe "p = box(1, 1, 1) | bevel(vertical, 0.1, segs=3) | mat(\"m\", tscale=0.25)\n"))
+             (r1 (sh/exec-cmd (list bob "eval" "--out" raw pipe) nil))
+             (u1 (sh/exec-cmd (list uv-bin raw dst) nil))
+             (rd1 (read-glb dst))
+             (pr1 (if (at rd1 0) (json/parse (at rd1 1)) (cons nil "bad")))
+             (ok1 (and (fx= (at r1 0) 0) (fx= (at u1 0) 0) (car pr1)
+                       (fx> (vec-len (read-uvs-of-mesh (jraw (cdr pr1)) (at rd1 2) 0)) 0)
+                       (check-glb-file dst)))
+             (_w2 (try-write-raw pipe "_p = box(1, 1, 1) | pivot(base)\ninst(_p, at=[(i, 0, 0) for i in range(3)])\ngroup(\"g\", [\"p_1\"], pivot=(1, 2, 3))\n"))
+             (r2 (sh/exec-cmd (list bob "eval" "--scene" "--out" raw pipe) nil))
+             (u2 (sh/exec-cmd (list uv-bin raw dst) nil))
+             (rd2 (read-glb dst))
+             (pr2 (if (at rd2 0) (json/parse (at rd2 1)) (cons nil "bad")))
+             (ok2 (if (and (fx= (at r2 0) 0) (fx= (at u2 0) 0) (car pr2))
+                    (let* ((doc2 (jraw (cdr pr2)))
+                           (nodes2 (jget doc2 "nodes"))
+                           (meshes2 (jget doc2 "meshes"))
+                           (got (collect-mesh-attrs nodes2 meshes2 0 (vec-len nodes2) nil nil)))
+                      (and (fx= (count-distinct-i64 (car got) (map) 0) 3)
+                           (fx= (count-distinct-i64 (cdr got) (map) 0) 1)
+                           (check-glb-file dst)))
+                    nil)))
+        (check-case c "test_bob_glb_if_binary_present" (and ok1 ok2))))))
+
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
+  (let* ((uv-bin (bin-uv))
+         (dir (make-tmp))
+         (c0 (cons 0 0))
+         (c1 (test-projection uv-bin dir c0))
+         (c2 (test-tile-scale uv-bin dir c1))
+         (c3 (test-mm-script uv-bin dir c2))
+         (c4 (test-nodes-place uv-bin dir c3))
+         (c5 (test-double-sided uv-bin dir c4))
+         (c6 (test-camera-only uv-bin dir c5))
+         (c7 (test-structural uv-bin dir c6))
+         (c8 (test-bob-glb uv-bin dir c7))
+         (_ (sh/rm-rf dir))
+         (pass (car c8))
+         (fail (cdr c8))
+         (_p (write-stdout (cat "test_glb_uv: " (number-to-string pass) "/"
+                                (number-to-string (fx+ pass fail)) " passed, "
+                                (number-to-string fail) " failed\n"))))
+    (if (fx= fail 0) 0 1)))

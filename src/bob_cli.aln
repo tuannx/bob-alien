@@ -1,0 +1,2454 @@
+;;; bob_cli.aln -- Command-line driver for bob-alien matching Bob v1.3 cli.rt.
+;;; Declares (!io !fs !fs-ro !try) at the outer boundary; all core modules remain pure --caps none.
+
+(module bob_cli
+  (export run-cli)
+
+  (import bob_base :as bb)
+  (import bob_math :as bm)
+  (import bob_codec :as bcd)
+  (import bob_mesh :as bms)
+  (import bob_export_core :as bex)
+  (import bob_spec_data :as sp)
+  (import bob_lang_eval :as ev)
+  (import bob_read :as rd)
+  (import bob_files :as fl)
+  (import bob_rig :as rig)
+  (import bob_uv :as buv)
+  (import bob_render_bvh :as rb)
+  (import bob_render :as br)
+  (import bob_render_draw :as brd)
+
+  ;; --------------------------------------------------------------------------
+  ;; CLI options and argument parser (cli.rt::Opts, parse_opts)
+  ;; --------------------------------------------------------------------------
+
+  (struct DxOpts
+    (assert-wt bool)
+    (strict-rollback bool)
+    (has-min-clear bool)
+    (min-clear f64)
+    (has-perturb bool)
+    (perturb-eps f64)
+    (step-mode str))
+
+  (def- default-dxopts () -> DxOpts
+    (make-dxopts nil nil nil 0.0 nil 0.0 "faceted"))
+
+  (struct Opts
+    (json bool)
+    (full bool)
+    (quiet bool)
+    (scene bool)
+    (strict bool)
+    (visibility bool)
+    (preview bool)
+    (fast bool)
+    (format str)
+    (outs (vec str))
+    (renders (vec str))
+    (scripts (vec str))
+    (sets (vec str))
+    (variants (vec str))
+    (out-dir str)
+    (exts (vec str))
+    (from-unit str)
+    (to-unit str)
+    (spp i64)
+    (size-w i64)
+    (size-h i64)
+    (frames i64)
+    (fps i64)
+    (dx DxOpts))
+
+  (def- default-opts () -> Opts
+    (make-opts nil nil nil nil t nil nil nil "" (vec) (vec) (vec) (vec) (vec) "" (vec) "" "" 0 0 0 0 0 (default-dxopts)))
+
+  (def- write-stderr ((s str)) -> i64 !io
+    (sys-fd-write-bytes 2 s 0 (len s)))
+
+  (def- complain ((msg str)) -> i64 !io
+    (write-stderr (cat "error: " msg "\n")))
+
+  (def- complain-warn ((msg str)) -> i64 !io
+    (write-stderr (cat "warning: " msg "\n")))
+
+  (def- read-stdin-loop ((acc (list str))) -> str !io
+    (let* ((chunk (sys-fd-read-bytes 0 65536))
+           (n (u8-vec-len chunk)))
+      (if (fx<= n 0)
+        (concat-strs (reverse acc) (strbuf-new 256))
+        (read-stdin-loop (cons (bytes-from-tvec chunk 0 n) acc)))))
+
+  (def- concat-strs ((xs (list str)) (sb !strbuf)) -> str
+    (if (null xs)
+      (strbuf-to-str sb)
+      (concat-strs (cdr xs) (strbuf-push-str! sb (car xs)))))
+
+  (def- usage-text () -> str
+    (let* ((cli (sp/spec-text "cli"))
+           (idx (bb/str-find-from cli "\n " 0))
+           (end (if (fx< idx 0) (len cli) idx))
+           (body (if (fx> end 4) (sub cli 4 end) "")))
+      (cat "bob: 3D modeling and path tracing from a script; `bob spec` gives the language." body "\n")))
+
+  (def- version-text () -> str
+    "bob 1.3.1\nhttps://github.com/Bndrwe/bob\n")
+
+  (def- copy-str-fill ((dst (!vec str)) (src (vec str)) (i i64) (n i64)) -> (!vec str)
+    (if (fx>= i n) dst (copy-str-fill (vec-set dst i (vec-ref src i)) src (fx+ i 1) n)))
+
+  (def- append-str ((xs (vec str)) (s str)) -> (vec str)
+    (if (fx< (vec-len xs) -1)
+      (append-str xs s)
+      (let* ((n (vec-len xs))
+             ((out (!vec str)) (vec-make (fx+ n 1) s)))
+        (copy-str-fill out xs 0 n))))
+
+  (def- has-str ((xs (vec str)) (s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) nil)
+      ((equal (vec-ref xs i) s) t)
+      (t (has-str xs s (fx+ i 1) n))))
+
+  (def- append-str-once ((xs (vec str)) (s str)) -> (vec str)
+    (cond
+      ((fx< (vec-len xs) -1) (append-str-once xs s))
+      ((has-str xs s 0 (vec-len xs)) xs)
+      (t (append-str xs s))))
+
+  ;; Non-inlined Opts setters (Opts has 24 fields; avoids inlined struct copies in parse-opts-loop).
+  (def- opts-set-bool ((o Opts) (k i64) (v bool)) -> Opts
+    (if (fx< k -1)
+      (opts-set-bool o 0 v)
+      (make-opts
+        (if (or (fx= k 0) (fx= k 1)) v (opts-json o))
+        (if (fx= k 1) v (opts-full o))
+        (if (fx= k 2) v (opts-quiet o))
+        (if (fx= k 3) v (opts-scene o))
+        (if (fx= k 4) v (opts-strict o))
+        (if (fx= k 5) v (opts-visibility o))
+        (if (fx= k 6) v (opts-preview o))
+        (if (fx= k 7) v (opts-fast o))
+        (opts-format o) (opts-outs o) (opts-renders o) (opts-scripts o)
+        (opts-sets o) (opts-variants o) (opts-out-dir o) (opts-exts o)
+        (opts-from-unit o) (opts-to-unit o) (opts-spp o) (opts-size-w o)
+        (opts-size-h o) (opts-frames o) (opts-fps o) (opts-dx o))))
+
+  (def- opts-set-str ((o Opts) (k i64) (v str)) -> Opts
+    (if (fx< k -1)
+      (opts-set-str o 0 v)
+      (make-opts
+        (opts-json o) (opts-full o) (opts-quiet o) (opts-scene o)
+        (opts-strict o) (opts-visibility o) (opts-preview o) (opts-fast o)
+        (if (fx= k 0) v (opts-format o))
+        (opts-outs o) (opts-renders o) (opts-scripts o)
+        (opts-sets o) (opts-variants o)
+        (if (fx= k 1) v (opts-out-dir o))
+        (opts-exts o)
+        (if (fx= k 2) v (opts-from-unit o))
+        (if (fx= k 3) v (opts-to-unit o))
+        (opts-spp o) (opts-size-w o) (opts-size-h o) (opts-frames o) (opts-fps o) (opts-dx o))))
+
+  (def- opts-push-vec ((o Opts) (k i64) (v str) (once bool)) -> Opts
+    (if (fx< k -1)
+      (opts-push-vec o 0 v once)
+      (make-opts
+        (opts-json o) (opts-full o) (opts-quiet o) (opts-scene o)
+        (opts-strict o) (opts-visibility o) (opts-preview o) (opts-fast o) (opts-format o)
+        (if (fx= k 0) (if once (append-str-once (opts-outs o) v) (append-str (opts-outs o) v)) (opts-outs o))
+        (if (fx= k 1) (if once (append-str-once (opts-renders o) v) (append-str (opts-renders o) v)) (opts-renders o))
+        (if (fx= k 2) (append-str (opts-scripts o) v) (opts-scripts o))
+        (if (fx= k 3) (append-str (opts-sets o) v) (opts-sets o))
+        (if (fx= k 4) (append-str (opts-variants o) v) (opts-variants o))
+        (opts-out-dir o)
+        (if (fx= k 5) (append-str-once (opts-exts o) v) (opts-exts o))
+        (opts-from-unit o) (opts-to-unit o) (opts-spp o) (opts-size-w o)
+        (opts-size-h o) (opts-frames o) (opts-fps o) (opts-dx o))))
+
+  (def- opts-set-num ((o Opts) (k i64) (v1 i64) (v2 i64)) -> Opts
+    (if (fx< k -1)
+      (opts-set-num o 0 v1 v2)
+      (make-opts
+        (opts-json o) (opts-full o) (opts-quiet o) (opts-scene o)
+        (opts-strict o) (opts-visibility o) (opts-preview o) (opts-fast o) (opts-format o)
+        (opts-outs o) (opts-renders o) (opts-scripts o) (opts-sets o)
+        (opts-variants o) (opts-out-dir o) (opts-exts o) (opts-from-unit o) (opts-to-unit o)
+        (if (fx= k 0) v1 (opts-spp o))
+        (if (fx= k 3) v1 (opts-size-w o))
+        (if (fx= k 3) v2 (opts-size-h o))
+        (if (fx= k 1) v1 (opts-frames o))
+        (if (fx= k 2) v1 (opts-fps o))
+        (opts-dx o))))
+
+  (def- opts-set-dx ((o Opts) (d DxOpts)) -> Opts
+    (if (fx< (opts-spp o) -1)
+      (opts-set-dx o d)
+      (make-opts
+        (opts-json o) (opts-full o) (opts-quiet o) (opts-scene o)
+        (opts-strict o) (opts-visibility o) (opts-preview o) (opts-fast o) (opts-format o)
+        (opts-outs o) (opts-renders o) (opts-scripts o) (opts-sets o)
+        (opts-variants o) (opts-out-dir o) (opts-exts o) (opts-from-unit o) (opts-to-unit o)
+        (opts-spp o) (opts-size-w o) (opts-size-h o) (opts-frames o) (opts-fps o) d)))
+
+  (def- list-str-vec ((xs (list str)) (acc (list str))) -> (vec str)
+    (if (null xs) (bb/list-to-vec (reverse acc)) (list-str-vec (cdr xs) (cons (car xs) acc))))
+
+  (def- is-render-ext ((ext str)) -> bool
+    (or (equal ext "png") (equal ext "gif") (equal ext "y4m")))
+
+  (def- is-bad-render-ext ((ext str)) -> bool
+    (or (equal ext "jpg") (equal ext "jpeg") (equal ext "webp") (equal ext "exr")
+        (equal ext "hdr") (equal ext "tif") (equal ext "tiff") (equal ext "bmp")
+        (equal ext "avif") (equal ext "mp4") (equal ext "mov") (equal ext "webm")
+        (equal ext "mkv") (equal ext "avi")))
+
+  (def- is-readable-ext ((ext str)) -> bool
+    (or (equal ext "stl") (equal ext "obj") (equal ext "ply") (equal ext "off")
+        (equal ext "3mf") (equal ext "glb") (equal ext "gltf")))
+
+  (def- is-single-mesh-ext ((ext str)) -> bool
+    (or (equal ext "stl") (equal ext "obj") (equal ext "ply") (equal ext "off")))
+
+  (def- valid-format-p ((fmt str)) -> bool
+    (fx<= (fl/format-index-of fmt) 14))
+
+  (def- parse-uint-loop ((s str) (i i64) (n i64) (acc i64)) -> (bb/Opt i64)
+    (if (fx>= i n)
+      (bb/Some acc)
+      (let ((c (byte s i)))
+        (if (and (fx>= c 48) (fx<= c 57))
+          (parse-uint-loop s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)))
+          (bb/None)))))
+
+  (def- parse-uint ((s str)) -> (bb/Opt i64)
+    (let ((n (len s)))
+      (if (fx= n 0) (bb/None) (parse-uint-loop s 0 n 0))))
+
+  (def- parse-size ((s str)) -> (bb/Opt (pair i64 i64))
+    (let ((at (bb/str-find-from s "x" 0)))
+      (cond
+        ((fx< at 0)
+         (match (parse-uint s)
+           ((bb/Some w) (bb/Some (cons w w)))
+           (bb/None (bb/None))))
+        ((fx>= (bb/str-find-from s "x" (fx+ at 1)) 0) (bb/None))
+        (t
+         (match (parse-uint (sub s 0 at))
+           (bb/None (bb/None))
+           ((bb/Some w)
+            (match (parse-uint (sub s (fx+ at 1) (len s)))
+              (bb/None (bb/None))
+              ((bb/Some h) (bb/Some (cons w h))))))))))
+
+  (def- parse-opts-loop ((args (vec str)) (i i64) (n i64) (o Opts)) -> (bb/Res Opts str)
+    (if (fx>= i n)
+      (bb/Ok o)
+      (let ((a (vec-ref args i)))
+        (cond
+          ((equal a "--json") (parse-opts-loop args (fx+ i 1) n (opts-set-bool o 0 t)))
+          ((equal a "--full") (parse-opts-loop args (fx+ i 1) n (opts-set-bool o 1 t)))
+          ((equal a "--preview") (parse-opts-loop args (fx+ i 1) n (opts-set-bool o 6 t)))
+          ((equal a "--fast") (parse-opts-loop args (fx+ i 1) n (opts-set-bool o 7 t)))
+          ((or (equal a "--quiet") (equal a "-q")) (parse-opts-loop args (fx+ i 1) n (opts-set-bool o 2 t)))
+          ((equal a "--scene") (parse-opts-loop args (fx+ i 1) n (opts-set-bool o 3 t)))
+          ((equal a "--visibility") (parse-opts-loop args (fx+ i 1) n (opts-set-bool o 5 t)))
+          ((equal a "--strict") (parse-opts-loop args (fx+ i 1) n (opts-set-bool o 4 t)))
+          ((equal a "--no-strict") (parse-opts-loop args (fx+ i 1) n (opts-set-bool o 4 nil)))
+          ((or (equal a "--out") (equal a "-o") (equal a "--draw"))
+           (if (fx>= (fx+ i 1) n)
+             (bb/Err (cat a " needs a value"))
+             (let* ((v (vec-ref args (fx+ i 1)))
+                    (ext (bb/str-ext-lower v)))
+               (if (is-render-ext ext)
+                 (parse-opts-loop args (fx+ i 2) n (opts-push-vec o 1 v t))
+                 (parse-opts-loop args (fx+ i 2) n (opts-push-vec o 0 v nil))))))
+          ((equal a "--render")
+           (if (fx>= (fx+ i 1) n)
+             (bb/Err "--render needs a value")
+             (let* ((v (vec-ref args (fx+ i 1)))
+                    (ext (bb/str-ext-lower v)))
+               (if (is-bad-render-ext ext)
+                 (bb/Err (cat "--render writes .png, .gif or .y4m (for a video: ffmpeg -i f.y4m f.mp4), not " v))
+                 (parse-opts-loop args (fx+ i 2) n (opts-push-vec o 1 v t))))))
+          ((equal a "--format")
+           (if (fx>= (fx+ i 1) n)
+             (bb/Err "--format needs a value")
+             (let ((fv (bb/str-lower (vec-ref args (fx+ i 1)))))
+               (if (not (valid-format-p fv))
+                 (bb/Err (cat "--format expects one of stl obj glb 3mf step stp ply off amf dae x3d wrl usda usdz svg, not '" fv "'"))
+                 (parse-opts-loop args (fx+ i 2) n (opts-set-str o 0 fv))))))
+          ((equal a "--set")
+           (if (fx>= (fx+ i 1) n)
+             (bb/Err "--set needs a value")
+             (parse-opts-loop args (fx+ i 2) n (opts-push-vec o 3 (vec-ref args (fx+ i 1)) nil))))
+          ((equal a "--variant")
+           (if (fx>= (fx+ i 1) n)
+             (bb/Err "--variant needs a value")
+             (parse-opts-loop args (fx+ i 2) n (opts-push-vec o 4 (vec-ref args (fx+ i 1)) nil))))
+          ((equal a "--ext")
+           (if (fx>= (fx+ i 1) n)
+             (bb/Err "--ext needs a value")
+             (let* ((ev0 (vec-ref args (fx+ i 1)))
+                    (ev1 (if (bb/str-starts-with ev0 ".") (sub ev0 1 (len ev0)) ev0)))
+               (parse-opts-loop args (fx+ i 2) n (opts-push-vec o 5 (bb/str-lower ev1) t)))))
+          ((equal a "--out-dir")
+           (if (fx>= (fx+ i 1) n)
+             (bb/Err "--out-dir needs a value")
+             (parse-opts-loop args (fx+ i 2) n (opts-set-str o 1 (vec-ref args (fx+ i 1))))))
+          ((equal a "--from")
+           (if (fx>= (fx+ i 1) n)
+             (bb/Err "--from needs a value")
+             (parse-opts-loop args (fx+ i 2) n (opts-set-str o 2 (vec-ref args (fx+ i 1))))))
+          ((equal a "--to")
+           (if (fx>= (fx+ i 1) n)
+             (bb/Err "--to needs a value")
+             (parse-opts-loop args (fx+ i 2) n (opts-set-str o 3 (vec-ref args (fx+ i 1))))))
+          ((or (equal a "--spp") (equal a "--frames") (equal a "--fps"))
+           (if (fx>= (fx+ i 1) n)
+             (bb/Err (cat a " needs a value"))
+             (match (parse-uint (vec-ref args (fx+ i 1)))
+               (bb/None (bb/Err (cat a " needs a number")))
+               ((bb/Some nv)
+                (cond
+                  ((equal a "--spp") (parse-opts-loop args (fx+ i 2) n (opts-set-num o 0 nv 0)))
+                  ((fx= nv 0) (bb/Err (cat a " must be at least 1")))
+                  ((equal a "--frames") (parse-opts-loop args (fx+ i 2) n (opts-set-num o 1 nv 0)))
+                  (t (parse-opts-loop args (fx+ i 2) n (opts-set-num o 2 nv 0))))))))
+          ((equal a "--size")
+           (if (fx>= (fx+ i 1) n)
+             (bb/Err "--size needs a value")
+             (match (parse-size (vec-ref args (fx+ i 1)))
+               (bb/None (bb/Err "bad --size"))
+               ((bb/Some wh)
+                (parse-opts-loop args (fx+ i 2) n (opts-set-num o 3 (car wh) (cdr wh)))))))
+          ((equal a "--assert-watertight")
+           (let ((d (opts-dx o)))
+             (parse-opts-loop args (fx+ i 1) n
+               (opts-set-dx o (make-dxopts t (dxopts-strict-rollback d) (dxopts-has-min-clear d) (dxopts-min-clear d) (dxopts-has-perturb d) (dxopts-perturb-eps d) (dxopts-step-mode d))))))
+          ((equal a "--strict-rollback")
+           (let ((d (opts-dx o)))
+             (parse-opts-loop args (fx+ i 1) n
+               (opts-set-dx o (make-dxopts (dxopts-assert-wt d) t (dxopts-has-min-clear d) (dxopts-min-clear d) (dxopts-has-perturb d) (dxopts-perturb-eps d) (dxopts-step-mode d))))))
+          ((equal a "--min-clearance")
+           (if (fx>= (fx+ i 1) n)
+             (bb/Err "--min-clearance needs a value")
+             (match (bb/parse-f64 (vec-ref args (fx+ i 1)))
+               (bb/None (bb/Err "--min-clearance needs a number"))
+               ((bb/Some v)
+                (if (or (not (bb/f64-finite-p v)) (f64< v 0.0))
+                  (bb/Err "--min-clearance must be >= 0")
+                  (let ((d (opts-dx o)))
+                    (parse-opts-loop args (fx+ i 2) n
+                      (opts-set-dx o (make-dxopts (dxopts-assert-wt d) (dxopts-strict-rollback d) t v (dxopts-has-perturb d) (dxopts-perturb-eps d) (dxopts-step-mode d))))))))))
+          ((equal a "--perturb-eps")
+           (if (fx>= (fx+ i 1) n)
+             (bb/Err "--perturb-eps needs a value")
+             (match (bb/parse-f64 (vec-ref args (fx+ i 1)))
+               (bb/None (bb/Err "--perturb-eps needs a number"))
+               ((bb/Some v)
+                (if (or (not (bb/f64-finite-p v)) (bm/f64<= v 0.0) (f64> v 0.5))
+                  (bb/Err "--perturb-eps must be in (0, 0.5]")
+                  (let ((d (opts-dx o)))
+                    (parse-opts-loop args (fx+ i 2) n
+                      (opts-set-dx o (make-dxopts (dxopts-assert-wt d) (dxopts-strict-rollback d) (dxopts-has-min-clear d) (dxopts-min-clear d) t v (dxopts-step-mode d))))))))))
+          ((equal a "--step-mode")
+           (if (fx>= (fx+ i 1) n)
+             (bb/Err "--step-mode needs a value")
+             (let ((mv (bb/str-lower (vec-ref args (fx+ i 1)))))
+               (if (not (or (equal mv "auto") (equal mv "analytic") (equal mv "faceted")))
+                 (bb/Err (cat "--step-mode expects auto, analytic or faceted, not '" mv "'"))
+                 (let ((d (opts-dx o)))
+                   (parse-opts-loop args (fx+ i 2) n
+                     (opts-set-dx o (make-dxopts (dxopts-assert-wt d) (dxopts-strict-rollback d) (dxopts-has-min-clear d) (dxopts-min-clear d) (dxopts-has-perturb d) (dxopts-perturb-eps d) mv))))))))
+          ((bb/str-starts-with a "--")
+           (bb/Err (cat "unknown option " a)))
+          (t
+           (parse-opts-loop args (fx+ i 1) n (opts-push-vec o 2 a nil)))))))
+
+  ;; --------------------------------------------------------------------------
+  ;; Path and file I/O helpers
+  ;; --------------------------------------------------------------------------
+
+  (def- last-slash ((s str) (i i64)) -> i64
+    (cond
+      ((fx< i 0) -1)
+      ((fx= (byte s i) 47) i)
+      (t (last-slash s (fx- i 1)))))
+
+  (def- path-dir ((path str)) -> str
+    (let ((sl (last-slash path (fx- (len path) 1))))
+      (if (fx< sl 0) "" (sub path 0 (fx+ sl 1)))))
+
+  (def- path-stem ((path str)) -> str
+    (let* ((n (len path))
+           (slash (last-slash path (fx- n 1)))
+           (base (if (fx< slash 0) path (sub path (fx+ slash 1) n)))
+           (dot (bb/str-last-dot base)))
+      (if (fx<= dot 0) base (sub base 0 dot))))
+
+  (def- numbered-path ((path str) (k i64)) -> str
+    (let* ((n (len path))
+           (sl (last-slash path (fx- n 1)))
+           (dot (bb/str-last-dot path))
+           (cut (if (and (fx> dot sl) (fx> dot 0)) dot n))
+           (d (number-to-string (fx+ k 10000)))
+           (pad (sub d 1 5)))
+      (cat (sub path 0 cut) "_" pad (sub path cut n))))
+
+  (def- try-read-file ((path str)) -> (bb/Res str str) (!fs-ro !try)
+    (let ((tr (xa-try (lambda () -> str (read-file path)))))
+      (if (eq (at tr 0) 'ok)
+        (bb/Ok (at tr 1))
+        (bb/Err (cat "cannot read " path)))))
+
+  (def- try-write-bytes ((path str) (data str)) -> (bb/Res bool str) (!fs !try)
+    (let ((tr (xa-try (lambda () -> bool (bytes-write-file data path 420)))))
+      (if (eq (at tr 0) 'ok)
+        (if (at tr 1) (bb/Ok t) (bb/Err (cat "cannot write " path)))
+        (bb/Err (cat "cannot write " path)))))
+
+  (def- maybe-mkdir ((dir str)) -> i64 !fs
+    (if (fx= (len dir) 0)
+      0
+      (let ((_ (sys-mkdir dir))) 0)))
+
+  ;; --------------------------------------------------------------------------
+  ;; Mesh & image loading (cli.rt::load_file, load_gltf, load_images)
+  ;; --------------------------------------------------------------------------
+
+  (def- bad-sidecar-uri ((name str)) -> bool
+    (or (bb/str-starts-with name "/")
+        (fx>= (bb/str-find-from name ".." 0) 0)
+        (fx>= (bb/str-find-from name "\\" 0) 0)
+        (fx>= (bb/str-find-from name ":" 0) 0)))
+
+  (def- load-gltf-buffers ((dir str) (files (vec (pair str u8-vec))) (i i64) (n i64)
+                           (acc (list (pair str u8-vec)))) -> (bb/Res (vec (pair str u8-vec)) str) (!fs-ro !try)
+    (if (fx>= i n)
+      (bb/Ok (bb/list-to-vec (reverse acc)))
+      (let* ((entry (vec-ref files i))
+             (nm (car entry)))
+        (cond
+          ((fx= (len nm) 0)
+           (load-gltf-buffers dir files (fx+ i 1) n (cons entry acc)))
+          ((bad-sidecar-uri nm)
+           (bb/Err (cat ": its data is not beside it: " nm)))
+          (t
+           (match (try-read-file (cat dir nm))
+             ((bb/Err e) (bb/Err (cat ": " e)))
+             ((bb/Ok raw)
+              (load-gltf-buffers dir files (fx+ i 1) n (cons (cons nm (bb/str->u8-vec raw)) acc)))))))))
+
+  (def- finish-parts-vec ((ps (&vec (pair str bms/Mesh))) (i i64) (n i64)
+                          (acc (list (pair str bms/Mesh)))) -> (bb/Res (vec (pair str bms/Mesh)) str)
+    (if (fx>= i n)
+      (bb/Ok (bb/list-to-vec (reverse acc)))
+      (let ((e (vec-ref ps i)))
+        (match (rd/finish-mesh (cdr e) 0.0)
+          ((bb/Err err) (bb/Err err))
+          ((bb/Ok m1) (finish-parts-vec ps (fx+ i 1) n (cons (cons (car e) m1) acc)))))))
+
+  (def- load-gltf-file ((path str) (data u8-vec)) -> (bb/Res ev/LoadedAsset str) (!fs-ro !try)
+    (if (fx< (len path) -1)
+      (load-gltf-file path data)
+      (let* ((gt (rd/gltf-text data))
+             (json (at gt 0)) (bin (at gt 1))
+             (bf (rd/gltf-buffers json))
+             (files0 (at bf 0)) (why0 (at bf 1)))
+        (if (fx> (len why0) 0)
+          (bb/Err (cat path why0))
+          (match (load-gltf-buffers (path-dir path) files0 0 (vec-len files0) nil)
+            ((bb/Err e) (bb/Err (cat path e)))
+            ((bb/Ok files)
+             (let* ((ld0 (rd/loaded-with-unit (rd/loaded-new path (u8-vec-len data)) "m"))
+                    (ld1 (rd/read-gltf json files bin ld0)))
+               (cond
+                 ((fx> (len (rd/loaded-why ld1)) 0) (bb/Err (cat path (rd/loaded-why ld1))))
+                 ((or (rd/loaded-bad ld1) (fx= (vec-len (rd/loaded-parts ld1)) 0))
+                  (bb/Err (cat path ": the file is empty, broken or cut short")))
+                 (t
+                  (match (finish-parts-vec (rd/loaded-parts ld1) 0 (vec-len (rd/loaded-parts ld1)) nil)
+                    ((bb/Err e) (bb/Err (cat path e)))
+                    ((bb/Ok ps) (bb/Ok (ev/make-loadedasset path "m" ps (vec))))))))))))))
+
+  (def- load-mesh-file ((path str)) -> (bb/Res ev/LoadedAsset str) (!fs-ro !try)
+    (if (fx< (len path) -1)
+      (load-mesh-file path)
+      (let ((ext (bb/str-ext-lower path)))
+        (if (not (is-readable-ext ext))
+          (bb/Err (cat "unsupported mesh format: " path))
+          (match (try-read-file path)
+            ((bb/Err e) (bb/Err e))
+            ((bb/Ok raw)
+             (let ((data (bb/str->u8-vec raw))
+                   (stem (path-stem path)))
+               (cond
+                 ((equal ext "obj")
+                  (match (rd/read-obj data)
+                    ((bb/Err e) (bb/Err (cat path e)))
+                    ((bb/Ok mu)
+                     (bb/Ok (ev/make-loadedasset path "" (vec (cons stem (at mu 0))) (vec (at mu 1)))))))
+                 ((equal ext "gltf") (load-gltf-file path data))
+                 (t
+                  (match (rd/read-mesh-bytes path data)
+                    ((bb/Err e) (bb/Err e))
+                    ((bb/Ok ld)
+                     (bb/Ok (ev/make-loadedasset path (rd/loaded-unit ld) (rd/loaded-parts ld) (vec))))))))))))))
+
+  (data LoadedImg
+    (LI-Png (im bcd/PngImg))
+    (LI-Hdr (im bcd/HdrImg)))
+
+  (def- loadedimg-to-teximg ((im LoadedImg)) -> rb/TextureImg
+    (match im
+      ((LI-Png p) (rb/make-textureimg-png p))
+      ((LI-Hdr h) (rb/make-textureimg-hdr h))))
+
+  (def- loadedimg-to-uvimg ((im LoadedImg)) -> buv/Img
+    (match im
+      ((LI-Png p) (buv/make-img-png p))
+      ((LI-Hdr h) (buv/make-img-hdr h))))
+
+  (def- load-one-image ((path str) (srgb bool)) -> (bb/Res LoadedImg str) (!fs-ro !try)
+    (match (try-read-file path)
+      ((bb/Err e) (bb/Err (cat "can't read the picture " path ": " e)))
+      ((bb/Ok raw)
+       (let* ((bs (bb/str->u8-vec raw))
+              (is-png (and (fx>= (u8-vec-len bs) 4)
+                           (fx= (u8-vec-ref bs 0) 137) (fx= (u8-vec-ref bs 1) 80)
+                           (fx= (u8-vec-ref bs 2) 78) (fx= (u8-vec-ref bs 3) 71))))
+         (if is-png
+           (match (rd/decode-png-compact bs srgb)
+             ((bb/Some im) (bb/Ok (LI-Png im)))
+             (bb/None (bb/Err (cat "can't read the picture " path ": not a whole Radiance .hdr or PNG of 8 or 16 bits"))))
+           (match (rd/decode-hdr-compact bs)
+             ((bb/Some im) (bb/Ok (LI-Hdr im)))
+             (bb/None (bb/Err (cat "can't read the picture " path ": not a whole Radiance .hdr or PNG of 8 or 16 bits")))))))))
+
+  (def- mat-uses-color-tex ((m bms/Material) (idx1 i64)) -> bool
+    (fx= (vec-ref (bms/material-ti m) 0) idx1))
+
+  (def- scene-uses-color-tex ((ps (&vec (pair str bms/Mesh))) (gm bms/Material) (idx1 i64) (i i64) (n i64)) -> bool
+    (cond
+      ((mat-uses-color-tex gm idx1) t)
+      ((fx>= i n) nil)
+      ((mat-uses-color-tex (bms/mesh-mat (cdr (vec-ref ps i))) idx1) t)
+      (t (scene-uses-color-tex ps gm idx1 (fx+ i 1) n))))
+
+  (def- load-scene-tex-imgs ((paths (vec str)) (ps (vec (pair str bms/Mesh))) (gm bms/Material)
+                             (i i64) (n i64) (acc (list LoadedImg))) -> (bb/Res (vec LoadedImg) str) (!fs-ro !try)
+    (if (fx>= i n)
+      (bb/Ok (bb/list-to-vec (reverse acc)))
+      (let ((p (vec-ref paths i)))
+        (if (fx= (len (bb/str-trim p)) 0)
+          (bb/Err "expected a non-empty texture path")
+          (match (load-one-image p (scene-uses-color-tex ps gm (fx+ i 1) 0 (vec-len ps)))
+            ((bb/Err e) (bb/Err e))
+            ((bb/Ok im) (load-scene-tex-imgs paths ps gm (fx+ i 1) n (cons im acc))))))))
+
+  ;; Synthetic script for a mesh file passed directly as script (cli.rt::read_script).
+  (def- mesh-load-script ((path str) (from-u str) (to-u str)) -> str
+    (let* ((q (if (fx>= (bb/str-find-from path "\"" 0) 0) "'" "\""))
+           (s0 (cat "load(" q path q ",parts=true"))
+           (s1 (if (fx> (len from-u) 0) (cat s0 ",from=\"" from-u "\"") s0))
+           (s2 (if (fx> (len to-u) 0) (cat s1 ",to=\"" to-u "\"") s1)))
+      (cat s2 ")\n")))
+
+  (def- read-script-input ((path str) (from-u str) (to-u str)) -> (bb/Res str str) (!io !fs-ro !try)
+    (cond
+      ((is-readable-ext (bb/str-ext-lower path)) (bb/Ok (mesh-load-script path from-u to-u)))
+      ((equal path "-") (bb/Ok (read-stdin-loop nil)))
+      (t (try-read-file path))))
+
+  ;; Pure asset-loader iteration loop (cli.rt::eval_loaded).
+  (def- resolve-asset-path ((req-path str) (base-dir str)) -> str
+    (if (or (bb/str-starts-with req-path "/") (fx= (len base-dir) 0))
+      req-path
+      (cat base-dir req-path)))
+
+  (def- load-missing-reqs ((reqs (vec ev/AssetReq)) (base-dir str) (i i64) (n i64)
+                           (assets (map str ev/LoadedAsset)) (added bool))
+                           -> (bb/Res (pair (map str ev/LoadedAsset) bool) str) (!fs-ro !try)
+    (if (fx>= i n)
+      (bb/Ok (cons assets added))
+      (let* ((r (vec-ref reqs i))
+             (p (ev/assetreq-path r))
+             (ln (ev/assetreq-line r)))
+        (if (map-has assets p)
+          (load-missing-reqs reqs base-dir (fx+ i 1) n assets added)
+          (let ((disk-p (resolve-asset-path p base-dir)))
+            (match (load-mesh-file disk-p)
+              ((bb/Ok la)
+               (load-missing-reqs reqs base-dir (fx+ i 1) n (map-put assets p la) t))
+              ((bb/Err e1)
+               ;; If relative lookup with base-dir failed, fall back to bare path (cwd).
+               (if (not (equal disk-p p))
+                 (match (load-mesh-file p)
+                   ((bb/Ok la) (load-missing-reqs reqs base-dir (fx+ i 1) n (map-put assets p la) t))
+                   ((bb/Err e2) (bb/Err (cat "line " (number-to-string ln) ": " e2))))
+                 (bb/Err (cat "line " (number-to-string ln) ": " e1))))))))))
+
+  (def- eval-loaded-loop ((fc ev/FrameCache) (env ev/EvalEnv) (rounds i64))
+                         -> (bb/Res (tuple ev/Scene ev/EvalEnv ev/FrameCache) str) (!fs-ro !try)
+    (let* ((res (ev/eval-cached-ex fc env))
+           (out (at res 0))
+           (fc1 (at res 1)))
+      (match out
+        ((ev/EvalErr e) (bb/Err e))
+        ((ev/EvalOk sc bc sw)
+         (bb/Ok (vec sc (ev/evalenv-with-swings-cache (ev/evalenv-with-binds-cache env bc) sw) fc1)))
+        ((ev/EvalNeedAssets reqs)
+         (if (fx>= rounds 1000)
+           (bb/Err "too many load() rounds")
+           (match (load-missing-reqs reqs (ev/evalenv-base-dir env) 0 (vec-len reqs) (ev/evalenv-assets env) nil)
+             ((bb/Err e) (bb/Err e))
+             ((bb/Ok pa)
+              (if (not (cdr pa))
+                (bb/Err "unresolved load() asset")
+                (eval-loaded-loop fc (ev/evalenv-with-assets env (car pa)) (fx+ rounds 1))))))))))
+
+  ;; --------------------------------------------------------------------------
+  ;; JSON & text part/visibility formatting (cli.rt::part_json, line_of)
+  ;; --------------------------------------------------------------------------
+
+  (def- fmt-jv ((p bm/V3) (full bool)) -> str
+    (cat "[" (bb/fmt-g (bm/v3-x p) full) ","
+         (bb/fmt-g (bm/v3-y p) full) ","
+         (bb/fmt-g (bm/v3-z p) full) "]"))
+
+  (def- part-json ((name str) (m bms/Mesh) (r bms/Report) (full bool) (is-file bool)) -> str
+    (if (fx< (len name) -1)
+      (part-json name m r full is-file)
+      (let* ((tight (and (bms/report-watertight r) (not (and is-file (fx= (bms/mesh-face-count m) 0)))))
+             (bb0 (bms/mesh-bbox m))
+             (lo (bm/aabb-lo bb0))
+             (hi (bm/aabb-hi bb0))
+             (sh (bms/report-shells r))
+             (gn (bms/report-genus r))
+             (mname (bms/material-name (bms/mesh-mat m)))
+             (s0 (cat (bb/json-quote name t) ":{\"faces\":" (number-to-string (bms/report-faces r))
+                      ",\"watertight\":" (if tight "true" "false")))
+             (s1 (if (or full (not (fx= sh 1))) (cat s0 ",\"components\":" (number-to-string sh)) s0))
+             (s2 (if (or full (not (fx= gn 0))) (cat s1 ",\"genus\":" (number-to-string gn)) s1))
+             (s3 (cat s2 ",\"volume\":" (bb/fmt-g (bms/report-volume r) full)
+                      ",\"bbox_min\":" (fmt-jv lo full)
+                      ",\"bbox_max\":" (fmt-jv hi full)))
+             (s4 (if full
+                   (cat s3 ",\"verts\":" (number-to-string (bms/report-verts r))
+                        ",\"tris\":" (number-to-string (bms/report-tris r))
+                        ",\"surface_area\":" (bb/fmt-g (bms/report-area r) t))
+                   s3))
+             (s5 (if (or full (not (equal mname "default")))
+                   (cat s4 ",\"material\":" (bb/json-quote mname t))
+                   s4))
+             (s6 (if (or full (not tight))
+                   (cat s5 ",\"boundary_edges\":" (number-to-string (bms/report-boundary-edges r))
+                        ",\"non_manifold_edges\":" (number-to-string (bms/report-nonmanifold-edges r)))
+                   s5))
+             (s7 (if (not tight)
+                   (cat s6 ",\"open_at\":" (fmt-jv (bms/report-open-at r) full))
+                   s6)))
+        (cat s7 "}"))))
+
+  (def- part-text ((name str) (m bms/Mesh) (r bms/Report)) -> str
+    (if (fx< (len name) -1)
+      (part-text name m r)
+      (let* ((tight (bms/report-watertight r))
+             (bb0 (bms/mesh-bbox m))
+             (lo (bm/aabb-lo bb0))
+             (hi (bm/aabb-hi bb0))
+             (sh (bms/report-shells r))
+             (gn (bms/report-genus r))
+             (s0 (cat "- " name ": F=" (number-to-string (bms/report-faces r)) " WT=" (if tight "ok" "NO")))
+             (s1 (if (not (fx= sh 1)) (cat s0 " pieces=" (number-to-string sh)) s0))
+             (s2 (if (not (fx= gn 0)) (cat s1 " g=" (number-to-string gn)) s1))
+             (s3 (if (not tight)
+                   (cat s2 " NM=" (number-to-string (bms/report-nonmanifold-edges r))
+                        " B=" (number-to-string (bms/report-boundary-edges r))
+                        " open_at=" (fmt-jv (bms/report-open-at r) nil))
+                   s2)))
+        (cat s3 " vol=" (bb/fmt-g (bms/report-volume r) nil)
+             " bbox=" (fmt-jv lo nil) ".." (fmt-jv hi nil) "\n"))))
+
+  (def- inspect-part-text ((name str) (m bms/Mesh) (r bms/Report)) -> str
+    (if (fx< (len name) -1)
+      (inspect-part-text name m r)
+      (let* ((tight (and (bms/report-watertight r) (not (fx= (bms/mesh-face-count m) 0))))
+             (bb0 (bms/mesh-bbox m))
+             (lo (bm/aabb-lo bb0))
+             (hi (bm/aabb-hi bb0)))
+        (cat "- " name ": V=" (number-to-string (bms/report-verts r))
+             " F=" (number-to-string (bms/report-faces r))
+             " WT=" (if tight "ok" "NO")
+             " NM=" (number-to-string (bms/report-nonmanifold-edges r))
+             " B=" (number-to-string (bms/report-boundary-edges r))
+             " g=" (number-to-string (bms/report-genus r))
+             " vol=" (bb/fmt-g (bms/report-volume r) nil)
+             " bbox=[" (bb/fmt-fixed (bm/v3-x lo) 2) "," (bb/fmt-fixed (bm/v3-y lo) 2) "," (bb/fmt-fixed (bm/v3-z lo) 2)
+             "]..[" (bb/fmt-fixed (bm/v3-x hi) 2) "," (bb/fmt-fixed (bm/v3-y hi) 2) "," (bb/fmt-fixed (bm/v3-z hi) 2) "]\n"))))
+
+  (def- json-str-array-sb! ((sb !strbuf) (xs (&vec str)) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n)
+      (strbuf-push-byte! sb 93)
+      (json-str-array-sb!
+        (strbuf-push-str! (if (fx= i 0) sb (strbuf-push-byte! sb 44)) (bb/json-quote (vec-ref xs i) t))
+        xs (fx+ i 1) n)))
+
+  (def- json-str-array ((xs (&vec str)) (n i64)) -> str
+    (strbuf-to-str (json-str-array-sb! (strbuf-push-byte! (strbuf-new 64) 91) xs 0 n)))
+
+  (def- report-parts-json! ((ps (&vec (pair str bms/Mesh))) (i i64) (n i64) (full bool) (is-file bool) (sb !strbuf)) -> !strbuf
+    (if (fx>= i n)
+      sb
+      (let* ((e (vec-ref ps i))
+             (nm (car e)) (m (cdr e))
+             (r (bms/mesh-report m))
+             ((s1 !strbuf) (if (fx= i 0) sb (strbuf-push-byte! sb 44)))
+             ((s2 !strbuf) (strbuf-push-str! s1 (part-json nm m r full is-file))))
+        (report-parts-json! ps (fx+ i 1) n full is-file s2))))
+
+  (def- report-parts-text! ((ps (&vec (pair str bms/Mesh))) (i i64) (n i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i n)
+      sb
+      (let* ((e (vec-ref ps i))
+             (nm (car e)) (m (cdr e))
+             (r (bms/mesh-report m)))
+        (report-parts-text! ps (fx+ i 1) n (strbuf-push-str! sb (part-text nm m r))))))
+
+  ;; --------------------------------------------------------------------------
+  ;; Part selection, GLB extras/animation takes, and 15-format export
+  ;; --------------------------------------------------------------------------
+
+  (def- any-bound-shown ((sc ev/Scene) (ps (&vec (pair str bms/Mesh))) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) nil)
+      ((let ((nm (car (vec-ref ps i))))
+         (and (ev/scene-shown-p sc nm) (bb/opt-is-some (ev/scene-part-bind sc nm))))
+       t)
+      (t (any-bound-shown sc ps (fx+ i 1) n))))
+
+  (def- pick-parts-bound ((sc ev/Scene) (ps (&vec (pair str bms/Mesh))) (all-scene bool)
+                          (i i64) (n i64) (acc (list (pair str bms/Mesh)))) -> (vec (pair str bms/Mesh))
+    (if (fx>= i n)
+      (bb/list-to-vec (reverse acc))
+      (let* ((e (vec-ref ps i))
+             (nm (car e))
+             (keep (or all-scene (and (ev/scene-shown-p sc nm) (bb/opt-is-some (ev/scene-part-bind sc nm))))))
+        (pick-parts-bound sc ps all-scene (fx+ i 1) n (if keep (cons e acc) acc)))))
+
+  (def- pick-part-last ((ps (&vec (pair str bms/Mesh))) (last str) (i i64) (n i64)) -> (vec (pair str bms/Mesh))
+    (if (fx>= i n)
+      (vec)
+      (let ((e (vec-ref ps i)))
+        (if (equal (car e) last) (vec e) (pick-part-last ps last (fx+ i 1) n)))))
+
+  (def- extract-meshes ((ps (&vec (pair str bms/Mesh))) (i i64) (n i64) (acc (list bms/Mesh))) -> (vec bms/Mesh)
+    (if (fx>= i n) (bb/list-to-vec (reverse acc)) (extract-meshes ps (fx+ i 1) n (cons (cdr (vec-ref ps i)) acc))))
+
+  (def- chosen-has-name ((chosen (&vec (pair str bms/Mesh))) (nm str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) nil)
+      ((equal (car (vec-ref chosen i)) nm) t)
+      (t (chosen-has-name chosen nm (fx+ i 1) n))))
+
+  (def- left-out-names ((sc ev/Scene) (ps (&vec (pair str bms/Mesh))) (chosen (&vec (pair str bms/Mesh)))
+                        (i i64) (n i64) (cnt i64) (acc str)) -> (tuple i64 str)
+    (if (fx>= i n)
+      (vec cnt acc)
+      (let* ((nm (car (vec-ref ps i)))
+             (omitted (and (ev/scene-shown-p sc nm) (not (chosen-has-name chosen nm 0 (vec-len chosen))))))
+        (if omitted
+          (let ((nc (fx+ cnt 1)))
+            (left-out-names sc ps chosen (fx+ i 1) n nc
+              (cond ((fx< nc 4) (cat acc " " nm))
+                    ((fx= nc 4) (cat acc " ..."))
+                    (t acc))))
+          (left-out-names sc ps chosen (fx+ i 1) n cnt acc)))))
+
+  (def- scene-to-glbscene ((sc ev/Scene)) -> (bb/Opt bex/GlbScene)
+    (let* ((u (ev/scene-units sc))
+           (has (or (fx> (vec-len (ev/scene-lights sc)) 0)
+                    (bex/glbcamera-set (ev/scene-camera sc))
+                    (f64> (ev/scene-sun-strength sc) 0.0)
+                    (fx> (vec-len (ev/scene-tags sc)) 0)
+                    (fx> (ev/scene-pivot-default sc) 0)
+                    (and (fx> (len u) 0) (not (equal u "m"))))))
+      (if has
+        (bb/Some (bex/make-glbscene
+                   (ev/scene-lights sc) (ev/scene-camera sc)
+                   (ev/scene-width sc) (ev/scene-height sc)
+                   (ev/scene-sun-dir sc) (ev/scene-sun-color sc) (ev/scene-sun-strength sc)
+                   (ev/scene-tags sc) (ev/scene-pivot-default sc) u))
+        (bb/None))))
+
+  (def- find-part-mesh ((ps (&vec (pair str bms/Mesh))) (name str) (i i64) (n i64)) -> (bb/Opt bms/Mesh)
+    (cond
+      ((fx>= i n) (bb/None))
+      ((equal (car (vec-ref ps i)) name) (bb/Some (cdr (vec-ref ps i))))
+      (t (find-part-mesh ps name (fx+ i 1) n))))
+
+  (def- rest-verts-fill ((rs (&vec rig/Rest)) (i i64) (n i64) (out (!vec bm/V3))) -> (!vec bm/V3)
+    (if (fx>= i n) out (rest-verts-fill rs (fx+ i 1) n (vec-set out i (rig/rest-pos (vec-ref rs i))))))
+
+  (def- restore-rest-mesh ((m bms/Mesh) (b rig/Bind)) -> bms/Mesh
+    (let* ((rs (rig/bind-rest b))
+           (n (vec-len rs)))
+      (if (fx= n 0)
+        m
+        (bms/mesh-with-verts m (rest-verts-fill rs 0 n (vec-make n (bm/v3-zero)))))))
+
+  ;; Mutable accumulator per take across frames (matches cli.rt::film).
+  (struct TakeAcc
+    (name str)
+    (rest bms/Mesh)
+    (bind (bb/Opt rig/Bind))
+    (base-verts (vec bm/V3))
+    (poses-rev (list rig/Rig))
+    (pose0 (bb/Opt rig/Rig))
+    (key int)
+    (path-rev (list rig/Moved))
+    (path0 (bb/Opt rig/Moved))
+    (path-cnt i64))
+
+  (def- empty-mesh-ni ((k i64)) -> bms/Mesh
+    (if (fx< k 0) (empty-mesh-ni 0) (bms/mesh-empty)))
+
+  (def- init-takes-loop ((sc ev/Scene) (chosen (&vec (pair str bms/Mesh))) (i i64) (n i64)
+                         (acc (list TakeAcc))) -> (vec TakeAcc)
+    (if (fx>= i n)
+      ;; Append trailing camera mover take (name = "").
+      (bb/list-to-vec (reverse (cons (make-takeacc "" (empty-mesh-ni 0) (bb/None) (vec) nil (bb/None) 0 nil (bb/None) 0) acc)))
+      (let* ((e (vec-ref chosen i))
+             (nm (car e)) (m (cdr e))
+             (vs (bms/mesh-verts m))
+             (rb (match (ev/scene-part-bind sc nm)
+                   ((bb/Some b)
+                    (if (equal (rig/bind-mark b) (rig/mark-verts vs 0))
+                      (cons (restore-rest-mesh m b) (bb/Some b))
+                      (cons (empty-mesh-ni 0) (bb/None))))
+                   (bb/None (cons (empty-mesh-ni 0) (bb/None)))))
+             (ta (make-takeacc nm (car rb) (cdr rb) vs nil (bb/None) 0 nil (bb/None) 0)))
+        (init-takes-loop sc chosen (fx+ i 1) n (cons ta acc)))))
+
+  (def- step-takes-frame ((now ev/Scene) (k i64) (f i64) (last i64) (need-motion bool)
+                          (takes (&vec TakeAcc)) (i i64) (nt i64) (out (!vec TakeAcc))) -> (!vec TakeAcc)
+    (if (fx>= i nt)
+      out
+      (let* ((ta (vec-ref takes i))
+             (nm (takeacc-name ta))
+             (nta
+               (cond
+                 ((fx> (bms/mesh-vert-count (takeacc-rest ta)) 0)
+                  (let* ((p-opt (ev/scene-part-bind now nm))
+                         (p (match p-opt
+                              ((bb/Some b)
+                               (let ((r (rig/bind-rig b)))
+                                 (match (takeacc-pose0 ta)
+                                   (bb/None r)
+                                   ((bb/Some r0) (if (rig/rig-alike r r0) r (car (takeacc-poses-rev ta)))))))
+                              (bb/None (car (takeacc-poses-rev ta)))))
+                         (p0 (match (takeacc-pose0 ta) ((bb/Some x) (bb/Some x)) (bb/None (bb/Some p))))
+                         (nkey (rig/rig-key p (takeacc-key ta) t)))
+                    (make-takeacc nm (takeacc-rest ta) (takeacc-bind ta) (takeacc-base-verts ta)
+                      (cons p (takeacc-poses-rev ta)) p0 nkey
+                      (takeacc-path-rev ta) (takeacc-path0 ta) (takeacc-path-cnt ta))))
+                 ((and (fx= (takeacc-path-cnt ta) k) need-motion)
+                  (let ((mv-opt
+                          (if (fx= (len nm) 0)
+                            (bb/Some (bex/glb-seen (ev/scene-camera now)))
+                            (match (find-part-mesh (ev/scene-parts now) nm 0 (vec-len (ev/scene-parts now)))
+                              (bb/None (bb/None))
+                              ((bb/Some nm-m) (rig/motion (takeacc-base-verts ta) (bms/mesh-verts nm-m)))))))
+                    (match mv-opt
+                      ((bb/Some mv)
+                       (let* ((p0 (match (takeacc-path0 ta) ((bb/Some x) (bb/Some x)) (bb/None (bb/Some mv))))
+                              (moved (match (takeacc-path0 ta)
+                                       (bb/None nil)
+                                       ((bb/Some m0) (not (rig/moved-same m0 mv)))))
+                              (nkey (if moved 1 (takeacc-key ta))))
+                         (make-takeacc nm (takeacc-rest ta) (takeacc-bind ta) (takeacc-base-verts ta)
+                           (takeacc-poses-rev ta) (takeacc-pose0 ta) nkey
+                           (cons mv (takeacc-path-rev ta)) p0 (fx+ (takeacc-path-cnt ta) 1))))
+                      (bb/None
+                       (if (and (fx= f last) (fx> f 0) (not (null (takeacc-path-rev ta))))
+                         (make-takeacc nm (takeacc-rest ta) (takeacc-bind ta) (takeacc-base-verts ta)
+                           (takeacc-poses-rev ta) (takeacc-pose0 ta) (takeacc-key ta)
+                           (cons (car (takeacc-path-rev ta)) (takeacc-path-rev ta))
+                           (takeacc-path0 ta) (fx+ (takeacc-path-cnt ta) 1))
+                         ta)))))
+                 (t ta))))
+        (step-takes-frame now k f last need-motion takes (fx+ i 1) nt (vec-set out i nta)))))
+
+  (def- film-clip-frames ((fc ev/FrameCache) (env0 ev/EvalEnv) (sc0 ev/Scene) (n i64) (fps i64)
+                          (named bool) (pick i64) (f i64) (last i64) (k i64) (speed f64)
+                          (takes (vec TakeAcc)))
+                          -> (bb/Res (tuple (vec TakeAcc) ev/EvalEnv ev/FrameCache i64 f64) str) (!fs-ro !try)
+    (if (fx> f last)
+      (bb/Ok (vec takes env0 fc k speed))
+      (let* ((re-eval (or (fx> k 0) named))
+             (ev-res (if re-eval
+                       (let ((e1 (ev/evalenv-with-pick
+                                   (ev/evalenv-with-fps
+                                     (ev/evalenv-with-frames
+                                       (ev/evalenv-with-frame env0 (f64 f))
+                                       (f64 n))
+                                     (f64 fps))
+                                   pick)))
+                         (eval-loaded-loop fc e1 0))
+                       (bb/Ok (vec sc0 env0 fc)))))
+        (match ev-res
+          ((bb/Err e)
+           (if (fx< f last)
+             (bb/Err (cat "frame " (number-to-string f) ": " e))
+             (let* ((nt (vec-len takes))
+                    (t1 (step-takes-frame sc0 k f last (or named (fx> last 0)) takes 0 nt (vec-make nt (vec-ref takes 0)))))
+               (film-clip-frames fc env0 sc0 n fps named pick (fx+ f 1) last (fx+ k 1) speed t1))))
+          ((bb/Ok okr)
+           (let* ((now (at okr 0))
+                  (env1 (at okr 1))
+                  (fc1 (at okr 2))
+                  (nt (vec-len takes))
+                  (t1 (step-takes-frame now k f last (or named (fx> last 0)) takes 0 nt (vec-make nt (vec-ref takes 0)))))
+             (film-clip-frames fc1 env1 sc0 n fps named pick (fx+ f 1) last (fx+ k 1) (ev/scene-speed now) t1)))))))
+
+  (def- film-clips-loop ((fc ev/FrameCache) (env ev/EvalEnv) (sc0 ev/Scene) (n i64) (fps i64)
+                         (named bool) (spans (&vec ev/ClipInfo)) (ci i64) (nc i64) (k i64)
+                         (takes (vec TakeAcc)) (clips-acc (list bex/GlbClip)))
+                         -> (bb/Res (tuple (vec TakeAcc) (vec bex/GlbClip) i64 ev/FrameCache) str) (!fs-ro !try)
+    (if (fx>= ci nc)
+      (bb/Ok (vec takes (bb/list-to-vec (reverse clips-acc)) k fc))
+      (let* ((sp0 (vec-ref spans ci))
+             (last (cond
+                     (named (bb/safe-f64->usize (ev/clip-frames sp0 (f64 fps))))
+                     ((fx< n 2) 0)
+                     (t n)))
+             (pick (if named (fx+ ci 1) 0)))
+        (match (film-clip-frames fc env sc0 n fps named pick 0 last k 0.0 takes)
+          ((bb/Err e) (bb/Err e))
+          ((bb/Ok cr)
+           (let* ((ntakes (at cr 0)) (nenv (at cr 1)) (fc1 (at cr 2)) (nk (at cr 3)) (spd (at cr 4))
+                  (gc (bex/make-glbclip (ev/clipinfo-name sp0) (ev/clipinfo-secs sp0) (ev/clipinfo-loops sp0)
+                        k (fx+ last 1) spd 0.0)))
+             (film-clips-loop fc1 nenv sc0 n fps named spans (fx+ ci 1) nc nk ntakes (cons gc clips-acc))))))))
+
+  (def- finalize-takes ((takes (&vec TakeAcc)) (tot-k i64) (i i64) (n i64) (acc (list bex/GlbTake))) -> (vec bex/GlbTake)
+    (if (fx>= i n)
+      (bb/list-to-vec (reverse acc))
+      (let* ((ta (vec-ref takes i))
+             (poses (bb/list-to-vec (reverse (takeacc-poses-rev ta))))
+             (keep-path (and (fx>= (takeacc-path-cnt ta) tot-k) (not (equal (takeacc-key ta) 0))))
+             (path (if keep-path (bb/list-to-vec (reverse (takeacc-path-rev ta))) (vec))))
+        (finalize-takes takes tot-k (fx+ i 1) n
+          (cons (bex/make-glbtake (takeacc-name ta) (takeacc-rest ta) (takeacc-bind ta) poses (takeacc-key ta) path) acc)))))
+
+  (def- imgs-to-uvimgs ((ps (&vec LoadedImg)) (i i64) (n i64) (acc (list buv/Img))) -> (vec buv/Img)
+    (if (fx>= i n)
+      (bb/list-to-vec (reverse acc))
+      (imgs-to-uvimgs ps (fx+ i 1) n (cons (loadedimg-to-uvimg (vec-ref ps i)) acc))))
+
+  (def- export-glb-smart ((fc ev/FrameCache) (env ev/EvalEnv) (sc ev/Scene) (chosen (vec (pair str bms/Mesh)))
+                          (n i64) (fps i64)) -> (bb/Res (tuple str ev/FrameCache) str) (!fs-ro !try)
+    (if (fx< n -1)
+      (export-glb-smart fc env sc chosen 0 fps)
+      (let* ((uv-map (ev/scene-uv-map sc))
+             (tex-paths (ev/scene-tex sc))
+             (clips0 (ev/scene-clips sc))
+             (has-binds (any-bound-shown sc chosen 0 (vec-len chosen)))
+             (need-ex (or (fx> (map-len uv-map) 0)
+                          (fx> (vec-len tex-paths) 0)
+                          (fx> (vec-len clips0) 0)
+                          has-binds
+                          (fx> n 1))))
+        (if (not need-ex)
+          (bb/Ok (vec (bex/export-glb chosen (scene-to-glbscene sc)) fc))
+          (let ((imgs-res (if (fx> (vec-len tex-paths) 0)
+                            (load-scene-tex-imgs tex-paths (ev/scene-parts sc)
+                              (ev/renderopts-ground-mat (ev/scene-render-opts sc)) 0 (vec-len tex-paths) nil)
+                            (bb/Ok (vec)))))
+            (match imgs-res
+              ((bb/Err e) (bb/Err e))
+              ((bb/Ok raw-imgs)
+               (let* ((uv-imgs (imgs-to-uvimgs raw-imgs 0 (vec-len raw-imgs) nil))
+                      (named (fx> (vec-len clips0) 0))
+                      (spans (if named clips0 (vec (ev/make-clipinfo "" 0.0 nil))))
+                      (takes0 (init-takes-loop sc chosen 0 (vec-len chosen) nil)))
+                 (match (film-clips-loop fc env sc n fps named spans 0 (vec-len spans) 0 takes0 nil)
+                   ((bb/Err e) (bb/Err e))
+                   ((bb/Ok fr)
+                    (let* ((takes (finalize-takes (at fr 0) (at fr 2) 0 (vec-len (at fr 0)) nil))
+                           (gclips (at fr 1))
+                           (fc1 (at fr 3))
+                           (extras (bex/make-glbextras uv-map uv-imgs tex-paths takes gclips fps))
+                           (out (bex/export-glb-ex chosen (scene-to-glbscene sc) extras)))
+                      (bb/Ok (vec (bex/glbexportout-bytes out) fc1)))))))))))))
+
+  (def- prepare-outs-loop ((fc ev/FrameCache) (env ev/EvalEnv) (outs (vec str)) (i i64) (n-outs i64) (fmt-override str)
+                           (step-mode str) (chosen (vec (pair str bms/Mesh))) (sc ev/Scene) (n-frames i64) (fps i64)
+                           (bufs (list (pair str str))) (step-js str))
+                           -> (bb/Res (tuple (list (pair str str)) ev/FrameCache str) str) (!fs-ro !try)
+    (if (fx>= i n-outs)
+      (bb/Ok (vec (reverse bufs) fc step-js))
+      (let* ((path (vec-ref outs i))
+             (ext (if (fx> (len fmt-override) 0) fmt-override (bb/str-ext-lower path)))
+             (to (fl/format-index-of ext))
+             (use-brep (and (or (fx= to 4) (fx= to 5)) (not (equal step-mode "faceted"))))
+             (data (cond
+                     ((fx= to 0) (bb/Ok (vec (bex/export-stl (extract-meshes chosen 0 (vec-len chosen) nil)) fc step-js)))
+                     ((fx= to 1) (bb/Ok (vec (bex/export-obj chosen) fc step-js)))
+                     ((fx= to 2)
+                      (match (export-glb-smart fc env sc chosen n-frames fps)
+                        ((bb/Err e) (bb/Err e))
+                        ((bb/Ok gr) (bb/Ok (vec (at gr 0) (at gr 1) step-js)))))
+                     (use-brep
+                      (match (bex/export-step-with-stats chosen (ev/scene-units sc) step-mode)
+                        ((bb/Err e) (bb/Err e))
+                        ((bb/Ok sr) (bb/Ok (vec (at sr 0) fc (bex/stepbrepstats-to-json (at sr 1)))))))
+                     ((and (fx>= to 3) (fx<= to 14))
+                      (match (fl/write-format to chosen (ev/scene-units sc))
+                        ((bb/Err e) (bb/Err e))
+                        ((bb/Ok bs) (bb/Ok (vec bs fc step-js)))))
+                     (t (bb/Err (cat "unsupported output format: " path))))))
+        (match data
+          ((bb/Err e) (bb/Err e))
+          ((bb/Ok dr)
+           (prepare-outs-loop (at dr 1) env outs (fx+ i 1) n-outs fmt-override step-mode chosen sc n-frames fps
+             (cons (cons path (at dr 0)) bufs) (at dr 2)))))))
+
+  (def- flush-outs-loop ((bufs (list (pair str str))) (written (list str))) -> (bb/Res (vec str) str) (!fs !try)
+    (if (null bufs)
+      (bb/Ok (bb/list-to-vec (reverse written)))
+      (let ((e (car bufs)))
+        (match (try-write-bytes (car e) (cdr e))
+          ((bb/Err err) (bb/Err err))
+          ((bb/Ok _) (flush-outs-loop (cdr bufs) (cons (car e) written)))))))
+
+  ;; --------------------------------------------------------------------------
+  ;; Rendering & visibility (cli.rt::render_image, render_frame, visibility)
+  ;; --------------------------------------------------------------------------
+
+  (def- fx->i64 ((x int)) -> i64
+    (if (fixnump x) x 0))
+
+  (def- i64-div ((a i64) (b i64)) -> i64
+    (fx->i64 (/ a b)))
+
+  (def- resolve-render-dims ((ro ev/RenderOpts) (o Opts)) -> (tuple i64 i64 i64)
+    (let* ((w0 (if (fx> (opts-size-w o) 0) (opts-size-w o) (ev/renderopts-width ro)))
+           (h0 (if (fx> (opts-size-h o) 0) (opts-size-h o) (ev/renderopts-height ro)))
+           (wh (if (and (fx<= (opts-size-w o) 0) (opts-preview o) (fx> w0 400))
+                 (let ((nh (i64-div (fx* h0 400) w0)))
+                   (cons 400 (if (fx> nh 1) nh 1)))
+                 (cons w0 h0)))
+           (spp0 (if (fx> (opts-spp o) 0) (opts-spp o) (ev/renderopts-spp ro)))
+           (spp (if (and (opts-preview o) (fx<= (opts-spp o) 0) (fx> spp0 8)) 8 spp0)))
+      (vec (car wh) (cdr wh) spp)))
+
+  (def- convert-lights ((ls (&vec ev/EvalLight)) (i i64) (n i64) (acc (list br/RenderLight))) -> (vec br/RenderLight)
+    (if (fx>= i n)
+      (bb/list-to-vec (reverse acc))
+      (let ((l (vec-ref ls i)))
+        (convert-lights ls (fx+ i 1) n
+          (cons (br/make-renderlight (ev/evallight-kind l) (ev/evallight-pos l) (ev/evallight-dir l)
+                  (ev/evallight-color l) (ev/evallight-power l) (ev/evallight-radius l)
+                  (ev/evallight-angle l) (ev/evallight-blend l) (ev/evallight-size l) (ev/evallight-size2 l))
+                acc)))))
+
+  (def- convert-tex-imgs ((ps (&vec LoadedImg)) (i i64) (n i64) (acc (list rb/TextureImg))) -> (vec rb/TextureImg)
+    (if (fx>= i n)
+      (bb/list-to-vec (reverse acc))
+      (convert-tex-imgs ps (fx+ i 1) n (cons (loadedimg-to-teximg (vec-ref ps i)) acc))))
+
+  (def- scene-shown-flags ((sc ev/Scene) (ps (&vec (pair str bms/Mesh))) (all-scene bool)
+                           (i i64) (n i64) (acc (list bool))) -> (vec bool)
+    (if (fx>= i n)
+      (bb/list-to-vec (reverse acc))
+      (scene-shown-flags sc ps all-scene (fx+ i 1) n (cons (or all-scene (ev/scene-shown-p sc (car (vec-ref ps i)))) acc))))
+
+  (def- scene-to-renderscene ((sc ev/Scene) (o Opts) (tex-imgs (vec rb/TextureImg)) (env-img (bb/Opt rb/TextureImg))
+                              (for-vis bool)) -> br/RenderScene
+    (if (fx< (vec-len tex-imgs) -1)
+      (scene-to-renderscene sc o tex-imgs env-img for-vis)
+      (let* ((ro (ev/scene-render-opts sc))
+             (dims (resolve-render-dims ro o))
+             (w (at dims 0)) (h (at dims 1)) (spp (at dims 2))
+             (ec (ev/renderopts-cam ro))
+             (rcam (br/make-rendercamera (ev/evalcam-pos ec) (ev/evalcam-target ec) (ev/evalcam-up ec)
+                     (ev/evalcam-fov ec) (ev/evalcam-aperture ec) (ev/evalcam-focus ec)
+                     (ev/evalcam-set ec) (ev/evalcam-ortho ec)))
+             (ew (ev/renderopts-world ro))
+             (rwd (br/make-renderworld (ev/evalworld-top ew) (ev/evalworld-horizon ew) (ev/evalworld-bottom ew)
+                    (ev/evalworld-strength ew) (ev/evalworld-sky ew)
+                    (ev/evalworld-sun-dir ew) (ev/evalworld-sun-color ew) (ev/evalworld-sun-strength ew)
+                    (ev/evalworld-sun-size ew) (ev/evalworld-fog ew) (ev/evalworld-fog-color ew)
+                    (ev/evalworld-fog-height ew) (ev/evalworld-physical ew) (ev/evalworld-glow ew)
+                    (ev/evalworld-glow-height ew) (ev/evalworld-hdri-rot ew) (bm/v3-zero) (bm/v3-zero)))
+             (ps (ev/scene-parts sc))
+             (np (vec-len ps))
+             (meshes (extract-meshes ps 0 np nil))
+             (shown (scene-shown-flags sc ps (and (not for-vis) (opts-scene o)) 0 np nil))
+             (rls (convert-lights (ev/renderopts-lights ro) 0 (vec-len (ev/renderopts-lights ro)) nil)))
+        (br/make-renderscene
+          meshes shown rls rcam rwd
+          w h spp (ev/renderopts-bounces ro) (ev/renderopts-deep ro) (ev/renderopts-denoise ro)
+          (ev/renderopts-exposure ro) (ev/renderopts-meter ro) (ev/renderopts-ground ro)
+          (ev/renderopts-ground-mat ro) (ev/renderopts-view ro) (ev/renderopts-tonemap ro)
+          (ev/renderopts-studio ro) (ev/renderopts-seed ro) (ev/renderopts-clamp ro)
+          (ev/renderopts-bloom ro) (ev/renderopts-round ro) (ev/renderopts-lens ro)
+          (ev/renderopts-photo ro) (ev/renderopts-transparent ro) (ev/scene-units sc)
+          env-img tex-imgs))))
+
+  (def- vis-parts-json! ((ps (&vec (pair str bms/Mesh))) (vis br/Visibility) (i i64) (n i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i n)
+      sb
+      (let* ((nm (car (vec-ref ps i)))
+             (px (i64-vec-ref (br/visibility-pixels vis) i))
+             (bb-str (match (vec-ref (br/visibility-bbox vis) i)
+                       (bb/None "null")
+                       ((bb/Some b)
+                        (cat "[" (number-to-string (br/visbox-left b)) ","
+                             (number-to-string (br/visbox-top b)) ","
+                             (number-to-string (br/visbox-right b)) ","
+                             (number-to-string (br/visbox-bottom b)) "]"))))
+             ((s1 !strbuf) (if (fx= i 0) sb (strbuf-push-byte! sb 44)))
+             ((s2 !strbuf) (strbuf-push-str! s1
+                             (cat (bb/json-quote nm t) ":{\"visible_pixels\":" (number-to-string px)
+                                  ",\"visible_bbox_px\":" bb-str "}"))))
+        (vis-parts-json! ps vis (fx+ i 1) n s2))))
+
+  (def- visibility-json ((sc ev/Scene) (o Opts)) -> str
+    (let* ((rsc (scene-to-renderscene sc o (vec) (bb/None) t))
+           (vis (br/visibility rsc))
+           (ps (ev/scene-parts sc))
+           (pjs (strbuf-to-str (vis-parts-json! ps vis 0 (vec-len ps) (strbuf-new 256)))))
+      (cat ",\"visibility\":{\"width\":" (number-to-string (br/visibility-w vis))
+           ",\"height\":" (number-to-string (br/visibility-h vis))
+           ",\"parts\":{" pjs "}}")))
+
+  (def- any-nonempty-mesh ((ps (&vec (pair str bms/Mesh))) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) nil)
+      ((fx> (bms/mesh-face-count (cdr (vec-ref ps i))) 0) t)
+      (t (any-nonempty-mesh ps (fx+ i 1) n))))
+
+  (def- write-png-renders ((renders (vec str)) (img br/RenderImage) (k i64) (n-frames i64)
+                           (i i64) (nr i64) (written (list str))) -> (bb/Res (list str) str) (!fs !try)
+    (if (fx>= i nr)
+      (bb/Ok written)
+      (let* ((path (vec-ref renders i))
+             (ext (bb/str-ext-lower path)))
+        (if (or (equal ext "gif") (equal ext "y4m"))
+          (write-png-renders renders img k n-frames (fx+ i 1) nr written)
+          (let* ((f (if (fx> n-frames 1) (numbered-path path k) path))
+                 (png-bytes (bb/u8-vec->str (br/encode-render-png img))))
+            (match (try-write-bytes f png-bytes)
+              ((bb/Err e) (bb/Err e))
+              ((bb/Ok _) (write-png-renders renders img k n-frames (fx+ i 1) nr (cons f written)))))))))
+
+  (def- write-video-renders ((renders (vec str)) (w i64) (h i64) (fps i64) (frames (vec u8-vec))
+                             (i i64) (nr i64) (written (list str))) -> (bb/Res (list str) str) (!fs !try)
+    (if (fx>= i nr)
+      (bb/Ok written)
+      (let* ((path (vec-ref renders i))
+             (ext (bb/str-ext-lower path)))
+        (cond
+          ((equal ext "gif")
+           (match (try-write-bytes path (bb/u8-vec->str (bex/encode-gif w h fps frames)))
+             ((bb/Err e) (bb/Err e))
+             ((bb/Ok _) (write-video-renders renders w h fps frames (fx+ i 1) nr (cons path written)))))
+          ((equal ext "y4m")
+           (match (try-write-bytes path (bb/u8-vec->str (bex/encode-y4m w h fps frames)))
+             ((bb/Err e) (bb/Err e))
+             ((bb/Ok _) (write-video-renders renders w h fps frames (fx+ i 1) nr (cons path written)))))
+          (t (write-video-renders renders w h fps frames (fx+ i 1) nr written))))))
+
+  (def- has-video-render ((renders (&vec str)) (i i64) (nr i64)) -> bool
+    (if (fx>= i nr)
+      nil
+      (let ((e (bb/str-ext-lower (vec-ref renders i))))
+        (if (or (equal e "gif") (equal e "y4m")) t (has-video-render renders (fx+ i 1) nr)))))
+
+  (def- load-render-images ((sc ev/Scene)) -> (bb/Res (pair (vec rb/TextureImg) (bb/Opt rb/TextureImg)) str) (!fs-ro !try)
+    (let* ((ro (ev/scene-render-opts sc))
+           (tex-paths (ev/scene-tex sc))
+           (hdri (ev/evalworld-hdri (ev/renderopts-world ro))))
+      (match (if (fx> (vec-len tex-paths) 0)
+               (load-scene-tex-imgs tex-paths (ev/scene-parts sc) (ev/renderopts-ground-mat ro) 0 (vec-len tex-paths) nil)
+               (bb/Ok (vec)))
+        ((bb/Err e) (bb/Err e))
+        ((bb/Ok raw-imgs)
+         (let ((timgs (convert-tex-imgs raw-imgs 0 (vec-len raw-imgs) nil)))
+           (if (fx= (len (bb/str-trim hdri)) 0)
+             (bb/Ok (cons timgs (bb/None)))
+             (match (load-one-image hdri nil)
+               ((bb/Err e) (bb/Err e))
+               ((bb/Ok eim) (bb/Ok (cons timgs (bb/Some (loadedimg-to-teximg eim))))))))))))
+
+  (def- held-scan-parts ((sc ev/Scene) (ps (&vec (pair str bms/Mesh))) (all-scene bool)
+                         (i i64) (n i64) (hlo bm/V3) (hhi bm/V3) (low f64)) -> (tuple bm/V3 bm/V3 f64)
+    (if (fx>= i n)
+      (vec hlo hhi low)
+      (let* ((e (vec-ref ps i))
+             (nm (car e)) (m (cdr e)))
+        (if (and (fx> (bms/mesh-face-count m) 0) (or all-scene (ev/scene-shown-p sc nm)))
+          (let* ((b (bms/mesh-bbox m))
+                 (lo (bm/aabb-lo b)) (hi (bm/aabb-hi b)))
+            (held-scan-parts sc ps all-scene (fx+ i 1) n
+              (bm/v3-min hlo lo) (bm/v3-max hhi hi) (bm/fmin low (bm/v3-z lo))))
+          (held-scan-parts sc ps all-scene (fx+ i 1) n hlo hhi low)))))
+
+  (def- prescan-held-loop ((fc ev/FrameCache) (env ev/EvalEnv) (o Opts) (n-frames i64) (fps i64)
+                           (j i64) (m i64) (hlo bm/V3) (hhi bm/V3) (top f64))
+                           -> (tuple bm/V3 bm/V3 f64 ev/EvalEnv ev/FrameCache) (!fs-ro !try)
+    (if (fx> j m)
+      (vec hlo hhi top env fc)
+      (let* ((den (if (fx> m 1) m 1))
+             (fk (i64-div (fx* (fx- n-frames 1) j) den))
+             (e1 (ev/evalenv-with-fps
+                   (ev/evalenv-with-frames
+                     (ev/evalenv-with-frame env (f64 fk))
+                     (f64 n-frames))
+                   (f64 fps))))
+        (match (eval-loaded-loop fc e1 0)
+          ((bb/Err _)
+           (prescan-held-loop fc env o n-frames fps (fx+ j 1) m hlo hhi top))
+          ((bb/Ok okr)
+           (let* ((sc (at okr 0)) (env1 (at okr 1)) (fc1 (at okr 2))
+                  (ps (ev/scene-parts sc))
+                  (sr (held-scan-parts sc ps (opts-scene o) 0 (vec-len ps) hlo hhi 1.0e300)))
+             (prescan-held-loop fc1 env1 o n-frames fps (fx+ j 1) m
+               (at sr 0) (at sr 1) (bm/fmax top (at sr 2)))))))))
+
+  (def- prescan-held ((fc ev/FrameCache) (env ev/EvalEnv) (o Opts) (n-frames i64) (fps i64))
+                     -> (tuple br/RenderHeld ev/EvalEnv ev/FrameCache) (!fs-ro !try)
+    (if (fx<= n-frames 1)
+      (vec (br/render-held-empty) env fc)
+      (let* ((m (fx- (if (fx< n-frames 9) n-frames 9) 1))
+             (sr (prescan-held-loop fc env o n-frames fps 0 m
+                   (bm/v3-splat 1.0e300) (bm/v3-splat -1.0e300) -1.0e300))
+             (lo0 (at sr 0)) (hi0 (at sr 1)) (top (at sr 2))
+             (env1 (at sr 3)) (fc1 (at sr 4))
+             (h (f64- (bm/v3-z hi0) (bm/v3-z lo0)))
+             (lo1 (if (and (f64> (bm/v3-z lo0) (f64* h -0.1)) (f64> top (f64* h -1.0e-3)))
+                    (bm/v3 (bm/v3-x lo0) (bm/v3-y lo0) (bm/fmax (bm/v3-z lo0) (bm/fmin top 0.0)))
+                    lo0)))
+        (vec (br/make-renderheld lo1 hi0 0.0 (bm/v3-zero)) env1 fc1))))
+
+  (def- scene-is-fast ((sc ev/Scene) (o Opts)) -> bool
+    (or (opts-fast o) (ev/renderopts-fast (ev/scene-render-opts sc))))
+
+  (def- has-held-bbox ((held br/RenderHeld)) -> bool
+    (not (f64< (bm/v3-x (br/renderheld-hi held)) (bm/v3-x (br/renderheld-lo held)))))
+
+  (def- evalair-to-renderair ((a ev/EvalAir) (t-sec f64) (fps f64)) -> br/RenderAir
+    (br/make-renderair
+      (ev/evalair-much a) (ev/evalair-size a) (ev/evalair-rain a)
+      (ev/evalair-wind a) (ev/evalair-gust a) (ev/evalair-lit a)
+      (ev/evalair-low a) (ev/evalair-wet a) t-sec fps))
+
+  (def- extract-furs ((sc ev/Scene) (ps (&vec (pair str bms/Mesh))) (i i64) (n i64)
+                      (acc (list (bb/Opt br/RenderFur)))) -> (vec (bb/Opt br/RenderFur))
+    (if (fx>= i n)
+      (bb/list-to-vec (reverse acc))
+      (let* ((nm (car (vec-ref ps i)))
+             (fo (match (ev/scene-part-fur sc nm)
+                   (bb/None (bb/None))
+                   ((bb/Some f)
+                    (bb/Some (br/make-renderfur
+                               (ev/furdata-length f) (ev/furdata-density f)
+                               (ev/furdata-thick f) (ev/furdata-lift f)
+                               (ev/furdata-clump f) (ev/furdata-curl f)
+                               (ev/furdata-jitter f) (ev/furdata-lie f)
+                               (ev/furdata-color f) (ev/furdata-tip f)))))))
+        (extract-furs sc ps (fx+ i 1) n (cons fo acc)))))
+
+  (def- rest-pos-fill! ((rs (&vec rig/Rest)) (ax (&vec bm/V3)) (proj bool) (i i64) (n i64)
+                        (out (!vec bm/V3))) -> (!vec bm/V3)
+    (if (fx>= i n)
+      out
+      (let* ((p (rig/rest-pos (vec-ref rs i)))
+             (v (if proj
+                  (bm/v3 (bm/v3-dot p (at ax 0)) (bm/v3-dot p (at ax 1)) (bm/v3-dot p (at ax 2)))
+                  p)))
+        (rest-pos-fill! rs ax proj (fx+ i 1) n (vec-set out i v)))))
+
+  (def- extract-rest-parts ((sc ev/Scene) (ps (&vec (pair str bms/Mesh))) (i i64) (n i64)
+                             (acc (list (vec bm/V3)))) -> (vec (vec bm/V3))
+    (if (fx>= i n)
+      (bb/list-to-vec (reverse acc))
+      (let* ((e (vec-ref ps i))
+             (nm (car e)) (m (cdr e))
+             (rv (if (bb/opt-is-none (ev/scene-part-fur sc nm))
+                   (vec)
+                   (match (ev/scene-part-bind sc nm)
+                     (bb/None (vec))
+                     ((bb/Some b)
+                      (let* ((rs (rig/bind-rest b))
+                             (vs (bms/mesh-verts m))
+                             (nv (vec-len vs)))
+                        (if (not (fx= (vec-len rs) nv))
+                          (vec)
+                          (let ((proj (equal (rig/bind-mark b) (rig/mark-verts vs 0)))
+                                (ax (bms/material-axes (bms/mesh-mat m))))
+                            (rest-pos-fill! rs ax proj 0 nv (vec-make nv (bm/v3-zero)))))))))))
+        (extract-rest-parts sc ps (fx+ i 1) n (cons rv acc)))))
+
+  (def- render-dispatch ((sc ev/Scene) (rsc br/RenderScene) (held br/RenderHeld)
+                         (is-fast bool) (is-film bool) (t-sec f64) (fps f64)) -> (tuple br/RenderImage br/RenderHeld)
+    (if is-fast
+      (brd/render-fast-with-held rsc held)
+      (let* ((ro (ev/scene-render-opts sc))
+             (ps (ev/scene-parts sc))
+             (air (evalair-to-renderair (ev/renderopts-air ro) t-sec fps))
+             (furs (extract-furs sc ps 0 (vec-len ps) nil))
+             (rest-parts (extract-rest-parts sc ps 0 (vec-len ps) nil)))
+        (br/render-with-held-film-ex-rest rsc held is-film air furs rest-parts (ev/renderopts-shutter ro) 0))))
+
+  (def- accum-u8-fill! ((dst !i64-vec) (prev i64-vec) (src u8-vec) (has-prev bool) (i i64) (n i64)) -> i64-vec
+    (if (fx>= i n)
+      dst
+      (let ((v (fx+ (if has-prev (i64-vec-ref prev i) 0) (u8-vec-ref src i))))
+        (accum-u8-fill! (i64-vec-set dst i v) prev src has-prev (fx+ i 1) n))))
+
+  (def- finish-u8-avg! ((sum i64-vec) (out !u8-vec) (cnt i64) (i i64) (n i64)) -> u8-vec
+    (if (fx>= i n)
+      out
+      (finish-u8-avg! sum (u8-vec-set out i (i64-div (fx+ (i64-vec-ref sum i) (fxshr cnt 1)) cnt)) cnt (fx+ i 1) n)))
+
+  (def- render-shutter-loop ((fc ev/FrameCache) (env ev/EvalEnv) (o Opts) (k i64) (n-frames i64) (fps i64)
+                             (open f64) (spp-each i64) (look-w i64) (look-h i64) (look-tr bool)
+                             (j i64) (moments i64) (held br/RenderHeld) (kept i64)
+                             (rgb-sum i64-vec) (a-sum i64-vec) (last-stats str))
+                             -> (bb/Res (tuple br/RenderImage br/RenderHeld ev/EvalEnv ev/FrameCache) str) (!fs-ro !try)
+    (if (fx>= j moments)
+      (if (fx= kept 0)
+        (bb/Err "nothing to render: the script makes no part, or only empty ones (names that start with _ are not parts)")
+        (let* ((nrgb (i64-vec-len rgb-sum))
+               (na (i64-vec-len a-sum))
+               (rgb (finish-u8-avg! rgb-sum (u8-vec-make nrgb 0) kept 0 nrgb))
+               (alp (if (fx= na 0) (u8-vec-make 0 0) (finish-u8-avg! a-sum (u8-vec-make na 0) kept 0 na))))
+          (bb/Ok (vec (br/make-renderimage look-w look-h rgb alp last-stats) held env fc))))
+      (let* ((at0 (f64+ (f64 k) (f64/ (f64* open (f64+ (f64 j) 0.5)) (f64 moments))))
+             (e1 (ev/evalenv-with-fps (ev/evalenv-with-frames (ev/evalenv-with-frame env at0) (f64 n-frames)) (f64 fps))))
+        (match (eval-loaded-loop fc e1 0)
+          ((bb/Err e) (bb/Err (cat "frame " (number-to-string k) ": " e)))
+          ((bb/Ok okr)
+           (let* ((sc (at okr 0)) (env1 (at okr 1)) (fc1 (at okr 2))
+                  (has-parts (any-nonempty-mesh (ev/scene-parts sc) 0 (vec-len (ev/scene-parts sc)))))
+             (if (and (not has-parts) (not (has-held-bbox held)))
+               (render-shutter-loop fc1 env1 o k n-frames fps open spp-each look-w look-h look-tr
+                 (fx+ j 1) moments held kept rgb-sum a-sum last-stats)
+               (match (load-render-images sc)
+                 ((bb/Err e) (bb/Err e))
+                 ((bb/Ok tpair)
+                  (let* ((rsc0 (scene-to-renderscene sc o (car tpair) (cdr tpair) nil))
+                         (rsc (br/render-scene-with-spp (br/render-scene-with-size rsc0 look-w look-h) spp-each))
+                         (ro (ev/scene-render-opts sc))
+                         (ps (ev/scene-parts sc))
+                         (air (evalair-to-renderair (ev/renderopts-air ro) (f64/ at0 (f64 fps)) (f64 fps)))
+                         (furs (extract-furs sc ps 0 (vec-len ps) nil))
+                         (rest-parts (extract-rest-parts sc ps 0 (vec-len ps) nil))
+                         (rh (br/render-with-held-film-ex-rest rsc held (fx> n-frames 1) air furs rest-parts open j))
+                         (img (at rh 0))
+                         (held1 (if has-parts (at rh 1) held))
+                         (irgb (br/renderimage-rgb img))
+                         (ia (br/renderimage-alpha img))
+                         (nrgb (u8-vec-len irgb))
+                         (na (u8-vec-len ia))
+                         (has-p (fx> kept 0))
+                         (rs1 (accum-u8-fill! (i64-vec-make nrgb 0) rgb-sum irgb has-p 0 nrgb))
+                         (as1 (if (fx= na 0) a-sum (accum-u8-fill! (i64-vec-make na 0) a-sum ia has-p 0 na))))
+                    (render-shutter-loop fc1 env1 o k n-frames fps open spp-each look-w look-h look-tr
+                      (fx+ j 1) moments held1 (fx+ kept 1) rs1 as1 (br/renderimage-stats img))))))))))))
+
+  (def- render-frames-loop ((fc ev/FrameCache) (env ev/EvalEnv) (sc0 ev/Scene) (o Opts) (renders (vec str))
+                            (k i64) (n-frames i64) (fps i64) (keep-rgb bool) (held br/RenderHeld)
+                            (frames-acc (list u8-vec)) (last-w i64) (last-h i64)
+                            (last-stats str) (written (list str)))
+                            -> (bb/Res (tuple str (list str)) str) (!io !fs !fs-ro !try)
+    (if (fx>= k n-frames)
+      (let ((frames (bb/list-to-vec (reverse frames-acc))))
+        (match (write-video-renders renders last-w last-h fps frames 0 (vec-len renders) written)
+          ((bb/Err e) (bb/Err e))
+          ((bb/Ok w1) (bb/Ok (vec last-stats w1)))))
+      (let ((ev-res (if (fx> n-frames 1)
+                      (eval-loaded-loop fc
+                        (ev/evalenv-with-fps
+                          (ev/evalenv-with-frames
+                            (ev/evalenv-with-frame env (f64 k))
+                            (f64 n-frames))
+                          (f64 fps))
+                        0)
+                      (bb/Ok (vec sc0 env fc)))))
+        (match ev-res
+          ((bb/Err e) (bb/Err (cat "frame " (number-to-string k) ": " e)))
+          ((bb/Ok okr)
+           (let* ((sc (at okr 0))
+                  (env1 (at okr 1))
+                  (fc1 (at okr 2))
+                  (ro (ev/scene-render-opts sc))
+                  (is-fast (scene-is-fast sc o))
+                  (dims (resolve-render-dims ro o))
+                  (dw (at dims 0)) (dh (at dims 1)) (dspp (at dims 2))
+                  (open (bm/fmin (ev/renderopts-shutter ro) 1.0))
+                  (mraw (if (and (f64> open 0.0) (not is-fast)) (i64-div dspp 2) 1))
+                  (moments (cond ((fx< mraw 1) 1) ((fx> mraw 32) 32) (t mraw)))
+                  (has-parts (any-nonempty-mesh (ev/scene-parts sc) 0 (vec-len (ev/scene-parts sc)))))
+             (cond
+               ((or (fx<= dw 0) (fx<= dh 0) (fx> dw 33554432) (fx> dh 33554432) (fx> (fx* dw dh) 33554432))
+                (bb/Err "render: size is at most 8192x4096 pixels in all"))
+               ((fx> dspp 65536) (bb/Err "render: spp is at most 65536"))
+               ((and (fx= moments 1) (not has-parts) (not (has-held-bbox held)))
+                (bb/Err "nothing to render: the script makes no part, or only empty ones (names that start with _ are not parts)"))
+               ((fx> moments 1)
+                (let ((spp-each (i64-div (fx- (fx+ dspp moments) 1) moments)))
+                  (match (render-shutter-loop fc1 env1 o k n-frames fps open spp-each dw dh (ev/renderopts-transparent ro)
+                           0 moments held 0 (i64-vec-make 0 0) (i64-vec-make 0 0) "")
+                    ((bb/Err e) (bb/Err e))
+                    ((bb/Ok sr)
+                     (let* ((img (at sr 0))
+                            (held1 (at sr 1))
+                            (env2 (at sr 2))
+                            (fc2 (at sr 3))
+                            (nframes-acc (if keep-rgb (cons (br/renderimage-rgb img) frames-acc) frames-acc)))
+                       (match (write-png-renders renders img k n-frames 0 (vec-len renders) written)
+                         ((bb/Err e) (bb/Err e))
+                         ((bb/Ok w1)
+                          (let ((_ (if (and (fx> n-frames 1) (not (opts-quiet o)) (not (opts-json o)))
+                                     (write-stdout (cat "frame " (number-to-string (fx+ k 1)) "/" (number-to-string n-frames) "\n"))
+                                     0)))
+                            (render-frames-loop fc2 env2 sc0 o renders (fx+ k 1) n-frames fps keep-rgb held1
+                              nframes-acc (br/renderimage-w img) (br/renderimage-h img)
+                              (br/renderimage-stats img) w1)))))))))
+               (t
+                (match (load-render-images sc)
+                  ((bb/Err e) (bb/Err e))
+                  ((bb/Ok tpair)
+                   (let* ((rsc (scene-to-renderscene sc o (car tpair) (cdr tpair) nil))
+                          (rh (render-dispatch sc rsc held is-fast (fx> n-frames 1) (f64/ (f64 k) (f64 fps)) (f64 fps)))
+                          (img (at rh 0))
+                          (held1 (at rh 1))
+                          (nframes-acc (if keep-rgb (cons (br/renderimage-rgb img) frames-acc) frames-acc)))
+                     (match (write-png-renders renders img k n-frames 0 (vec-len renders) written)
+                       ((bb/Err e) (bb/Err e))
+                       ((bb/Ok w1)
+                        (let ((_ (if (and (fx> n-frames 1) (not (opts-quiet o)) (not (opts-json o)))
+                                   (write-stdout (cat "frame " (number-to-string (fx+ k 1)) "/" (number-to-string n-frames) "\n"))
+                                   0)))
+                          (render-frames-loop fc1 env1 sc0 o renders (fx+ k 1) n-frames fps keep-rgb held1
+                            nframes-acc (br/renderimage-w img) (br/renderimage-h img)
+                            (br/renderimage-stats img) w1)))))))))))))))
+
+  ;; --------------------------------------------------------------------------
+  ;; Single-script evaluation, batch/variants, inspect, convert, render, main
+  ;; --------------------------------------------------------------------------
+
+  (def- print-warns ((ws (vec str)) (i i64) (n i64)) -> i64 !io
+    (if (fx>= i n)
+      0
+      (let ((_ (complain-warn (vec-ref ws i))))
+        (print-warns ws (fx+ i 1) n))))
+
+  (def- print-lines ((xs (vec str)) (i i64) (n i64) (pfx str)) -> i64 !io
+    (if (fx>= i n)
+      0
+      (let ((_ (write-stdout (cat pfx (vec-ref xs i) "\n"))))
+        (print-lines xs (fx+ i 1) n pfx))))
+
+  (def- sum-clip-frames ((clips (&vec ev/ClipInfo)) (fps f64) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      acc
+      (sum-clip-frames clips fps (fx+ i 1) n
+        (fx+ acc (bb/safe-f64->usize (ev/clip-frames (vec-ref clips i) fps))))))
+
+  (def- chosen-has-fur ((sc ev/Scene) (chosen (&vec (pair str bms/Mesh))) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) nil)
+      ((bb/opt-is-some (ev/scene-part-fur sc (car (vec-ref chosen i)))) t)
+      (t (chosen-has-fur sc chosen (fx+ i 1) n))))
+
+  (def- parse-uint-at ((s str) (i i64) (n i64) (acc i64)) -> (pair i64 i64)
+    (if (and (fx< i n) (let ((c (byte s i))) (and (fx>= c 48) (fx<= c 57))))
+      (parse-uint-at s (fx+ i 1) n (fx+ (fx* acc 10) (fx- (byte s i) 48)))
+      (cons acc i)))
+
+  (def- parse-diag-line-col ((msg str)) -> (pair i64 i64)
+    (if (not (bb/str-starts-with msg "line "))
+      (cons 0 0)
+      (let* ((n (len msg))
+             (lr (parse-uint-at msg 5 n 0))
+             (ln (car lr))
+             (p1 (cdr lr)))
+        (if (and (fx< (fx+ p1 5) n) (equal (sub msg p1 (fx+ p1 5)) " col "))
+          (let ((cr (parse-uint-at msg (fx+ p1 5) n 0)))
+            (cons ln (car cr)))
+          (cons ln 0)))))
+
+  (def- parse-did-you-mean ((msg str)) -> str
+    (let ((k (bb/str-find-from msg "did you mean '" 0)))
+      (if (fx< k 0)
+        ""
+        (let* ((s0 (fx+ k 14))
+               (e0 (bb/str-find-from msg "'" s0)))
+          (if (fx< e0 0) "" (sub msg s0 e0))))))
+
+  (def- diag-code-of ((msg str) (fallback str)) -> str
+    (cond
+      ((bb/str-has msg "unknown function") "UNKNOWN_FUNCTION")
+      ((bb/str-has msg "unknown keyword") "UNKNOWN_KEYWORD")
+      ((bb/str-has msg "unclosed '") "UNCLOSED_DELIMITER")
+      ((bb/str-has msg "unterminated string") "UNTERMINATED_STRING")
+      ((bb/str-has msg "assertion failed") "ASSERT_FAILED")
+      ((bb/str-has msg "assert") "ASSERT_FAILED")
+      ((bb/str-has msg "cannot read ") "IO_ERROR")
+      ((bb/str-has msg "cannot write ") "IO_ERROR")
+      ((bb/str-has msg "expected ") "SYNTAX_ERROR")
+      ((bb/str-has msg "unexpected ") "SYNTAX_ERROR")
+      (t fallback)))
+
+  (def- diag-hint-of ((code str) (dym str)) -> str
+    (cond
+      ((fx> (len dym) 0) (cat "replace with '" dym "' (or run `bob spec " dym "`)"))
+      ((equal code "UNKNOWN_FUNCTION") "run `bob spec --json` or `bob grammar` for valid function names")
+      ((equal code "UNKNOWN_KEYWORD") "check valid keyword names with `bob spec <fn>`")
+      ((equal code "UNCLOSED_DELIMITER") "close the matching '(', '[' or '{'")
+      ((equal code "UNTERMINATED_STRING") "close the matching quote on the string literal")
+      ((equal code "ASSERT_FAILED") "adjust dimensions/positions or inspect clearance with `bob check --json`")
+      ((equal code "NON_MANIFOLD") "ensure cutters pierce cleanly past faces, avoid edge-only contact, or run repair()")
+      ((equal code "INTERFERENCE") "join overlapping solids with add()/join() or move one part clear")
+      ((equal code "NEAR_MISS") "join touching parts with add() or separate them by >= 1 mm")
+      ((equal code "MIN_CLEARANCE") "increase part separation or reduce dimensions to meet --min-clearance")
+      ((equal code "DEGENERATE_FACE") "avoid zero-thickness skins or run repair()")
+      ((equal code "PERTURB_FLIP") "avoid flush/tangent/coplanar boolean boundaries; overshoot cutters past faces")
+      ((equal code "EMPTY_SCENE") "assign at least one non-empty part without a leading '_' name")
+      ((equal code "IO_ERROR") "verify the input/output file path exists and is readable/writable")
+      (t "run `bob spec` or `bob grammar` to check DSL syntax and arguments")))
+
+  (def- rollback-json-str ((with-ok bool) (reason str) (part str) (code str) (hint str)) -> str
+    (cat "{"
+         (if with-ok "\"ok\":false," "")
+         "\"status\":\"ROLLED_BACK\",\"reason\":" (bb/json-quote reason t)
+         ",\"failing_part\":" (bb/json-quote part t)
+         ",\"code\":" (bb/json-quote code t)
+         ",\"hint\":" (bb/json-quote hint t)
+         "}\n"))
+
+  (def- report-rollback ((o Opts) (reason str) (part str) (code str) (hint str)) -> i64 !io
+    (let ((_ (write-stdout (rollback-json-str (opts-json o) reason part code hint)))) 1))
+
+  (def- report-err ((o Opts) (tag str) (e str) (t-eval f64) (with-ms bool)) -> i64 !io
+    (cond
+      ((dxopts-strict-rollback (opts-dx o))
+       (let* ((code (diag-code-of e "RUNTIME_ERROR"))
+              (dym (parse-did-you-mean e)))
+         (report-rollback o e "" code (diag-hint-of code dym))))
+      ((opts-json o)
+       (let ((_ (write-stdout
+                  (cat "{" tag "\"ok\":false,\"error\":" (bb/json-quote e t)
+                       (if (and with-ms (opts-full o)) (cat ",\"elapsed_ms\":" (bb/fmt-f64 t-eval)) "")
+                       "}\n"))))
+         1))
+      (t (let ((_ (complain e))) 1))))
+
+  (def- first-non-wt-part ((sc ev/Scene) (ps (&vec (pair str bms/Mesh))) (check-all bool) (i i64) (n i64)) -> (bb/Opt str)
+    (cond
+      ((fx>= i n) (bb/None))
+      (t
+       (let* ((e (vec-ref ps i))
+              (nm (car e)) (m (cdr e))
+              (keep (or check-all (ev/scene-shown-p sc nm))))
+         (if (and keep (fx> (bms/mesh-face-count m) 0) (not (bms/report-watertight (bms/mesh-report m))))
+           (bb/Some nm)
+           (first-non-wt-part sc ps check-all (fx+ i 1) n))))))
+
+  (def- find-min-clear-finding ((fs (&vec ev/CheckFinding)) (i i64) (n i64)) -> (bb/Opt ev/CheckFinding)
+    (cond
+      ((fx>= i n) (bb/None))
+      ((equal (ev/checkfinding-code (vec-ref fs i)) "MIN_CLEARANCE") (bb/Some (vec-ref fs i)))
+      (t (find-min-clear-finding fs (fx+ i 1) n))))
+
+  (def- count-shown-nonempty ((sc ev/Scene) (ps (&vec (pair str bms/Mesh))) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      acc
+      (let* ((e (vec-ref ps i))
+             (nm (car e)) (m (cdr e)))
+        (count-shown-nonempty sc ps (fx+ i 1) n
+          (if (and (ev/scene-shown-p sc nm) (fx> (bms/mesh-face-count m) 0)) (fx+ acc 1) acc)))))
+
+  (struct RollbackInfo (reason str) (part str) (code str) (hint str))
+
+  ;; Returns Some RollbackInfo if strict/assert/clearance fails.
+  (def- strict-preflight-err ((o Opts) (sc ev/Scene) (chosen (&vec (pair str bms/Mesh))) (need-nonempty bool))
+                             -> (bb/Opt RollbackInfo)
+    (let* ((d (opts-dx o))
+           (ps (ev/scene-parts sc))
+           (check-wt (or (dxopts-assert-wt d) (dxopts-strict-rollback d))))
+      (cond
+        ((and need-nonempty (fx= (count-shown-nonempty sc ps 0 (vec-len ps) 0) 0))
+         (bb/Some (make-rollbackinfo "scene has no non-empty shown parts" "" "EMPTY_SCENE" (diag-hint-of "EMPTY_SCENE" ""))))
+        (check-wt
+         (let* ((targets (if (fx> (vec-len chosen) 0) chosen ps))
+                (bad (first-non-wt-part sc targets (fx> (vec-len chosen) 0) 0 (vec-len targets))))
+           (match bad
+             ((bb/Some nm)
+              (bb/Some (make-rollbackinfo (cat "part \"" nm "\" is not watertight") nm "NON_MANIFOLD" (diag-hint-of "NON_MANIFOLD" ""))))
+             (bb/None
+              (if (dxopts-has-min-clear d)
+                (let* ((ck (ev/analyze-scene-check sc (dxopts-min-clear d) t))
+                       (fs (ev/scenecheck-findings ck)))
+                  (match (find-min-clear-finding fs 0 (vec-len fs))
+                    ((bb/Some f) (bb/Some (make-rollbackinfo (ev/checkfinding-msg f) "" "MIN_CLEARANCE" (ev/checkfinding-hint f))))
+                    (bb/None (bb/None))))
+                (bb/None))))))
+        ((dxopts-has-min-clear d)
+         (let* ((ck (ev/analyze-scene-check sc (dxopts-min-clear d) t))
+                (fs (ev/scenecheck-findings ck)))
+           (match (find-min-clear-finding fs 0 (vec-len fs))
+             ((bb/Some f) (bb/Some (make-rollbackinfo (ev/checkfinding-msg f) "" "MIN_CLEARANCE" (ev/checkfinding-hint f))))
+             (bb/None (bb/None)))))
+        (t (bb/None)))))
+
+  (def- eval-one ((o Opts) (src str) (base-dir str) (outs (vec str)) (renders (vec str))
+                  (sets (vec str)) (tag str)) -> i64 (!io !fs !fs-ro !try)
+    (let* ((t0 (sys-time-ns))
+           (fps0 (if (fx> (opts-fps o) 0) (opts-fps o) 30))
+           (nf0 (if (fx> (opts-frames o) 0) (opts-frames o) 1))
+           (want-cache (or (fx> (opts-frames o) 1) (has-video-render renders 0 (vec-len renders))))
+           (env0 (ev/evalenv-with-base-dir
+                   (ev/evalenv-with-fps
+                     (ev/evalenv-with-frames (ev/eval-env-default (opts-strict o) sets) (f64 nf0))
+                     (f64 fps0))
+                   base-dir)))
+      (match (ev/prepare-program src sets want-cache)
+        ((bb/Err e)
+         (report-err o tag e (f64/ (f64 (- (sys-time-ns) t0)) 1000000.0) t))
+        ((bb/Ok fc0)
+         (match (eval-loaded-loop fc0 env0 0)
+           ((bb/Err e)
+            (report-err o tag e (f64/ (f64 (- (sys-time-ns) t0)) 1000000.0) t))
+           ((bb/Ok okr)
+            (let* ((sc (at okr 0))
+                   (env1 (at okr 1))
+                   (fc1 (at okr 2))
+                   (t-eval (f64/ (f64 (- (sys-time-ns) t0)) 1000000.0))
+                   (ro (ev/scene-render-opts sc))
+                   (fps (if (fx> (opts-fps o) 0) (opts-fps o)
+                          (bb/safe-f64->usize (ev/renderopts-fps ro))))
+                   (clips (ev/scene-clips sc))
+                   (n-frames (cond
+                               ((fx> (opts-frames o) 0) (opts-frames o))
+                               ((fx> (vec-len clips) 0) (sum-clip-frames clips (f64 fps) 0 (vec-len clips) 0))
+                               (t (bb/safe-f64->usize (ev/renderopts-frames ro))))))
+              (if (or (fx< n-frames 1) (fx> n-frames 10000) (fx< fps 1) (fx> fps 1000))
+                (report-err o tag "frames must be 1 to 10000 and fps 1 to 1000" t-eval nil)
+                (let* ((ps (ev/scene-parts sc))
+                       (bound (any-bound-shown sc ps 0 (vec-len ps)))
+                       (chosen (cond
+                                 ((fx= (vec-len outs) 0) (vec))
+                                 ((or (opts-scene o) bound) (pick-parts-bound sc ps (opts-scene o) 0 (vec-len ps) nil))
+                                 (t (pick-part-last ps (ev/scene-last sc) 0 (vec-len ps)))))
+                       (nr (vec-len renders))
+                       (preflight (strict-preflight-err o sc chosen
+                                    (and (dxopts-strict-rollback (opts-dx o))
+                                         (or (fx> (vec-len outs) 0) (fx> nr 0))))))
+                  (match preflight
+                    ((bb/Some pf)
+                     (if (dxopts-strict-rollback (opts-dx o))
+                       (report-rollback o (rollbackinfo-reason pf) (rollbackinfo-part pf) (rollbackinfo-code pf) (rollbackinfo-hint pf))
+                       (report-err o tag (rollbackinfo-reason pf) t-eval nil)))
+                    (bb/None
+                     (match (prepare-outs-loop fc1 env1 outs 0 (vec-len outs) (opts-format o)
+                              (dxopts-step-mode (opts-dx o)) chosen sc n-frames fps nil "")
+                       ((bb/Err e) (report-err o tag e t-eval nil))
+                       ((bb/Ok po)
+                        (let* ((out-bufs (at po 0))
+                               (fc2 (at po 1))
+                               (step-js (at po 2))
+                               (flush1 (if (dxopts-strict-rollback (opts-dx o))
+                                         (bb/Ok (vec))
+                                         (flush-outs-loop out-bufs nil))))
+                          (match flush1
+                            ((bb/Err e) (report-err o tag e t-eval nil))
+                            ((bb/Ok early-outs)
+                             (let ((rend-res (if (fx> nr 0)
+                                               (let ((ph (prescan-held fc2 env1 o n-frames fps)))
+                                                 (render-frames-loop (at ph 2) (at ph 1) sc o renders 0 n-frames fps
+                                                   (has-video-render renders 0 nr) (at ph 0)
+                                                   nil 0 0 "" (reverse (bb/vec-to-list early-outs))))
+                                               (bb/Ok (vec "" (reverse (bb/vec-to-list early-outs)))))))
+                               (match rend-res
+                                 ((bb/Err e) (report-err o tag e t-eval nil))
+                                 ((bb/Ok rr)
+                                  (let ((flush2 (if (dxopts-strict-rollback (opts-dx o))
+                                                  (flush-outs-loop out-bufs nil)
+                                                  (bb/Ok (vec)))))
+                                    (match flush2
+                                      ((bb/Err e) (report-err o tag e t-eval nil))
+                                      ((bb/Ok late-outs)
+                                       (let* ((rstats (at rr 0))
+                                              (written (bb/list-to-vec
+                                                         (append (bb/vec-to-list late-outs) (reverse (at rr 1)))))
+                                    (total (f64/ (f64 (- (sys-time-ns) t0)) 1000000.0))
+                                    (warns0 (ev/scene-warnings sc))
+                                    (warns1 (if (and (fx> nr 0) (scene-is-fast sc o))
+                                              (let* ((a0 (ev/renderopts-air ro))
+                                                     (fw (brd/fast-skip-warning
+                                                           (f64> (ev/renderopts-shutter ro) 0.0)
+                                                           (f64> (ev/evalcam-aperture (ev/renderopts-cam ro)) 0.0)
+                                                           (and (f64> (ev/evalair-much a0) 0.0) (not (ev/evalair-rain a0)))
+                                                           (and (f64> (ev/evalair-much a0) 0.0) (ev/evalair-rain a0)))))
+                                                (if (fx> (len fw) 0) (append-str warns0 fw) warns0))
+                                              warns0))
+                                    (warns2 (if (and (not (opts-scene o)) (fx> (vec-len outs) 0))
+                                              (let ((lo (left-out-names sc ps chosen 0 (vec-len ps) 0 "")))
+                                                (if (fx> (at lo 0) 0)
+                                                  (append-str warns1 (cat "--out left out" (at lo 1) ": add --scene to write all parts"))
+                                                  warns1))
+                                              warns1))
+                                    (warns (if (and (fx> (vec-len outs) 0) (chosen-has-fur sc chosen 0 (vec-len chosen)))
+                                             (append-str warns2 "fur() shows in renders only: the file has the part without its strands")
+                                             warns2))
+                                    (logs (ev/scene-log sc))
+                                    (nlights (vec-len (ev/scene-lights sc))))
+                               (cond
+                                 ((opts-quiet o)
+                                  (let ((_ (print-warns warns 0 (vec-len warns)))) 0))
+                                 ((opts-json o)
+                                  (let* ((pjs (strbuf-to-str (report-parts-json! ps 0 (vec-len ps) (opts-full o) nil (strbuf-new 256))))
+                                         (s0 (cat "{" tag "\"ok\":true,\"elapsed_ms\":"
+                                                  (if (opts-full o)
+                                                    (cat (bb/fmt-f64 total) ",\"eval_ms\":" (bb/fmt-f64 t-eval))
+                                                    (bb/fmt-fixed total 0))
+                                                  ",\"parts\":{" pjs "}"))
+                                         (s1 (if (or (opts-full o) (fx> nlights 0)) (cat s0 ",\"lights\":" (number-to-string nlights)) s0))
+                                         (s2 (if (or (opts-full o) (fx> (vec-len warns) 0)) (cat s1 ",\"warnings\":" (json-str-array warns (vec-len warns))) s1))
+                                         (s3 (if (or (opts-full o) (fx> (vec-len logs) 0)) (cat s2 ",\"log\":" (json-str-array logs (vec-len logs))) s2))
+                                         (s4 (if (or (opts-full o) (fx> (vec-len written) 0)) (cat s3 ",\"written\":" (json-str-array written (vec-len written))) s3))
+                                         (s5 (if (opts-visibility o) (cat s4 (visibility-json sc o)) s4))
+                                         (s6 (if (or (opts-full o) (fx> (len rstats) 0)) (cat s5 ",\"render\":" (bb/json-quote rstats t)) s5))
+                                         (s7 (if (fx> (len step-js) 0) (cat s6 ",\"step_brep\":" step-js) s6))
+                                         (_ (write-stdout (cat s7 "}\n"))))
+                                    0))
+                                 (t
+                                  (let* ((txs (strbuf-to-str (report-parts-text! ps 0 (vec-len ps) (strbuf-new 256))))
+                                         (_ (print-warns warns 0 (vec-len warns)))
+                                         (_ (write-stdout (cat "OK [" (bb/fmt-fixed total 2) "ms] parts=" (number-to-string (vec-len ps)) "\n")))
+                                         (_ (write-stdout txs))
+                                         (_ (print-lines logs 0 (vec-len logs) ""))
+                                         (_ (if (fx> (len rstats) 0) (write-stdout (cat rstats "\n")) 0))
+                                         (_ (print-lines written 0 (vec-len written) "wrote ")))
+                                    0))))))))))))))))))))))))))
+
+  (def- build-batch-outs ((pfx str) (stem str) (vtag str) (exts (vec str)) (i i64) (n i64)
+                          (outs (list str)) (rends (list str))) -> (pair (vec str) (vec str))
+    (if (fx>= i n)
+      (cons (bb/list-to-vec (reverse outs)) (bb/list-to-vec (reverse rends)))
+      (let* ((ext (vec-ref exts i))
+             (p (cat pfx stem vtag "." ext)))
+        (if (is-render-ext ext)
+          (build-batch-outs pfx stem vtag exts (fx+ i 1) n outs (cons p rends))
+          (build-batch-outs pfx stem vtag exts (fx+ i 1) n (cons p outs) rends)))))
+
+  (def- run-variants ((o Opts) (script str) (src str) (base-dir str) (stem str) (vi i64) (nv i64) (fail i64)) -> i64 (!io !fs !fs-ro !try)
+    (if (fx>= vi nv)
+      fail
+      (let* ((vset (vec-ref (opts-variants o) vi))
+             (sets (append-str (opts-sets o) vset))
+             (vtag (cat "_" (number-to-string vi)))
+             (dir (opts-out-dir o))
+             (pfx (cond ((fx= (len dir) 0) "") ((bb/str-ends-with dir "/") dir) (t (cat dir "/"))))
+             (or-p (build-batch-outs pfx stem vtag (opts-exts o) 0 (vec-len (opts-exts o)) nil nil))
+             (tag (cat "\"script\":" (bb/json-quote script t) ",\"set\":" (bb/json-quote vset t) ","))
+             (rc (eval-one o src base-dir (car or-p) (cdr or-p) sets tag)))
+        (run-variants o script src base-dir stem (fx+ vi 1) nv (if (fx= rc 0) fail 1)))))
+
+  (def- run-scripts-loop ((o Opts) (i i64) (n i64) (batch bool) (fail i64)) -> i64 (!io !fs !fs-ro !try)
+    (if (fx>= i n)
+      fail
+      (let* ((script (vec-ref (opts-scripts o) i))
+             (src-res (read-script-input script (opts-from-unit o) (opts-to-unit o)))
+             (base-dir (if (equal script "-") "" (path-dir script)))
+             (stem (if (equal script "-") "-" (path-stem script)))
+             (or-p (if batch
+                     (let* ((dir (opts-out-dir o))
+                            (pfx (cond ((fx= (len dir) 0) "") ((bb/str-ends-with dir "/") dir) (t (cat dir "/")))))
+                       (build-batch-outs pfx stem "" (opts-exts o) 0 (vec-len (opts-exts o)) nil nil))
+                     (cons (opts-outs o) (opts-renders o))))
+             (tag (if batch (cat "\"script\":" (bb/json-quote script t) ",") ""))
+             (nv (vec-len (opts-variants o))))
+        (match src-res
+          ((bb/Err e)
+           (let ((_ (if (opts-json o)
+                      (write-stdout (cat "{" tag "\"ok\":false,\"error\":" (bb/json-quote e t) "}\n"))
+                      (complain e))))
+             (run-scripts-loop o (fx+ i 1) n batch 1)))
+          ((bb/Ok src)
+           (let ((rc1 (if (fx> nv 0)
+                        (run-variants o script src base-dir stem 0 nv fail)
+                        (let ((rc0 (eval-one o src base-dir (car or-p) (cdr or-p) (opts-sets o) tag)))
+                          (if (fx= rc0 0) fail 1)))))
+             (run-scripts-loop o (fx+ i 1) n batch rc1)))))))
+
+  (def- has-help-flag ((args (&vec str)) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) nil)
+      ((or (equal (vec-ref args i) "--help") (equal (vec-ref args i) "-h")) t)
+      (t (has-help-flag args (fx+ i 1) n))))
+
+  (def- cmd-run-opts ((o0 Opts)) -> i64 (!io !fs !fs-ro !try)
+    (let* ((o1 (if (fx= (vec-len (opts-scripts o0)) 0)
+                 (opts-push-vec o0 2 "-" nil)
+                 o0))
+           (ns (vec-len (opts-scripts o1)))
+           (batch (or (fx> ns 1)
+                      (fx> (len (opts-out-dir o1)) 0)
+                      (fx> (vec-len (opts-exts o1)) 0)
+                      (fx> (vec-len (opts-variants o1)) 0))))
+      (cond
+        ((and batch (or (fx> (vec-len (opts-outs o1)) 0) (fx> (vec-len (opts-renders o1)) 0)))
+         (let ((_ (complain "a batch writes with --out-dir DIR and --ext, not --out"))) 1))
+        ((and batch (fx> (len (opts-format o1)) 0))
+         (let ((_ (complain "a batch writes with --ext, not --format"))) 1))
+        (t
+         (let* ((o (if batch
+                     (let* ((oj (opts-set-bool (opts-set-bool o1 0 t) 2 nil)))
+                       (if (and (fx= (vec-len (opts-exts oj)) 0) (fx> (len (opts-out-dir oj)) 0))
+                         (opts-push-vec oj 5 "glb" t)
+                         oj))
+                     o1))
+                (_ (if batch (maybe-mkdir (opts-out-dir o)) 0)))
+           (run-scripts-loop o 0 ns batch 0))))))
+
+  (def- cmd-eval ((rest (vec str))) -> i64 (!io !fs !fs-ro !try)
+    (if (has-help-flag rest 0 (vec-len rest))
+      (let ((_ (write-stdout (usage-text)))) 0)
+      (match (parse-opts-loop rest 0 (vec-len rest) (default-opts))
+        ((bb/Err e) (let ((_ (complain e))) 1))
+        ((bb/Ok o0) (cmd-run-opts o0)))))
+
+  (def- cmd-render ((rest (vec str))) -> i64 (!io !fs !fs-ro !try)
+    (if (has-help-flag rest 0 (vec-len rest))
+      (let ((_ (write-stdout (usage-text)))) 0)
+      (match (parse-opts-loop rest 0 (vec-len rest) (default-opts))
+        ((bb/Err e) (let ((_ (complain e))) 1))
+        ((bb/Ok o0)
+         (if (and (fx= (vec-len (opts-renders o0)) 0) (fx= (vec-len (opts-exts o0)) 0))
+           (let ((_ (complain "render needs --out FILE.png"))) 1)
+           (cmd-run-opts o0))))))
+
+  (def- move-tail-to-outs ((scripts (vec str)) (i i64) (n i64) (o Opts)) -> Opts
+    (if (fx>= i n)
+      o
+      (let* ((p (vec-ref scripts i))
+             (ext (bb/str-ext-lower p))
+             (o1 (if (is-render-ext ext)
+                   (opts-push-vec o 1 p t)
+                   (opts-push-vec o 0 p nil))))
+        (move-tail-to-outs scripts (fx+ i 1) n o1))))
+
+  (def- cmd-convert ((rest (vec str))) -> i64 (!io !fs !fs-ro !try)
+    (if (has-help-flag rest 0 (vec-len rest))
+      (let ((_ (write-stdout (usage-text)))) 0)
+      (match (parse-opts-loop rest 0 (vec-len rest) (default-opts))
+        ((bb/Err e) (let ((_ (complain e))) 1))
+        ((bb/Ok o0)
+         (let* ((sc (opts-scripts o0))
+                (ns (vec-len sc)))
+           (if (fx<= ns 1)
+             (let ((_ (complain "convert needs a file to read and one to write"))) 1)
+             (let* ((o1 (opts-set-bool (opts-with-scripts o0 (vec (vec-ref sc 0))) 3 t))
+                    (o2 (move-tail-to-outs sc 1 ns o1)))
+               (if (and (fx= (vec-len (opts-outs o2)) 0) (fx= (vec-len (opts-renders o2)) 0))
+                 (let ((_ (complain "convert needs a file to read and one to write"))) 1)
+                 (cmd-run-opts o2)))))))))
+
+  ;; `bob inspect [--json] FILE` (cli.rt::inspect).
+  (def- inspect-json-parts! ((ps (&vec (pair str bms/Mesh))) (path str) (one bool)
+                             (i i64) (n i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i n)
+      sb
+      (let* ((e (vec-ref ps i))
+             (nm (if one path (car e)))
+             (m (cdr e))
+             (r (bms/mesh-report m))
+             ((s1 !strbuf) (if (fx= i 0) sb (strbuf-push-byte! sb 44)))
+             ((s2 !strbuf) (strbuf-push-str! s1 (part-json nm m r t t))))
+        (inspect-json-parts! ps path one (fx+ i 1) n s2))))
+
+  (def- inspect-text-parts! ((ps (&vec (pair str bms/Mesh))) (path str) (one bool)
+                             (i i64) (n i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i n)
+      sb
+      (let* ((e (vec-ref ps i))
+             (nm (if one path (car e)))
+             (m (cdr e))
+             (r (bms/mesh-report m)))
+        (inspect-text-parts! ps path one (fx+ i 1) n (strbuf-push-str! sb (inspect-part-text nm m r))))))
+
+  (def- parse-inspect-args ((rest (&vec str)) (i i64) (n i64) (json bool) (file str) (cnt i64)) -> (tuple bool str i64)
+    (if (fx>= i n)
+      (vec json file cnt)
+      (let ((a (vec-ref rest i)))
+        (if (equal a "--json")
+          (parse-inspect-args rest (fx+ i 1) n t file cnt)
+          (parse-inspect-args rest (fx+ i 1) n json a (fx+ cnt 1))))))
+
+  (def- cmd-inspect ((rest (vec str))) -> i64 (!io !fs-ro !try)
+    (let* ((pa (parse-inspect-args rest 0 (vec-len rest) nil "" 0))
+           (json (at pa 0))
+           (path (at pa 1))
+           (cnt (at pa 2)))
+      (if (not (fx= cnt 1))
+        (if json
+          (let ((_ (write-stdout "{\"ok\":false,\"error\":\"inspect needs one file\"}\n"))) 1)
+          (let ((_ (complain "inspect needs one file"))) 1))
+        (match (load-mesh-file path)
+          ((bb/Err e)
+           (if json
+             (let ((_ (write-stdout (cat "{\"ok\":false,\"error\":" (bb/json-quote e t) "}\n")))) 1)
+             (let ((_ (complain e))) 1)))
+          ((bb/Ok la)
+           (let* ((ps (ev/loadedasset-parts la))
+                  (np (vec-len ps))
+                  (one (and (fx= np 1) (is-single-mesh-ext (bb/str-ext-lower path)))))
+             (if json
+               (let* ((body (strbuf-to-str (inspect-json-parts! ps path one 0 np (strbuf-new 256))))
+                      (_ (write-stdout (cat "{\"ok\":true,\"parts\":{" body "}}\n"))))
+                 0)
+               (let* ((body (strbuf-to-str (inspect-text-parts! ps path one 0 np (strbuf-new 256))))
+                      (_ (write-stdout body)))
+                 0))))))))
+
+  ;; --------------------------------------------------------------------------
+  ;; Agentic DX commands: `bob grammar`, `bob spec --gbnf/--json`,
+  ;; `bob check`/`bob lint`, and `bob diff`
+  ;; --------------------------------------------------------------------------
+
+  (def- cmd-grammar ((rest (vec str))) -> i64 !io
+    (if (has-help-flag rest 0 (vec-len rest))
+      (let ((_ (write-stdout "usage: bob grammar [--help]\nEmits deterministic llama.cpp GBNF grammar for the Bob-Pipe DSL.\n"))) 0)
+      (let ((_ (write-stdout (sp/spec-gbnf)))) 0)))
+
+  (def- parse-spec-args ((rest (&vec str)) (i i64) (n i64) (gbnf bool) (json bool) (topic str)) -> (tuple bool bool str)
+    (if (fx>= i n)
+      (vec gbnf json topic)
+      (let ((a (vec-ref rest i)))
+        (cond
+          ((equal a "--gbnf") (parse-spec-args rest (fx+ i 1) n t json topic))
+          ((equal a "--json") (parse-spec-args rest (fx+ i 1) n gbnf t topic))
+          (t (parse-spec-args rest (fx+ i 1) n gbnf json (if (fx= (len topic) 0) a topic)))))))
+
+  (def- cmd-spec ((rest (vec str))) -> i64 !io
+    (let* ((pa (parse-spec-args rest 0 (vec-len rest) nil nil ""))
+           (gbnf (at pa 0))
+           (json (at pa 1))
+           (topic (at pa 2)))
+      (cond
+        (gbnf (let ((_ (write-stdout (sp/spec-gbnf)))) 0))
+        (json
+         (let ((js (sp/spec-json topic)))
+           (if (fx= (len js) 0)
+             (let ((_ (write-stdout (cat "{\"ok\":false,\"error\":" (bb/json-quote (cat "no spec topic '" topic "' (see `bob spec`)") t) "}\n")))) 1)
+             (let ((_ (write-stdout (cat js "\n")))) 0))))
+        (t
+         (let ((txt (sp/spec-text topic)))
+           (if (fx= (len txt) 0)
+             (let ((_ (complain (cat "no spec topic '" topic "' (see `bob spec`)")))) 1)
+             (let ((_ (write-stdout (if (equal topic "all") txt (cat txt "\n"))))) 0)))))))
+
+  ;; Shared diagnostic item for `bob check --json`.
+  (struct DiagItem (line i64) (col i64) (code str) (msg str) (dym str) (hint str))
+
+  (def- diag-from-err ((msg str) (fallback str)) -> DiagItem
+    (let* ((lc (parse-diag-line-col msg))
+           (code (diag-code-of msg fallback))
+           (dym (parse-did-you-mean msg)))
+      (make-diagitem (car lc) (cdr lc) code msg dym (diag-hint-of code dym))))
+
+  (def- diag-json ((d DiagItem)) -> str
+    (cat "{\"line\":" (number-to-string (diagitem-line d))
+         ",\"col\":" (number-to-string (diagitem-col d))
+         ",\"code\":" (bb/json-quote (diagitem-code d) t)
+         ",\"message\":" (bb/json-quote (diagitem-msg d) t)
+         ",\"did_you_mean\":" (bb/json-quote (diagitem-dym d) t)
+         ",\"fix_hint\":" (bb/json-quote (diagitem-hint d) t) "}"))
+
+  (def- diags-json! ((ds (&vec DiagItem)) (i i64) (n i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i n)
+      (strbuf-push-byte! sb 93)
+      (let* (((s1 !strbuf) (if (fx= i 0) sb (strbuf-push-byte! sb 44)))
+             ((s2 !strbuf) (strbuf-push-str! s1 (diag-json (vec-ref ds i)))))
+        (diags-json! ds (fx+ i 1) n s2))))
+
+  (def- diags-json ((ds (vec DiagItem))) -> str
+    (strbuf-to-str (diags-json! ds 0 (vec-len ds) (strbuf-push-byte! (strbuf-new 64) 91))))
+
+  (def- check-scene-json ((parts i64) (faces i64) (verts i64) (wt bool)
+                          (lo bm/V3) (hi bm/V3) (vol f64) (near i64) (empty bool)) -> str
+    (cat "{\"parts\":" (number-to-string parts)
+         ",\"faces\":" (number-to-string faces)
+         ",\"verts\":" (number-to-string verts)
+         ",\"watertight\":" (if wt "true" "false")
+         ",\"bbox\":[" (fmt-jv lo nil) "," (fmt-jv hi nil) "]"
+         ",\"volume\":" (bb/fmt-g vol nil)
+         ",\"near_misses\":" (number-to-string near)
+         ",\"empty\":" (if empty "true" "false") "}"))
+
+  (def- empty-scene-json () -> str
+    "{\"parts\":0,\"faces\":0,\"verts\":0,\"watertight\":false,\"bbox\":[[0,0,0],[0,0,0]],\"volume\":0,\"near_misses\":0,\"empty\":true}")
+
+  (def- emit-check-res ((o Opts) (verdict str) (exit-code i64) (errs (vec DiagItem))
+                        (warns (vec DiagItem)) (scene-js str)) -> i64 !io
+    (let ((ok (fx= exit-code 0)))
+      (if (opts-json o)
+        (let ((_ (write-stdout
+                   (cat "{\"ok\":" (if ok "true" "false")
+                        ",\"verdict\":" (bb/json-quote verdict t)
+                        ",\"exit_code\":" (number-to-string exit-code)
+                        ",\"errors\":" (diags-json errs)
+                        ",\"warnings\":" (diags-json warns)
+                        ",\"scene\":" scene-js "}\n"))))
+          exit-code)
+        (let* ((_ (write-stdout (cat verdict " (exit=" (number-to-string exit-code) ")\n")))
+               (_ (print-diags-text errs 0 (vec-len errs) "error"))
+               (_ (print-diags-text warns 0 (vec-len warns) "warning")))
+          exit-code))))
+
+  (def- print-diags-text ((ds (vec DiagItem)) (i i64) (n i64) (kind str)) -> i64 !io
+    (if (fx>= i n)
+      0
+      (let* ((d (vec-ref ds i))
+             (loc (if (fx> (diagitem-line d) 0)
+                    (cat "line " (number-to-string (diagitem-line d)) " col " (number-to-string (diagitem-col d)) " ")
+                    ""))
+             (_ (write-stdout (cat kind ": " loc "[" (diagitem-code d) "] " (diagitem-msg d)
+                                   (if (fx> (len (diagitem-hint d)) 0) (cat " (hint: " (diagitem-hint d) ")") "") "\n"))))
+        (print-diags-text ds (fx+ i 1) n kind))))
+
+  ;; Part summary record used by both `bob check --perturb-eps` and `bob diff`.
+  (struct PartSnap
+    (name str)
+    (faces i64)
+    (verts i64)
+    (shells i64)
+    (genus i64)
+    (wt bool)
+    (vol f64)
+    (lo bm/V3)
+    (hi bm/V3)
+    (col bm/V3)
+    (mat-name str))
+
+  (def- str-lt ((a str) (b str)) -> bool
+    (let* ((na (len a)) (nb (len b))
+           (n (if (fx< na nb) na nb)))
+      (str-lt-loop a b 0 n na nb)))
+
+  (def- str-lt-loop ((a str) (b str) (i i64) (n i64) (na i64) (nb i64)) -> bool
+    (if (fx>= i n)
+      (fx< na nb)
+      (let ((ca (byte a i)) (cb (byte b i)))
+        (if (fx= ca cb)
+          (str-lt-loop a b (fx+ i 1) n na nb)
+          (fx< ca cb)))))
+
+  (def- insert-snap-sorted ((x PartSnap) (xs (list PartSnap))) -> (list PartSnap)
+    (if (or (null xs) (str-lt (partsnap-name x) (partsnap-name (car xs))))
+      (cons x xs)
+      (cons (car xs) (insert-snap-sorted x (cdr xs)))))
+
+  (def- collect-shown-snaps ((sc ev/Scene) (ps (&vec (pair str bms/Mesh))) (i i64) (n i64)
+                             (nonempty-only bool) (acc (list PartSnap))) -> (vec PartSnap)
+    (if (fx>= i n)
+      (bb/list-to-vec acc)
+      (let* ((e (vec-ref ps i))
+             (nm (car e)) (m (cdr e))
+             (fc (bms/mesh-face-count m))
+             (keep (and (ev/scene-shown-p sc nm) (or (not nonempty-only) (fx> fc 0)))))
+        (if (not keep)
+          (collect-shown-snaps sc ps (fx+ i 1) n nonempty-only acc)
+          (let* ((r (bms/mesh-report m))
+                 (bb0 (bms/mesh-bbox m))
+                 (mt (bms/mesh-mat m))
+                 (sn (make-partsnap nm (bms/report-faces r) (bms/report-verts r)
+                       (bms/report-shells r) (bms/report-genus r)
+                       (and (bms/report-watertight r) (fx> fc 0))
+                       (bms/report-volume r) (bm/aabb-lo bb0) (bm/aabb-hi bb0)
+                       (bms/material-color mt) (bms/material-name mt))))
+            (collect-shown-snaps sc ps (fx+ i 1) n nonempty-only (insert-snap-sorted sn acc)))))))
+
+  (def- compare-perturb-snaps ((tag str) (eps f64) (base (&vec PartSnap)) (pert (&vec PartSnap))
+                               (i i64) (nb i64) (np i64)) -> (bb/Opt DiagItem)
+    (cond
+      ((not (fx= nb np))
+       (bb/Some (make-diagitem 0 0 "PERTURB_FLIP"
+                  (cat "perturbation " tag " changed shown part count (" (number-to-string nb) " -> " (number-to-string np) ")")
+                  "" (diag-hint-of "PERTURB_FLIP" ""))))
+      ((fx>= i nb) (bb/None))
+      (t
+       (let* ((a (vec-ref base i))
+              (b (vec-ref pert i))
+              (nm (partsnap-name a))
+              (vol-rel-tol (bm/fmax 0.05 (f64* 20.0 eps)))
+              (va (partsnap-vol a))
+              (vb (partsnap-vol b))
+              (vden (bm/fmax (bb/f64-abs va) 1.0e-12))
+              (vjump (f64> (f64/ (bb/f64-abs (f64- vb va)) vden) vol-rel-tol)))
+         (cond
+           ((not (equal nm (partsnap-name b)))
+            (bb/Some (make-diagitem 0 0 "PERTURB_FLIP"
+                       (cat "perturbation " tag " changed part set near \"" nm "\"")
+                       "" (diag-hint-of "PERTURB_FLIP" ""))))
+           ((not (equal (partsnap-wt a) (partsnap-wt b)))
+            (bb/Some (make-diagitem 0 0 "PERTURB_FLIP"
+                       (cat "perturbation " tag " flipped watertightness of \"" nm "\"")
+                       "" (diag-hint-of "PERTURB_FLIP" ""))))
+           ((not (fx= (partsnap-shells a) (partsnap-shells b)))
+            (bb/Some (make-diagitem 0 0 "PERTURB_FLIP"
+                       (cat "perturbation " tag " changed shell count of \"" nm "\" ("
+                            (number-to-string (partsnap-shells a)) " -> " (number-to-string (partsnap-shells b)) ")")
+                       "" (diag-hint-of "PERTURB_FLIP" ""))))
+           ((not (fx= (partsnap-genus a) (partsnap-genus b)))
+            (bb/Some (make-diagitem 0 0 "PERTURB_FLIP"
+                       (cat "perturbation " tag " changed genus of \"" nm "\" ("
+                            (number-to-string (partsnap-genus a)) " -> " (number-to-string (partsnap-genus b)) ")")
+                       "" (diag-hint-of "PERTURB_FLIP" ""))))
+           ((not (fx= (partsnap-faces a) (partsnap-faces b)))
+            (bb/Some (make-diagitem 0 0 "PERTURB_FLIP"
+                       (cat "perturbation " tag " changed face count of \"" nm "\" ("
+                            (number-to-string (partsnap-faces a)) " -> " (number-to-string (partsnap-faces b)) ")")
+                       "" (diag-hint-of "PERTURB_FLIP" ""))))
+           (vjump
+            (bb/Some (make-diagitem 0 0 "PERTURB_FLIP"
+                       (cat "perturbation " tag " caused large volume jump on \"" nm "\"")
+                       "" (diag-hint-of "PERTURB_FLIP" ""))))
+           (t (compare-perturb-snaps tag eps base pert (fx+ i 1) nb np)))))))
+
+  (def- run-one-perturb ((src str) (env0 ev/EvalEnv) (sets (vec str)) (eps f64) (sign f64)
+                         (base (&vec PartSnap))) -> (bb/Opt DiagItem) (!fs-ro !try)
+    (let ((tag (if (f64> sign 0.0) (cat "(+" (bb/fmt-g eps nil) ")") (cat "(-" (bb/fmt-g eps nil) ")"))))
+      (match (ev/prepare-program-perturbed src sets nil eps sign)
+        ((bb/Err e)
+         (bb/Some (make-diagitem 0 0 "PERTURB_FLIP"
+                    (cat "perturbation " tag " failed: " e) "" (diag-hint-of "PERTURB_FLIP" ""))))
+        ((bb/Ok fc)
+         (match (eval-loaded-loop fc env0 0)
+           ((bb/Err e)
+            (bb/Some (make-diagitem 0 0 "PERTURB_FLIP"
+                       (cat "perturbation " tag " eval failed: " e) "" (diag-hint-of "PERTURB_FLIP" ""))))
+           ((bb/Ok okr)
+            (let* ((sc (at okr 0))
+                   (pert (collect-shown-snaps sc (ev/scene-parts sc) 0 (vec-len (ev/scene-parts sc)) t nil)))
+              (compare-perturb-snaps tag eps base pert 0 (vec-len base) (vec-len pert)))))))))
+
+  (def- agg-snaps ((snaps (&vec PartSnap)) (i i64) (n i64)
+                   (faces i64) (verts i64) (all-wt bool) (vol f64) (lo bm/V3) (hi bm/V3)
+                   (non-wt-acc (list str))) -> (tuple i64 i64 bool f64 bm/V3 bm/V3 (list str))
+    (if (fx>= i n)
+      (vec faces verts all-wt vol lo hi (reverse non-wt-acc))
+      (let* ((sn (vec-ref snaps i))
+             (wt1 (and all-wt (partsnap-wt sn)))
+             (nw1 (if (partsnap-wt sn) non-wt-acc (cons (partsnap-name sn) non-wt-acc))))
+        (agg-snaps snaps (fx+ i 1) n
+          (fx+ faces (partsnap-faces sn))
+          (fx+ verts (partsnap-verts sn))
+          wt1
+          (f64+ vol (partsnap-vol sn))
+          (bm/v3-min lo (partsnap-lo sn))
+          (bm/v3-max hi (partsnap-hi sn))
+          nw1))))
+
+  (def- findings-to-diags ((fs (&vec ev/CheckFinding)) (i i64) (n i64)
+                           (errs (list DiagItem)) (warns (list DiagItem)) (has-mc bool))
+                           -> (tuple (list DiagItem) (list DiagItem) bool)
+    (if (fx>= i n)
+      (vec errs warns has-mc)
+      (let* ((f (vec-ref fs i))
+             (code (ev/checkfinding-code f))
+             (di (make-diagitem 0 0 code (ev/checkfinding-msg f) "" (ev/checkfinding-hint f))))
+        (if (equal code "MIN_CLEARANCE")
+          (findings-to-diags fs (fx+ i 1) n (cons di errs) warns t)
+          (findings-to-diags fs (fx+ i 1) n errs (cons di warns) has-mc)))))
+
+  (def- non-wt-to-diags ((names (list str)) (as-err bool) (errs (list DiagItem)) (warns (list DiagItem)))
+                         -> (pair (list DiagItem) (list DiagItem))
+    (if (null names)
+      (cons errs warns)
+      (let* ((nm (car names))
+             (di (make-diagitem 0 0 "NON_MANIFOLD"
+                   (cat "part \"" nm "\" is not watertight")
+                   "" (diag-hint-of "NON_MANIFOLD" ""))))
+        (if as-err
+          (non-wt-to-diags (cdr names) as-err (cons di errs) warns)
+          (non-wt-to-diags (cdr names) as-err errs (cons di warns))))))
+
+  (def- eval-check-script ((o Opts) (script str) (src str)) -> i64 (!io !fs-ro !try)
+    (let* ((d (opts-dx o))
+           (base-dir (if (equal script "-") "" (path-dir script)))
+           (env0 (ev/evalenv-with-base-dir (ev/eval-env-default (opts-strict o) (opts-sets o)) base-dir)))
+      (match (ev/prepare-program src (opts-sets o) nil)
+        ((bb/Err e)
+         (let* ((code (if (bb/str-has e "--set") "RUNTIME_ERROR" "SYNTAX_ERROR"))
+                (di (diag-from-err e code))
+                (v (if (equal code "RUNTIME_ERROR") "RUNTIME_ERROR" "SYNTAX_ERROR")))
+           (if (dxopts-strict-rollback d)
+             (report-rollback o e "" (diagitem-code di) (diagitem-hint di))
+             (emit-check-res o v 1 (vec di) (vec) (empty-scene-json)))))
+        ((bb/Ok fc0)
+         (match (eval-loaded-loop fc0 env0 0)
+           ((bb/Err e)
+            (let ((di (diag-from-err e "RUNTIME_ERROR")))
+              (if (dxopts-strict-rollback d)
+                (report-rollback o e "" (diagitem-code di) (diagitem-hint di))
+                (emit-check-res o "RUNTIME_ERROR" 1 (vec di) (vec) (empty-scene-json)))))
+           ((bb/Ok okr)
+            (let* ((sc (at okr 0))
+                   (ps (ev/scene-parts sc))
+                   (snaps (collect-shown-snaps sc ps 0 (vec-len ps) t nil))
+                   (np (vec-len snaps)))
+              (if (fx= np 0)
+                (let ((di (make-diagitem 0 0 "EMPTY_SCENE" "scene has no non-empty shown parts" "" (diag-hint-of "EMPTY_SCENE" ""))))
+                  (if (dxopts-strict-rollback d)
+                    (report-rollback o (diagitem-msg di) "" "EMPTY_SCENE" (diagitem-hint di))
+                    (emit-check-res o "EMPTY_SCENE" 1 (vec di) (vec) (empty-scene-json))))
+                (let* ((ag (agg-snaps snaps 0 np 0 0 t 0.0 (bm/v3-splat 1.0e300) (bm/v3-splat -1.0e300) nil))
+                       (tot-f (at ag 0)) (tot-v (at ag 1)) (all-wt (at ag 2))
+                       (tot-vol (at ag 3)) (lo (at ag 4)) (hi (at ag 5)) (non-wt (at ag 6))
+                       (ck (ev/analyze-scene-check sc (dxopts-min-clear d) (dxopts-has-min-clear d)))
+                       (fr (findings-to-diags (ev/scenecheck-findings ck) 0 (vec-len (ev/scenecheck-findings ck)) nil nil nil))
+                       (errs0 (at fr 0)) (warns0 (at fr 1)) (has-mc (at fr 2))
+                       (wt-err (or (dxopts-assert-wt d) (dxopts-strict-rollback d)))
+                       (nw-p (non-wt-to-diags non-wt wt-err errs0 warns0))
+                       (errs1 (car nw-p))
+                       (warns1 (cdr nw-p))
+                       (warns2 (if (dxopts-has-perturb d)
+                                 (let* ((p1 (run-one-perturb src env0 (opts-sets o) (dxopts-perturb-eps d) 1.0 snaps))
+                                        (w1 (match p1 ((bb/Some x) (cons x warns1)) (bb/None warns1)))
+                                        (p2 (run-one-perturb src env0 (opts-sets o) (dxopts-perturb-eps d) -1.0 snaps)))
+                                   (match p2 ((bb/Some x) (cons x w1)) (bb/None w1)))
+                                 warns1))
+                       (perturbed-flip (and (dxopts-has-perturb d) (fx> (len-diags-with-code warns2 "PERTURB_FLIP") 0)))
+                       (near-cnt (ev/scenecheck-near-misses ck))
+                       (inter-cnt (ev/scenecheck-interferences ck))
+                       (degen-cnt (ev/scenecheck-degen-faces ck))
+                       (verdict (cond
+                                  ((not all-wt) "NON_MANIFOLD")
+                                  ((fx> inter-cnt 0) "INTERFERENCE")
+                                  ((or (fx> near-cnt 0) (fx> degen-cnt 0) perturbed-flip) "FRAGILE_TOLERANCE")
+                                  (t "VERIFIED_WATERTIGHT")))
+                       (failed (or has-mc (and wt-err (not all-wt))))
+                       (errs (bb/list-to-vec (reverse errs1)))
+                       (warns (bb/list-to-vec (reverse warns2)))
+                       (scene-js (check-scene-json np tot-f tot-v all-wt lo hi tot-vol near-cnt nil)))
+                  (if (and failed (dxopts-strict-rollback d))
+                    (let* ((fp (if (not (null non-wt)) (car non-wt) ""))
+                           (fe (if (fx> (vec-len errs) 0) (vec-ref errs 0)
+                                 (make-diagitem 0 0 "NON_MANIFOLD" (cat "check failed: " verdict) "" (diag-hint-of "NON_MANIFOLD" "")))))
+                      (report-rollback o (diagitem-msg fe) fp (diagitem-code fe) (diagitem-hint fe)))
+                    (emit-check-res o verdict (if failed 1 0) errs warns scene-js)))))))))))
+
+  (def- len-diags-with-code ((ds (list DiagItem)) (code str)) -> i64
+    (if (null ds)
+      0
+      (fx+ (if (equal (diagitem-code (car ds)) code) 1 0)
+           (len-diags-with-code (cdr ds) code))))
+
+  (def- cmd-check ((rest (vec str))) -> i64 (!io !fs-ro !try)
+    (if (has-help-flag rest 0 (vec-len rest))
+      (let ((_ (write-stdout "usage: bob check [--json] [--assert-watertight] [--min-clearance MM] [--perturb-eps F] [--strict-rollback] [--set k=v] [script|-]\n"))) 0)
+      (match (parse-opts-loop rest 0 (vec-len rest) (default-opts))
+        ((bb/Err e)
+         (if (bb/str-has (str-join-spaces rest 0 (vec-len rest)) "--json")
+           (let ((_ (write-stdout (cat "{\"ok\":false,\"verdict\":\"RUNTIME_ERROR\",\"exit_code\":1,\"errors\":["
+                                       (diag-json (diag-from-err e "RUNTIME_ERROR")) "],\"warnings\":[],\"scene\":" (empty-scene-json) "}\n")))) 1)
+           (let ((_ (complain e))) 1)))
+        ((bb/Ok o0)
+         (let* ((o1 (if (fx= (vec-len (opts-scripts o0)) 0) (opts-push-vec o0 2 "-" nil) o0))
+                (script (vec-ref (opts-scripts o1) 0)))
+           (match (read-script-input script (opts-from-unit o1) (opts-to-unit o1))
+             ((bb/Err e)
+              (let ((di (diag-from-err e "IO_ERROR")))
+                (if (dxopts-strict-rollback (opts-dx o1))
+                  (report-rollback o1 e "" "IO_ERROR" (diagitem-hint di))
+                  (emit-check-res o1 "RUNTIME_ERROR" 1 (vec di) (vec) (empty-scene-json)))))
+             ((bb/Ok src) (eval-check-script o1 script src))))))))
+
+  (def- str-join-spaces ((xs (&vec str)) (i i64) (n i64)) -> str
+    (if (fx>= i n) "" (cat (if (fx= i 0) "" " ") (vec-ref xs i) (str-join-spaces xs (fx+ i 1) n))))
+
+  ;; `bob diff <a.bob> <b.bob> [--json] [--set k=v]`
+  (def- v3-max-abs-diff ((a bm/V3) (b bm/V3)) -> f64
+    (bm/fmax (bb/f64-abs (f64- (bm/v3-x b) (bm/v3-x a)))
+      (bm/fmax (bb/f64-abs (f64- (bm/v3-y b) (bm/v3-y a)))
+               (bb/f64-abs (f64- (bm/v3-z b) (bm/v3-z a))))))
+
+  (def- color-diff-p ((a PartSnap) (b PartSnap)) -> bool
+    (or (not (equal (partsnap-mat-name a) (partsnap-mat-name b)))
+        (f64> (v3-max-abs-diff (partsnap-col a) (partsnap-col b)) 1.0e-6)))
+
+  (def- part-changed-json ((a PartSnap) (b PartSnap) (vol-d f64) (bb-shift f64) (col-ch bool)) -> str
+    (cat "{\"name\":" (bb/json-quote (partsnap-name a) t)
+         ",\"face_delta\":" (number-to-string (fx- (partsnap-faces b) (partsnap-faces a)))
+         ",\"vert_delta\":" (number-to-string (fx- (partsnap-verts b) (partsnap-verts a)))
+         ",\"volume_delta\":" (bb/fmt-g vol-d nil)
+         ",\"bbox_shift_max\":" (bb/fmt-g bb-shift nil)
+         ",\"watertight_before\":" (if (partsnap-wt a) "true" "false")
+         ",\"watertight_after\":" (if (partsnap-wt b) "true" "false")
+         ",\"color_changed\":" (if col-ch "true" "false") "}"))
+
+  (def- reg-json ((part str) (code str) (msg str)) -> str
+    (cat "{\"part\":" (bb/json-quote part t)
+         ",\"code\":" (bb/json-quote code t)
+         ",\"message\":" (bb/json-quote msg t) "}"))
+
+  (def- diff-snaps-loop ((sa (&vec PartSnap)) (sb (&vec PartSnap)) (i i64) (j i64) (na i64) (nb i64)
+                         (added (list str)) (removed (list str)) (changed (list str)) (regs (list str))
+                         (fd-tot i64) (vd-tot i64) (vold-tot f64))
+                         -> (tuple (list str) (list str) (list str) (list str) i64 i64 f64)
+    (cond
+      ((and (fx>= i na) (fx>= j nb))
+       (vec (reverse added) (reverse removed) (reverse changed) (reverse regs) fd-tot vd-tot vold-tot))
+      ((and (fx< i na) (or (fx>= j nb) (str-lt (partsnap-name (vec-ref sa i)) (partsnap-name (vec-ref sb j)))))
+       (let* ((a (vec-ref sa i))
+              (nm (partsnap-name a)))
+         (diff-snaps-loop sa sb (fx+ i 1) j na nb
+           added (cons nm removed) changed
+           (cons (reg-json nm "PART_REMOVED" (cat "part \"" nm "\" removed")) regs)
+           (fx- fd-tot (partsnap-faces a)) (fx- vd-tot (partsnap-verts a)) (f64- vold-tot (partsnap-vol a)))))
+      ((and (fx< j nb) (or (fx>= i na) (str-lt (partsnap-name (vec-ref sb j)) (partsnap-name (vec-ref sa i)))))
+       (let* ((b (vec-ref sb j))
+              (nm (partsnap-name b)))
+         (diff-snaps-loop sa sb i (fx+ j 1) na nb
+           (cons nm added) removed changed regs
+           (fx+ fd-tot (partsnap-faces b)) (fx+ vd-tot (partsnap-verts b)) (f64+ vold-tot (partsnap-vol b)))))
+      (t
+       (let* ((a (vec-ref sa i))
+              (b (vec-ref sb j))
+              (nm (partsnap-name a))
+              (fd (fx- (partsnap-faces b) (partsnap-faces a)))
+              (vd (fx- (partsnap-verts b) (partsnap-verts a)))
+              (vold (f64- (partsnap-vol b) (partsnap-vol a)))
+              (bbsh (bm/fmax (v3-max-abs-diff (partsnap-lo a) (partsnap-lo b))
+                             (v3-max-abs-diff (partsnap-hi a) (partsnap-hi b))))
+              (col-ch (color-diff-p a b))
+              (wt-ch (not (equal (partsnap-wt a) (partsnap-wt b))))
+              (sh-ch (not (fx= (partsnap-shells a) (partsnap-shells b))))
+              (is-ch (or (not (fx= fd 0)) (not (fx= vd 0))
+                         (f64> (bb/f64-abs vold) 1.0e-9) (f64> bbsh 1.0e-9)
+                         wt-ch col-ch sh-ch))
+              (ch1 (if is-ch (cons (part-changed-json a b vold bbsh col-ch) changed) changed))
+              (r1 (if (and (partsnap-wt a) (not (partsnap-wt b)))
+                    (cons (reg-json nm "WATERTIGHT_REGRESSION" (cat "part \"" nm "\" became non-watertight")) regs)
+                    regs))
+              (r2 (if (fx> (partsnap-shells b) (partsnap-shells a))
+                    (cons (reg-json nm "SHELL_COUNT_CHANGED"
+                            (cat "part \"" nm "\" shell count increased (" (number-to-string (partsnap-shells a)) " -> " (number-to-string (partsnap-shells b)) ")"))
+                          r1)
+                    r1)))
+         (diff-snaps-loop sa sb (fx+ i 1) (fx+ j 1) na nb
+           added removed ch1 r2 (fx+ fd-tot fd) (fx+ vd-tot vd) (f64+ vold-tot vold))))))
+
+  (def- json-raw-array-sb! ((sb !strbuf) (xs (list str)) (first bool)) -> !strbuf
+    (if (null xs)
+      (strbuf-push-byte! sb 93)
+      (let* (((s1 !strbuf) (if first sb (strbuf-push-byte! sb 44)))
+             ((s2 !strbuf) (strbuf-push-str! s1 (car xs))))
+        (json-raw-array-sb! s2 (cdr xs) nil))))
+
+  (def- json-raw-array ((xs (list str))) -> str
+    (strbuf-to-str (json-raw-array-sb! (strbuf-push-byte! (strbuf-new 64) 91) xs t)))
+
+  (def- load-and-eval-snaps ((o Opts) (path str)) -> (bb/Res (vec PartSnap) str) (!io !fs-ro !try)
+    (match (read-script-input path (opts-from-unit o) (opts-to-unit o))
+      ((bb/Err e) (bb/Err e))
+      ((bb/Ok src)
+       (let* ((base-dir (if (equal path "-") "" (path-dir path)))
+              (env0 (ev/evalenv-with-base-dir (ev/eval-env-default (opts-strict o) (opts-sets o)) base-dir)))
+         (match (ev/prepare-program src (opts-sets o) nil)
+           ((bb/Err e) (bb/Err (cat path ": " e)))
+           ((bb/Ok fc)
+            (match (eval-loaded-loop fc env0 0)
+              ((bb/Err e) (bb/Err (cat path ": " e)))
+              ((bb/Ok okr)
+               (let ((sc (at okr 0)))
+                 (bb/Ok (collect-shown-snaps sc (ev/scene-parts sc) 0 (vec-len (ev/scene-parts sc)) t nil)))))))))))
+
+  (def- cmd-diff ((rest (vec str))) -> i64 (!io !fs-ro !try)
+    (if (has-help-flag rest 0 (vec-len rest))
+      (let ((_ (write-stdout "usage: bob diff [--json] [--set k=v] <a.pipe> <b.pipe>\n"))) 0)
+      (match (parse-opts-loop rest 0 (vec-len rest) (default-opts))
+        ((bb/Err e)
+         (if (bb/str-has (str-join-spaces rest 0 (vec-len rest)) "--json")
+           (let ((_ (write-stdout (cat "{\"ok\":false,\"error\":" (bb/json-quote e t) "}\n")))) 1)
+           (let ((_ (complain e))) 1)))
+        ((bb/Ok o)
+         (let ((sc (opts-scripts o)))
+           (cond
+             ((not (fx= (vec-len sc) 2))
+              (report-err o "" "diff needs two scripts: bob diff a.pipe b.pipe" 0.0 nil))
+             ((and (equal (vec-ref sc 0) "-") (equal (vec-ref sc 1) "-"))
+              (report-err o "" "diff cannot read '-' for both inputs" 0.0 nil))
+             (t
+              (match (load-and-eval-snaps o (vec-ref sc 0))
+                ((bb/Err e) (report-err o "" e 0.0 nil))
+                ((bb/Ok sa)
+                 (match (load-and-eval-snaps o (vec-ref sc 1))
+                   ((bb/Err e) (report-err o "" e 0.0 nil))
+                   ((bb/Ok sb)
+                    (let* ((dr (diff-snaps-loop sa sb 0 0 (vec-len sa) (vec-len sb) nil nil nil nil 0 0 0.0))
+                           (added (at dr 0))
+                           (removed (at dr 1))
+                           (changed-l (at dr 2))
+                           (regs0 (at dr 3))
+                           (regs (if (and (fx> (vec-len sa) 0) (fx= (vec-len sb) 0))
+                                   (append regs0 (list (reg-json "" "EMPTY_AFTER" "scene became empty")))
+                                   regs0))
+                           (fd-tot (at dr 4)) (vd-tot (at dr 5)) (vold-tot (at dr 6))
+                           (any-ch (or (not (null added)) (not (null removed)) (not (null changed-l))))
+                           (add-v (bb/list-to-vec added))
+                           (rem-v (bb/list-to-vec removed)))
+                      (if (opts-json o)
+                        (let ((_ (write-stdout
+                                   (cat "{\"ok\":true,\"changed\":" (if any-ch "true" "false")
+                                        ",\"parts_added\":" (json-str-array add-v (vec-len add-v))
+                                        ",\"parts_removed\":" (json-str-array rem-v (vec-len rem-v))
+                                        ",\"parts_changed\":" (json-raw-array changed-l)
+                                        ",\"totals\":{\"face_delta\":" (number-to-string fd-tot)
+                                        ",\"vert_delta\":" (number-to-string vd-tot)
+                                        ",\"volume_delta\":" (bb/fmt-g vold-tot nil) "}"
+                                        ",\"regressions\":" (json-raw-array regs) "}\n"))))
+                          0)
+                        (let ((_ (write-stdout
+                                   (cat (if any-ch "CHANGED" "UNCHANGED")
+                                        " added=" (number-to-string (vec-len add-v))
+                                        " removed=" (number-to-string (vec-len rem-v))
+                                        " changed=" (number-to-string (length changed-l))
+                                        " regressions=" (number-to-string (length regs))
+                                        " face_delta=" (number-to-string fd-tot)
+                                        " vert_delta=" (number-to-string vd-tot)
+                                        " vol_delta=" (bb/fmt-g vold-tot nil) "\n"))))
+                          0))))))))))))))
+
+  (def run-cli () -> i64 (!io !fs !fs-ro !try)
+    (let* ((raw-args (sys-argv))
+           (tail1 (if (null raw-args) nil (cdr raw-args))))
+      (if (null tail1)
+        (let ((_ (write-stdout (usage-text)))) 0)
+        (let ((cmd (car tail1)))
+          (cond
+            ((or (equal cmd "version") (equal cmd "--version") (equal cmd "-V"))
+             (let ((_ (write-stdout (version-text)))) 0))
+            ((or (equal cmd "help") (equal cmd "--help") (equal cmd "-h"))
+             (let ((_ (write-stdout (usage-text)))) 0))
+            (t
+             (let ((rest (list-str-vec (cdr tail1) nil)))
+               (cond
+                 ((equal cmd "spec") (cmd-spec rest))
+                 ((equal cmd "grammar") (cmd-grammar rest))
+                 ((equal cmd "inspect") (cmd-inspect rest))
+                 ((equal cmd "convert") (cmd-convert rest))
+                 ((equal cmd "render") (cmd-render rest))
+                 ((or (equal cmd "check") (equal cmd "lint")) (cmd-check rest))
+                 ((equal cmd "diff") (cmd-diff rest))
+                 ((equal cmd "eval") (cmd-eval rest))
+                 (t (cmd-eval (list-str-vec tail1 nil))))))))))))

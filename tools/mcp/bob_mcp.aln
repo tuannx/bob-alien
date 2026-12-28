@@ -1,0 +1,3667 @@
+;;; tools/mcp/bob_mcp.aln -- Native static zero-dep MCP server for bob-alien.
+;;;
+;;; Speaks MCP over stdio (newline-delimited JSON-RPC 2.0), serving both the
+;;; stateless 2026-07-28 revision (server/discover, version in _meta) and the
+;;; initialize handshake of 2025-11-25..2024-11-05.
+;;;
+;;; Environment:
+;;;   BOB              path to bob-alien/bob (default: build/bob-alien, then PATH)
+;;;   BOB_MCP_DIR      default working directory for relative paths
+;;;   BOB_MCP_TIMEOUT  seconds before a bob run is stopped (120 eval, 900 render)
+;;;   BOB_FBX          set to 1 to expose .fbx output and shapes schema
+;;;
+;;; Build:
+;;;   alien -O2 --strict-types --verify-ir \
+;;;     --lib-dir /home/antigravity/.alien/v0.1.1/alien/lib \
+;;;     --file tools/mcp/bob_mcp.aln --out-elf build/bob-mcp
+
+(import base64 :as b64)
+(import crypto_hash :as ch)
+(import image :as img)
+(import json :as jlib)
+(import png_decode :as pd)
+(import png_enc :as pe)
+(import result :as res)
+(import sh :as sh)
+
+;; ============================================================================
+;; 1. Constants and exact MCP tool schemas
+;; ============================================================================
+
+(def server-version () -> str "0.1.0")
+(def legacy-default-ver () -> str "2025-11-25")
+(def image-bytes-cap () -> i64 700000)
+(def show-width-default () -> i64 512)
+(def eval-timeout-default () -> i64 120)
+(def render-timeout-default () -> i64 900)
+(def live-poll-secs () -> i64 30)
+(def ns-per-sec () -> i64 1000000000)
+(def progress-interval-ns () -> i64 5000000000)
+
+(def usage-doc () -> str
+  (cat
+    "MCP server for bob-alien (native Alien): lets any MCP client model,\n"
+    "check and render with bob-alien over stdio (newline-delimited JSON-RPC 2.0).\n\n"
+    "Environment:\n"
+    "  BOB              path to bob-alien/bob (default: build/bob-alien, then PATH)\n"
+    "  BOB_MCP_DIR      default working directory for relative paths\n"
+    "  BOB_MCP_TIMEOUT  seconds before a bob run is stopped (default 120 eval, 900 render)\n"
+    "  BOB_FBX          set to 1 to expose .fbx output and shapes schema"))
+
+(def instructions-text () -> str
+  (cat
+    "Bob builds solid parts and renders scenes from short scripts. Read spec or grammar once. "
+    "Use check (deterministic verdict), checkpoint/rollback, diff, eval (WT=NO leaks), "
+    "export_step_analytic (AP214 B-Rep stats), and render (preview=true). Relative paths use cwd."))
+
+(def supported-ver-p ((v str)) -> bool
+  (or (equal v "2026-07-28")
+      (equal v "2025-11-25")
+      (equal v "2025-06-18")
+      (equal v "2025-03-26")
+      (equal v "2024-11-05")))
+
+(def legacy-ver-p ((v str)) -> bool
+  (or (equal v "2025-11-25")
+      (equal v "2025-06-18")
+      (equal v "2025-03-26")
+      (equal v "2024-11-05")))
+
+(def supported-versions-json () -> str
+  "[\"2026-07-28\",\"2025-11-25\",\"2025-06-18\",\"2025-03-26\",\"2024-11-05\"]")
+
+(def server-meta-json () -> str
+  (cat "{\"io.modelcontextprotocol/serverInfo\":{\"name\":\"bob\",\"version\":\""
+       (server-version)
+       "\"}}"))
+
+;; Exact compact tool schema JSON matching tools/mcp/bob-mcp.py (4,641 chars std, 4,715 chars FBX=1).
+(def tools-json ((fbx bool)) -> str
+  (let* ((fbx-topic (if fbx "fbx, " ""))
+         (fbx-ext (if fbx " .fbx" ""))
+         (fbx-shape (if fbx ",\"shapes\":{\"type\":\"object\",\"description\":\"for .fbx: {blink: 1}\"}" ""))
+         (src-props
+           (cat
+             "\"script\":{\"type\":\"string\"},"
+             "\"path\":{\"type\":\"string\"},"
+             "\"edits\":{\"type\":\"array\",\"items\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}")))
+    (cat
+      "[{\"name\":\"spec\",\"description\":\"Language ref. topic: none=core, names, materials, scene, anim, rig, sculta, "
+      fbx-topic
+      "cli, all. json/gbnf optional.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{"
+      "\"topic\":{\"type\":\"string\"},\"json\":{\"type\":\"boolean\"},\"gbnf\":{\"type\":\"boolean\"}}},"
+      "\"annotations\":{\"readOnlyHint\":true}},"
+      "{\"name\":\"grammar\",\"description\":\"Bob DSL GBNF grammar for constrained LLM decoding.\","
+      "\"inputSchema\":{\"type\":\"object\",\"properties\":{}},\"annotations\":{\"readOnlyHint\":true}},"
+      "{\"name\":\"eval\",\"description\":\"Run script (or path, edits). out: .glb .stl .obj .3mf"
+      fbx-ext
+      " (scene=true for all). Batch: scripts/sets/out_dir/ext. Supports strict_rollback, assert_watertight, min_clearance, step_mode.\","
+      "\"inputSchema\":{\"type\":\"object\",\"properties\":{"
+      src-props
+      ",\"out\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},"
+      "\"scene\":{\"type\":\"boolean\"},\"strict_rollback\":{\"type\":\"boolean\"},"
+      "\"assert_watertight\":{\"type\":\"boolean\"},\"min_clearance\":{\"type\":\"number\"},"
+      "\"step_mode\":{\"type\":\"string\"},"
+      "\"scripts\":{\"type\":\"object\",\"additionalProperties\":{\"type\":\"string\"}},"
+      "\"sets\":{\"type\":\"array\",\"items\":{\"type\":[\"object\",\"string\"]}},"
+      "\"out_dir\":{\"type\":\"string\"},\"ext\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},"
+      "\"cwd\":{\"type\":\"string\"}"
+      fbx-shape
+      "}}},"
+      "{\"name\":\"check\",\"description\":\"Verify script via bob check --json: deterministic verdict, errors/hints, bbox, volume. Optional perturb_eps, min_clearance, auto_rollback.\","
+      "\"inputSchema\":{\"type\":\"object\",\"properties\":{"
+      src-props
+      ",\"assert_watertight\":{\"type\":\"boolean\"},\"min_clearance\":{\"type\":\"number\"},"
+      "\"perturb_eps\":{\"type\":\"number\"},\"strict_rollback\":{\"type\":\"boolean\"},"
+      "\"auto_rollback\":{\"type\":\"boolean\"},\"label\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"}}}},"
+      "{\"name\":\"diff\",\"description\":\"Deterministic JSON diff between two scripts (or vs checkpoint via from_checkpoint=true): part deltas, bbox, volume, regressions.\","
+      "\"inputSchema\":{\"type\":\"object\",\"properties\":{"
+      "\"a_path\":{\"type\":\"string\"},\"a_script\":{\"type\":\"string\"},"
+      "\"b_path\":{\"type\":\"string\"},\"b_script\":{\"type\":\"string\"},"
+      "\"from_checkpoint\":{\"type\":\"boolean\"},\"label\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"}}},"
+      "\"annotations\":{\"readOnlyHint\":true}},"
+      "{\"name\":\"checkpoint\",\"description\":\"Verify via check and save session checkpoint (source, SHA-256, geometry summary). force=true saves unverified.\","
+      "\"inputSchema\":{\"type\":\"object\",\"properties\":{"
+      src-props
+      ",\"label\":{\"type\":\"string\"},\"force\":{\"type\":\"boolean\"},\"cwd\":{\"type\":\"string\"}}}},"
+      "{\"name\":\"rollback\",\"description\":\"Restore last saved session checkpoint (writes back to path if given or saved).\","
+      "\"inputSchema\":{\"type\":\"object\",\"properties\":{"
+      "\"label\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"}}}},"
+      "{\"name\":\"export_step_analytic\",\"description\":\"Export STEP AP214 (--step-mode analytic) and return plane/cylinder/sphere/cone stats and ref audit.\","
+      "\"inputSchema\":{\"type\":\"object\",\"properties\":{"
+      src-props
+      ",\"out\":{\"type\":\"string\"},\"scene\":{\"type\":\"boolean\"},"
+      "\"step_mode\":{\"type\":\"string\"},\"strict_rollback\":{\"type\":\"boolean\"},\"cwd\":{\"type\":\"string\"}},"
+      "\"required\":[\"out\"]}},"
+      "{\"name\":\"render\",\"description\":\"Render to out (.png .gif .y4m) and show PNG. preview=small, fast=drawn (not ray traced), size=WxH, show=width (0=none).\","
+      "\"inputSchema\":{\"type\":\"object\",\"properties\":{"
+      src-props
+      ",\"out\":{\"type\":\"string\"},\"preview\":{\"type\":\"boolean\"},\"fast\":{\"type\":\"boolean\"},"
+      "\"size\":{\"type\":\"string\"},\"spp\":{\"type\":\"integer\"},\"frames\":{\"type\":\"integer\"},"
+      "\"show\":{\"type\":\"integer\"},\"strict_rollback\":{\"type\":\"boolean\"},\"cwd\":{\"type\":\"string\"}},"
+      "\"required\":[\"out\"]}},"
+      "{\"name\":\"live_preview\",\"description\":\"Live view link for path (.pipe), refreshed on save. script writes first; lan/fast/stop optional.\","
+      "\"inputSchema\":{\"type\":\"object\",\"properties\":{"
+      "\"path\":{\"type\":\"string\"},\"script\":{\"type\":\"string\"},\"lan\":{\"type\":\"boolean\"},"
+      "\"fast\":{\"type\":\"boolean\"},\"stop\":{\"type\":\"boolean\"},\"cwd\":{\"type\":\"string\"}},"
+      "\"required\":[\"path\"]}},"
+      "{\"name\":\"inspect\",\"description\":\"Check an .stl or .obj mesh (watertight, genus, volume, bbox).\","
+      "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"}},"
+      "\"required\":[\"path\"]},\"annotations\":{\"readOnlyHint\":true}}]")))
+
+;; ============================================================================
+;; 2. Pure string, byte, char, hex, hash, and number helpers
+;; ============================================================================
+
+(def write-stdout-loop ((s str) (off i64) (n i64)) -> i64 !io
+  (if (fx>= off n)
+    0
+    (let ((w (sys-fd-write-bytes 1 s off (fx- n off))))
+      (if (fx<= w 0) -1 (write-stdout-loop s (fx+ off w) n)))))
+
+(def write-stderr-loop ((s str) (off i64) (n i64)) -> i64 !io
+  (if (fx>= off n)
+    0
+    (let ((w (sys-fd-write-bytes 2 s off (fx- n off))))
+      (if (fx<= w 0) -1 (write-stderr-loop s (fx+ off w) n)))))
+
+(def write-stdout ((s str)) -> i64 !io
+  (write-stdout-loop s 0 (len s)))
+
+(def mcp-log ((s str)) -> i64 !io
+  (let ((msg (cat "bob-mcp: " s "\n")))
+    (write-stderr-loop msg 0 (len msg))))
+
+(def hex-nib ((v i64)) -> i64
+  (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
+
+(def hex-push-loop ((sb !strbuf) (s str) (i i64) (n i64)) -> !strbuf
+  (if (fx>= i n)
+    sb
+    (let* ((b (byte s i))
+           ((s1 !strbuf) (strbuf-push-byte! sb (hex-nib (fxshr b 4))))
+           ((s2 !strbuf) (strbuf-push-byte! s1 (hex-nib (fxand b 15)))))
+      (hex-push-loop s2 s (fx+ i 1) n))))
+
+(def sha256-hex ((s str)) -> str
+  (let ((raw (ch/digest s)))
+    (strbuf-to-str (hex-push-loop (strbuf-new 64) raw 0 (len raw)))))
+
+(def script-id ((s str)) -> str
+  (sub (sha256-hex s) 0 16))
+
+(def ascii-lower-byte ((b i64)) -> i64
+  (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))
+
+(def ascii-lower-loop ((sb !strbuf) (s str) (i i64) (n i64)) -> !strbuf
+  (if (fx>= i n)
+    sb
+    (ascii-lower-loop (strbuf-push-byte! sb (ascii-lower-byte (byte s i))) s (fx+ i 1) n)))
+
+(def str-lower ((s str)) -> str
+  (strbuf-to-str (ascii-lower-loop (strbuf-new (len s)) s 0 (len s))))
+
+(def ws-byte-p ((b i64)) -> bool
+  (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))
+
+(def trim-left-idx ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (ws-byte-p (byte s i)))
+    (trim-left-idx s (fx+ i 1) n)
+    i))
+
+(def trim-right-idx ((s str) (i i64)) -> i64
+  (if (and (fx> i 0) (ws-byte-p (byte s (fx- i 1))))
+    (trim-right-idx s (fx- i 1))
+    i))
+
+(def str-trim ((s str)) -> str
+  (let* ((n (len s))
+         (a (trim-left-idx s 0 n))
+         (b (trim-right-idx s n)))
+    (if (fx<= b a) "" (sub s a b))))
+
+(def str-trim-right-nl ((s str)) -> str
+  (let ((n (len s)))
+    (cond
+      ((fx= n 0) "")
+      ((let ((b (byte s (fx- n 1)))) (or (fx= b 10) (fx= b 13)))
+       (str-trim-right-nl (sub s 0 (fx- n 1))))
+      (t s))))
+
+(def starts-with-at ((s str) (off i64) (pfx str) (i i64) (np i64)) -> bool
+  (cond
+    ((fx>= i np) t)
+    ((fx= (byte s (fx+ off i)) (byte pfx i))
+     (starts-with-at s off pfx (fx+ i 1) np))
+    (t nil)))
+
+(def str-starts-with ((s str) (pfx str)) -> bool
+  (let ((ns (len s))
+        (np (len pfx)))
+    (if (fx> np ns) nil (starts-with-at s 0 pfx 0 np))))
+
+(def str-ends-with ((s str) (sfx str)) -> bool
+  (let ((ns (len s))
+        (nf (len sfx)))
+    (if (fx> nf ns) nil (starts-with-at s (fx- ns nf) sfx 0 nf))))
+
+(def str-ends-with-ci ((s str) (sfx str)) -> bool
+  (str-ends-with (str-lower s) (str-lower sfx)))
+
+(def str-find-sub ((s str) (needle str) (from i64)) -> i64
+  (let ((ns (len s))
+        (nn (len needle)))
+    (cond
+      ((fx= nn 0) from)
+      ((fx> (fx+ from nn) ns) -1)
+      ((starts-with-at s from needle 0 nn) from)
+      (t (str-find-sub s needle (fx+ from 1))))))
+
+(def str-contains ((s str) (needle str)) -> bool
+  (fx>= (str-find-sub s needle 0) 0))
+
+(def str-count-sub-loop ((s str) (needle str) (pos i64) (acc i64)) -> i64
+  (let ((idx (str-find-sub s needle pos)))
+    (if (fx< idx 0)
+      acc
+      (str-count-sub-loop s needle (fx+ idx (len needle)) (fx+ acc 1)))))
+
+(def str-count-sub ((s str) (needle str)) -> i64
+  (if (fx= (len needle) 0) 0 (str-count-sub-loop s needle 0 0)))
+
+(def str-replace-first ((s str) (old str) (new str)) -> str
+  (let ((idx (str-find-sub s old 0)))
+    (if (fx< idx 0)
+      s
+      (cat (sub s 0 idx) new (sub s (fx+ idx (len old)) (len s))))))
+
+(def str-split-char-loop ((s str) (ch i64) (i i64) (start i64) (n i64) (acc (list str))) -> (list str)
+  (cond
+    ((fx>= i n) (reverse (cons (sub s start n) acc)))
+    ((fx= (byte s i) ch)
+     (str-split-char-loop s ch (fx+ i 1) (fx+ i 1) n (cons (sub s start i) acc)))
+    (t (str-split-char-loop s ch (fx+ i 1) start n acc))))
+
+(def str-split-char ((s str) (ch i64)) -> (list str)
+  (if (fx= (len s) 0) (list "") (str-split-char-loop s ch 0 0 (len s) nil)))
+
+(def str-split-lines ((s str)) -> (list str)
+  (let* ((n (len s)))
+    (if (fx= n 0)
+      nil
+      (let* ((raw (str-split-char s 10))
+             (drop-last (fx= (byte s (fx- n 1)) 10)))
+        (clean-cr-lines raw drop-last nil)))))
+
+(def clean-cr-lines ((xs (list str)) (drop-last bool) (acc (list str))) -> (list str)
+  (if (null xs)
+    (reverse acc)
+    (let* ((hd (car xs))
+           (tl (cdr xs)))
+      (if (and drop-last (null tl) (fx= (len hd) 0))
+        (reverse acc)
+        (let ((hn (len hd)))
+          (clean-cr-lines
+            tl
+            drop-last
+            (cons (if (and (fx> hn 0) (fx= (byte hd (fx- hn 1)) 13))
+                    (sub hd 0 (fx- hn 1))
+                    hd)
+                  acc)))))))
+
+(def str-join-loop ((sb !strbuf) (xs (list str)) (sep str) (first bool)) -> !strbuf
+  (if (null xs)
+    sb
+    (let* (((s1 !strbuf) (if first sb (strbuf-push-str! sb sep)))
+           ((s2 !strbuf) (strbuf-push-str! s1 (car xs))))
+      (str-join-loop s2 (cdr xs) sep nil))))
+
+(def str-join ((xs (list str)) (sep str)) -> str
+  (strbuf-to-str (str-join-loop (strbuf-new 64) xs sep t)))
+
+(def list-str-mem ((xs (list str)) (target str)) -> bool
+  (cond
+    ((null xs) nil)
+    ((equal (car xs) target) t)
+    (t (list-str-mem (cdr xs) target))))
+
+(def list-str-dedup-loop ((xs (list str)) (seen (map str bool)) (acc (list str))) -> (list str)
+  (if (null xs)
+    (reverse acc)
+    (let ((x (car xs)))
+      (if (get-or seen x nil)
+        (list-str-dedup-loop (cdr xs) seen acc)
+        (list-str-dedup-loop (cdr xs) (put seen x t) (cons x acc))))))
+
+(def list-str-dedup ((xs (list str))) -> (list str)
+  (list-str-dedup-loop xs (make-map) nil))
+
+(def digit-p ((b i64)) -> bool (and (fx>= b 48) (fx<= b 57)))
+(def alpha-p ((b i64)) -> bool
+  (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))))
+(def alnum-p ((b i64)) -> bool (or (alpha-p b) (digit-p b)))
+
+(def digits-only-loop ((s str) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (digit-p (byte s i))) nil)
+    (t (digits-only-loop s (fx+ i 1) n))))
+
+(def digits-only-p ((s str)) -> bool
+  (and (fx> (len s) 0) (digits-only-loop s 0 (len s))))
+
+(def parse-i64-digits ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (parse-i64-digits s (fx+ i 1) n (fx+ (fx* acc 10) (fx- (byte s i) 48)))))
+
+(def parse-i64-opt ((s str)) -> (? i64)
+  (let* ((t0 (str-trim s))
+         (n (len t0)))
+    (if (fx= n 0)
+      nil
+      (let* ((neg (fx= (byte t0 0) 45))
+             (pos (fx= (byte t0 0) 43))
+             (start (if (or neg pos) 1 0)))
+        (if (or (fx>= start n) (not (digits-only-loop t0 start n)))
+          nil
+          (let ((v (parse-i64-digits t0 start n 0)))
+            (if neg (fx- 0 v) v)))))))
+
+(def pow10-f64 ((e i64) (acc f64)) -> f64
+  (cond
+    ((fx= e 0) acc)
+    ((fx> e 0) (pow10-f64 (fx- e 1) (f64* acc 10.0)))
+    (t (pow10-f64 (fx+ e 1) (f64/ acc 10.0)))))
+
+(def parse-f64-int-part ((s str) (i i64) (n i64) (acc f64)) -> (pair i64 f64)
+  (if (and (fx< i n) (digit-p (byte s i)))
+    (parse-f64-int-part s (fx+ i 1) n (f64+ (f64* acc 10.0) (f64 (fx- (byte s i) 48))))
+    (cons i acc)))
+
+(def parse-f64-frac-part ((s str) (i i64) (n i64) (acc f64) (scale f64)) -> (pair i64 f64)
+  (if (and (fx< i n) (digit-p (byte s i)))
+    (parse-f64-frac-part
+      s
+      (fx+ i 1)
+      n
+      (f64+ acc (f64* (f64 (fx- (byte s i) 48)) scale))
+      (f64* scale 0.1))
+    (cons i acc)))
+
+(def parse-f64-opt ((s str)) -> (? f64)
+  (let* ((t0 (str-trim s))
+         (n (len t0)))
+    (if (fx= n 0)
+      nil
+      (let* ((neg (fx= (byte t0 0) 45))
+             (i0 (if (or neg (fx= (byte t0 0) 43)) 1 0))
+             (ip (parse-f64-int-part t0 i0 n 0.0))
+             (i1 (car ip))
+             (v1 (cdr ip))
+             (has-int (fx> i1 i0))
+             (has-dot (and (fx< i1 n) (fx= (byte t0 i1) 46)))
+             (fp (if has-dot (parse-f64-frac-part t0 (fx+ i1 1) n v1 0.1) (cons i1 v1)))
+             (i2 (car fp))
+             (v2 (cdr fp))
+             (has-frac (and has-dot (fx> i2 (fx+ i1 1)))))
+        (if (and (not has-int) (not has-frac))
+          nil
+          (let* ((has-exp (and (fx< i2 n) (or (fx= (byte t0 i2) 101) (fx= (byte t0 i2) 69))))
+                 (ep (if (not has-exp)
+                       (cons i2 0)
+                       (let* ((ei0 (fx+ i2 1))
+                              (eneg (and (fx< ei0 n) (fx= (byte t0 ei0) 45)))
+                              (ei1 (if (and (fx< ei0 n) (or eneg (fx= (byte t0 ei0) 43))) (fx+ ei0 1) ei0))
+                              (ep2 (parse-f64-int-part t0 ei1 n 0.0)))
+                         (if (fx= (car ep2) ei1)
+                           (cons -1 0)
+                           (let ((ev (parse-i64-digits t0 ei1 (car ep2) 0)))
+                             (cons (car ep2) (if eneg (fx- 0 ev) ev))))))))
+            (if (not (fx= (car ep) n))
+              nil
+              (let ((mag (if (fx= (cdr ep) 0) v2 (f64* v2 (pow10-f64 (cdr ep) 1.0)))))
+                (if neg (f64- 0.0 mag) mag)))))))))
+
+(def f64-abs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+(def f64-le ((a f64) (b f64)) -> bool (or (f64< a b) (f64= a b)))
+(def f64-min ((a f64) (b f64)) -> f64 (if (f64< a b) a b))
+(def f64-max ((a f64) (b f64)) -> f64 (if (f64> a b) a b))
+(def i64-min ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+(def i64-max ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+
+(def f64-trunc-i64 ((x f64)) -> i64
+  (cond
+    ((not (f64= x x)) 0)
+    ((f64< x -1000000000000.0) -1000000000000)
+    ((f64> x 1000000000000.0) 1000000000000)
+    (t (f64->int (f64-trunc x)))))
+
+;; ============================================================================
+;; 3. Pure POSIX lexical path helpers
+;; ============================================================================
+
+(def path-expand-home ((p str) (home str)) -> str
+  (cond
+    ((equal p "~") (if (fx> (len home) 0) home p))
+    ((and (str-starts-with p "~/") (fx> (len home) 0))
+     (cat home (sub p 1 (len p))))
+    (t p)))
+
+(def path-norm-segs-loop ((segs (list str)) (acc (list str)) (is-abs bool)) -> (list str)
+  (if (null segs)
+    (reverse acc)
+    (let ((seg (car segs))
+          (tl (cdr segs)))
+      (cond
+        ((or (fx= (len seg) 0) (equal seg "."))
+         (path-norm-segs-loop tl acc is-abs))
+        ((equal seg "..")
+         (cond
+           ((and (not (null acc)) (not (equal (car acc) "..")))
+            (path-norm-segs-loop tl (cdr acc) is-abs))
+           (is-abs (path-norm-segs-loop tl acc is-abs))
+           (t (path-norm-segs-loop tl (cons ".." acc) is-abs))))
+        (t (path-norm-segs-loop tl (cons seg acc) is-abs))))))
+
+(def path-norm ((p str)) -> str
+  (if (fx= (len p) 0)
+    "."
+    (let* ((is-abs (fx= (byte p 0) 47))
+           (segs (path-norm-segs-loop (str-split-char p 47) nil is-abs))
+           (joined (str-join segs "/")))
+      (cond
+        (is-abs (cat "/" joined))
+        ((fx= (len joined) 0) ".")
+        (t joined)))))
+
+(def path-join2 ((base str) (rel str)) -> str
+  (cond
+    ((fx= (len rel) 0) base)
+    ((fx= (byte rel 0) 47) rel)
+    ((fx= (len base) 0) rel)
+    ((fx= (byte base (fx- (len base) 1)) 47) (cat base rel))
+    (t (cat base "/" rel))))
+
+(def path-abs-join ((base str) (p str) (home str)) -> str
+  (path-norm (path-join2 base (path-expand-home p home))))
+
+(def path-last-slash ((s str) (i i64)) -> i64
+  (cond
+    ((fx< i 0) -1)
+    ((fx= (byte s i) 47) i)
+    (t (path-last-slash s (fx- i 1)))))
+
+(def path-strip-trail ((s str)) -> str
+  (let ((n (len s)))
+    (if (and (fx> n 1) (fx= (byte s (fx- n 1)) 47))
+      (path-strip-trail (sub s 0 (fx- n 1)))
+      s)))
+
+(def path-dirname ((p str)) -> str
+  (let* ((s (path-strip-trail p))
+         (idx (path-last-slash s (fx- (len s) 1))))
+    (cond
+      ((fx< idx 0) ".")
+      ((fx= idx 0) "/")
+      (t (path-strip-trail (sub s 0 idx))))))
+
+(def path-basename ((p str)) -> str
+  (let* ((s (path-strip-trail p))
+         (idx (path-last-slash s (fx- (len s) 1))))
+    (if (fx< idx 0) s (sub s (fx+ idx 1) (len s)))))
+
+(def path-stem ((name str)) -> str
+  (let ((dot (last-dot-idx name (fx- (len name) 1))))
+    (if (fx<= dot 0) name (sub name 0 dot))))
+
+(def last-dot-idx ((s str) (i i64)) -> i64
+  (cond
+    ((fx< i 0) -1)
+    ((fx= (byte s i) 46) i)
+    (t (last-dot-idx s (fx- i 1)))))
+
+(def drop-common-prefix ((a (list str)) (b (list str))) -> (pair (list str) (list str))
+  (if (and (not (null a)) (not (null b)) (equal (car a) (car b)))
+    (drop-common-prefix (cdr a) (cdr b))
+    (cons a b)))
+
+(def repeat-dotdot ((n i64) (acc (list str))) -> (list str)
+  (if (fx<= n 0) acc (repeat-dotdot (fx- n 1) (cons ".." acc))))
+
+(def path-rel ((full str) (base str)) -> str
+  (let* ((nf (path-norm full))
+         (nb (path-norm base))
+         (sf (path-norm-segs-loop (str-split-char nf 47) nil t))
+         (sb (path-norm-segs-loop (str-split-char nb 47) nil t))
+         (rem (drop-common-prefix sf sb))
+         (up (repeat-dotdot (len (cdr rem)) nil))
+         (all (append up (car rem))))
+    (if (null all) "." (str-join all "/"))))
+
+;; Returns (cons bob-arg full-host-path).
+(def bob-path-pair ((p str) (cwd str) (home str)) -> (pair str str)
+  (let* ((full (path-abs-join cwd p home))
+         (rel (path-rel full cwd)))
+    (if (and (not (equal rel "..")) (not (str-starts-with rel "../")))
+      (cons rel full)
+      (cons full full))))
+
+(def mesh-ext-ok-p ((p str) (fbx bool)) -> bool
+  (let ((lp (str-lower p)))
+    (or (str-ends-with lp ".glb")
+        (str-ends-with lp ".stl")
+        (str-ends-with lp ".obj")
+        (str-ends-with lp ".3mf")
+        (and fbx (str-ends-with lp ".fbx")))))
+
+(def batch-ext-ok-p ((e str) (fbx bool)) -> bool
+  (or (equal e "glb")
+      (equal e "stl")
+      (equal e "obj")
+      (equal e "3mf")
+      (equal e "png")
+      (and fbx (equal e "fbx"))))
+
+(def render-ext-ok-p ((p str)) -> bool
+  (let ((lp (str-lower p)))
+    (or (str-ends-with lp ".png") (str-ends-with lp ".gif") (str-ends-with lp ".y4m"))))
+
+(def step-ext-ok-p ((p str)) -> bool
+  (let ((lp (str-lower p)))
+    (or (str-ends-with lp ".step") (str-ends-with lp ".stp"))))
+
+(def mesh-exts-label ((fbx bool)) -> str
+  (if fbx ".glb .stl .obj .3mf .fbx" ".glb .stl .obj .3mf"))
+
+(def batch-exts-label ((fbx bool)) -> str
+  (if fbx "glb, stl, obj, 3mf, fbx or png" "glb, stl, obj, 3mf or png"))
+
+;; ============================================================================
+;; 4. Strictly-typed RFC 8259 JSON ADT (insertion-order preserving, exact nums)
+;; ============================================================================
+
+(data JVal
+  (JNull)
+  (JBool (b bool))
+  (JNum (raw str) (num f64) (is-int bool) (ival i64))
+  (JStr (s str))
+  (JArr (items (list JVal)))
+  (JObj (fields (list (pair str JVal)))))
+
+(def j-null () -> JVal (JNull))
+(def j-bool ((b bool)) -> JVal (JBool b))
+(def j-str ((s str)) -> JVal (JStr s))
+(def j-int ((v i64)) -> JVal (JNum (str v) (f64 v) t v))
+(def j-f64 ((v f64)) -> JVal (JNum (str v) v nil 0))
+(def j-arr ((xs (list JVal))) -> JVal (JArr xs))
+(def j-obj ((fs (list (pair str JVal)))) -> JVal (JObj fs))
+
+(def j-skip-ws ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (ws-byte-p (byte s i)))
+    (j-skip-ws s (fx+ i 1) n)
+    i))
+
+(def j-hex-val ((b i64)) -> i64
+  (cond
+    ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+    ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
+    ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+    (t -1)))
+
+(def j-parse-hex4 ((s str) (i i64) (n i64)) -> i64
+  (if (fx> (fx+ i 4) n)
+    -1
+    (let ((h0 (j-hex-val (byte s i)))
+          (h1 (j-hex-val (byte s (fx+ i 1))))
+          (h2 (j-hex-val (byte s (fx+ i 2))))
+          (h3 (j-hex-val (byte s (fx+ i 3)))))
+      (if (or (fx< h0 0) (fx< h1 0) (fx< h2 0) (fx< h3 0))
+        -1
+        (fx+ (fxshl h0 12) (fx+ (fxshl h1 8) (fx+ (fxshl h2 4) h3)))))))
+
+(def j-push-utf8 ((sb !strbuf) (cp i64)) -> !strbuf
+  (cond
+    ((fx< cp 128) (strbuf-push-byte! sb cp))
+    ((fx< cp 2048)
+     (let* (((s1 !strbuf) (strbuf-push-byte! sb (fx+ 192 (fxshr cp 6)))))
+       (strbuf-push-byte! s1 (fx+ 128 (fxand cp 63)))))
+    ((fx< cp 65536)
+     (let* (((s1 !strbuf) (strbuf-push-byte! sb (fx+ 224 (fxshr cp 12))))
+            ((s2 !strbuf) (strbuf-push-byte! s1 (fx+ 128 (fxand (fxshr cp 6) 63)))))
+       (strbuf-push-byte! s2 (fx+ 128 (fxand cp 63)))))
+    (t
+     (let* (((s1 !strbuf) (strbuf-push-byte! sb (fx+ 240 (fxshr cp 18))))
+            ((s2 !strbuf) (strbuf-push-byte! s1 (fx+ 128 (fxand (fxshr cp 12) 63))))
+            ((s3 !strbuf) (strbuf-push-byte! s2 (fx+ 128 (fxand (fxshr cp 6) 63)))))
+       (strbuf-push-byte! s3 (fx+ 128 (fxand cp 63)))))))
+
+(def j-parse-str-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> (res/Result (pair str i64) str)
+  (if (fx>= i n)
+    (let ((_ (strbuf-to-str sb)))
+      (res/Err "unterminated string"))
+    (let ((b (byte s i)))
+      (cond
+        ((fx= b 34) (res/Ok (cons (strbuf-to-str sb) (fx+ i 1))))
+        ((fx< b 32)
+         (let ((_ (strbuf-to-str sb)))
+           (res/Err "control char in string")))
+        ((fx= b 92)
+         (if (fx>= (fx+ i 1) n)
+           (let ((_ (strbuf-to-str sb)))
+             (res/Err "dangling escape"))
+           (let ((e (byte s (fx+ i 1))))
+             (cond
+               ((fx= e 34) (j-parse-str-loop s (fx+ i 2) n (strbuf-push-byte! sb 34)))
+               ((fx= e 92) (j-parse-str-loop s (fx+ i 2) n (strbuf-push-byte! sb 92)))
+               ((fx= e 47) (j-parse-str-loop s (fx+ i 2) n (strbuf-push-byte! sb 47)))
+               ((fx= e 98) (j-parse-str-loop s (fx+ i 2) n (strbuf-push-byte! sb 8)))
+               ((fx= e 102) (j-parse-str-loop s (fx+ i 2) n (strbuf-push-byte! sb 12)))
+               ((fx= e 110) (j-parse-str-loop s (fx+ i 2) n (strbuf-push-byte! sb 10)))
+               ((fx= e 114) (j-parse-str-loop s (fx+ i 2) n (strbuf-push-byte! sb 13)))
+               ((fx= e 116) (j-parse-str-loop s (fx+ i 2) n (strbuf-push-byte! sb 9)))
+               ((fx= e 117)
+                (let ((u1 (j-parse-hex4 s (fx+ i 2) n)))
+                  (cond
+                    ((fx< u1 0)
+                     (let ((_ (strbuf-to-str sb)))
+                       (res/Err "bad unicode escape")))
+                    ((and (fx>= u1 55296) (fx<= u1 56319))
+                     (if (and (fx<= (fx+ i 12) n)
+                              (fx= (byte s (fx+ i 6)) 92)
+                              (fx= (byte s (fx+ i 7)) 117))
+                       (let ((u2 (j-parse-hex4 s (fx+ i 8) n)))
+                         (if (and (fx>= u2 56320) (fx<= u2 57343))
+                           (let ((cp (fx+ 65536 (fx+ (fxshl (fx- u1 55296) 10) (fx- u2 56320)))))
+                             (j-parse-str-loop s (fx+ i 12) n (j-push-utf8 sb cp)))
+                           (let ((_ (strbuf-to-str sb)))
+                             (res/Err "bad low surrogate"))))
+                       (let ((_ (strbuf-to-str sb)))
+                         (res/Err "unpaired high surrogate"))))
+                    ((and (fx>= u1 56320) (fx<= u1 57343))
+                     (let ((_ (strbuf-to-str sb)))
+                       (res/Err "unpaired low surrogate")))
+                    (t (j-parse-str-loop s (fx+ i 6) n (j-push-utf8 sb u1))))))
+               (t
+                (let ((_ (strbuf-to-str sb)))
+                  (res/Err "invalid escape")))))))
+        (t (j-parse-str-loop s (fx+ i 1) n (strbuf-push-byte! sb b)))))))
+
+(def j-scan-digits ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (digit-p (byte s i)))
+    (j-scan-digits s (fx+ i 1) n)
+    i))
+
+(def j-parse-num ((s str) (i i64) (n i64)) -> (res/Result (pair JVal i64) str)
+  (let* ((j0 (if (and (fx< i n) (fx= (byte s i) 45)) (fx+ i 1) i))
+         (j1 (cond
+               ((fx>= j0 n) -1)
+               ((fx= (byte s j0) 48) (fx+ j0 1))
+               ((and (fx>= (byte s j0) 49) (fx<= (byte s j0) 57))
+                (j-scan-digits s (fx+ j0 1) n))
+               (t -1))))
+    (if (fx< j1 0)
+      (res/Err "invalid number")
+      (let* ((has-frac (and (fx< j1 n) (fx= (byte s j1) 46)))
+             (j2 (if (not has-frac)
+                   j1
+                   (let ((d (j-scan-digits s (fx+ j1 1) n)))
+                     (if (fx= d (fx+ j1 1)) -1 d)))))
+        (if (fx< j2 0)
+          (res/Err "invalid fraction")
+          (let* ((has-exp (and (fx< j2 n) (or (fx= (byte s j2) 101) (fx= (byte s j2) 69))))
+                 (j3 (if (not has-exp)
+                       j2
+                       (let* ((k0 (fx+ j2 1))
+                              (k1 (if (and (fx< k0 n) (or (fx= (byte s k0) 43) (fx= (byte s k0) 45))) (fx+ k0 1) k0))
+                              (d (j-scan-digits s k1 n)))
+                         (if (fx= d k1) -1 d)))))
+            (if (fx< j3 0)
+              (res/Err "invalid exponent")
+              (let* ((raw (sub s i j3))
+                     (is-int (and (not has-frac) (not has-exp)))
+                     (io (if is-int (parse-i64-opt raw) nil))
+                     (fo (parse-f64-opt raw))
+                     (fv (if (null fo) 0.0 fo)))
+                (if (and is-int (not (null io)))
+                  (res/Ok (cons (JNum raw (f64 io) t io) j3))
+                  (res/Ok (cons (JNum raw fv nil 0) j3)))))))))))
+
+(def j-parse-arr-loop ((s str) (i i64) (n i64) (depth i64) (acc (list JVal))) -> (res/Result (pair JVal i64) str)
+  (let ((i0 (j-skip-ws s i n)))
+    (cond
+      ((fx>= i0 n) (res/Err "unterminated array"))
+      ((and (null acc) (fx= (byte s i0) 93))
+       (res/Ok (cons (JArr nil) (fx+ i0 1))))
+      (t
+       (match (j-parse-val s i0 n (fx+ depth 1))
+         ((res/Err e) (res/Err e))
+         ((res/Ok pr)
+          (let ((i1 (j-skip-ws s (cdr pr) n))
+                (acc1 (cons (car pr) acc)))
+            (cond
+              ((fx>= i1 n) (res/Err "unterminated array"))
+              ((fx= (byte s i1) 93) (res/Ok (cons (JArr (reverse acc1)) (fx+ i1 1))))
+              ((fx= (byte s i1) 44) (j-parse-arr-loop s (fx+ i1 1) n depth acc1))
+              (t (res/Err "expected , or ]"))))))))))
+
+(def j-parse-obj-loop ((s str) (i i64) (n i64) (depth i64) (acc (list (pair str JVal)))) -> (res/Result (pair JVal i64) str)
+  (let ((i0 (j-skip-ws s i n)))
+    (cond
+      ((fx>= i0 n) (res/Err "unterminated object"))
+      ((and (null acc) (fx= (byte s i0) 125))
+       (res/Ok (cons (JObj nil) (fx+ i0 1))))
+      ((not (fx= (byte s i0) 34)) (res/Err "expected string key"))
+      (t
+       (match (j-parse-str-loop s (fx+ i0 1) n (strbuf-new 16))
+         ((res/Err e) (res/Err e))
+         ((res/Ok kpr)
+          (let ((i1 (j-skip-ws s (cdr kpr) n)))
+            (if (or (fx>= i1 n) (not (fx= (byte s i1) 58)))
+              (res/Err "expected :")
+              (match (j-parse-val s (fx+ i1 1) n (fx+ depth 1))
+                ((res/Err e) (res/Err e))
+                ((res/Ok vpr)
+                 (let ((i2 (j-skip-ws s (cdr vpr) n))
+                       (acc1 (cons (cons (car kpr) (car vpr)) acc)))
+                   (cond
+                     ((fx>= i2 n) (res/Err "unterminated object"))
+                     ((fx= (byte s i2) 125) (res/Ok (cons (JObj (reverse acc1)) (fx+ i2 1))))
+                     ((fx= (byte s i2) 44) (j-parse-obj-loop s (fx+ i2 1) n depth acc1))
+                     (t (res/Err "expected , or }"))))))))))))))
+
+(def j-parse-val ((s str) (i i64) (n i64) (depth i64)) -> (res/Result (pair JVal i64) str)
+  (if (fx> depth 128)
+    (res/Err "nesting too deep")
+    (let ((i0 (j-skip-ws s i n)))
+      (if (fx>= i0 n)
+        (res/Err "unexpected end of JSON")
+        (let ((b (byte s i0)))
+          (cond
+            ((fx= b 123) (j-parse-obj-loop s (fx+ i0 1) n depth nil))
+            ((fx= b 91) (j-parse-arr-loop s (fx+ i0 1) n depth nil))
+            ((fx= b 34)
+             (match (j-parse-str-loop s (fx+ i0 1) n (strbuf-new 16))
+               ((res/Err e) (res/Err e))
+               ((res/Ok pr) (res/Ok (cons (JStr (car pr)) (cdr pr))))))
+            ((and (fx= b 116) (fx<= (fx+ i0 4) n) (starts-with-at s i0 "true" 0 4))
+             (res/Ok (cons (JBool t) (fx+ i0 4))))
+            ((and (fx= b 102) (fx<= (fx+ i0 5) n) (starts-with-at s i0 "false" 0 5))
+             (res/Ok (cons (JBool nil) (fx+ i0 5))))
+            ((and (fx= b 110) (fx<= (fx+ i0 4) n) (starts-with-at s i0 "null" 0 4))
+             (res/Ok (cons (JNull) (fx+ i0 4))))
+            ((or (fx= b 45) (digit-p b)) (j-parse-num s i0 n))
+            (t (res/Err "invalid JSON token"))))))))
+
+(def j-parse ((s str)) -> (res/Result JVal str)
+  (let ((n (len s)))
+    (match (j-parse-val s 0 n 0)
+      ((res/Err e) (res/Err e))
+      ((res/Ok pr)
+       (let ((rest (j-skip-ws s (cdr pr) n)))
+         (if (fx= rest n)
+           (res/Ok (car pr))
+           (res/Err "trailing data")))))))
+
+(def j-push-arr ((sb !strbuf) (xs (list JVal)) (first bool)) -> !strbuf
+  (if (null xs)
+    (strbuf-push-byte! sb 93)
+    (let* (((s1 !strbuf) (if first sb (strbuf-push-byte! sb 44)))
+           ((s2 !strbuf) (j-push s1 (car xs))))
+      (j-push-arr s2 (cdr xs) nil))))
+
+(def j-push-obj ((sb !strbuf) (fs (list (pair str JVal))) (first bool)) -> !strbuf
+  (if (null fs)
+    (strbuf-push-byte! sb 125)
+    (let* ((kv (car fs))
+           ((s1 !strbuf) (if first sb (strbuf-push-byte! sb 44)))
+           ((s2 !strbuf) (strbuf-push-str! s1 (jlib/quote-str (car kv))))
+           ((s3 !strbuf) (strbuf-push-byte! s2 58))
+           ((s4 !strbuf) (j-push s3 (cdr kv))))
+      (j-push-obj s4 (cdr fs) nil))))
+
+(def j-push ((sb !strbuf) (v JVal)) -> !strbuf
+  (match v
+    ((JNull) (strbuf-push-str! sb "null"))
+    ((JBool b) (strbuf-push-str! sb (if b "true" "false")))
+    ((JNum raw _ _ _) (strbuf-push-str! sb raw))
+    ((JStr s) (strbuf-push-str! sb (jlib/quote-str s)))
+    ((JArr xs) (j-push-arr (strbuf-push-byte! sb 91) xs t))
+    ((JObj fs) (j-push-obj (strbuf-push-byte! sb 123) fs t))))
+
+(def j-dump ((v JVal)) -> str
+  (strbuf-to-str (j-push (strbuf-new 64) v)))
+
+;; Object lookup & update preserving insertion order.
+(def j-fields-get ((fs (list (pair str JVal))) (k str)) -> (? JVal)
+  (cond
+    ((null fs) nil)
+    ((equal (car (car fs)) k) (cdr (car fs)))
+    (t (j-fields-get (cdr fs) k))))
+
+(def j-fields-has ((fs (list (pair str JVal))) (k str)) -> bool
+  (cond
+    ((null fs) nil)
+    ((equal (car (car fs)) k) t)
+    (t (j-fields-has (cdr fs) k))))
+
+(def j-fields-del ((fs (list (pair str JVal))) (k str) (acc (list (pair str JVal)))) -> (list (pair str JVal))
+  (cond
+    ((null fs) (reverse acc))
+    ((equal (car (car fs)) k) (j-fields-del (cdr fs) k acc))
+    (t (j-fields-del (cdr fs) k (cons (car fs) acc)))))
+
+(def j-fields-set-loop ((fs (list (pair str JVal))) (k str) (v JVal) (done bool) (acc (list (pair str JVal)))) -> (list (pair str JVal))
+  (cond
+    ((null fs) (reverse (if done acc (cons (cons k v) acc))))
+    ((equal (car (car fs)) k)
+     (j-fields-set-loop (cdr fs) k v t (cons (cons k v) acc)))
+    (t (j-fields-set-loop (cdr fs) k v done (cons (car fs) acc)))))
+
+(def j-fields-set ((fs (list (pair str JVal))) (k str) (v JVal)) -> (list (pair str JVal))
+  (j-fields-set-loop fs k v nil nil))
+
+(def j-obj-get ((v JVal) (k str)) -> (? JVal)
+  (match v
+    ((JObj fs) (j-fields-get fs k))
+    (_ nil)))
+
+(def j-obj-has ((v JVal) (k str)) -> bool
+  (match v
+    ((JObj fs) (j-fields-has fs k))
+    (_ nil)))
+
+(def j-obj-p ((v JVal)) -> bool
+  (match v
+    ((JObj _) t)
+    (_ nil)))
+
+(def j-arr-p ((v JVal)) -> bool
+  (match v
+    ((JArr _) t)
+    (_ nil)))
+
+(def j-null-p ((v JVal)) -> bool
+  (match v
+    ((JNull) t)
+    (_ nil)))
+
+(def j-truthy ((v JVal)) -> bool
+  (match v
+    ((JNull) nil)
+    ((JBool b) b)
+    ((JNum _ n is-i iv) (if is-i (not (fx= iv 0)) (not (f64= n 0.0))))
+    ((JStr s) (fx> (len s) 0))
+    ((JArr xs) (not (null xs)))
+    ((JObj fs) (not (null fs)))))
+
+(def j-eq ((a JVal) (b JVal)) -> bool
+  (match a
+    ((JNull) (j-null-p b))
+    ((JBool ba) (match b ((JBool bb) (eq ba bb)) (_ nil)))
+    ((JNum _ na ia iva)
+     (match b
+       ((JNum _ nb ib ivb) (if (and ia ib) (fx= iva ivb) (f64= na nb)))
+       (_ nil)))
+    ((JStr sa) (match b ((JStr sb) (equal sa sb)) (_ nil)))
+    ((JArr xa) (match b ((JArr xb) (j-eq-list xa xb)) (_ nil)))
+    ((JObj fa) (match b ((JObj fb) (j-eq-obj fa fb)) (_ nil)))))
+
+(def j-eq-list ((a (list JVal)) (b (list JVal))) -> bool
+  (cond
+    ((and (null a) (null b)) t)
+    ((or (null a) (null b)) nil)
+    ((not (j-eq (car a) (car b))) nil)
+    (t (j-eq-list (cdr a) (cdr b)))))
+
+(def j-eq-obj-sub ((fa (list (pair str JVal))) (fb (list (pair str JVal)))) -> bool
+  (if (null fa)
+    t
+    (let* ((kv (car fa))
+           (bv (j-fields-get fb (car kv))))
+      (if (and (not (null bv)) (j-eq (cdr kv) bv))
+        (j-eq-obj-sub (cdr fa) fb)
+        nil))))
+
+(def j-eq-obj ((fa (list (pair str JVal))) (fb (list (pair str JVal)))) -> bool
+  (and (fx= (len fa) (len fb)) (j-eq-obj-sub fa fb)))
+
+(def j-id-key ((v JVal)) -> str
+  (match v
+    ((JNum _ n is-i iv) (if is-i (cat "i:" (str iv)) (cat "f:" (str n))))
+    ((JStr s) (cat "s:" s))
+    ((JNull) "n:")
+    ((JBool b) (if b "b:1" "b:0"))
+    (_ (cat "j:" (j-dump v)))))
+
+;; Typed argument extractors returning (res/Result (? T) str).
+(def arg-str-opt ((kvs (list (pair str JVal))) (key str) (req bool)) -> (res/Result (? str) str)
+  (let ((v (j-fields-get kvs key)))
+    (cond
+      ((or (null v) (j-null-p v))
+       (if req (res/Err (cat "missing argument: " key)) (res/Ok nil)))
+      (t
+       (match v
+         ((JStr s) (res/Ok s))
+         (_ (res/Err (cat key " must be a string"))))))))
+
+(def arg-str-req ((kvs (list (pair str JVal))) (key str)) -> (res/Result str str)
+  (match (arg-str-opt kvs key t)
+    ((res/Err e) (res/Err e))
+    ((res/Ok v) (if (null v) (res/Err (cat "missing argument: " key)) (res/Ok v)))))
+
+(def arg-bool ((kvs (list (pair str JVal))) (key str)) -> bool
+  (let ((v (j-fields-get kvs key)))
+    (if (null v) nil (j-truthy v))))
+
+(def arg-int-opt ((kvs (list (pair str JVal))) (key str) (lo i64) (hi i64)) -> (res/Result (? i64) str)
+  (let ((v (j-fields-get kvs key)))
+    (cond
+      ((or (null v) (j-null-p v)) (res/Ok nil))
+      (t
+       (match v
+         ((JNum _ n is-i iv)
+          (if is-i
+            (if (and (fx>= iv lo) (fx<= iv hi))
+              (res/Ok iv)
+              (res/Err (cat key " must be a whole number from " (str lo) " to " (str hi))))
+            (let ((ti (f64-trunc-i64 n)))
+              (if (and (f64= (f64 ti) n) (fx>= ti lo) (fx<= ti hi))
+                (res/Ok ti)
+                (res/Err (cat key " must be a whole number from " (str lo) " to " (str hi)))))))
+         (_ (res/Err (cat key " must be a whole number from " (str lo) " to " (str hi)))))))))
+
+(def arg-num-opt ((kvs (list (pair str JVal))) (key str) (lo f64)) -> (res/Result (? f64) str)
+  (let ((v (j-fields-get kvs key)))
+    (cond
+      ((or (null v) (j-null-p v)) (res/Ok nil))
+      (t
+       (match v
+         ((JNum _ n _ _)
+          (if (or (f64< n lo) (not (f64= n n)))
+            (res/Err (cat key " must be a number >= " (str lo)))
+            (res/Ok n)))
+         (_ (res/Err (cat key " must be a number >= " (str lo)))))))))
+
+(def arg-str-list ((v JVal) (err-msg str)) -> (res/Result (list str) str)
+  (match v
+    ((JStr s) (res/Ok (list s)))
+    ((JArr xs) (jvals-to-strs xs nil err-msg))
+    (_ (res/Err err-msg))))
+
+(def jvals-to-strs ((xs (list JVal)) (acc (list str)) (err-msg str)) -> (res/Result (list str) str)
+  (if (null xs)
+    (res/Ok (reverse acc))
+    (match (car xs)
+      ((JStr s) (jvals-to-strs (cdr xs) (cons s acc) err-msg))
+      (_ (res/Err err-msg)))))
+
+(def j-get-f64-3 ((v (? JVal))) -> (? (tuple f64 f64 f64))
+  (if (null v)
+    nil
+    (match v
+      ((JArr xs)
+       (if (fx= (len xs) 3)
+         (let ((x0 (jval-to-f64 (car xs)))
+               (x1 (jval-to-f64 (car (cdr xs))))
+               (x2 (jval-to-f64 (car (cdr (cdr xs))))))
+           (if (and (not (null x0)) (not (null x1)) (not (null x2)))
+             (vec x0 x1 x2)
+             nil))
+         nil))
+      (_ nil))))
+
+(def jval-to-f64 ((v JVal)) -> (? f64)
+  (match v
+    ((JNum _ n _ _) n)
+    (_ nil)))
+
+;; ============================================================================
+;; 5. Pure MCP validation, edits, fold_copies, report, STEP audit
+;; ============================================================================
+
+(def valid-topic-loop ((s str) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let ((b (byte s i)))
+      (if (or (alnum-p b) (fx= b 95) (fx= b 61) (fx= b 44) (fx= b 32) (fx= b 45))
+        (valid-topic-loop s (fx+ i 1) n)
+        nil))))
+
+(def valid-topic-p ((s str)) -> bool
+  (and (fx<= (len s) 200) (valid-topic-loop s 0 (len s))))
+
+(def split-topics-loop ((s str) (i i64) (n i64) (start i64) (acc (list str))) -> (list str)
+  (cond
+    ((fx>= i n)
+     (let ((tail (if (fx> i start) (cons (sub s start i) acc) acc)))
+       (reverse tail)))
+    ((let ((b (byte s i))) (or (fx= b 44) (ws-byte-p b)))
+     (let ((acc1 (if (fx> i start) (cons (sub s start i) acc) acc)))
+       (split-topics-loop s (fx+ i 1) n (fx+ i 1) acc1)))
+    (t (split-topics-loop s (fx+ i 1) n start acc))))
+
+(def split-topics ((topic str)) -> (list str)
+  (let ((ws (list-str-dedup (split-topics-loop topic 0 (len topic) 0 nil))))
+    (if (null ws) (list "") ws)))
+
+(def valid-batch-name-loop ((s str) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let ((b (byte s i)))
+      (if (or (alnum-p b) (fx= b 95) (fx= b 46) (fx= b 45))
+        (valid-batch-name-loop s (fx+ i 1) n)
+        nil))))
+
+(def valid-batch-name-p ((s str)) -> bool
+  (let ((n (len s)))
+    (and (fx>= n 1)
+         (fx<= n 100)
+         (or (alnum-p (byte s 0)) (fx= (byte s 0) 95))
+         (valid-batch-name-loop s 1 n))))
+
+(def valid-var-name-loop ((s str) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let ((b (byte s i)))
+      (if (or (alnum-p b) (fx= b 95))
+        (valid-var-name-loop s (fx+ i 1) n)
+        nil))))
+
+(def valid-var-name-p ((s str)) -> bool
+  (let ((n (len s)))
+    (and (fx>= n 1)
+         (or (alpha-p (byte s 0)) (fx= (byte s 0) 95))
+         (valid-var-name-loop s 1 n))))
+
+(def valid-label-loop ((s str) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let ((b (byte s i)))
+      (if (or (alnum-p b) (fx= b 46) (fx= b 95) (fx= b 45))
+        (valid-label-loop s (fx+ i 1) n)
+        nil))))
+
+(def valid-label-p ((s str)) -> bool
+  (let ((n (len s)))
+    (and (fx>= n 1) (fx<= n 64) (valid-label-loop s 0 n))))
+
+(def valid-size-p ((s str)) -> bool
+  (let ((x (str-find-sub s "x" 0)))
+    (if (fx< x 0)
+      nil
+      (let ((a (sub s 0 x))
+            (b (sub s (fx+ x 1) (len s))))
+        (and (fx>= (len a) 1) (fx<= (len a) 5) (digits-only-p a)
+             (fx>= (len b) 1) (fx<= (len b) 5) (digits-only-p b))))))
+
+(def bob-value ((v JVal)) -> (res/Result str str)
+  (match v
+    ((JBool b) (res/Ok (if b "true" "false")))
+    ((JNum raw _ _ _) (res/Ok raw))
+    ((JStr s)
+     (let* ((has-dq (str-contains s "\""))
+            (has-sq (str-contains s "'"))
+            (q (if (and has-dq (not has-sq)) "'" "\"")))
+       (if (str-contains s q)
+         (res/Err "a string value with both ' and \" cannot be written as a Bob string")
+         (res/Ok (cat q s q)))))
+    ((JArr xs)
+     (match (bob-value-list xs nil)
+       ((res/Err e) (res/Err e))
+       ((res/Ok parts)
+        (let ((tail (if (fx= (len parts) 1) "," "")))
+          (res/Ok (cat "(" (str-join parts ", ") tail ")"))))))
+    (_ (res/Err "set values are numbers, strings, booleans or lists"))))
+
+(def bob-value-list ((xs (list JVal)) (acc (list str))) -> (res/Result (list str) str)
+  (if (null xs)
+    (res/Ok (reverse acc))
+    (match (bob-value (car xs))
+      ((res/Err e) (res/Err e))
+      ((res/Ok s) (bob-value-list (cdr xs) (cons s acc))))))
+
+(def variant-fields ((fs (list (pair str JVal))) (acc (list str))) -> (res/Result str str)
+  (if (null fs)
+    (res/Ok (str-join (reverse acc) ";"))
+    (let* ((kv (car fs))
+           (k (car kv)))
+      (if (not (valid-var-name-p k))
+        (res/Err (cat "'" k "' is not a variable name"))
+        (match (bob-value (cdr kv))
+          ((res/Err e) (res/Err e))
+          ((res/Ok vs) (variant-fields (cdr fs) (cons (cat k "=" vs) acc))))))))
+
+(def variant-str ((v JVal)) -> (res/Result str str)
+  (match v
+    ((JStr s) (res/Ok s))
+    ((JObj fs)
+     (if (null fs)
+       (res/Err "each item of sets is an object such as {\"w\": 1.2} or a string w=1.2;h=2")
+       (variant-fields fs nil)))
+    (_ (res/Err "each item of sets is an object such as {\"w\": 1.2} or a string w=1.2;h=2"))))
+
+(def step-mode-arg ((kvs (list (pair str JVal))) (default (? str))) -> (res/Result (? str) str)
+  (match (arg-str-opt kvs "step_mode" nil)
+    ((res/Err e) (res/Err e))
+    ((res/Ok mo)
+     (if (null mo)
+       (res/Ok default)
+       (let ((m (str-lower (str-trim mo))))
+         (if (or (equal m "auto") (equal m "analytic") (equal m "faceted"))
+           (res/Ok m)
+           (res/Err "step_mode must be auto, analytic, or faceted")))))))
+
+;; Edit similarity helper approximating Python difflib.SequenceMatcher ratio (cutoff 0.4).
+(def edit-match-count ((a str) (b str) (a0 i64) (a1 i64) (b0 i64) (b1 i64)) -> i64
+  (let* ((best (longest-common-sub a b a0 a1 b0 b1 0 0 0))
+         (len-m (at best 0))
+         (ai (at best 1))
+         (bj (at best 2)))
+    (if (fx= len-m 0)
+      0
+      (fx+ len-m
+           (fx+ (edit-match-count a b a0 ai b0 bj)
+                (edit-match-count a b (fx+ ai len-m) a1 (fx+ bj len-m) b1))))))
+
+(def longest-run ((a str) (b str) (ai i64) (bj i64) (a1 i64) (b1 i64) (k i64)) -> i64
+  (if (and (fx< (fx+ ai k) a1)
+           (fx< (fx+ bj k) b1)
+           (fx= (byte a (fx+ ai k)) (byte b (fx+ bj k))))
+    (longest-run a b ai bj a1 b1 (fx+ k 1))
+    k))
+
+(def lcs-inner ((a str) (b str) (ai i64) (bj i64) (a1 i64) (b1 i64) (bl i64) (ba i64) (bb i64)) -> (tuple i64 i64 i64)
+  (if (fx>= bj b1)
+    (vec bl ba bb)
+    (let ((k (longest-run a b ai bj a1 b1 0)))
+      (if (fx> k bl)
+        (lcs-inner a b ai (fx+ bj 1) a1 b1 k ai bj)
+        (lcs-inner a b ai (fx+ bj 1) a1 b1 bl ba bb)))))
+
+(def longest-common-sub ((a str) (b str) (a0 i64) (a1 i64) (b0 i64) (b1 i64) (bl i64) (ba i64) (bb i64)) -> (tuple i64 i64 i64)
+  (if (or (fx>= a0 a1) (fx>= b0 b1))
+    (vec bl ba bb)
+    (let* ((r (lcs-inner a b a0 b0 a1 b1 bl ba bb)))
+      (longest-common-sub a b (fx+ a0 1) a1 b0 b1 (at r 0) (at r 1) (at r 2)))))
+
+(def sim-ratio ((a str) (b str)) -> f64
+  (let ((tot (fx+ (len a) (len b))))
+    (cond
+      ((fx= tot 0) 1.0)
+      ((or (fx> (len a) 128) (fx> (len b) 128)) 0.0)
+      (t
+       (let ((m (edit-match-count a b 0 (len a) 0 (len b))))
+         (f64/ (f64 (fx* 2 m)) (f64 tot)))))))
+
+(def closest-line-loop ((needle str) (lines (list str)) (best-s str) (best-r f64)) -> str
+  (if (null lines)
+    best-s
+    (let* ((ln (car lines))
+           (r (sim-ratio needle ln)))
+      (if (f64> r best-r)
+        (closest-line-loop needle (cdr lines) ln r)
+        (closest-line-loop needle (cdr lines) best-s best-r)))))
+
+(def first-line ((s str)) -> str
+  (let ((nl (str-find-sub s "\n" 0)))
+    (if (fx< nl 0) s (sub s 0 nl))))
+
+(def all-jstr-p ((xs (list JVal))) -> bool
+  (cond
+    ((null xs) t)
+    (t (match (car xs) ((JStr _) (all-jstr-p (cdr xs))) (_ nil)))))
+
+(def apply-edits-loop ((script str) (edits (list JVal)) (idx i64)) -> (res/Result str str)
+  (if (null edits)
+    (res/Ok script)
+    (match (car edits)
+      ((JArr pair-xs)
+       (if (fx= (len pair-xs) 2)
+         (match (cons (car pair-xs) (car (cdr pair-xs)))
+           ((cons (JStr old-s) (JStr new-s))
+            (if (fx= (len old-s) 0)
+              (res/Err (cat "edit " (str idx) " is not [old, new]; nothing was changed"))
+              (let ((cnt (str-count-sub script old-s)))
+                (cond
+                  ((fx> cnt 1)
+                   (res/Err (cat "edit " (str idx) ": its old text is there " (str cnt)
+                                 " times: give more of it; nothing was changed")))
+                  ((fx= cnt 0)
+                   (let ((near (closest-line-loop (first-line (str-trim old-s)) (str-split-lines script) "" 0.3999999)))
+                     (res/Err (cat "edit " (str idx) ": its old text is not in the script; nothing was changed"
+                                   (if (fx> (len near) 0) (cat "; near it: " near) "")))))
+                  (t (apply-edits-loop (str-replace-first script old-s new-s) (cdr edits) (fx+ idx 1)))))))
+           (_ (res/Err (cat "edit " (str idx) " is not [old, new]; nothing was changed"))))
+         (res/Err (cat "edit " (str idx) " is not [old, new]; nothing was changed"))))
+      (_ (res/Err (cat "edit " (str idx) " is not [old, new]; nothing was changed"))))))
+
+(def edited-script ((script str) (edits-v JVal)) -> (res/Result str str)
+  (match edits-v
+    ((JArr xs)
+     (let ((norm-xs (if (and (not (null xs)) (all-jstr-p xs)) (list (JArr xs)) xs)))
+       (apply-edits-loop script norm-xs 1)))
+    (_ (res/Err "edits is a list of [old, new]"))))
+
+;; fold_copies matching tools/mcp/bob-mcp.py lines 597-630.
+(def rpartition-underscore ((name str) (i i64)) -> (pair str (? i64))
+  (cond
+    ((fx<= i 0) (cons "" nil))
+    ((fx= (byte name i) 95)
+     (let* ((stem (sub name 0 i))
+            (num (sub name (fx+ i 1) (len name))))
+       (if (and (fx> (len stem) 0) (digits-only-p num))
+         (let ((v (parse-i64-opt num)))
+           (if (and (not (null v)) (equal (str v) num))
+             (cons stem v)
+             (cons "" nil)))
+         (cons "" nil))))
+    (t (rpartition-underscore name (fx- i 1)))))
+
+(def part-rest-fields ((part JVal)) -> (list (pair str JVal))
+  (match part
+    ((JObj fs) (j-fields-del (j-fields-del fs "bbox_min" nil) "bbox_max" nil))
+    (_ nil)))
+
+(def box-size-tol ((part JVal)) -> (? (tuple f64 f64 f64 f64))
+  (let ((lo (j-get-f64-3 (j-obj-get part "bbox_min")))
+        (hi (j-get-f64-3 (j-obj-get part "bbox_max"))))
+    (if (or (null lo) (null hi))
+      nil
+      (let* ((mx0 (f64-max (f64-abs (at lo 0)) (f64-abs (at hi 0))))
+             (mx1 (f64-max (f64-abs (at lo 1)) (f64-abs (at hi 1))))
+             (mx2 (f64-max (f64-abs (at lo 2)) (f64-abs (at hi 2))))
+             (mx (f64-max mx0 (f64-max mx1 mx2))))
+        (vec (f64- (at hi 0) (at lo 0))
+             (f64- (at hi 1) (at lo 1))
+             (f64- (at hi 2) (at lo 2))
+             (f64* 0.001 mx))))))
+
+(def same-box-sizes-p ((each (list (pair str JVal))) (ref (tuple f64 f64 f64 f64))) -> bool
+  (if (null each)
+    t
+    (let ((st (box-size-tol (cdr (car each)))))
+      (if (null st)
+        nil
+        (let ((tol (f64+ (at st 3) (at ref 3))))
+          (if (and (f64-le (f64-abs (f64- (at st 0) (at ref 0))) tol)
+                   (f64-le (f64-abs (f64- (at st 1) (at ref 1))) tol)
+                   (f64-le (f64-abs (f64- (at st 2) (at ref 2))) tol))
+            (same-box-sizes-p (cdr each) ref)
+            nil))))))
+
+(struct CopyRun
+  (stem str)
+  (first i64)
+  (last i64)
+  (rest (list (pair str JVal)))
+  (lo (? JVal))
+  (hi (? JVal))
+  (has-box bool)
+  (each (list (pair str JVal))))
+
+(def merge-bbox-j ((a (? JVal)) (b (? JVal)) (is-max bool)) -> (? JVal)
+  (let ((ta (j-get-f64-3 a))
+        (tb (j-get-f64-3 b)))
+    (if (or (null ta) (null tb))
+      a
+      (let* ((f0 (if is-max (f64-max (at ta 0) (at tb 0)) (f64-min (at ta 0) (at tb 0))))
+             (f1 (if is-max (f64-max (at ta 1) (at tb 1)) (f64-min (at ta 1) (at tb 1))))
+             (f2 (if is-max (f64-max (at ta 2) (at tb 2)) (f64-min (at ta 2) (at tb 2)))))
+        (JArr (list (j-f64 f0) (j-f64 f1) (j-f64 f2)))))))
+
+(def fold-runs-build ((fs (list (pair str JVal))) (runs (list CopyRun))) -> (list CopyRun)
+  (if (null fs)
+    (reverse runs)
+    (let* ((kv (car fs))
+           (name (car kv))
+           (part (cdr kv))
+           (rp (rpartition-underscore name (fx- (len name) 1)))
+           (stem (car rp))
+           (at-v (cdr rp))
+           (rest (part-rest-fields part))
+           (lo (j-obj-get part "bbox_min"))
+           (hi (j-obj-get part "bbox_max"))
+           (has-box (and (not (null lo)) (not (null hi)) (j-arr-p lo) (j-arr-p hi)))
+           (can-merge
+             (and (not (null runs))
+                  (not (null at-v))
+                  has-box
+                  (let ((r (car runs)))
+                    (and (copyrun-has-box r)
+                         (equal (copyrun-stem r) stem)
+                         (fx= at-v (fx+ (copyrun-last r) 1))
+                         (j-eq-obj rest (copyrun-rest r)))))))
+      (if can-merge
+        (let ((r (car runs)))
+          (fold-runs-build
+            (cdr fs)
+            (cons (make-copyrun
+                    stem
+                    (copyrun-first r)
+                    (if (null at-v) 0 at-v)
+                    rest
+                    (merge-bbox-j (copyrun-lo r) lo nil)
+                    (merge-bbox-j (copyrun-hi r) hi t)
+                    t
+                    (cons kv (copyrun-each r)))
+                  (cdr runs))))
+        (let ((ai (if (null at-v) -1 at-v)))
+          (fold-runs-build
+            (cdr fs)
+            (cons (make-copyrun stem ai ai rest lo hi has-box (list kv)) runs)))))))
+
+(def emit-folded-runs ((runs (list CopyRun)) (acc (list (pair str JVal)))) -> (list (pair str JVal))
+  (if (null runs)
+    (reverse acc)
+    (let* ((r (car runs))
+           (each-rev (reverse (copyrun-each r)))
+           (cnt (len each-rev)))
+      (if (fx< cnt 3)
+        (emit-folded-runs (cdr runs) (append (copyrun-each r) acc))
+        (let* ((ref (box-size-tol (cdr (car each-rev))))
+               (same (and (not (null ref)) (same-box-sizes-p each-rev ref)))
+               (head (if same
+                       (list (cons "copies" (j-int cnt)))
+                       (list (cons "parts" (j-int cnt)) (cons "sizes" (j-str "vary")))))
+               (lo (copyrun-lo r))
+               (hi (copyrun-hi r))
+               (btail (if (and (not (null lo)) (not (null hi)))
+                        (list (cons "bbox_min" lo) (cons "bbox_max" hi))
+                        nil))
+               (merged (JObj (append head (append (copyrun-rest r) btail))))
+               (key (cat (copyrun-stem r) "_" (str (copyrun-first r)) ".." (str (copyrun-last r)))))
+          (emit-folded-runs (cdr runs) (cons (cons key merged) acc)))))))
+
+(def fold-copies-obj ((parts JVal)) -> JVal
+  (match parts
+    ((JObj fs) (JObj (emit-folded-runs (fold-runs-build fs nil) nil)))
+    (_ parts)))
+
+(def filter-non-wt ((fs (list (pair str JVal))) (acc (list (pair str JVal)))) -> (list (pair str JVal))
+  (if (null fs)
+    (reverse acc)
+    (let* ((kv (car fs))
+           (wt (j-obj-get (cdr kv) "watertight"))
+           (is-wt (and (not (null wt)) (j-truthy wt))))
+      (if is-wt
+        (filter-non-wt (cdr fs) acc)
+        (filter-non-wt (cdr fs) (cons kv acc))))))
+
+(def drop-keys ((fs (list (pair str JVal))) (drop (list str)) (acc (list (pair str JVal)))) -> (list (pair str JVal))
+  (if (null fs)
+    (reverse acc)
+    (let ((kv (car fs)))
+      (if (list-str-mem drop (car kv))
+        (drop-keys (cdr fs) drop acc)
+        (drop-keys (cdr fs) drop (cons kv acc))))))
+
+;; Returns (cons msg is-error).
+(def format-report ((code i64) (stdout str) (stderr str) (drop (list str)) (brief bool)) -> (pair str bool)
+  (let* ((ok0 (fx= code 0))
+         (parsed (j-parse stdout))
+         (ok-and-out
+           (match parsed
+             ((res/Err _) (cons ok0 stdout))
+             ((res/Ok rep)
+              (match rep
+                ((JObj fs)
+                 (let* ((okv (j-fields-get fs "ok"))
+                        (not-false (not (and (not (null okv)) (match okv ((JBool b) (not b)) (_ nil)))))
+                        (ok1 (and ok0 not-false))
+                        (fs1 (drop-keys fs drop nil))
+                        (parts-v (j-fields-get fs1 "parts"))
+                        (fs2 (if (and (not (null parts-v)) (j-obj-p parts-v))
+                               (let ((folded (fold-copies-obj parts-v)))
+                                 (if brief
+                                   (match folded
+                                     ((JObj pfs)
+                                      (let ((leaks (filter-non-wt pfs nil)))
+                                        (if (null leaks)
+                                          (j-fields-del fs1 "parts" nil)
+                                          (j-fields-set fs1 "parts" (JObj leaks)))))
+                                     (_ fs1))
+                                   (j-fields-set fs1 "parts" folded)))
+                               fs1)))
+                   (cons ok1 (j-dump (JObj fs2)))))
+                (_ (cons ok0 (j-dump rep)))))))
+         (es (str-trim stderr))
+         (os (str-trim (cdr ok-and-out)))
+         (body (cond
+                 ((and (fx> (len es) 0) (fx> (len os) 0)) (cat es "\n" os))
+                 ((fx> (len es) 0) es)
+                 ((fx> (len os) 0) os)
+                 (t (cat "(no output, exit code " (str code) ")")))))
+    (cons body (not (car ok-and-out)))))
+
+(def filter-eval-lines ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines)
+    (reverse acc)
+    (let ((ln (car lines)))
+      (if (or (str-starts-with ln "OK [") (str-starts-with ln "wrote "))
+        (filter-eval-lines (cdr lines) acc)
+        (filter-eval-lines (cdr lines) (cons ln acc))))))
+
+;; ISO 10303-21 STEP AP214 entity counts and dangling #id ref audit.
+(def step-data-slice ((raw str)) -> str
+  (let ((d0 (str-find-sub raw "DATA" 0)))
+    (if (fx< d0 0)
+      raw
+      (let* ((semi (str-find-sub raw ";" (fx+ d0 4)))
+             (end-i (if (fx< semi 0) -1 (str-find-sub raw "ENDSEC" (fx+ semi 1)))))
+        (if (or (fx< semi 0) (fx< end-i 0))
+          raw
+          (sub raw (fx+ semi 1) end-i))))))
+
+(def step-ident-char-p ((b i64)) -> bool
+  (or (and (fx>= b 65) (fx<= b 90)) (digit-p b) (fx= b 95)))
+
+(def step-scan-digits ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (digit-p (byte s i)))
+    (step-scan-digits s (fx+ i 1) n)
+    i))
+
+(def step-scan-ident ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (step-ident-char-p (byte s i)))
+    (step-scan-ident s (fx+ i 1) n)
+    i))
+
+(def step-skip-hs ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (ws-byte-p (byte s i)))
+    (step-skip-hs s (fx+ i 1) n)
+    i))
+
+(def step-parse-defs-loop ((s str) (i i64) (n i64) (defs (map str bool)) (counts (map str i64))) -> (pair (map str bool) (map str i64))
+  (let ((i0 (step-skip-hs s i n)))
+    (cond
+      ((fx>= i0 n) (cons defs counts))
+      ((fx= (byte s i0) 35)
+       (let* ((id-end (step-scan-digits s (fx+ i0 1) n)))
+         (if (fx= id-end (fx+ i0 1))
+           (step-skip-to-nl s i0 n defs counts)
+           (let* ((id-s (sub s (fx+ i0 1) id-end))
+                  (eq-i (step-skip-hs s id-end n)))
+             (if (or (fx>= eq-i n) (not (fx= (byte s eq-i) 61)))
+               (step-skip-to-nl s eq-i n defs counts)
+               (let ((k0 (step-skip-hs s (fx+ eq-i 1) n)))
+                 (cond
+                   ((fx>= k0 n) (cons defs counts))
+                   ((fx= (byte s k0) 40)
+                    (step-skip-to-nl s k0 n (put defs id-s t) counts))
+                   (t
+                    (let* ((k-end (step-scan-ident s k0 n))
+                           (p-i (step-skip-hs s k-end n)))
+                      (if (and (fx> k-end k0) (fx< p-i n) (fx= (byte s p-i) 40))
+                        (let ((kind (sub s k0 k-end)))
+                          (step-skip-to-nl s p-i n (put defs id-s t)
+                                           (put counts kind (fx+ (get-or counts kind 0) 1))))
+                        (step-skip-to-nl s p-i n defs counts)))))))))))
+      (t (step-skip-to-nl s i0 n defs counts)))))
+
+(def step-skip-to-nl ((s str) (i i64) (n i64) (defs (map str bool)) (counts (map str i64))) -> (pair (map str bool) (map str i64))
+  (let ((nl (str-find-sub s "\n" i)))
+    (if (fx< nl 0)
+      (cons defs counts)
+      (step-parse-defs-loop s (fx+ nl 1) n defs counts))))
+
+(def step-collect-dangling ((s str) (i i64) (n i64) (defs (map str bool)) (seen (map str bool)) (acc (list i64))) -> (list i64)
+  (cond
+    ((fx>= i n) acc)
+    ((fx= (byte s i) 35)
+     (let ((e (step-scan-digits s (fx+ i 1) n)))
+       (if (fx= e (fx+ i 1))
+         (step-collect-dangling s (fx+ i 1) n defs seen acc)
+         (let ((rid (sub s (fx+ i 1) e)))
+           (if (or (get-or defs rid nil) (get-or seen rid nil))
+             (step-collect-dangling s e n defs seen acc)
+             (let ((nv (parse-i64-opt rid)))
+               (if (null nv)
+                 (step-collect-dangling s e n defs (put seen rid t) acc)
+                 (step-collect-dangling s e n defs (put seen rid t) (cons nv acc)))))))))
+    (t (step-collect-dangling s (fx+ i 1) n defs seen acc))))
+
+(def insert-sorted-i64 ((x i64) (xs (list i64))) -> (list i64)
+  (cond
+    ((null xs) (list x))
+    ((fx<= x (car xs)) (cons x xs))
+    (t (cons (car xs) (insert-sorted-i64 x (cdr xs))))))
+
+(def sort-i64 ((xs (list i64)) (acc (list i64))) -> (list i64)
+  (if (null xs) acc (sort-i64 (cdr xs) (insert-sorted-i64 (car xs) acc))))
+
+(def take-jstrs ((xs (list i64)) (left i64) (acc (list JVal))) -> (list JVal)
+  (if (or (null xs) (fx<= left 0))
+    (reverse acc)
+    (take-jstrs (cdr xs) (fx- left 1) (cons (JStr (str (car xs))) acc))))
+
+(def step-audit-json ((raw str) (step-bytes i64) (out-full str) (sm str)) -> (pair str bool)
+  (let* ((data (step-data-slice raw))
+         (dc (step-parse-defs-loop data 0 (len data) (make-map) (make-map)))
+         (defs (car dc))
+         (counts (cdr dc))
+         (dang-nums (sort-i64 (step-collect-dangling data 0 (len data) defs (make-map) nil) nil))
+         (dang-cnt (len dang-nums))
+         (valid (fx= dang-cnt 0))
+         (ent-obj
+           (JObj (list
+                   (cons "planes" (j-int (get-or counts "PLANE" 0)))
+                   (cons "cylinders" (j-int (get-or counts "CYLINDRICAL_SURFACE" 0)))
+                   (cons "spheres" (j-int (get-or counts "SPHERICAL_SURFACE" 0)))
+                   (cons "cones" (j-int (get-or counts "CONICAL_SURFACE" 0)))
+                   (cons "tori" (j-int (get-or counts "TOROIDAL_SURFACE" 0)))
+                   (cons "advanced_faces" (j-int (get-or counts "ADVANCED_FACE" 0)))
+                   (cons "solids" (j-int (get-or counts "MANIFOLD_SOLID_BREP" 0))))))
+         (res-obj
+           (JObj (list
+                   (cons "ok" (JBool valid))
+                   (cons "out" (JStr out-full))
+                   (cons "step_mode" (JStr sm))
+                   (cons "step_bytes" (j-int step-bytes))
+                   (cons "entity_count" (j-int (len (map-keys defs))))
+                   (cons "entities" ent-obj)
+                   (cons "dangling_refs" (JArr (take-jstrs dang-nums 20 nil)))
+                   (cons "dangling_ref_count" (j-int dang-cnt))
+                   (cons "valid_refs" (JBool valid))))))
+    (cons (j-dump res-obj) (not valid))))
+
+;; ============================================================================
+;; 6. Pure PNG box-filter shrink (matches bob-mcp.py png_shrink / png_for_agent)
+;; ============================================================================
+
+(def png-sum-ch4-row ((src u8-vec) (rbase i64) (x i64) (right i64) (s0 i64) (s1 i64) (s2 i64) (s3 i64)) -> (tuple i64 i64 i64 i64)
+  (if (fx>= x right)
+    (vec s0 s1 s2 s3)
+    (let* ((idx (fx+ rbase (fx* x 4)))
+           (r (u8-vec-ref src idx))
+           (g (u8-vec-ref src (fx+ idx 1)))
+           (b (u8-vec-ref src (fx+ idx 2)))
+           (a (u8-vec-ref src (fx+ idx 3))))
+      (png-sum-ch4-row
+        src
+        rbase
+        (fx+ x 1)
+        right
+        (fx+ s0 (fx* r a))
+        (fx+ s1 (fx* g a))
+        (fx+ s2 (fx* b a))
+        (fx+ s3 a)))))
+
+(def png-sum-ch4-band ((src u8-vec) (w i64) (y i64) (yend i64) (left i64) (right i64) (s0 i64) (s1 i64) (s2 i64) (s3 i64)) -> (tuple i64 i64 i64 i64)
+  (if (fx>= y yend)
+    (vec s0 s1 s2 s3)
+    (let* ((rs (png-sum-ch4-row src (fx* y (fx* w 4)) left right s0 s1 s2 s3)))
+      (png-sum-ch4-band src w (fx+ y 1) yend left right (at rs 0) (at rs 1) (at rs 2) (at rs 3)))))
+
+(def png-sum-chn-row ((src u8-vec) (rbase i64) (ch i64) (c i64) (x i64) (right i64) (acc i64)) -> i64
+  (if (fx>= x right)
+    acc
+    (png-sum-chn-row src rbase ch c (fx+ x 1) right (fx+ acc (u8-vec-ref src (fx+ rbase (fx+ (fx* x ch) c)))))))
+
+(def png-sum-chn-band ((src u8-vec) (w i64) (ch i64) (c i64) (y i64) (yend i64) (left i64) (right i64) (acc i64)) -> i64
+  (if (fx>= y yend)
+    acc
+    (png-sum-chn-band
+      src
+      w
+      ch
+      c
+      (fx+ y 1)
+      yend
+      left
+      right
+      (png-sum-chn-row src (fx* y (fx* w ch)) ch c left right acc))))
+
+(def png-shrink-ch-loop ((dst !u8-vec) (dpos i64) (src u8-vec) (w i64) (ch i64) (c i64) (y0 i64) (y1 i64) (left i64) (right i64) (area i64)) -> !u8-vec
+  (if (fx>= c ch)
+    dst
+    (let* ((tot (png-sum-chn-band src w ch c y0 y1 left right 0))
+           (val (fx/ (fx+ tot (fx/ area 2)) area))
+           ((d1 !u8-vec) (u8-vec-set dst (fx+ dpos c) val)))
+      (png-shrink-ch-loop d1 dpos src w ch (fx+ c 1) y0 y1 left right area))))
+
+(def png-shrink-x-loop ((dst !u8-vec) (src u8-vec) (w i64) (ch i64) (ow i64) (kx i64) (oy i64) (ox i64) (y0 i64) (y1 i64)) -> !u8-vec
+  (if (fx>= ox ow)
+    dst
+    (let* ((left (fx* ox kx))
+           (right (if (fx= ox (fx- ow 1)) w (fx+ left kx)))
+           (area (fx* (fx- right left) (fx- y1 y0)))
+           (dpos (fx* (fx+ (fx* oy ow) ox) ch)))
+      (if (fx= ch 4)
+        (let* ((s (png-sum-ch4-band src w y0 y1 left right 0 0 0 0))
+               (sa (at s 3))
+               (half-a (fx/ sa 2))
+               (r (if (fx> sa 0) (fx/ (fx+ (at s 0) half-a) sa) 0))
+               (g (if (fx> sa 0) (fx/ (fx+ (at s 1) half-a) sa) 0))
+               (b (if (fx> sa 0) (fx/ (fx+ (at s 2) half-a) sa) 0))
+               (a (fx/ (fx+ sa (fx/ area 2)) area))
+               ((d1 !u8-vec) (u8-vec-set dst dpos r))
+               ((d2 !u8-vec) (u8-vec-set d1 (fx+ dpos 1) g))
+               ((d3 !u8-vec) (u8-vec-set d2 (fx+ dpos 2) b))
+               ((d4 !u8-vec) (u8-vec-set d3 (fx+ dpos 3) a)))
+          (png-shrink-x-loop d4 src w ch ow kx oy (fx+ ox 1) y0 y1))
+        (let (((d1 !u8-vec) (png-shrink-ch-loop dst dpos src w ch 0 y0 y1 left right area)))
+          (png-shrink-x-loop d1 src w ch ow kx oy (fx+ ox 1) y0 y1))))))
+
+(def png-shrink-y-loop ((dst !u8-vec) (src u8-vec) (w i64) (h i64) (ch i64) (ow i64) (oh i64) (kx i64) (ky i64) (oy i64)) -> !u8-vec
+  (if (fx>= oy oh)
+    dst
+    (let* ((y0 (fx* oy ky))
+           (y1 (if (fx= oy (fx- oh 1)) h (fx+ y0 ky)))
+           ((d1 !u8-vec) (png-shrink-x-loop dst src w ch ow kx oy 0 y0 y1)))
+      (png-shrink-y-loop d1 src w h ch ow oh kx ky (fx+ oy 1)))))
+
+(def png-try-scale ((im img/Image) (w i64) (h i64) (ch i64) (cs sym) (k i64)) -> (pair (? str) str)
+  (let* ((kx (i64-min k w))
+         (ky (i64-min k h))
+         (ow (fx/ w kx))
+         (oh (fx/ h ky))
+         (bytes (if (fx> k 1)
+                  (png-shrink-y-loop (u8-vec-make (fx* (fx* ow oh) ch) 0) (img/image-bytes im) w h ch ow oh kx ky 0)
+                  (img/image-bytes im))))
+    (match (pe/png-encode-raw ow oh ch 8 cs bytes (vec) 0 9 'sub)
+      ((res/Err e) (cons nil (cat "the PNG is too large to show (" e ")")))
+      ((res/Ok out)
+       (if (or (fx<= (len out) (image-bytes-cap)) (fx< ow 64))
+         (cons out (cat "shown at " (str ow) "x" (str oh) " (the file is " (str w) "x" (str h) ")"))
+         (png-try-scale im w h ch cs (fx+ k 1)))))))
+
+(def png-for-agent-data ((data str) (width i64)) -> (pair (? str) str)
+  (if (or (fx< (len data) 24)
+          (not (fx= (bytes-u32be-at data 0) 2303741511))
+          (not (fx= (bytes-u32be-at data 4) 218765834)))
+    (cons nil "the PNG could not be read")
+    (let* ((w (bytes-u32be-at data 16))
+           (h (bytes-u32be-at data 20))
+           (tw (i64-max width 1))
+           (k (i64-max 1 (fx/ (fx+ w (fx- tw 1)) tw))))
+      (cond
+        ((or (fx< w 1) (fx< h 1)) (cons nil "the PNG could not be read"))
+        ((and (fx= k 1) (fx<= (len data) (image-bytes-cap))) (cons data ""))
+        (t
+         (match (pd/png-decode data)
+           ((res/Err e) (cons nil (cat "the PNG is too large to show (" e ")")))
+           ((res/Ok dec)
+            (let* ((im (pd/pngdecoded-image dec))
+                   (ch (img/image-channels im))
+                   (depth (img/image-depth im))
+                   (interlaced (pd/pngdecoded-interlaced dec))
+                   (ct (pd/pngdecoded-color-type dec)))
+              (if (or (not (fx= depth 8))
+                      interlaced
+                      (img/image-chunked-p im)
+                      (not (or (fx= ct 0) (fx= ct 2) (fx= ct 4) (fx= ct 6))))
+                (cons nil "the PNG is too large to show (unsupported PNG format)")
+                (png-try-scale im w h ch (img/image-colorspace im) k))))))))))
+
+;; ============================================================================
+;; 7. Runtime config, filesystem, env, and child-process helpers
+;; ============================================================================
+
+(struct Config
+  (home str)
+  (bob-env str)
+  (mcp-dir-env str)
+  (timeout-env str)
+  (fbx bool)
+  (path-env str)
+  (browser-env str)
+  (repo-root str)
+  (exe-dir str)
+  (start-cwd str)
+  (child-path str)
+  (curl-bin str))
+
+(def try-read-file ((path str)) -> (res/Result str str) (!fs-ro !try)
+  (let ((tr (xa-try (lambda () -> str (read-file path)))))
+    (if (eq (at tr 0) 'ok)
+      (res/Ok (at tr 1))
+      (res/Err (cat "cannot read " path)))))
+
+(def try-write-file ((path str) (data str)) -> (res/Result bool str) (!fs !try)
+  (let ((tr (xa-try (lambda () -> bool (bytes-write-file data path 420)))))
+    (if (eq (at tr 0) 'ok)
+      (if (at tr 1) (res/Ok t) (res/Err (cat "cannot write " path)))
+      (res/Err (cat "cannot write " path)))))
+
+(def unlink-quiet ((path str)) -> i64 (!fs !try)
+  (let ((_ (xa-try (lambda () -> bool (sys-unlink path))))) 0))
+
+(def file-mtime ((path str)) -> i64 (!fs-ro !try)
+  (let ((tr (xa-try (lambda () -> (? (list i64)) (sys-stat path)))))
+    (if (eq (at tr 0) 'ok)
+      (let ((st (at tr 1)))
+        (if (not (null st)) (nth 1 st) 0))
+      0)))
+
+(def file-size-or0 ((path str)) -> i64 (!fs-ro !try)
+  (let ((tr (xa-try (lambda () -> (? (list i64)) (sys-stat path)))))
+    (if (eq (at tr 0) 'ok)
+      (let ((st (at tr 1)))
+        (if (not (null st)) (nth 0 st) 0))
+      0)))
+
+(def rand-hex8 () -> str !fs-ro
+  (let ((rb (sys-random-bytes 4)))
+    (strbuf-to-str (hex-push-loop (strbuf-new 8) rb 0 (len rb)))))
+
+(def build-child-path ((base-path str) (home str)) -> str !fs-ro
+  (let* ((parts (if (fx> (len base-path) 0) (str-split-char base-path 58) (list "/usr/bin" "/bin")))
+         (cands (list "/usr/local/bin" "/opt/homebrew/bin"
+                      (cat home "/.orbstack/bin") (cat home "/.docker/bin")
+                      "/Applications/Docker.app/Contents/Resources/bin"
+                      (cat home "/.local/bin")))
+         (merged (append-extra-dirs cands parts)))
+    (str-join merged ":")))
+
+(def append-extra-dirs ((cands (list str)) (parts (list str))) -> (list str) !fs-ro
+  (if (null cands)
+    parts
+    (let ((d (car cands)))
+      (if (and (not (list-str-mem parts d)) (sh/dir-p d))
+        (append-extra-dirs (cdr cands) (append parts (list d)))
+        (append-extra-dirs (cdr cands) parts)))))
+
+(def resolve-self-exe () -> str (!io !fs-ro !try)
+  (let* ((tr (xa-try (lambda () -> (? str) (sys-readlink "/proc/self/exe"))))
+         (rv (if (eq (at tr 0) 'ok) (at tr 1) nil)))
+    (if (not (null rv))
+      rv
+      (let ((av (sys-argv)))
+        (if (fx> (len av) 0) (path-norm (nth 0 av)) "")))))
+
+(def load-config () -> Config (!io !fs-ro !exec !try)
+  (let* ((env (sh/getenv-many (list "HOME" "BOB" "BOB_MCP_DIR" "BOB_MCP_TIMEOUT" "BOB_FBX" "PATH" "BROWSER")))
+         (home (get-or env "HOME" ""))
+         (bob-env (get-or env "BOB" ""))
+         (mcp-dir-env (get-or env "BOB_MCP_DIR" ""))
+         (tmo-env (get-or env "BOB_MCP_TIMEOUT" ""))
+         (fbx (equal (get-or env "BOB_FBX" "") "1"))
+         (path-env (get-or env "PATH" "/usr/bin:/bin"))
+         (browser-env (get-or env "BROWSER" ""))
+         (cwd0 (let ((cw (sys-getcwd))) (if (null cw) "/" cw)))
+         (exe (resolve-self-exe))
+         (exe-abs (if (and (fx> (len exe) 0) (fx= (byte exe 0) 47)) exe (path-abs-join cwd0 exe home)))
+         (exe-dir (if (fx> (len exe-abs) 0) (path-dirname exe-abs) cwd0))
+         (repo-root (cond
+                      ((equal (path-basename exe-dir) "build") (path-dirname exe-dir))
+                      ((and (equal (path-basename exe-dir) "mcp")
+                            (equal (path-basename (path-dirname exe-dir)) "tools"))
+                       (path-dirname (path-dirname exe-dir)))
+                      (t cwd0)))
+         (cpath (build-child-path path-env home))
+         (cw1 (sh/which "curl"))
+         (curl-bin (cond
+                     ((not (null cw1)) cw1)
+                     ((sh/exec-p "/usr/bin/curl") "/usr/bin/curl")
+                     (t ""))))
+    (make-config home bob-env mcp-dir-env tmo-env fbx path-env browser-env repo-root exe-dir cwd0 cpath curl-bin)))
+
+(def find-which-in-path ((name str) (path-s str)) -> (? str) !fs-ro
+  (find-which-dirs (str-split-char path-s 58) name))
+
+(def find-which-dirs ((dirs (list str)) (name str)) -> (? str) !fs-ro
+  (if (null dirs)
+    nil
+    (let* ((d (car dirs))
+           (cand (if (fx= (len d) 0) name (path-join2 d name))))
+      (if (and (fx> (len d) 0) (sh/exec-p cand))
+        cand
+        (find-which-dirs (cdr dirs) name)))))
+
+(def find-bob ((cfg Config)) -> (? str) !fs-ro
+  (let ((env (config-bob-env cfg))
+        (home (config-home cfg))
+        (repo-cand (path-join2 (path-join2 (config-repo-root cfg) "build") "bob-alien")))
+    (cond
+      ((fx> (len env) 0)
+       (let ((exp (path-expand-home env home)))
+         (cond
+           ((or (sh/file-p exp) (sh/dir-p exp)) exp)
+           (t (find-which-in-path exp (config-child-path cfg))))))
+      ((sh/file-p repo-cand) repo-cand)
+      (t
+       (let ((w1 (find-which-in-path "bob-alien" (config-child-path cfg))))
+         (if (not (null w1))
+           w1
+           (let ((w2 (find-which-in-path "bob" (config-child-path cfg))))
+             (if (not (null w2))
+               w2
+               (let ((l1 (path-join2 home ".local/bin/bob-alien"))
+                     (l2 (path-join2 home ".local/bin/bob")))
+                 (cond
+                   ((and (fx> (len home) 0) (sh/exec-p l1)) l1)
+                   ((and (fx> (len home) 0) (sh/exec-p l2)) l2)
+                   (t nil)))))))))))
+
+;; Returns (cons argv-list is-native-bin) or nil.
+(def find-live ((cfg Config)) -> (? (pair (list str) bool)) !fs-ro
+  (let* ((r (config-repo-root cfg))
+         (ed (config-exe-dir cfg))
+         (b1 (path-join2 (path-join2 r "build") "bob-live"))
+         (b2 (path-join2 ed "bob-live"))
+         (p1 (path-join2 (path-join2 (path-join2 r "tools") "live") "bob-live.py"))
+         (p2 (path-join2 ed "bob-live.py"))
+         (p3 (path-join2 (path-join2 ed "../live") "bob-live.py")))
+    (cond
+      ((sh/exec-p b1) (cons (list b1) t))
+      ((sh/exec-p b2) (cons (list b2) t))
+      ((sh/file-p p1) (cons (list (python-bin cfg) p1) nil))
+      ((sh/file-p p2) (cons (list (python-bin cfg) p2) nil))
+      ((sh/file-p p3) (cons (list (python-bin cfg) p3) nil))
+      (t nil))))
+
+(def python-bin ((cfg Config)) -> str !fs-ro
+  (let ((w (find-which-in-path "python3" (config-child-path cfg))))
+    (if (not (null w)) w "/usr/bin/python3")))
+
+(def dir-writable-p ((d str)) -> bool !exec
+  (fx= (car (sys-exec (list "/usr/bin/test" "-w" d) "")) 0))
+
+(def default-dir ((cfg Config)) -> str !exec
+  (let ((env (config-mcp-dir-env cfg)))
+    (if (fx> (len env) 0)
+      (path-abs-join (config-start-cwd cfg) env (config-home cfg))
+      (let ((cwd (config-start-cwd cfg)))
+        (if (and (not (equal (path-dirname cwd) cwd))
+                 (not (str-starts-with cwd "/Applications/"))
+                 (not (equal cwd "/Applications"))
+                 (dir-writable-p cwd))
+          cwd
+          (path-join2 (config-home cfg) "bob-mcp"))))))
+
+(def default-dir-or-home ((cfg Config)) -> str (!fs-ro !exec)
+  (let ((d (default-dir cfg)))
+    (if (sh/dir-p d) d (config-home cfg))))
+
+(def work-dir ((cfg Config) (kvs (list (pair str JVal)))) -> (res/Result str str) (!fs !fs-ro !exec)
+  (match (arg-str-opt kvs "cwd" nil)
+    ((res/Err e) (res/Err e))
+    ((res/Ok cwd-arg)
+      (let* ((base (default-dir cfg))
+             (d (if (null cwd-arg) base (path-abs-join base cwd-arg (config-home cfg)))))
+        (cond
+          ((sh/dir-p d) (res/Ok d))
+          ((and (null cwd-arg) (equal d base))
+           (if (and (sh/mkdir-p d) (sh/dir-p d))
+             (res/Ok d)
+             (res/Err (cat "cannot use " d " as the working directory"))))
+          (t (res/Err (cat "cwd " d " is not a directory"))))))))
+
+(def timeout-for ((cfg Config) (default i64)) -> i64
+  (let ((s (config-timeout-env cfg)))
+    (if (fx= (len s) 0)
+      default
+      (let ((fo (parse-f64-opt s)))
+        (if (null fo) default (i64-max 1 (f64-trunc-i64 fo)))))))
+
+(def script-path-check ((p str) (cwd str) (home str)) -> (res/Result str str)
+  (if (not (str-ends-with-ci p ".pipe"))
+    (res/Err "path must be a .pipe file")
+    (res/Ok (path-abs-join cwd p home))))
+
+(def get-script ((cfg Config) (kvs (list (pair str JVal))) (cwd str)) -> (res/Result str str) (!fs !fs-ro !try)
+  (match (arg-str-opt kvs "script" nil)
+    ((res/Err e) (res/Err e))
+    ((res/Ok script-opt)
+      (match (arg-str-opt kvs "path" nil)
+        ((res/Err e) (res/Err e))
+        ((res/Ok path-opt)
+          (let ((edits-opt (j-fields-get kvs "edits")))
+            (if (null path-opt)
+              (cond
+                ((null script-opt)
+                 (res/Err "missing argument: script, or path of a .pipe file that has it"))
+                ((or (null edits-opt) (j-null-p edits-opt))
+                 (res/Ok script-opt))
+                (t (edited-script script-opt edits-opt)))
+              (match (script-path-check path-opt cwd (config-home cfg))
+                ((res/Err e) (res/Err e))
+                ((res/Ok full)
+                 (let* ((exists (sh/file-p full))
+                        (old-r (if exists (try-read-file full) (res/Ok ""))))
+                   (match old-r
+                     ((res/Err e) (res/Err (cat full ": " e)))
+                     ((res/Ok old-s)
+                      (if (and (not exists) (null script-opt))
+                        (res/Err (cat full ": no such file; send script too, once"))
+                        (let* ((base (if (null script-opt) old-s script-opt))
+                               (new-r (if (or (null edits-opt) (j-null-p edits-opt))
+                                        (res/Ok base)
+                                        (edited-script base edits-opt))))
+                          (match new-r
+                            ((res/Err e) (res/Err e))
+                            ((res/Ok new-s)
+                             (if (or (not exists) (not (equal new-s old-s)))
+                               (let ((parent (path-dirname full)))
+                                 (if (and (sh/mkdir-p parent) (write-atomic-plain full new-s))
+                                   (res/Ok new-s)
+                                   (res/Err (cat full ": cannot write file"))))
+                               (res/Ok new-s))))))))))))))))))
+
+(def write-atomic-plain ((full str) (content str)) -> bool (!fs !fs-ro !try)
+  (let* ((parent (path-dirname full))
+         (tmp (path-join2 parent (cat ".bob-mcp-" (rand-hex8) ".tmp"))))
+    (match (try-write-file tmp content)
+      ((res/Err _) (let ((_ (unlink-quiet tmp))) nil))
+      ((res/Ok _)
+       (let ((tr (xa-try (lambda () -> bool (sys-rename tmp full)))))
+         (if (and (eq (at tr 0) 'ok) (at tr 1))
+           t
+           (let ((_ (unlink-quiet tmp))) nil)))))))
+
+(def prepare-out ((cfg Config) (p str) (cwd str) (ok bool) (exts-label str)) -> (res/Result str str) (!fs !fs-ro)
+  (if (not ok)
+    (res/Err (cat p ": the file must end in " exts-label))
+    (let* ((bp (bob-path-pair p cwd (config-home cfg)))
+           (parent (path-dirname (cdr bp))))
+      (if (or (fx= (len parent) 0) (sh/mkdir-p parent))
+        (res/Ok (car bp))
+        (res/Err (cat "cannot create " parent))))))
+
+(def realpath-safe ((p str)) -> str (!fs-ro !exec !try)
+  (let* ((tr (xa-try (lambda () -> (? str) (sh/realpath-existing p))))
+         (rv (if (eq (at tr 0) 'ok) (at tr 1) nil)))
+    (if (not (null rv)) rv (path-norm p))))
+
+(def ckpt-key ((cwd str) (label str)) -> str (!fs-ro !exec !try)
+  (cat (realpath-safe cwd) "\x00" label))
+
+(def missing-bob-err () -> str
+  (cat "bob-alien was not found. Build it with 'make build' in the bob-alien repo (or install bob), "
+       "put it on PATH, or set BOB to its path in the MCP server's env."))
+
+;; ============================================================================
+;; 8. Actor protocol types & child-process runner (timeout + cancel + progress)
+;; ============================================================================
+
+(struct CkptEntry
+  (label str)
+  (sha256 str)
+  (verdict JVal)
+  (scene JVal)
+  (verified bool)
+  (script str)
+  (path (? str))
+  (bytes i64))
+
+(struct PreviewEntry
+  (full str)
+  (pid-str str)
+  (url str)
+  (lan (? str))
+  (fast bool)
+  (pidfile str))
+
+(data WaitMsg
+  (WaitDone (rc i64))
+  (WaitCancel))
+
+(data CoordMsg
+  (StdinLine (line str))
+  (StdinEof)
+  (JobReg (jid i64) (wpid (pid WaitMsg)))
+  (JobChildPid (jid i64) (pid-str str))
+  (JobProgress (token-json str) (count i64))
+  (JobReply (jid i64) (content-json str) (is-err bool))
+  (JobCancelled (jid i64))
+  (SpecPut (key str) (val str))
+  (GrammarPut (key str) (val str))
+  (CkptDone (jid i64) (key str) (entry (? CkptEntry)) (content-json str) (is-err bool))
+  (CheckDone (jid i64) (ok bool) (payload JVal) (cwd str) (label str) (path-arg (? str)) (auto-rb bool)))
+
+(struct JobSpec
+  (jid i64)
+  (coord (pid CoordMsg))
+  (cfg Config)
+  (kind str)
+  (kvs (list (pair str JVal)))
+  (token-json str)
+  (has-token bool)
+  (extra-str str)
+  (extra-url str))
+
+(def sleep-sec-str ((ms i64)) -> str
+  (cond
+    ((fx<= ms 10) "0.01")
+    ((fx<= ms 25) "0.02")
+    ((fx<= ms 50) "0.05")
+    (t "0.1")))
+
+(def sleep-ms-safe ((ms i64)) -> i64 !exec
+  (let ((_ (sys-exec (list "/bin/sleep" (sleep-sec-str ms)) ""))) 0))
+
+(def wait-for-pid-file ((path str) (tries i64)) -> str (!io !exec !fs-ro !try)
+  (if (fx<= tries 0)
+    ""
+    (match (try-read-file path)
+      ((res/Ok s)
+       (let ((t0 (str-trim s)))
+         (if (digits-only-p t0)
+           t0
+           (let ((_ (sleep-ms-safe 10))) (wait-for-pid-file path (fx- tries 1))))))
+      ((res/Err _)
+       (let ((_ (sleep-ms-safe 10))) (wait-for-pid-file path (fx- tries 1)))))))
+
+(def kill-pid-graceful ((pid-str str) (wait-ms i64)) -> i64 (!io !exec !fs-ro)
+  (if (not (digits-only-p pid-str))
+    0
+    (let* ((_t (sys-exec (list "/bin/kill" "-TERM" pid-str) ""))
+           (dead (poll-pid-dead pid-str (i64-max 1 (fx/ wait-ms 50)))))
+      (if dead
+        0
+        (let ((_k (sys-exec (list "/bin/kill" "-KILL" pid-str) ""))) 0)))))
+
+(def poll-pid-dead ((pid-str str) (tries i64)) -> bool (!io !exec)
+  (cond
+    ((fx<= tries 0) nil)
+    ((not (fx= (car (sys-exec (list "/bin/kill" "-0" pid-str) "")) 0)) t)
+    (t (let ((_ (sleep-ms-safe 50))) (poll-pid-dead pid-str (fx- tries 1))))))
+
+(def proc-wait-worker ((arg (pair (pid WaitMsg) (list str)))) -> i64 (!io !exec !actors)
+  (let* ((parent (car arg))
+         (cmd (cdr arg))
+         (p (proc-spawn cmd))
+         (rc (proc-wait p)))
+    (send parent (WaitDone rc))
+    0))
+
+;; Wait for WaitDone/WaitCancel on self mailbox after spawning child.
+(def wait-child-kill-loop ((pid-str str) (deadline i64)) -> i64 (!io !exec !actors)
+  (let ((m (recv-timeout 100)))
+    (match m
+      ((cons 'ok (WaitDone rc)) rc)
+      ((cons 'ok (WaitCancel)) (wait-child-kill-loop pid-str deadline))
+      (_
+       (if (fx>= (sys-time-ns) deadline)
+         (let ((_k (if (digits-only-p pid-str) (sys-exec (list "/bin/kill" "-KILL" pid-str) "") (vec 0 "" ""))))
+           (wait-child-finish))
+         (wait-child-kill-loop pid-str deadline))))))
+
+(def wait-child-finish () -> i64 !actors
+  (let ((m (recv-timeout 500)))
+    (match m
+      ((cons 'ok (WaitDone rc)) rc)
+      ((cons 'ok (WaitCancel)) (wait-child-finish))
+      (_ -1))))
+
+(def run-bob-loop ((spec JobSpec) (pidfile str) (pid-str str) (deadline i64) (last-prog i64) (prog-cnt i64) (cancelled bool)) -> (tuple i64 str bool) (!io !exec !fs-ro !actors !try)
+  (let* ((pid1 (if (fx> (len pid-str) 0)
+                 pid-str
+                 (let ((p (wait-for-pid-file pidfile 1)))
+                   (if (fx> (len p) 0)
+                     (let ((_ (send (jobspec-coord spec) (JobChildPid (jobspec-jid spec) p)))) p)
+                     ""))))
+         (m (recv-timeout 150)))
+    (match m
+      ((cons 'ok (WaitDone rc))
+       (vec rc "" cancelled))
+      ((cons 'ok (WaitCancel))
+       (let* ((p2 (if (fx> (len pid1) 0) pid1 (wait-for-pid-file pidfile 50)))
+              (_t (if (digits-only-p p2) (sys-exec (list "/bin/kill" "-TERM" p2) "") (vec 0 "" "")))
+              (rc (wait-child-kill-loop p2 (fx+ (sys-time-ns) 3000000000))))
+         (vec rc "" t)))
+      (_
+       (let ((now (sys-time-ns)))
+         (cond
+           (cancelled
+            (let* ((p2 (if (fx> (len pid1) 0) pid1 (wait-for-pid-file pidfile 50)))
+                   (_t (if (digits-only-p p2) (sys-exec (list "/bin/kill" "-TERM" p2) "") (vec 0 "" "")))
+                   (rc (wait-child-kill-loop p2 (fx+ (sys-time-ns) 3000000000))))
+              (vec rc "" t)))
+           ((fx>= now deadline)
+            (let* ((p2 (if (fx> (len pid1) 0) pid1 (wait-for-pid-file pidfile 50)))
+                   (_t (if (digits-only-p p2) (sys-exec (list "/bin/kill" "-TERM" p2) "") (vec 0 "" "")))
+                   (rc (wait-child-kill-loop p2 (fx+ (sys-time-ns) 3000000000))))
+              (vec rc "TIMEOUT" nil)))
+           ((and (jobspec-has-token spec) (fx>= (fx- now last-prog) (progress-interval-ns)))
+            (let ((nc (fx+ prog-cnt 1)))
+              (send (jobspec-coord spec) (JobProgress (jobspec-token-json spec) nc))
+              (run-bob-loop spec pidfile pid1 deadline now nc nil)))
+           (t
+            (run-bob-loop spec pidfile pid1 deadline last-prog prog-cnt nil))))))))
+
+(def drain-pending-cancel () -> bool !actors
+  (let ((m (recv-timeout 0)))
+    (match m
+      ((cons 'ok (WaitCancel)) t)
+      (_ nil))))
+
+;; Result tag: "ok", "err", "cancel"
+(def run-bob ((spec JobSpec) (argv (list str)) (cwd str) (stdin-data str) (timeout-s i64)) -> (tuple str i64 str str) (!io !exec !fs !fs-ro !actors !try)
+  (let ((bob-opt (find-bob (jobspec-cfg spec))))
+    (cond
+      ((null bob-opt) (vec "err" -1 "" (missing-bob-err)))
+      ((drain-pending-cancel) (vec "cancel" -1 "" ""))
+      (t
+       (let* ((tag (cat (str (jobspec-jid spec)) "-" (rand-hex8)))
+              (inf (cat "/tmp/bob-mcp-" tag ".in"))
+              (outf (cat "/tmp/bob-mcp-" tag ".out"))
+              (errf (cat "/tmp/bob-mcp-" tag ".err"))
+              (pidf (cat "/tmp/bob-mcp-" tag ".pid"))
+              (wr (try-write-file inf stdin-data)))
+         (match wr
+           ((res/Err e) (vec "err" -1 "" (cat "could not stage stdin: " e)))
+           ((res/Ok _)
+            (let* ((sh-cmd
+                     (cat
+                       "printf '%d\\n' \"$$\" > \"$1\" && "
+                       "cd -- \"$2\" && "
+                       "inf=\"$3\"; outf=\"$4\"; errf=\"$5\"; pval=\"$6\"; "
+                       "shift 6; "
+                       "PATH=\"$pval\" exec \"$@\" < \"$inf\" > \"$outf\" 2> \"$errf\""))
+                   (cmd (append
+                          (list "/bin/sh" "-c" sh-cmd "_" pidf cwd inf outf errf (config-child-path (jobspec-cfg spec)) bob-opt)
+                          argv))
+                   (me (self))
+                   (_w (spawn proc-wait-worker (list (cons me cmd))))
+                   (now (sys-time-ns))
+                   (res-t (run-bob-loop spec pidf "" (fx+ now (fx* timeout-s (ns-per-sec))) now 0 nil))
+                   (rc (at res-t 0))
+                   (flag (at res-t 1))
+                   (was-cancel (at res-t 2))
+                   (out-s (match (try-read-file outf) ((res/Ok s) s) ((res/Err _) "")))
+                   (err-s (match (try-read-file errf) ((res/Ok s) s) ((res/Err _) "")))
+                   (_u1 (unlink-quiet inf))
+                   (_u2 (unlink-quiet outf))
+                   (_u3 (unlink-quiet errf))
+                   (_u4 (unlink-quiet pidf)))
+              (cond
+                (was-cancel (vec "cancel" rc "" ""))
+                ((equal flag "TIMEOUT")
+                 (vec "err" rc ""
+                      (cat "bob did not finish within " (str timeout-s)
+                           " s and was stopped. Render smaller (size, spp, frames) or raise BOB_MCP_TIMEOUT.")))
+                (t (vec "ok" rc out-s err-s)))))))))))
+
+;; ============================================================================
+;; 9. Content builders & tool execution workers
+;; ============================================================================
+
+(def text-content-json ((s str)) -> str
+  (cat "[{\"type\":\"text\",\"text\":" (jlib/quote-str s) "}]"))
+
+(def text-and-image-json ((s str) (img-bytes str)) -> str
+  (cat "[{\"type\":\"text\",\"text\":" (jlib/quote-str s)
+       "},{\"type\":\"image\",\"data\":" (jlib/quote-str (b64/base64-encode img-bytes))
+       ",\"mimeType\":\"image/png\"}]"))
+
+(def reply-text ((spec JobSpec) (s str) (is-err bool)) -> i64 !actors
+  (send (jobspec-coord spec) (JobReply (jobspec-jid spec) (text-content-json s) is-err))
+  0)
+
+(def reply-cancel ((spec JobSpec)) -> i64 !actors
+  (send (jobspec-coord spec) (JobCancelled (jobspec-jid spec)))
+  0)
+
+(def handle-spec-job ((spec JobSpec)) -> i64 (!io !exec !fs !fs-ro !actors !try)
+  (let* ((cfg (jobspec-cfg spec))
+         (kvs (jobspec-kvs spec))
+         (want-gbnf (arg-bool kvs "gbnf")))
+    (if want-gbnf
+      (handle-grammar-job spec)
+      (let ((want-json (arg-bool kvs "json")))
+        (match (arg-str-opt kvs "topic" nil)
+          ((res/Err e) (reply-text spec e t))
+          ((res/Ok t-opt)
+           (let ((topic (if (null t-opt) "" t-opt)))
+             (if (not (valid-topic-p topic))
+               (reply-text spec "topic is a word such as materials or gear, or several" t)
+               (let ((words (split-topics topic)))
+                 (if want-json
+                   (if (fx> (len words) 1)
+                     (reply-text spec "spec with json=true accepts at most one topic" t)
+                     (let* ((w0 (car words))
+                            (argv (if (fx> (len w0) 0) (list "spec" "--json" w0) (list "spec" "--json")))
+                            (r (run-bob spec argv (default-dir-or-home cfg) "" 60)))
+                       (cond
+                         ((equal (at r 0) "cancel") (reply-cancel spec))
+                         ((equal (at r 0) "err") (reply-text spec (at r 3) t))
+                         ((not (fx= (at r 1) 0))
+                          (let ((msg (str-trim (if (fx> (len (at r 3)) 0) (at r 3) (at r 2)))))
+                            (reply-text spec (if (fx> (len msg) 0) msg "bob spec --json failed") t)))
+                         (t (reply-text spec (str-trim (at r 2)) nil)))))
+                   (run-spec-words spec words nil (make-map))))))))))))
+
+(def run-spec-words ((spec JobSpec) (words (list str)) (said (list str)) (seen (map str bool))) -> i64 (!io !exec !fs !fs-ro !actors !try)
+  (if (null words)
+    (reply-text spec (str-join (reverse said) "\n") nil)
+    (let* ((w (car words))
+           (cfg (jobspec-cfg spec))
+           (bob-opt (find-bob cfg))
+           (ckey (if (null bob-opt) "" (cat bob-opt "\x00" (str (file-mtime bob-opt)) "\x00" w)))
+           (argv (if (fx> (len w) 0) (list "spec" w) (list "spec")))
+           (r (run-bob spec argv (default-dir-or-home cfg) "" 60)))
+      (cond
+        ((equal (at r 0) "cancel") (reply-cancel spec))
+        ((equal (at r 0) "err") (reply-text spec (at r 3) t))
+        ((not (fx= (at r 1) 0))
+         (let ((msg (str-trim (if (fx> (len (at r 3)) 0) (at r 3) (at r 2)))))
+           (reply-text spec (if (fx> (len msg) 0) msg "bob spec failed") t)))
+        (t
+         (let* ((txt (str-trim-right-nl (at r 2)))
+                (_ (if (fx> (len ckey) 0) (send (jobspec-coord spec) (SpecPut ckey txt)) nil))
+                (merged (append-unique-lines (str-split-lines txt) said seen)))
+           (run-spec-words spec (cdr words) (car merged) (cdr merged))))))))
+
+(def append-unique-lines ((lines (list str)) (said (list str)) (seen (map str bool))) -> (pair (list str) (map str bool))
+  (if (null lines)
+    (cons said seen)
+    (let ((ln (car lines)))
+      (if (get-or seen ln nil)
+        (append-unique-lines (cdr lines) said seen)
+        (append-unique-lines (cdr lines) (cons ln said) (put seen ln t))))))
+
+(def handle-grammar-job ((spec JobSpec)) -> i64 (!io !exec !fs !fs-ro !actors !try)
+  (let* ((cfg (jobspec-cfg spec))
+         (bob-opt (find-bob cfg)))
+    (if (null bob-opt)
+      (reply-text spec "bob binary not found" t)
+      (let* ((gkey (cat bob-opt "\x00" (str (file-mtime bob-opt))))
+             (r (run-bob spec (list "grammar") (default-dir-or-home cfg) "" 60)))
+        (cond
+          ((equal (at r 0) "cancel") (reply-cancel spec))
+          ((equal (at r 0) "err") (reply-text spec (at r 3) t))
+          ((not (fx= (at r 1) 0))
+           (let ((msg (str-trim (if (fx> (len (at r 3)) 0) (at r 3) (at r 2)))))
+             (reply-text spec (if (fx> (len msg) 0) msg "bob grammar failed") t)))
+          (t
+           (let ((txt (str-trim-right-nl (at r 2))))
+             (send (jobspec-coord spec) (GrammarPut gkey txt))
+             (reply-text spec txt nil))))))))
+
+(def build-shape-args ((cfg Config) (kvs (list (pair str JVal)))) -> (res/Result (list str) str)
+  (cond
+    ((not (j-fields-has kvs "shapes")) (res/Ok nil))
+    ((not (config-fbx cfg))
+     (res/Err "shapes requires the FBX build and BOB_FBX=1"))
+    (t
+     (let ((sv (j-fields-get kvs "shapes")))
+       (if (null sv)
+         (res/Err "shapes must be an object with one parameter per FBX blend shape")
+         (match sv
+           ((JObj fs) (shape-fields-args fs nil))
+           (_ (res/Err "shapes must be an object with one parameter per FBX blend shape"))))))))
+
+(def shape-fields-args ((fs (list (pair str JVal))) (acc (list str))) -> (res/Result (list str) str)
+  (if (null fs)
+    (res/Ok acc)
+    (let ((kv (car fs)))
+      (match (variant-str (JObj (list kv)))
+        ((res/Err e) (res/Err e))
+        ((res/Ok s) (shape-fields-args (cdr fs) (append acc (list "--shape" s))))))))
+
+(def is-batch-call ((kvs (list (pair str JVal)))) -> bool
+  (let ((ext-v (j-fields-get kvs "ext")))
+    (or (let ((v (j-fields-get kvs "scripts"))) (and (not (null v)) (not (j-null-p v))))
+        (let ((v (j-fields-get kvs "sets"))) (and (not (null v)) (not (j-null-p v))))
+        (let ((v (j-fields-get kvs "out_dir"))) (and (not (null v)) (not (j-null-p v))))
+        (and (not (null ext-v)) (j-truthy ext-v)))))
+
+(def parse-scripts-map ((v JVal)) -> (res/Result (list (pair str str)) str)
+  (match v
+    ((JObj fs)
+     (if (null fs)
+       (res/Err "scripts must be an object {name: script}")
+       (scripts-fields-loop fs nil)))
+    (_ (res/Err "scripts must be an object {name: script}"))))
+
+(def scripts-fields-loop ((fs (list (pair str JVal))) (acc (list (pair str str)))) -> (res/Result (list (pair str str)) str)
+  (if (null fs)
+    (res/Ok (reverse acc))
+    (let ((kv (car fs)))
+      (if (not (valid-batch-name-p (car kv)))
+        (res/Err (cat "'" (car kv) "': a name is letters, digits, _ . -"))
+        (match (cdr kv)
+          ((JStr s) (scripts-fields-loop (cdr fs) (cons (cons (car kv) s) acc)))
+          (_ (res/Err "scripts must be an object {name: script}")))))))
+
+(def build-variant-args ((xs (list JVal)) (acc (list str))) -> (res/Result (list str) str)
+  (if (null xs)
+    (res/Ok acc)
+    (match (variant-str (car xs))
+      ((res/Err e) (res/Err e))
+      ((res/Ok s) (build-variant-args (cdr xs) (append acc (list "--variant" s)))))))
+
+(def norm-ext-list ((xs (list str)) (fbx bool) (acc (list str))) -> (res/Result (list str) str)
+  (if (null xs)
+    (res/Ok (reverse acc))
+    (let* ((e0 (str-lower (car xs)))
+           (e1 (strip-leading-dots e0)))
+      (if (batch-ext-ok-p e1 fbx)
+        (norm-ext-list (cdr xs) fbx (cons e1 acc))
+        (res/Err (cat "ext is " (batch-exts-label fbx)))))))
+
+(def strip-leading-dots ((s str)) -> str
+  (if (and (fx> (len s) 0) (fx= (byte s 0) 46))
+    (strip-leading-dots (sub s 1 (len s)))
+    s))
+
+(def build-ext-args ((exts (list str)) (acc (list str))) -> (list str)
+  (if (null exts) acc (build-ext-args (cdr exts) (append acc (list "--ext" (car exts))))))
+
+(def stage-batch-scripts ((cfg Config) (cwd str) (tmp str) (scripts (list (pair str str))) (acc (list str))) -> (res/Result (list str) str) (!fs !fs-ro !try)
+  (if (null scripts)
+    (res/Ok (reverse acc))
+    (let* ((kv (car scripts))
+           (fpath (path-join2 tmp (cat (car kv) ".pipe"))))
+      (match (try-write-file fpath (cdr kv))
+        ((res/Err e) (res/Err e))
+        ((res/Ok _)
+         (stage-batch-scripts cfg cwd tmp (cdr scripts) (cons (car (bob-path-pair fpath cwd (config-home cfg))) acc)))))))
+
+(def parse-batch-lines ((lines (list str)) (only (? str)) (num-sets i64) (exts (list str)) (idx i64) (good i64) (frames bool) (acc (list str))) -> (tuple i64 bool (list str))
+  (if (null lines)
+    (vec good frames (reverse acc))
+    (match (j-parse (car lines))
+      ((res/Err _) (parse-batch-lines (cdr lines) only num-sets exts idx good frames acc))
+      ((res/Ok rep)
+       (match rep
+         ((JObj fs)
+          (let* ((sc-v (j-fields-get fs "script"))
+                 (base-name (cond
+                              ((not (null sc-v))
+                               (match sc-v
+                                 ((JStr s) (path-stem (path-basename s)))
+                                 (_ (if (null only) "" only))))
+                              ((not (null only)) only)
+                              (t "")))
+                 (name (if (fx> num-sets 0)
+                         (cat base-name "_" (str (fxmod idx num-sets)))
+                         base-name))
+                 (wr-v (j-fields-get fs "written"))
+                 (wr-len (if (null wr-v) 0 (match wr-v ((JArr xs) (len xs)) (_ 0))))
+                 (frames1 (or frames (fx> wr-len (len exts))))
+                 (fs1 (drop-keys fs (list "script" "elapsed_ms" "written" "set") nil))
+                 (parts-v (j-fields-get fs1 "parts"))
+                 (fs2 (if (and (not (null parts-v)) (j-obj-p parts-v))
+                        (j-fields-set fs1 "parts" (fold-copies-obj parts-v))
+                        fs1))
+                 (ok-v (j-fields-get fs2 "ok"))
+                 (is-ok (and (not (null ok-v)) (match ok-v ((JBool b) b) (_ nil))))
+                 (out-obj (JObj (cons (cons "name" (JStr name)) fs2))))
+            (parse-batch-lines (cdr lines) only num-sets exts (fx+ idx 1) (if is-ok (fx+ good 1) good) frames1 (cons (j-dump out-obj) acc))))
+         (_ (parse-batch-lines (cdr lines) only num-sets exts idx good frames acc)))))))
+
+(def handle-batch-job ((spec JobSpec)) -> i64 (!io !exec !fs !fs-ro !actors !try)
+  (let ((cfg (jobspec-cfg spec))
+        (kvs (jobspec-kvs spec)))
+    (match (work-dir cfg kvs)
+      ((res/Err e) (reply-text spec e t))
+      ((res/Ok cwd)
+        (let* ((sc-v (j-fields-get kvs "scripts"))
+               (has-scripts (and (not (null sc-v)) (not (j-null-p sc-v))))
+               (has-src (or (j-fields-has kvs "script") (j-fields-has kvs "path") (j-fields-has kvs "edits"))))
+          (if (and has-scripts has-src)
+            (reply-text spec "give script or scripts, not both" t)
+            (let ((scripts-r
+                    (cond
+                      ((not has-scripts)
+                       (match (get-script cfg kvs cwd)
+                         ((res/Err e) (res/Err e))
+                         ((res/Ok s) (res/Ok (list (cons "model" s))))))
+                      ((null sc-v)
+                       (res/Err "scripts must be an object {name: script}"))
+                      (t (parse-scripts-map sc-v)))))
+              (match scripts-r
+                ((res/Err e) (reply-text spec e t))
+                ((res/Ok scripts)
+                 (let* ((sets-v (j-fields-get kvs "sets"))
+                        (sets-r (cond
+                                  ((or (null sets-v) (j-null-p sets-v)) (res/Ok nil))
+                                  (t (match sets-v ((JArr xs) (res/Ok xs)) (_ (res/Err "sets must be a list")))))))
+                   (match sets-r
+                     ((res/Err e) (reply-text spec e t))
+                     ((res/Ok sets)
+                      (if (and (j-fields-has kvs "out") (let ((ov (j-fields-get kvs "out"))) (and (not (null ov)) (j-truthy ov))))
+                        (reply-text spec "a batch writes with out_dir and ext, not out" t)
+                        (match (build-shape-args cfg kvs)
+                          ((res/Err e) (reply-text spec e t))
+                          ((res/Ok sh-args)
+                           (match (build-variant-args sets nil)
+                             ((res/Err e) (reply-text spec e t))
+                             ((res/Ok var-args)
+                              (match (arg-str-opt kvs "out_dir" nil)
+                                ((res/Err e) (reply-text spec e t))
+                                ((res/Ok out-dir-opt)
+                                 (let* ((ext-v (j-fields-get kvs "ext"))
+                                        (raw-ext-r
+                                          (if (or (null ext-v) (j-null-p ext-v) (not (j-truthy ext-v)))
+                                            (res/Ok (if (not (null out-dir-opt)) (list "glb") nil))
+                                            (arg-str-list ext-v "ext must be a list of file types"))))
+                                   (match raw-ext-r
+                                     ((res/Err e) (reply-text spec e t))
+                                     ((res/Ok raw-exts)
+                                      (match (norm-ext-list raw-exts (config-fbx cfg) nil)
+                                        ((res/Err e) (reply-text spec e t))
+                                        ((res/Ok exts)
+                                         (let* ((od-r (if (null out-dir-opt)
+                                                        (res/Ok (cons "" ""))
+                                                        (let ((bp (bob-path-pair out-dir-opt cwd (config-home cfg))))
+                                                          (if (sh/mkdir-p (cdr bp))
+                                                            (res/Ok bp)
+                                                            (res/Err (cat "cannot create " (cdr bp))))))))
+                                           (match od-r
+                                             ((res/Err e) (reply-text spec e t))
+                                             ((res/Ok od-bp)
+                                              (let* ((tmp (path-join2 cwd (cat ".bob-batch-" (rand-hex8))))
+                                                     (_mk (sh/mkdir-p tmp))
+                                                     (st-r (stage-batch-scripts cfg cwd tmp scripts nil)))
+                                                (match st-r
+                                                  ((res/Err e)
+                                                   (let ((_rm (sh/rm-rf tmp))) (reply-text spec e t)))
+                                                  ((res/Ok staged)
+                                                   (let* ((argv (append
+                                                                  (append
+                                                                    (append
+                                                                      (append
+                                                                        (append (list "eval" "--json") sh-args)
+                                                                        var-args)
+                                                                      (if (fx> (len (car od-bp)) 0)
+                                                                        (list "--out-dir" (car od-bp))
+                                                                        nil))
+                                                                    (build-ext-args exts nil))
+                                                                  (append (if (arg-bool kvs "scene") (list "--scene") nil) staged)))
+                                                          (n (fx* (len scripts) (i64-max 1 (len sets))))
+                                                          (tmo (timeout-for cfg (i64-max 120 (fx* 30 n))))
+                                                          (r (run-bob spec argv cwd "" tmo))
+                                                          (_rm (sh/rm-rf tmp)))
+                                                     (cond
+                                                       ((equal (at r 0) "cancel") (reply-cancel spec))
+                                                       ((equal (at r 0) "err") (reply-text spec (at r 3) t))
+                                                       (t
+                                                        (let* ((only (if (fx= (len scripts) 1) (car (car scripts)) nil))
+                                                               (parsed (parse-batch-lines (str-split-lines (at r 2)) only (len sets) exts 0 0 nil nil))
+                                                               (good (at parsed 0))
+                                                               (frames (at parsed 1))
+                                                               (jlines (at parsed 2))
+                                                               (where (if (fx> (len (cdr od-bp)) 0) (cdr od-bp) cwd))
+                                                               (h0 (cat (str good) "/" (str n) " ok"))
+                                                               (h1 (if (null exts)
+                                                                     h0
+                                                                     (cat h0 "; files: " (path-join2 where (cat "<name>." (str-join exts "|")))
+                                                                          (if frames " (frames: <name>_0000.png, ...)" ""))))
+                                                               (es (str-trim (at r 3)))
+                                                               (parts (if (fx> (len es) 0)
+                                                                        (cons h1 (cons es jlines))
+                                                                        (cons h1 jlines))))
+                                                          (reply-text spec (str-join parts "\n") (fx< good n))))))))))))))))))))))))))))))))))))
+
+(def prepare-eval-outs ((cfg Config) (outs (list str)) (cwd str) (acc (list str))) -> (res/Result (list str) str) (!fs !fs-ro)
+  (if (null outs)
+    (res/Ok acc)
+    (let ((o (car outs)))
+      (match (prepare-out cfg o cwd (mesh-ext-ok-p o (config-fbx cfg)) (mesh-exts-label (config-fbx cfg)))
+        ((res/Err e) (res/Err e))
+        ((res/Ok arg) (prepare-eval-outs cfg (cdr outs) cwd (append acc (list "--out" arg))))))))
+
+(def host-out-paths ((cfg Config) (outs (list str)) (cwd str) (acc (list str))) -> (list str)
+  (if (null outs)
+    (reverse acc)
+    (host-out-paths cfg (cdr outs) cwd (cons (path-abs-join cwd (car outs) (config-home cfg)) acc))))
+
+(def handle-eval-job ((spec JobSpec)) -> i64 (!io !exec !fs !fs-ro !actors !try)
+  (let ((cfg (jobspec-cfg spec))
+        (kvs (jobspec-kvs spec)))
+    (if (is-batch-call kvs)
+      (handle-batch-job spec)
+      (match (work-dir cfg kvs)
+        ((res/Err e) (reply-text spec e t))
+        ((res/Ok cwd)
+         (match (get-script cfg kvs cwd)
+           ((res/Err e) (reply-text spec e t))
+           ((res/Ok script)
+            (match (build-shape-args cfg kvs)
+              ((res/Err e) (reply-text spec e t))
+              ((res/Ok sh-args)
+               (match (step-mode-arg kvs nil)
+                 ((res/Err e) (reply-text spec e t))
+                 ((res/Ok sm)
+                  (match (arg-num-opt kvs "min_clearance" 0.0)
+                    ((res/Err e) (reply-text spec e t))
+                    ((res/Ok mc)
+                     (let* ((out-v (j-fields-get kvs "out"))
+                            (outs-r (if (or (null out-v) (j-null-p out-v) (not (j-truthy out-v)))
+                                      (res/Ok nil)
+                                      (match out-v
+                                        ((JStr s) (res/Ok (list s)))
+                                        ((JArr xs) (jvals-to-strs xs nil "out must be a list of file paths"))
+                                        (_ (res/Err "out must be a list of file paths"))))))
+                       (match outs-r
+                         ((res/Err e) (reply-text spec e t))
+                         ((res/Ok outs)
+                          (match (prepare-eval-outs cfg outs cwd nil)
+                            ((res/Err e) (reply-text spec e t))
+                            ((res/Ok out-args)
+                             (let* ((argv (append
+                                            (append
+                                              (append (list "eval") sh-args)
+                                              (if (null sm) nil (list "--step-mode" sm)))
+                                            (append
+                                              (append
+                                                (if (arg-bool kvs "assert_watertight") (list "--assert-watertight") nil)
+                                                (if (null mc) nil (list "--min-clearance" (str mc))))
+                                              (append
+                                                (if (arg-bool kvs "strict_rollback") (list "--strict-rollback") nil)
+                                                (append out-args
+                                                        (append (if (arg-bool kvs "scene") (list "--scene") nil)
+                                                                (list "-")))))))
+                                    (r (run-bob spec argv cwd script (timeout-for cfg (eval-timeout-default)))))
+                               (cond
+                                 ((equal (at r 0) "cancel") (reply-cancel spec))
+                                 ((equal (at r 0) "err") (reply-text spec (at r 3) t))
+                                 (t
+                                  (let* ((code (at r 1))
+                                         (es (str-trim (at r 3)))
+                                         (lines (filter-eval-lines (str-split-lines (at r 2)) nil))
+                                         (all-l (if (fx> (len es) 0) (cons es lines) lines))
+                                         (msg0 (if (null all-l)
+                                                 (cat "(no output, exit code " (str code) ")")
+                                                 (str-join all-l "\n")))
+                                         (failed (not (fx= code 0)))
+                                         (msg (if (and (not (null outs)) (not failed))
+                                                (cat msg0 "\nwrote: " (str-join (host-out-paths cfg outs cwd nil) ", "))
+                                                msg0)))
+                                    (reply-text spec msg failed)))))))))))))))))))))))
+
+(def run-check-json ((spec JobSpec) (script str) (cwd str) (kvs (list (pair str JVal))) (with-flags bool)) -> (tuple str i64 JVal str) (!io !exec !fs !fs-ro !actors !try)
+  (let ((mc-r (if with-flags (arg-num-opt kvs "min_clearance" 0.0) (res/Ok nil)))
+        (pe-r (if with-flags (arg-num-opt kvs "perturb_eps" 0.0) (res/Ok nil))))
+    (match mc-r
+      ((res/Err e) (vec "err" 1 (JNull) e))
+      ((res/Ok mc)
+        (match pe-r
+          ((res/Err e) (vec "err" 1 (JNull) e))
+          ((res/Ok pe)
+            (let* ((argv (append
+                           (list "check" "--json")
+                           (append
+                             (if (and with-flags (arg-bool kvs "assert_watertight")) (list "--assert-watertight") nil)
+                             (append
+                               (if (null mc) nil (list "--min-clearance" (str mc)))
+                               (append
+                                 (if (null pe) nil (list "--perturb-eps" (str pe)))
+                                 (append
+                                   (if (and with-flags (arg-bool kvs "strict_rollback")) (list "--strict-rollback") nil)
+                                   (list "-")))))))
+                   (r (run-bob spec argv cwd script (timeout-for (jobspec-cfg spec) (eval-timeout-default)))))
+              (cond
+                ((equal (at r 0) "cancel") (vec "cancel" 0 (JNull) ""))
+                ((equal (at r 0) "err") (vec "err" (at r 1) (JNull) (at r 3)))
+                (t
+                 (let* ((out-t (str-trim (at r 2)))
+                        (err-t (str-trim (at r 3)))
+                        (p1 (if (str-starts-with out-t "{") (j-parse out-t) (res/Err "")))
+                        (p2 (match p1
+                              ((res/Ok v) (res/Ok v))
+                              ((res/Err _) (if (str-starts-with err-t "{") (j-parse err-t) (res/Err ""))))))
+                   (match p2
+                     ((res/Ok payload) (vec "ok" (at r 1) payload ""))
+                     ((res/Err _)
+                       (let ((msg
+                               (cond
+                                 ((fx> (len err-t) 0) err-t)
+                                 ((fx> (len out-t) 0) out-t)
+                                 (t
+                                  (cat "bob check --json failed (exit " (str (at r 1)) ")")))))
+                         (vec "err" (at r 1) (JNull) msg))))))))))))))
+
+(def handle-check-job ((spec JobSpec)) -> i64 (!io !exec !fs !fs-ro !actors !try)
+  (let ((cfg (jobspec-cfg spec))
+        (kvs (jobspec-kvs spec)))
+    (match (work-dir cfg kvs)
+      ((res/Err e) (reply-text spec e t))
+      ((res/Ok cwd)
+       (match (arg-str-opt kvs "label" nil)
+         ((res/Err e) (reply-text spec e t))
+         ((res/Ok lbl-opt)
+          (let ((label (if (or (null lbl-opt) (fx= (len lbl-opt) 0)) "default" lbl-opt)))
+            (if (not (valid-label-p label))
+              (reply-text spec "label must match [A-Za-z0-9._-]{1,64}" t)
+              (match (arg-str-opt kvs "path" nil)
+                ((res/Err e) (reply-text spec e t))
+                ((res/Ok path-opt)
+                 (match (get-script cfg kvs cwd)
+                   ((res/Err e) (reply-text spec e t))
+                   ((res/Ok script)
+                    (let ((cr (run-check-json spec script cwd kvs t)))
+                      (cond
+                        ((equal (at cr 0) "cancel") (reply-cancel spec))
+                        ((equal (at cr 0) "err") (reply-text spec (at cr 3) t))
+                        (t
+                         (let* ((code (at cr 1))
+                                (payload (at cr 2))
+                                (ok-v (j-obj-get payload "ok"))
+                                (p-ok (if (null ok-v) (fx= code 0) (j-truthy ok-v)))
+                                (ok (and p-ok (fx= code 0)))
+                                (auto-rb (arg-bool kvs "auto_rollback")))
+                           (if (and (not ok) auto-rb)
+                             (let ((_ (send (jobspec-coord spec)
+                                            (CheckDone (jobspec-jid spec) ok payload cwd label path-opt t))))
+                               0)
+                             (reply-text spec (j-dump payload) (not ok)))))))))))))))))))
+
+(def handle-checkpoint-job ((spec JobSpec)) -> i64 (!io !exec !fs !fs-ro !actors !try)
+  (let ((cfg (jobspec-cfg spec))
+        (kvs (jobspec-kvs spec)))
+    (match (work-dir cfg kvs)
+      ((res/Err e) (reply-text spec e t))
+      ((res/Ok cwd)
+       (match (arg-str-opt kvs "label" nil)
+         ((res/Err e) (reply-text spec e t))
+         ((res/Ok lbl-opt)
+          (let ((label (if (or (null lbl-opt) (fx= (len lbl-opt) 0)) "default" lbl-opt)))
+            (if (not (valid-label-p label))
+              (reply-text spec "label must match [A-Za-z0-9._-]{1,64}" t)
+              (match (arg-str-opt kvs "path" nil)
+                ((res/Err e) (reply-text spec e t))
+                ((res/Ok path-opt)
+                 (let ((force (arg-bool kvs "force")))
+                   (match (get-script cfg kvs cwd)
+                     ((res/Err e) (reply-text spec e t))
+                     ((res/Ok script)
+                      (let ((cr (run-check-json spec script cwd kvs nil)))
+                        (cond
+                          ((equal (at cr 0) "cancel") (reply-cancel spec))
+                          ((equal (at cr 0) "err") (reply-text spec (at cr 3) t))
+                          (t
+                           (let* ((code (at cr 1))
+                                  (payload (at cr 2))
+                                  (ok-v (j-obj-get payload "ok"))
+                                  (verified (and (if (null ok-v) (fx= code 0) (j-truthy ok-v)) (fx= code 0)))
+                                  (verdict (let ((v (j-obj-get payload "verdict"))) (if (null v) (JNull) v)))
+                                  (scene (let ((v (j-obj-get payload "scene"))) (if (null v) (JNull) v))))
+                             (if (and (not verified) (not force))
+                               (let ((res-j (JObj (list
+                                                    (cons "ok" (JBool nil))
+                                                    (cons "saved" (JBool nil))
+                                                    (cons "label" (JStr label))
+                                                    (cons "verdict" verdict)
+                                                    (cons "check" payload)))))
+                                 (reply-text spec (j-dump res-j) t))
+                               (let* ((sha (sha256-hex script))
+                                      (entry (make-ckptentry label sha verdict scene verified script path-opt (len script)))
+                                      (key (ckpt-key cwd label))
+                                      (summary (JObj (list
+                                                       (cons "label" (JStr label))
+                                                       (cons "sha256" (JStr sha))
+                                                       (cons "verdict" verdict)
+                                                       (cons "scene" scene)
+                                                       (cons "verified" (JBool verified))
+                                                       (cons "bytes" (j-int (len script)))
+                                                       (cons "path" (if (null path-opt) (JNull) (JStr path-opt)))
+                                                       (cons "ok" (JBool t))
+                                                       (cons "saved" (JBool t))))))
+                                 (send (jobspec-coord spec)
+                                       (CkptDone (jobspec-jid spec) key entry (text-content-json (j-dump summary)) nil))
+                                 0)))))))))))))))))))
+
+(def stage-diff-side ((cfg Config) (path-opt (? str)) (script-opt (? str)) (cwd str) (tag str)) -> (res/Result (pair str str) str) (!fs !fs-ro !try)
+  (cond
+    ((and (not (null path-opt)) (not (null script-opt)))
+     (res/Err (cat "pass " tag "_path or " tag "_script, not both")))
+    ((not (null path-opt))
+     (let ((bp (bob-path-pair path-opt cwd (config-home cfg))))
+       (if (sh/file-p (cdr bp))
+         (res/Ok (cons (car bp) ""))
+         (res/Err (cat (cdr bp) ": no such file")))))
+    ((null script-opt)
+     (res/Err (cat "missing " tag "_script or " tag "_path")))
+    (t
+     (let ((tmp (cat "/tmp/bob-mcp-diff-" (rand-hex8) ".pipe")))
+       (match (try-write-file tmp script-opt)
+         ((res/Err e) (res/Err e))
+         ((res/Ok _) (res/Ok (cons tmp tmp))))))))
+
+(def handle-diff-job ((spec JobSpec)) -> i64 (!io !exec !fs !fs-ro !actors !try)
+  (let* ((cfg (jobspec-cfg spec))
+         (kvs (jobspec-kvs spec))
+         (ckpt-src (jobspec-extra-str spec))
+         (from-ckpt (arg-bool kvs "from_checkpoint")))
+    (match (work-dir cfg kvs)
+      ((res/Err e) (reply-text spec e t))
+      ((res/Ok cwd)
+        (let ((a-r (if from-ckpt
+                     (stage-diff-side cfg nil ckpt-src cwd "a")
+                     (match (arg-str-opt kvs "a_path" nil)
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok ap)
+                        (match (arg-str-opt kvs "a_script" nil)
+                          ((res/Err e) (res/Err e))
+                          ((res/Ok as) (stage-diff-side cfg ap as cwd "a"))))))))
+          (match a-r
+            ((res/Err e) (reply-text spec e t))
+            ((res/Ok a-side)
+              (let ((b-r (match (arg-str-opt kvs "b_path" nil)
+                           ((res/Err e) (res/Err e))
+                           ((res/Ok bp)
+                            (match (arg-str-opt kvs "b_script" nil)
+                              ((res/Err e) (res/Err e))
+                              ((res/Ok bs) (stage-diff-side cfg bp bs cwd "b")))))))
+                (match b-r
+                  ((res/Err e)
+                   (let ((_u (if (fx> (len (cdr a-side)) 0) (unlink-quiet (cdr a-side)) 0)))
+                     (reply-text spec e t)))
+                  ((res/Ok b-side)
+                    (let* ((r (run-bob spec (list "diff" "--json" (car a-side) (car b-side)) cwd "" (timeout-for cfg (eval-timeout-default))))
+                           (_ua (if (fx> (len (cdr a-side)) 0) (unlink-quiet (cdr a-side)) 0))
+                           (_ub (if (fx> (len (cdr b-side)) 0) (unlink-quiet (cdr b-side)) 0)))
+                      (cond
+                        ((equal (at r 0) "cancel") (reply-cancel spec))
+                        ((equal (at r 0) "err") (reply-text spec (at r 3) t))
+                        (t
+                         (let* ((code (at r 1))
+                                (to (str-trim (at r 2)))
+                                (te (str-trim (at r 3))))
+                           (if (str-starts-with to "{")
+                             (match (j-parse to)
+                               ((res/Ok parsed)
+                                (let* ((ok-v (j-obj-get parsed "ok"))
+                                       (p-ok (if (null ok-v) t (j-truthy ok-v))))
+                                  (reply-text spec (j-dump parsed) (not (and (fx= code 0) p-ok)))))
+                               ((res/Err _)
+                                (reply-text spec (if (fx> (len te) 0) te to) (not (fx= code 0)))))
+                             (let ((msg
+                                     (cond
+                                       ((fx> (len te) 0) te)
+                                       ((fx> (len to) 0) to)
+                                       (t
+                                        (cat "bob diff --json failed (exit " (str code) ")")))))
+                               (reply-text spec msg (not (fx= code 0)))))))))))))))))))
+
+(def handle-export-step-job ((spec JobSpec)) -> i64 (!io !exec !fs !fs-ro !actors !try)
+  (let ((cfg (jobspec-cfg spec))
+        (kvs (jobspec-kvs spec)))
+    (match (arg-str-req kvs "out")
+      ((res/Err e) (reply-text spec e t))
+      ((res/Ok out-p)
+        (match (work-dir cfg kvs)
+          ((res/Err e) (reply-text spec e t))
+          ((res/Ok cwd)
+            (match (get-script cfg kvs cwd)
+              ((res/Err e) (reply-text spec e t))
+              ((res/Ok script)
+                (match (step-mode-arg kvs "analytic")
+                  ((res/Err e) (reply-text spec e t))
+                  ((res/Ok sm-opt)
+                    (let ((sm (if (null sm-opt) "analytic" sm-opt)))
+                      (match (prepare-out cfg out-p cwd (step-ext-ok-p out-p) ".step .stp")
+                        ((res/Err e) (reply-text spec e t))
+                        ((res/Ok out-arg)
+                          (let* ((out-full (path-abs-join cwd out-p (config-home cfg)))
+                                 (argv (append
+                                         (list "eval" "--step-mode" sm "--out" out-arg)
+                                         (append
+                                           (if (arg-bool kvs "scene") (list "--scene") nil)
+                                           (append
+                                             (if (arg-bool kvs "strict_rollback") (list "--strict-rollback") nil)
+                                             (list "-")))))
+                                 (r (run-bob spec argv cwd script (timeout-for cfg (eval-timeout-default)))))
+                            (cond
+                              ((equal (at r 0) "cancel") (reply-cancel spec))
+                              ((equal (at r 0) "err") (reply-text spec (at r 3) t))
+                              ((not (fx= (at r 1) 0))
+                               (let* ((te (str-trim (at r 3)))
+                                      (to (str-trim (at r 2)))
+                                      (msg
+                                        (cond
+                                          ((fx> (len te) 0) te)
+                                          ((fx> (len to) 0) to)
+                                          (t
+                                           (cat "bob eval --step-mode " sm " failed (exit " (str (at r 1)) ")")))))
+                                 (reply-text spec msg t)))
+                              ((not (sh/file-p out-full))
+                               (reply-text spec (cat "expected STEP output not found: " out-full) t))
+                              (t
+                               (match (try-read-file out-full)
+                                 ((res/Err e) (reply-text spec e t))
+                                 ((res/Ok raw)
+                                  (let ((st (step-audit-json raw (file-size-or0 out-full) out-full sm)))
+                                    (reply-text spec (car st) (cdr st)))))))))))))))))))))
+
+(def render-host-paths ((cfg Config) (cwd str) (out str) (written (list str))) -> (list str)
+  (let* ((target (path-abs-join cwd out (config-home cfg)))
+         (parent (path-dirname target)))
+    (if (null written)
+      (list target)
+      (map-render-basenames parent written nil))))
+
+(def map-render-basenames ((parent str) (ws (list str)) (acc (list str))) -> (list str)
+  (if (null ws)
+    (reverse acc)
+    (map-render-basenames parent (cdr ws) (cons (path-join2 parent (path-basename (car ws))) acc))))
+
+(def last-str ((xs (list str))) -> str
+  (if (null (cdr xs)) (car xs) (last-str (cdr xs))))
+
+(def format-wrote-names ((host (list str))) -> str
+  (let ((n (len host)))
+    (if (fx<= n 4)
+      (str-join host ", ")
+      (let ((h0 (car host))
+            (h1 (car (cdr host)))
+            (last (last-str host)))
+        (cat h0 ", " h1 ", ... (" (str n) " files), " last)))))
+
+(def handle-render-job ((spec JobSpec)) -> i64 (!io !exec !fs !fs-ro !actors !try)
+  (let ((cfg (jobspec-cfg spec))
+        (kvs (jobspec-kvs spec)))
+    (match (arg-str-req kvs "out")
+      ((res/Err e) (reply-text spec e t))
+      ((res/Ok out-p)
+       (match (work-dir cfg kvs)
+         ((res/Err e) (reply-text spec e t))
+         ((res/Ok cwd)
+          (match (get-script cfg kvs cwd)
+            ((res/Err e) (reply-text spec e t))
+            ((res/Ok script)
+             (match (prepare-out cfg out-p cwd (render-ext-ok-p out-p) ".png .gif .y4m")
+               ((res/Err e) (reply-text spec e t))
+               ((res/Ok out-arg)
+                (match (arg-str-opt kvs "size" nil)
+                  ((res/Err e) (reply-text spec e t))
+                  ((res/Ok size-opt)
+                   (if (and (not (null size-opt)) (not (valid-size-p (str-trim size-opt))))
+                     (reply-text spec "size must look like 640x360" t)
+                     (match (arg-int-opt kvs "spp" 1 65536)
+                       ((res/Err e) (reply-text spec e t))
+                       ((res/Ok spp-opt)
+                        (match (arg-int-opt kvs "frames" 1 10000)
+                          ((res/Err e) (reply-text spec e t))
+                          ((res/Ok frames-opt)
+                           (match (arg-int-opt kvs "show" 0 8192)
+                             ((res/Err e) (reply-text spec e t))
+                             ((res/Ok show-opt)
+                              (let* ((show-w (if (null show-opt) (show-width-default) show-opt))
+                                     (argv (append
+                                             (list "eval" "--json" "--render" out-arg)
+                                             (append
+                                               (if (null size-opt) nil (list "--size" (str-trim size-opt)))
+                                               (append
+                                                 (if (null spp-opt) nil (list "--spp" (str spp-opt)))
+                                                 (append
+                                                   (if (null frames-opt) nil (list "--frames" (str frames-opt)))
+                                                   (append
+                                                     (if (arg-bool kvs "preview") (list "--preview") nil)
+                                                     (append
+                                                       (if (arg-bool kvs "fast") (list "--fast") nil)
+                                                       (append
+                                                         (if (arg-bool kvs "strict_rollback") (list "--strict-rollback") nil)
+                                                         (list "-")))))))))
+                                     (r (run-bob spec argv cwd script (timeout-for cfg (render-timeout-default)))))
+                                (cond
+                                  ((equal (at r 0) "cancel") (reply-cancel spec))
+                                  ((equal (at r 0) "err") (reply-text spec (at r 3) t))
+                                  (t
+                                   (let* ((rep (format-report (at r 1) (at r 2) (at r 3) (list "written" "elapsed_ms" "render") t))
+                                          (msg0 (car rep))
+                                          (failed (cdr rep)))
+                                     (if failed
+                                       (reply-text spec msg0 t)
+                                       (let* ((written
+                                                (match (j-parse (at r 2))
+                                                  ((res/Ok pj)
+                                                   (let ((wv (j-obj-get pj "written")))
+                                                     (if (null wv) nil (match (arg-str-list wv "") ((res/Ok ls) ls) ((res/Err _) nil)))))
+                                                  ((res/Err _) nil)))
+                                              (host (render-host-paths cfg cwd out-p written))
+                                              (msg1 (cat "wrote: " (format-wrote-names host) "\n" msg0))
+                                              (first (car host)))
+                                         (if (and (fx> show-w 0) (str-ends-with-ci first ".png") (sh/file-p first))
+                                           (match (try-read-file first)
+                                             ((res/Err _) (reply-text spec msg1 nil))
+                                             ((res/Ok raw)
+                                              (let* ((pg (png-for-agent-data raw show-w))
+                                                     (img-opt (car pg))
+                                                     (note (cdr pg))
+                                                     (msg2 (if (fx> (len note) 0) (cat msg1 "\nimage " note) msg1)))
+                                                (if (null img-opt)
+                                                  (reply-text spec msg2 nil)
+                                                  (let ((_ (send (jobspec-coord spec)
+                                                                 (JobReply (jobspec-jid spec) (text-and-image-json msg2 img-opt) nil))))
+                                                    0)))))
+                                           (reply-text spec msg1 nil)))))))))))))))))))))))))))
+
+(def handle-inspect-job ((spec JobSpec)) -> i64 (!io !exec !fs !fs-ro !actors !try)
+  (let ((cfg (jobspec-cfg spec))
+        (kvs (jobspec-kvs spec)))
+    (match (arg-str-req kvs "path")
+      ((res/Err e) (reply-text spec e t))
+      ((res/Ok p)
+       (match (work-dir cfg kvs)
+         ((res/Err e) (reply-text spec e t))
+         ((res/Ok cwd)
+          (let ((bp (bob-path-pair p cwd (config-home cfg))))
+            (if (not (sh/file-p (cdr bp)))
+              (reply-text spec (cat (cdr bp) ": no such file") t)
+              (let ((r (run-bob spec (list "inspect" (car bp)) cwd "" (timeout-for cfg (eval-timeout-default)))))
+                (cond
+                  ((equal (at r 0) "cancel") (reply-cancel spec))
+                  ((equal (at r 0) "err") (reply-text spec (at r 3) t))
+                  (t
+                   (let ((rep (format-report (at r 1) (at r 2) (at r 3) nil nil)))
+                     (reply-text spec (car rep) (cdr rep))))))))))))))
+
+;; HTTP GET /state helper for live_preview polling.
+(def make-state-url ((link str)) -> str
+  (let* ((qpos (str-find-sub link "?" 0))
+         (query (if (fx< qpos 0) "" (sub link qpos (len link))))
+         (base (if (fx< qpos 0) link (sub link 0 qpos)))
+         (scheme-end (str-find-sub base "://" 0))
+         (slash-pos (if (fx< scheme-end 0) -1 (str-find-sub base "/" (fx+ scheme-end 3))))
+         (origin (if (fx< slash-pos 0) base (sub base 0 slash-pos))))
+    (cat origin "/state" query)))
+
+(def http-get-state ((cfg Config) (link str)) -> (res/Result JVal str) !exec
+  (let ((cb (config-curl-bin cfg)))
+    (if (fx= (len cb) 0)
+      (res/Err "the live preview does not answer: curl not found")
+      (let* ((url (make-state-url link))
+             (ex (sys-exec (list cb "-sS" "--max-time" "10" url) "")))
+        (if (not (fx= (car ex) 0))
+          (res/Err (cat "the live preview does not answer: " (str-trim (nth 2 ex))))
+          (match (j-parse (cadr ex))
+            ((res/Err e) (res/Err (cat "the live preview does not answer: " e)))
+            ((res/Ok v) (res/Ok v))))))))
+
+(def live-warnings-strs ((s JVal)) -> (list str)
+  (let ((wv (j-obj-get s "warnings")))
+    (if (null wv) nil (match (arg-str-list wv "") ((res/Ok ls) ls) ((res/Err _) nil)))))
+
+(def live-parts-count ((s JVal)) -> i64
+  (let ((pv (j-obj-get s "parts")))
+    (if (null pv) 0 (match pv ((JObj fs) (len fs)) ((JArr xs) (len xs)) (_ 0)))))
+
+(def handle-live-poll-job ((spec JobSpec)) -> i64 (!io !exec !fs-ro !actors !try)
+  (let* ((full (jobspec-extra-str spec))
+         (msg-head (jobspec-extra-url spec))
+         (cfg (jobspec-cfg spec))
+         (kvs (jobspec-kvs spec))
+         (url-opt (j-fields-get kvs "url"))
+         (url (if (null url-opt) "" (match url-opt ((JStr s) s) (_ ""))))
+         (deadline (fx+ (sys-time-ns) (fx* (live-poll-secs) (ns-per-sec)))))
+    (live-poll-loop spec cfg url full msg-head deadline)))
+
+(def live-poll-loop ((spec JobSpec) (cfg Config) (url str) (full str) (msg-head str) (deadline i64)) -> i64 (!io !exec !fs-ro !actors !try)
+  (if (drain-pending-cancel)
+    (reply-cancel spec)
+    (match (http-get-state cfg url)
+      ((res/Err e) (reply-text spec e t))
+      ((res/Ok s)
+       (let* ((want (match (try-read-file full) ((res/Ok txt) (script-id txt)) ((res/Err _) "")))
+              (st-v (j-obj-get s "status"))
+              (status (if (null st-v) "" (match st-v ((JStr sv) sv) (_ ""))))
+              (src-v (j-obj-get s "src"))
+              (src (if (null src-v) want (match src-v ((JStr sv) sv) (_ want))))
+              (done (and (not (equal status "building")) (equal src want))))
+         (if (or done (fx>= (sys-time-ns) deadline))
+           (cond
+             ((not done) (reply-text spec (cat msg-head "still building") nil))
+             ((equal status "error")
+              (let* ((ev (j-obj-get s "error"))
+                     (mv (if (null ev) nil (j-obj-get ev "message")))
+                     (emsg (if (null mv) "error" (match mv ((JStr sv) sv) (_ "error")))))
+                (reply-text spec (cat msg-head "error: " emsg) t)))
+             (t
+              (let ((lines (cons (cat "ok, " (str (live-parts-count s)) " parts") (live-warnings-strs s))))
+                (reply-text spec (cat msg-head (str-join lines "\n")) nil))))
+           (let ((m (recv-timeout 30)))
+             (match m
+               ((cons 'ok (WaitCancel)) (reply-cancel spec))
+               (_ (live-poll-loop spec cfg url full msg-head deadline))))))))))
+
+(def tool-worker-main ((spec JobSpec)) -> i64 (!io !exec !fs !fs-ro !actors !try)
+  (let ((me (self)))
+    (send (jobspec-coord spec) (JobReg (jobspec-jid spec) me))
+    (if (drain-pending-cancel)
+      (reply-cancel spec)
+      (let ((k (jobspec-kind spec)))
+        (cond
+          ((equal k "spec") (handle-spec-job spec))
+          ((equal k "grammar") (handle-grammar-job spec))
+          ((equal k "eval") (handle-eval-job spec))
+          ((equal k "check") (handle-check-job spec))
+          ((equal k "diff") (handle-diff-job spec))
+          ((equal k "checkpoint") (handle-checkpoint-job spec))
+          ((equal k "export_step_analytic") (handle-export-step-job spec))
+          ((equal k "render") (handle-render-job spec))
+          ((equal k "inspect") (handle-inspect-job spec))
+          ((equal k "live_poll") (handle-live-poll-job spec))
+          (t (reply-text spec (cat "unknown tool: " k) t)))))))
+
+;; ============================================================================
+;; 10. Coordinator actor (owns all mutable server state, zero locks!)
+;; ============================================================================
+
+(struct ActiveJob
+  (jid i64)
+  (rid-key str)
+  (rid-json str)
+  (batch-id i64)
+  (wpid (? (pid WaitMsg)))
+  (child-pid str)
+  (cancelled bool))
+
+(struct BatchState
+  (left i64)
+  (msgs (list str)))
+
+(struct ServerState
+  (cfg Config)
+  (me (pid CoordMsg))
+  (next-id i64)
+  (jobs (map i64 ActiveJob))
+  (rid-to-jid (map str i64))
+  (batches (map i64 BatchState))
+  (checkpoints (map str CkptEntry))
+  (previews (map str PreviewEntry))
+  (spec-cache (map str str))
+  (grammar-cache (map str str)))
+
+(def make-result-wire ((rid-json str) (res-body-obj str)) -> str
+  (cat "{\"jsonrpc\":\"2.0\",\"id\":" rid-json ",\"result\":" res-body-obj "}"))
+
+(def make-std-result ((rid-json str) (fields-json str)) -> str
+  (let ((sep (if (fx> (len fields-json) 0) "," "")))
+    (make-result-wire
+      rid-json
+      (cat "{" fields-json sep "\"resultType\":\"complete\",\"_meta\":" (server-meta-json) "}"))))
+
+(def make-error-wire ((rid-json str) (code i64) (message str) (data-json (? str))) -> str
+  (let ((data-part (if (null data-json) "" (cat ",\"data\":" data-json))))
+    (cat "{\"jsonrpc\":\"2.0\",\"id\":" rid-json
+         ",\"error\":{\"code\":" (str code)
+         ",\"message\":" (jlib/quote-str message)
+         data-part "}}")))
+
+(def emit-msg ((st ServerState) (batch-id i64) (wire str)) -> ServerState !io
+  (if (fx= batch-id 0)
+    (let ((_ (write-stdout (cat wire "\n")))) st)
+    (let ((bs (map-get (serverstate-batches st) batch-id)))
+      (if (null bs)
+        st
+        (let* ((left1 (fx- (batchstate-left bs) 1))
+               (msgs1 (cons wire (batchstate-msgs bs))))
+          (if (fx<= left1 0)
+            (let ((_ (write-stdout (cat "[" (str-join (reverse msgs1) ",") "]\n"))))
+              (set-batches st (map-del (serverstate-batches st) batch-id)))
+            (set-batches st (put (serverstate-batches st) batch-id (make-batchstate left1 msgs1)))))))))
+
+(def close-batch-slot ((st ServerState) (batch-id i64)) -> ServerState !io
+  (if (fx= batch-id 0)
+    st
+    (let ((bs (map-get (serverstate-batches st) batch-id)))
+      (if (null bs)
+        st
+        (let ((left1 (fx- (batchstate-left bs) 1))
+              (msgs1 (batchstate-msgs bs)))
+          (if (fx<= left1 0)
+            (let ((_ (if (not (null msgs1))
+                       (write-stdout (cat "[" (str-join (reverse msgs1) ",") "]\n"))
+                       0)))
+              (set-batches st (map-del (serverstate-batches st) batch-id)))
+            (set-batches st (put (serverstate-batches st) batch-id (make-batchstate left1 msgs1)))))))))
+
+(def set-batches ((st ServerState) (b (map i64 BatchState))) -> ServerState
+  (make-serverstate (serverstate-cfg st) (serverstate-me st) (serverstate-next-id st)
+                    (serverstate-jobs st) (serverstate-rid-to-jid st) b
+                    (serverstate-checkpoints st) (serverstate-previews st)
+                    (serverstate-spec-cache st) (serverstate-grammar-cache st)))
+
+(def set-jobs ((st ServerState) (j (map i64 ActiveJob)) (r (map str i64))) -> ServerState
+  (make-serverstate (serverstate-cfg st) (serverstate-me st) (serverstate-next-id st)
+                    j r (serverstate-batches st)
+                    (serverstate-checkpoints st) (serverstate-previews st)
+                    (serverstate-spec-cache st) (serverstate-grammar-cache st)))
+
+(def set-ckpts ((st ServerState) (c (map str CkptEntry))) -> ServerState
+  (make-serverstate (serverstate-cfg st) (serverstate-me st) (serverstate-next-id st)
+                    (serverstate-jobs st) (serverstate-rid-to-jid st) (serverstate-batches st)
+                    c (serverstate-previews st)
+                    (serverstate-spec-cache st) (serverstate-grammar-cache st)))
+
+(def set-previews ((st ServerState) (p (map str PreviewEntry))) -> ServerState
+  (make-serverstate (serverstate-cfg st) (serverstate-me st) (serverstate-next-id st)
+                    (serverstate-jobs st) (serverstate-rid-to-jid st) (serverstate-batches st)
+                    (serverstate-checkpoints st) p
+                    (serverstate-spec-cache st) (serverstate-grammar-cache st)))
+
+(def set-spec-cache ((st ServerState) (sc (map str str))) -> ServerState
+  (make-serverstate (serverstate-cfg st) (serverstate-me st) (serverstate-next-id st)
+                    (serverstate-jobs st) (serverstate-rid-to-jid st) (serverstate-batches st)
+                    (serverstate-checkpoints st) (serverstate-previews st)
+                    sc (serverstate-grammar-cache st)))
+
+(def set-grammar-cache ((st ServerState) (gc (map str str))) -> ServerState
+  (make-serverstate (serverstate-cfg st) (serverstate-me st) (serverstate-next-id st)
+                    (serverstate-jobs st) (serverstate-rid-to-jid st) (serverstate-batches st)
+                    (serverstate-checkpoints st) (serverstate-previews st)
+                    (serverstate-spec-cache st) gc))
+
+(def set-next-id ((st ServerState) (nid i64)) -> ServerState
+  (make-serverstate (serverstate-cfg st) (serverstate-me st) nid
+                    (serverstate-jobs st) (serverstate-rid-to-jid st) (serverstate-batches st)
+                    (serverstate-checkpoints st) (serverstate-previews st)
+                    (serverstate-spec-cache st) (serverstate-grammar-cache st)))
+
+(def finish-job-reply ((st ServerState) (jid i64) (content-json str) (is-err bool)) -> ServerState !io
+  (let ((aj (map-get (serverstate-jobs st) jid)))
+    (if (null aj)
+      st
+      (let* ((st1 (set-jobs st (map-del (serverstate-jobs st) jid)
+                            (map-del (serverstate-rid-to-jid st) (activejob-rid-key aj)))))
+        (if (activejob-cancelled aj)
+          (close-batch-slot st1 (activejob-batch-id aj))
+          (let ((wire (make-std-result
+                        (activejob-rid-json aj)
+                        (cat "\"content\":" content-json ",\"isError\":" (if is-err "true" "false")))))
+            (emit-msg st1 (activejob-batch-id aj) wire)))))))
+
+(def finish-job-cancelled ((st ServerState) (jid i64)) -> ServerState !io
+  (let ((aj (map-get (serverstate-jobs st) jid)))
+    (if (null aj)
+      st
+      (let ((st1 (set-jobs st (map-del (serverstate-jobs st) jid)
+                           (map-del (serverstate-rid-to-jid st) (activejob-rid-key aj)))))
+        (close-batch-slot st1 (activejob-batch-id aj))))))
+
+(def restore-ckpt-entry ((cfg Config) (ckpts (map str CkptEntry)) (cwd str) (label str) (target-path (? str))) -> (res/Result (? (pair CkptEntry (? str))) str) (!fs !fs-ro !exec !try)
+  (let* ((key (ckpt-key cwd label))
+         (entry (map-get ckpts key)))
+    (if (null entry)
+      (res/Ok nil)
+      (let ((dest (if (null target-path) (ckptentry-path entry) target-path)))
+        (if (null dest)
+          (res/Ok (cons entry nil))
+          (match (script-path-check dest cwd (config-home cfg))
+            ((res/Err e) (res/Err e))
+            ((res/Ok full)
+             (if (and (sh/mkdir-p (path-dirname full)) (write-atomic-plain full (ckptentry-script entry)))
+               (res/Ok (cons entry full))
+               (res/Err (cat full ": cannot restore checkpoint"))))))))))
+
+(def close-preview-entry ((pe PreviewEntry)) -> bool (!io !exec !fs !fs-ro !try)
+  (let* ((alive (and (digits-only-p (previewentry-pid-str pe))
+                     (fx= (car (sys-exec (list "/bin/kill" "-0" (previewentry-pid-str pe)) "")) 0)))
+         (_k (if alive (kill-pid-graceful (previewentry-pid-str pe) 3000) 0))
+         (_u (unlink-quiet (previewentry-pidfile pe))))
+    alive))
+
+(def start-job-worker ((st ServerState) (rid-key str) (rid-json str) (batch-id i64) (kind str)
+                       (kvs (list (pair str JVal))) (token-json str) (has-token bool)
+                       (extra-str str) (extra-url str)) -> ServerState (!io !fs !fs-ro !exec !actors !try)
+  (let* ((jid (serverstate-next-id st))
+         (st1 (set-next-id st (fx+ jid 1)))
+         (aj (make-activejob jid rid-key rid-json batch-id nil "" nil))
+         (st2 (set-jobs st1 (put (serverstate-jobs st1) jid aj)
+                        (put (serverstate-rid-to-jid st1) rid-key jid)))
+         (spec (make-jobspec jid (serverstate-me st2) (serverstate-cfg st2) kind kvs token-json has-token extra-str extra-url))
+         (wp (spawn tool-worker-main (list spec))))
+    (set-jobs st2
+              (put (serverstate-jobs st2) jid
+                   (make-activejob jid rid-key rid-json batch-id wp "" nil))
+              (serverstate-rid-to-jid st2))))
+
+(def spec-cache-lookup-all ((sc (map str str)) (bob-path str) (mtime i64) (words (list str)) (said (list str)) (seen (map str bool))) -> (? str)
+  (if (null words)
+    (str-join (reverse said) "\n")
+    (let* ((w (car words))
+           (key (cat bob-path "\x00" (str mtime) "\x00" w))
+           (hit (map-get sc key)))
+      (if (null hit)
+        nil
+        (let ((merged (append-unique-lines (str-split-lines hit) said seen)))
+          (spec-cache-lookup-all sc bob-path mtime (cdr words) (car merged) (cdr merged)))))))
+
+(def handle-rollback-sync ((st ServerState) (rid-json str) (batch-id i64) (kvs (list (pair str JVal)))) -> ServerState (!io !fs !fs-ro !exec !try)
+  (let ((cfg (serverstate-cfg st)))
+    (match (work-dir cfg kvs)
+      ((res/Err e)
+       (emit-msg st batch-id (make-std-result rid-json (cat "\"content\":" (text-content-json e) ",\"isError\":true"))))
+      ((res/Ok cwd)
+       (match (arg-str-opt kvs "label" nil)
+         ((res/Err e)
+          (emit-msg st batch-id (make-std-result rid-json (cat "\"content\":" (text-content-json e) ",\"isError\":true"))))
+         ((res/Ok lbl-opt)
+          (let ((label (if (or (null lbl-opt) (fx= (len lbl-opt) 0)) "default" lbl-opt)))
+            (if (not (valid-label-p label))
+              (emit-msg st batch-id (make-std-result rid-json (cat "\"content\":" (text-content-json "label must match [A-Za-z0-9._-]{1,64}") ",\"isError\":true")))
+              (match (arg-str-opt kvs "path" nil)
+                ((res/Err e)
+                 (emit-msg st batch-id (make-std-result rid-json (cat "\"content\":" (text-content-json e) ",\"isError\":true"))))
+                ((res/Ok path-opt)
+                 (match (restore-ckpt-entry cfg (serverstate-checkpoints st) cwd label path-opt)
+                   ((res/Err e)
+                    (emit-msg st batch-id (make-std-result rid-json (cat "\"content\":" (text-content-json e) ",\"isError\":true"))))
+                   ((res/Ok ropt)
+                    (if (null ropt)
+                      (emit-msg st batch-id
+                                (make-std-result rid-json
+                                                 (cat "\"content\":" (text-content-json (cat "no checkpoint saved for label '" label "'")) ",\"isError\":true")))
+                      (let* ((e (car ropt))
+                             (rp (cdr ropt))
+                             (summary (JObj (list
+                                              (cons "ok" (JBool t))
+                                              (cons "status" (JStr "ROLLED_BACK"))
+                                              (cons "label" (JStr label))
+                                              (cons "sha256" (JStr (ckptentry-sha256 e)))
+                                              (cons "verdict" (ckptentry-verdict e))
+                                              (cons "scene" (ckptentry-scene e))
+                                              (cons "restored_path" (if (null rp) (JNull) (JStr rp)))
+                                              (cons "script" (JStr (ckptentry-script e)))))))
+                        (emit-msg st batch-id
+                                  (make-std-result rid-json
+                                                   (cat "\"content\":" (text-content-json (j-dump summary)) ",\"isError\":false")))))))))))))))))
+
+(def handle-live-sync ((st ServerState) (rid-key str) (rid-json str) (batch-id i64)
+                       (kvs (list (pair str JVal))) (token-json str) (has-token bool)) -> ServerState (!io !fs !fs-ro !exec !actors !try)
+  (let ((cfg (serverstate-cfg st)))
+    (match (work-dir cfg kvs)
+      ((res/Err e) (emit-msg st batch-id (make-std-result rid-json (cat "\"content\":" (text-content-json e) ",\"isError\":true"))))
+      ((res/Ok cwd)
+       (match (arg-str-req kvs "path")
+         ((res/Err e) (emit-msg st batch-id (make-std-result rid-json (cat "\"content\":" (text-content-json e) ",\"isError\":true"))))
+         ((res/Ok p)
+          (if (arg-bool kvs "stop")
+            (let* ((full (path-abs-join cwd p (config-home cfg)))
+                   (pe (map-get (serverstate-previews st) full)))
+              (if (null pe)
+                (emit-msg st batch-id (make-std-result rid-json (cat "\"content\":" (text-content-json "it was not open") ",\"isError\":false")))
+                (let* ((was-open (close-preview-entry pe))
+                       (st1 (set-previews st (map-del (serverstate-previews st) full))))
+                  (emit-msg st1 batch-id (make-std-result rid-json (cat "\"content\":" (text-content-json (if was-open "closed" "it was not open")) ",\"isError\":false"))))))
+            (match (script-path-check p cwd (config-home cfg))
+              ((res/Err e) (emit-msg st batch-id (make-std-result rid-json (cat "\"content\":" (text-content-json e) ",\"isError\":true"))))
+              ((res/Ok full)
+               (let ((live-opt (find-live cfg)))
+                 (if (null live-opt)
+                   (emit-msg st batch-id (make-std-result rid-json (cat "\"content\":" (text-content-json "bob-live is not available; build build/bob-live or keep tools/live/bob-live.py") ",\"isError\":true")))
+                   (let* ((lan (arg-bool kvs "lan"))
+                          (fast (arg-bool kvs "fast"))
+                          (existing (map-get (serverstate-previews st) full))
+                          (need-restart
+                            (or (null existing)
+                                (not (digits-only-p (previewentry-pid-str existing)))
+                                (not (fx= (car (sys-exec (list "/bin/kill" "-0" (previewentry-pid-str existing)) "")) 0))
+                                (and lan (null (previewentry-lan existing)))
+                                (not (eq fast (previewentry-fast existing)))))
+                          (st1 (if (and need-restart (not (null existing)))
+                                 (let ((_c (close-preview-entry existing)))
+                                   (set-previews st (map-del (serverstate-previews st) full)))
+                                 st)))
+                     (match (get-script cfg kvs cwd)
+                       ((res/Err e) (emit-msg st1 batch-id (make-std-result rid-json (cat "\"content\":" (text-content-json e) ",\"isError\":true"))))
+                       ((res/Ok _sc)
+                        (let ((pe-r (if (not need-restart)
+                                      (if (null existing) (res/Err "preview missing") (res/Ok existing))
+                                      (spawn-live-server cfg full cwd lan fast (car live-opt)))))
+                          (match pe-r
+                            ((res/Err e) (emit-msg st1 batch-id (make-std-result rid-json (cat "\"content\":" (text-content-json e) ",\"isError\":true"))))
+                            ((res/Ok pe)
+                             (let* ((st2 (set-previews st1 (put (serverstate-previews st1) full pe)))
+                                    (lan-s (previewentry-lan pe))
+                                    (msg-head (cat (previewentry-url pe)
+                                                   (if (null lan-s) "" (cat "\non a phone: " lan-s))
+                                                   "\nupdates on every save of " full "\n")))
+                               (start-job-worker st2 rid-key rid-json batch-id "live_poll"
+                                                 (list (cons "url" (JStr (previewentry-url pe))))
+                                                 token-json has-token full msg-head)))))))))))))))))))
+
+(def spawn-live-server ((cfg Config) (full str) (cwd str) (lan bool) (fast bool) (live-cmd (list str))) -> (res/Result PreviewEntry str) (!io !exec !fs !fs-ro !try)
+  (let* ((pidf (cat "/tmp/bob-mcp-live-" (rand-hex8) ".pid"))
+         (sh-cmd (cat "printf '%d\\n' \"$$\" > \"$1\" && pval=\"$2\" && shift 2 && PATH=\"$pval\" exec \"$@\""))
+         (argv (append
+                 (list "/bin/sh" "-c" sh-cmd "_" pidf (config-child-path cfg))
+                 (append
+                   live-cmd
+                   (append
+                     (list full "--json" "--stdin" "--cwd" cwd)
+                     (append
+                       (if lan (list "--lan") nil)
+                       (if fast (list "--fast") nil))))))
+         (p (proc-spawn argv))
+         (line (proc-read-line p))
+         (pid-s (wait-for-pid-file pidf 100)))
+    (if (null line)
+      (let ((_u (unlink-quiet pidf)))
+        (res/Err "the live preview did not start"))
+      (match (j-parse line)
+        ((res/Err _)
+         (let ((_k (kill-pid-graceful pid-s 1000))
+               (_u (unlink-quiet pidf)))
+           (res/Err (cat "the live preview did not start: " line))))
+        ((res/Ok info)
+         (let* ((uv (j-obj-get info "url"))
+                (lv (j-obj-get info "lan"))
+                (url (if (null uv) "" (match uv ((JStr s) s) (_ ""))))
+                (lan-s (if (null lv) nil (match lv ((JStr s) s) (_ nil)))))
+           (if (fx= (len url) 0)
+             (let ((_k (kill-pid-graceful pid-s 1000))
+                   (_u (unlink-quiet pidf)))
+               (res/Err "the live preview did not return a url"))
+             (res/Ok (make-previewentry full pid-s url lan-s fast pidf)))))))))
+
+(def handle-tool-call ((st ServerState) (rid-key str) (rid-json str) (batch-id i64)
+                       (params (list (pair str JVal))) (meta (list (pair str JVal)))) -> ServerState (!io !fs !fs-ro !exec !actors !try)
+  (let ((name-v (j-fields-get params "name")))
+    (match (if (null name-v) (JNull) name-v)
+      ((JStr name)
+       (if (not (known-tool-p name))
+         (emit-msg st batch-id (make-error-wire rid-json -32602 (cat "Unknown tool: " name) nil))
+         (let* ((args-v (j-fields-get params "arguments"))
+                (args-r (cond
+                          ((or (null args-v) (j-null-p args-v)) (res/Ok nil))
+                          (t (match args-v ((JObj fs) (res/Ok fs)) (_ (res/Err "arguments must be an object")))))))
+           (match args-r
+             ((res/Err e) (emit-msg st batch-id (make-std-result rid-json (cat "\"content\":" (text-content-json e) ",\"isError\":true"))))
+             ((res/Ok kvs)
+              (let* ((tok-v (j-fields-get meta "progressToken"))
+                     (has-tok (and (not (null tok-v)) (not (j-null-p tok-v))))
+                     (tok-j (if has-tok (j-dump (if (null tok-v) (JNull) tok-v)) "null")))
+                (cond
+                  ((equal name "rollback")
+                   (handle-rollback-sync st rid-json batch-id kvs))
+                  ((equal name "live_preview")
+                   (handle-live-sync st rid-key rid-json batch-id kvs tok-j has-tok))
+                  ((equal name "grammar")
+                   (let* ((bob-opt (find-bob (serverstate-cfg st)))
+                          (hit (if (null bob-opt)
+                                 nil
+                                 (map-get (serverstate-grammar-cache st) (cat bob-opt "\x00" (str (file-mtime bob-opt)))))))
+                     (if (not (null hit))
+                       (emit-msg st batch-id (make-std-result rid-json (cat "\"content\":" (text-content-json hit) ",\"isError\":false")))
+                       (start-job-worker st rid-key rid-json batch-id "grammar" kvs tok-j has-tok "" ""))))
+                  ((equal name "spec")
+                   (let ((want-gbnf (arg-bool kvs "gbnf"))
+                         (want-json (arg-bool kvs "json"))
+                         (t-opt (match (arg-str-opt kvs "topic" nil) ((res/Ok s) s) ((res/Err _) nil))))
+                     (if (and (not want-gbnf) (not want-json))
+                       (let* ((topic (if (null t-opt) "" t-opt))
+                              (bob-opt (find-bob (serverstate-cfg st)))
+                              (hit (if (and (valid-topic-p topic) (not (null bob-opt)))
+                                     (spec-cache-lookup-all (serverstate-spec-cache st) bob-opt (file-mtime bob-opt) (split-topics topic) nil (make-map))
+                                     nil)))
+                         (if (not (null hit))
+                           (emit-msg st batch-id (make-std-result rid-json (cat "\"content\":" (text-content-json hit) ",\"isError\":false")))
+                           (start-job-worker st rid-key rid-json batch-id "spec" kvs tok-j has-tok "" "")))
+                       (start-job-worker st rid-key rid-json batch-id "spec" kvs tok-j has-tok "" ""))))
+                  ((and (equal name "diff") (arg-bool kvs "from_checkpoint"))
+                   (match (work-dir (serverstate-cfg st) kvs)
+                     ((res/Err e) (emit-msg st batch-id (make-std-result rid-json (cat "\"content\":" (text-content-json e) ",\"isError\":true"))))
+                     ((res/Ok cwd)
+                      (match (arg-str-opt kvs "label" nil)
+                        ((res/Err e) (emit-msg st batch-id (make-std-result rid-json (cat "\"content\":" (text-content-json e) ",\"isError\":true"))))
+                        ((res/Ok lbl-opt)
+                         (let ((label (if (or (null lbl-opt) (fx= (len lbl-opt) 0)) "default" lbl-opt)))
+                           (if (not (valid-label-p label))
+                             (emit-msg st batch-id (make-std-result rid-json (cat "\"content\":" (text-content-json "label must match [A-Za-z0-9._-]{1,64}") ",\"isError\":true")))
+                             (let ((entry (map-get (serverstate-checkpoints st) (ckpt-key cwd label))))
+                               (if (null entry)
+                                 (emit-msg st batch-id
+                                           (make-std-result rid-json
+                                                            (cat "\"content\":" (text-content-json (cat "no checkpoint saved for label '" label "'")) ",\"isError\":true")))
+                                 (start-job-worker st rid-key rid-json batch-id "diff" kvs tok-j has-tok (ckptentry-script entry) ""))))))))))
+                  (t
+                   (start-job-worker st rid-key rid-json batch-id name kvs tok-j has-tok "" "")))))))))
+      (_ (emit-msg st batch-id (make-error-wire rid-json -32602 (cat "Unknown tool: " (if (null name-v) "None" (j-dump name-v))) nil))))))
+
+(def known-tool-p ((name str)) -> bool
+  (or (equal name "spec")
+      (equal name "grammar")
+      (equal name "eval")
+      (equal name "check")
+      (equal name "diff")
+      (equal name "checkpoint")
+      (equal name "rollback")
+      (equal name "export_step_analytic")
+      (equal name "render")
+      (equal name "live_preview")
+      (equal name "inspect")))
+
+(def replies-to-p ((m JVal)) -> bool
+  (match m
+    ((JObj fs)
+     (let ((jv (j-fields-get fs "jsonrpc")))
+       (if (or (null jv) (not (match jv ((JStr s) (equal s "2.0")) (_ nil))))
+         t
+         (let ((mv (j-fields-get fs "method")))
+           (if (or (null mv) (not (match mv ((JStr _) t) (_ nil))))
+             (not (and (j-fields-has fs "id") (or (j-fields-has fs "result") (j-fields-has fs "error"))))
+             (j-fields-has fs "id"))))))
+    (_ t)))
+
+(def handle-rpc-msg ((st ServerState) (msg JVal) (batch-id i64)) -> ServerState (!io !fs !fs-ro !exec !actors !try)
+  (match msg
+    ((JObj fs)
+      (let* ((jv (j-fields-get fs "jsonrpc"))
+             (rid-v (j-fields-get fs "id"))
+             (rid-json (if (null rid-v) "null" (j-dump rid-v)))
+             (rid-key (if (null rid-v) "n:" (j-id-key rid-v)))
+             (has-id (j-fields-has fs "id")))
+        (if (or (null jv) (not (match jv ((JStr s) (equal s "2.0")) (_ nil))))
+          (emit-msg st batch-id (make-error-wire rid-json -32600 "Invalid Request" nil))
+          (let ((mv (j-fields-get fs "method")))
+            (match (if (null mv) (JNull) mv)
+              ((JStr method)
+                (let ((params-v (j-fields-get fs "params")))
+                  (if (not has-id)
+                    (if (equal method "notifications/cancelled")
+                      (let* ((pfs (if (null params-v) nil (match params-v ((JObj xs) xs) (_ nil))))
+                             (req-v (j-fields-get pfs "requestId"))
+                             (ckey (if (null req-v) "" (j-id-key req-v)))
+                             (jid-opt (if (fx= (len ckey) 0) nil (map-get (serverstate-rid-to-jid st) ckey))))
+                        (if (null jid-opt)
+                          st
+                          (let ((aj (map-get (serverstate-jobs st) jid-opt)))
+                            (if (null aj)
+                              st
+                              (let* ((wp (activejob-wpid aj))
+                                     (_s (if (not (null wp)) (send wp (WaitCancel)) nil))
+                                     (aj1 (make-activejob (activejob-jid aj) (activejob-rid-key aj)
+                                                          (activejob-rid-json aj) (activejob-batch-id aj)
+                                                          wp (activejob-child-pid aj) t)))
+                                (set-jobs st (put (serverstate-jobs st) jid-opt aj1) (serverstate-rid-to-jid st)))))))
+                      st)
+                    (let ((params-r (cond
+                                      ((or (null params-v) (j-null-p params-v)) (res/Ok nil))
+                                      (t (match params-v ((JObj xs) (res/Ok xs)) (_ (res/Err "params must be an object")))))))
+                      (match params-r
+                        ((res/Err e) (emit-msg st batch-id (make-error-wire rid-json -32602 e nil)))
+                        ((res/Ok params)
+                          (let* ((meta-v (j-fields-get params "_meta"))
+                                 (meta (if (null meta-v) nil (match meta-v ((JObj xs) xs) (_ nil))))
+                                 (ver-v (j-fields-get meta "io.modelcontextprotocol/protocolVersion"))
+                                 (ver-opt (if (null ver-v) nil (match ver-v ((JStr s) s) (_ nil)))))
+                            (cond
+                              ((and (not (null ver-opt)) (not (supported-ver-p ver-opt)))
+                               (emit-msg st batch-id
+                                         (make-error-wire rid-json -32022 "Unsupported protocol version"
+                                                          (cat "{\"supported\":" (supported-versions-json)
+                                                               ",\"requested\":" (jlib/quote-str ver-opt) "}"))))
+                              ((equal method "initialize")
+                               (let* ((av (j-fields-get params "protocolVersion"))
+                                      (asked (if (null av) "" (match av ((JStr s) s) (_ ""))))
+                                      (pv (if (legacy-ver-p asked) asked (legacy-default-ver))))
+                                 (emit-msg st batch-id
+                                           (make-std-result rid-json
+                                                            (cat "\"protocolVersion\":" (jlib/quote-str pv)
+                                                                 ",\"capabilities\":{\"tools\":{\"listChanged\":false}}"
+                                                                 ",\"serverInfo\":{\"name\":\"bob\",\"title\":\"Bob\",\"version\":\"" (server-version) "\"}"
+                                                                 ",\"instructions\":" (jlib/quote-str (instructions-text)))))))
+                              ((equal method "server/discover")
+                               (emit-msg st batch-id
+                                         (make-std-result rid-json
+                                                          (cat "\"supportedVersions\":" (supported-versions-json)
+                                                               ",\"capabilities\":{\"tools\":{\"listChanged\":false}}"
+                                                               ",\"instructions\":" (jlib/quote-str (instructions-text))
+                                                               ",\"ttlMs\":3600000,\"cacheScope\":\"public\""))))
+                              ((equal method "ping")
+                               (emit-msg st batch-id (make-std-result rid-json "")))
+                              ((equal method "tools/list")
+                               (emit-msg st batch-id
+                                         (make-std-result rid-json
+                                                          (cat "\"tools\":" (tools-json (config-fbx (serverstate-cfg st)))
+                                                               ",\"ttlMs\":3600000,\"cacheScope\":\"public\""))))
+                              ((equal method "tools/call")
+                               (handle-tool-call st rid-key rid-json batch-id params meta))
+                              ((equal method "resources/list")
+                               (emit-msg st batch-id
+                                         (make-std-result rid-json "\"resources\":[],\"ttlMs\":3600000,\"cacheScope\":\"public\"")))
+                              ((equal method "prompts/list")
+                               (emit-msg st batch-id
+                                         (make-std-result rid-json "\"prompts\":[],\"ttlMs\":3600000,\"cacheScope\":\"public\"")))
+                              (t
+                               (emit-msg st batch-id (make-error-wire rid-json -32601 (cat "Method not found: " method) nil)))))))))))
+              (_
+               (if (and has-id (or (j-fields-has fs "result") (j-fields-has fs "error")))
+                 st
+                 (emit-msg st batch-id (make-error-wire rid-json -32600 "Invalid Request" nil)))))))))
+    (_ (emit-msg st batch-id (make-error-wire "null" -32600 "Invalid Request" nil)))))
+
+(def count-batch-replies ((xs (list JVal)) (acc i64)) -> i64
+  (if (null xs)
+    acc
+    (count-batch-replies (cdr xs) (if (replies-to-p (car xs)) (fx+ acc 1) acc))))
+
+(def handle-batch-items ((st ServerState) (xs (list JVal)) (batch-id i64)) -> ServerState (!io !fs !fs-ro !exec !actors !try)
+  (if (null xs)
+    st
+    (handle-batch-items (handle-rpc-msg st (car xs) batch-id) (cdr xs) batch-id)))
+
+(def handle-stdin-line ((st ServerState) (raw-line str)) -> ServerState (!io !fs !fs-ro !exec !actors !try)
+  (let ((line (str-trim raw-line)))
+    (if (fx= (len line) 0)
+      st
+      (match (j-parse line)
+        ((res/Err _) (emit-msg st 0 (make-error-wire "null" -32700 "Parse error" nil)))
+        ((res/Ok msg)
+         (match msg
+           ((JArr xs)
+            (if (null xs)
+              (emit-msg st 0 (make-error-wire "null" -32600 "Invalid Request" nil))
+              (let ((want (count-batch-replies xs 0)))
+                (if (fx= want 0)
+                  (handle-batch-items st xs 0)
+                  (let* ((bid (serverstate-next-id st))
+                         (st1 (set-next-id st (fx+ bid 1)))
+                         (st2 (set-batches st1 (put (serverstate-batches st1) bid (make-batchstate want nil)))))
+                    (handle-batch-items st2 xs bid))))))
+           (_ (handle-rpc-msg st msg 0))))))))
+
+(def shutdown-jobs ((jobs (map i64 ActiveJob)) (keys (list i64))) -> i64 (!io !exec !fs-ro !actors)
+  (if (null keys)
+    0
+    (let ((aj (map-get jobs (car keys))))
+      (if (null aj)
+        (shutdown-jobs jobs (cdr keys))
+        (let* ((wp (activejob-wpid aj))
+               (_s (if (not (null wp)) (send wp (WaitCancel)) nil))
+               (_k (if (digits-only-p (activejob-child-pid aj))
+                     (kill-pid-graceful (activejob-child-pid aj) 1500)
+                     0)))
+          (shutdown-jobs jobs (cdr keys)))))))
+
+(def shutdown-previews ((previews (map str PreviewEntry)) (keys (list str))) -> i64 (!io !exec !fs !fs-ro !try)
+  (if (null keys)
+    0
+    (let* ((pe (map-get previews (car keys)))
+           (_c (if (null pe) nil (close-preview-entry pe))))
+      (shutdown-previews previews (cdr keys)))))
+
+(def coord-loop ((st ServerState)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let ((msg (recv)))
+    (match msg
+      ((StdinLine line)
+       (coord-loop (handle-stdin-line st line)))
+      ((StdinEof)
+       (let ((_j (shutdown-jobs (serverstate-jobs st) (map-keys (serverstate-jobs st))))
+             (_p (shutdown-previews (serverstate-previews st) (map-keys (serverstate-previews st)))))
+         0))
+      ((JobReg jid wpid)
+       (let ((aj (map-get (serverstate-jobs st) jid)))
+         (if (null aj)
+           (coord-loop st)
+           (let* ((_c (if (activejob-cancelled aj) (send wpid (WaitCancel)) nil))
+                  (aj1 (make-activejob jid (activejob-rid-key aj) (activejob-rid-json aj)
+                                       (activejob-batch-id aj) wpid (activejob-child-pid aj)
+                                       (activejob-cancelled aj))))
+             (coord-loop (set-jobs st (put (serverstate-jobs st) jid aj1) (serverstate-rid-to-jid st)))))))
+      ((JobChildPid jid pid-str)
+       (let ((aj (map-get (serverstate-jobs st) jid)))
+         (if (null aj)
+           (coord-loop st)
+           (let* ((_k (if (and (activejob-cancelled aj) (digits-only-p pid-str))
+                        (sys-exec (list "/bin/kill" "-TERM" pid-str) "")
+                        (vec 0 "" "")))
+                  (aj1 (make-activejob jid (activejob-rid-key aj) (activejob-rid-json aj)
+                                       (activejob-batch-id aj) (activejob-wpid aj) pid-str
+                                       (activejob-cancelled aj))))
+             (coord-loop (set-jobs st (put (serverstate-jobs st) jid aj1) (serverstate-rid-to-jid st)))))))
+      ((JobProgress tok-json count)
+       (let ((_w (write-stdout (cat "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progressToken\":"
+                                    tok-json ",\"progress\":" (str count) ",\"message\":\"bob is running\"}}\n"))))
+         (coord-loop st)))
+      ((JobReply jid content-json is-err)
+       (coord-loop (finish-job-reply st jid content-json is-err)))
+      ((JobCancelled jid)
+       (coord-loop (finish-job-cancelled st jid)))
+      ((SpecPut key val)
+       (coord-loop (set-spec-cache st (put (serverstate-spec-cache st) key val))))
+      ((GrammarPut key val)
+       (coord-loop (set-grammar-cache st (put (serverstate-grammar-cache st) key val))))
+      ((CkptDone jid key entry content-json is-err)
+       (let ((st1 (if (null entry)
+                    st
+                    (set-ckpts st (put (serverstate-checkpoints st) key entry)))))
+         (coord-loop (finish-job-reply st1 jid content-json is-err))))
+      ((CheckDone jid ok payload cwd label path-arg auto-rb)
+       (let ((out-payload
+               (if (and (not ok) auto-rb)
+                 (match (restore-ckpt-entry (serverstate-cfg st) (serverstate-checkpoints st) cwd label path-arg)
+                   ((res/Err _) payload)
+                   ((res/Ok ropt)
+                    (if (null ropt)
+                      (match payload
+                        ((JObj fs)
+                         (JObj (append fs (list
+                                            (cons "rolled_back" (JBool nil))
+                                            (cons "rollback_note" (JStr (cat "no checkpoint for label '" label "'")))))))
+                        (_ payload))
+                      (let ((e (car ropt))
+                            (rp (cdr ropt)))
+                        (match payload
+                          ((JObj fs)
+                           (JObj (append fs (list
+                                              (cons "rolled_back" (JBool t))
+                                              (cons "restored_label" (JStr label))
+                                              (cons "restored_sha256" (JStr (ckptentry-sha256 e)))
+                                              (cons "restored_path" (if (null rp) (JNull) (JStr rp)))))))
+                          (_ payload))))))
+                 payload)))
+         (coord-loop (finish-job-reply st jid (text-content-json (j-dump out-payload)) (not ok))))))))
+
+(def stdin-reader-loop ((coord (pid CoordMsg))) -> i64 (!io !actors)
+  (let ((ln (read-line)))
+    (if (null ln)
+      (let ((_ (send coord (StdinEof)))) 0)
+      (let ((_ (send coord (StdinLine ln)))) (stdin-reader-loop coord)))))
+
+;; ============================================================================
+;; 11. CLI Entrypoint
+;; ============================================================================
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let ((argv (sys-argv)))
+    (cond
+      ((and (fx> (len argv) 1) (equal (nth 1 argv) "--version"))
+       (let ((_ (write-stdout (cat (server-version) "\n")))) 0))
+      ((and (fx> (len argv) 1) (or (equal (nth 1 argv) "-h") (equal (nth 1 argv) "--help")))
+       (let ((_ (write-stdout (cat (usage-doc) "\n")))) 0))
+      (t
+       (let* ((cfg (load-config))
+              (bob-opt (find-bob cfg))
+              (bob-desc (if (null bob-opt) "NOT FOUND (None)" (cat bob-opt " (native)")))
+              (_l (mcp-log (cat "bob is " bob-desc "; working directory " (default-dir cfg))))
+              (me (self))
+              (st (make-serverstate cfg me 1 (make-map) (make-map) (make-map) (make-map) (make-map) (make-map) (make-map)))
+              (_r (spawn stdin-reader-loop (list me))))
+         (coord-loop st))))))

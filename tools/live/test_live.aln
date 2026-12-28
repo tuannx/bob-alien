@@ -1,0 +1,479 @@
+;;; test_live.aln -- Pure-Alien test suite for build/bob-live.
+;;; Ports all 6 tests from tools/live/test_live.py plus HTTP, security-header,
+;;; SSE streaming, live-reload, and stdin-EOF lifecycle checks. Zero Python calls.
+;;; Run: alien-run --lib-dir src --lib-dir $ALIEN_LIB tools/live/test_live.aln
+
+(import base64 :as b64)
+(import bob_base :as bb)
+(import crypto_hash :as ch)
+(import deflate :as defl)
+(import json :as json)
+(import result :as res)
+(import sh :as sh)
+
+(def- (jraw a b) ((v a)) -> b
+  (get (map 0 v) 0))
+
+(def- (jhas a) ((obj a) (k str)) -> bool
+  (and (mapp obj) (not (null (get (jraw obj) k)))))
+
+(def- (jget a b) ((obj a) (k str)) -> b
+  (jraw (get (jraw obj) k)))
+
+(def- (jval->i64 a) ((v a)) -> i64
+  (cond
+    ((fixnump v) (jraw v))
+    ((f64p v) (bb/safe-f64->i64 (jraw v)))
+    (t 0)))
+
+(def- write-stdout ((s str)) -> i64 !io
+  (sys-fd-write-bytes 1 s 0 (len s)))
+
+(def- bin-live () -> str (!exec !fs-ro)
+  (let ((e (sh/getenv-or "BOB_LIVE" "")))
+    (if (fx> (len e) 0) e (sh/abs-path "build/bob-live"))))
+
+(def- bin-bob () -> str (!exec !fs-ro)
+  (let ((e (sh/getenv-or "BOB" "")))
+    (cond
+      ((fx> (len e) 0) (sh/abs-path e))
+      ((sh/file-p "build/bob-alien") (sh/abs-path "build/bob-alien"))
+      (t "bob"))))
+
+(def- make-tmp () -> str (!exec !fs-ro !fs-rw !io)
+  (let* ((dir (cat "/tmp/p2c_tools_live_" (sh/rand-hex 4)))
+         (_ (sh/mkdir-p dir)))
+    dir))
+
+(def- try-write-raw ((path str) (data str)) -> bool (!fs !try)
+  (let ((tr (xa-try (lambda () -> bool (bytes-write-file data path 420)))))
+    (and (eq (at tr 0) 'ok) (at tr 1))))
+
+(def- try-read-raw ((path str)) -> (? str) (!fs-ro !try)
+  (let ((tr (xa-try (lambda () -> str (read-file path)))))
+    (if (eq (at tr 0) 'ok) (at tr 1) nil)))
+
+(def- count-substr ((s str) (pat str) (pos i64) (acc i64)) -> i64
+  (let ((idx (bb/str-find-from s pat pos)))
+    (if (fx< idx 0)
+      acc
+      (count-substr s pat (fx+ idx (len pat)) (fx+ acc 1)))))
+
+(def- extract-between ((s str) (open-s str) (close-s str)) -> (? str)
+  (let ((a (bb/str-find s open-s)))
+    (if (fx< a 0)
+      nil
+      (let* ((st (fx+ a (len open-s)))
+             (b (bb/str-find-from s close-s st)))
+        (if (fx< b 0) nil (sub s st b))))))
+
+(def- saved-json ((page str)) -> (? (map str str))
+  (if-some (raw (extract-between page "<script type=\"application/json\" id=\"saved\">" "</script>"))
+    (let ((pr (json/parse raw)))
+      (if (car pr) (jraw (cdr pr)) nil))
+    nil))
+
+(def- push-u32-le ((sb !strbuf) (v i64)) -> !strbuf
+  (let* (((s1 !strbuf) (strbuf-push-byte! sb (fxand v 255)))
+         ((s2 !strbuf) (strbuf-push-byte! s1 (fxand (fxshr v 8) 255)))
+         ((s3 !strbuf) (strbuf-push-byte! s2 (fxand (fxshr v 16) 255))))
+    (strbuf-push-byte! s3 (fxand (fxshr v 24) 255))))
+
+(def- make-glb-bytes ((doc-json str)) -> str
+  (let* ((pad (fxand (fx- 4 (fxand (len doc-json) 3)) 3))
+         (jlen (fx+ (len doc-json) pad))
+         ((s0 !strbuf) (strbuf-new (fx+ 20 jlen)))
+         ((s1 !strbuf) (strbuf-push-str! s0 "glTF"))
+         ((s2 !strbuf) (push-u32-le s1 2))
+         ((s3 !strbuf) (push-u32-le s2 (fx+ 20 jlen)))
+         ((s4 !strbuf) (push-u32-le s3 jlen))
+         ((s5 !strbuf) (strbuf-push-str! s4 "JSON"))
+         ((s6 !strbuf) (strbuf-push-str! s5 doc-json)))
+    (strbuf-to-str (push-spaces s6 pad))))
+
+(def- push-spaces ((sb !strbuf) (cnt i64)) -> !strbuf
+  (if (fx<= cnt 0) sb (push-spaces (strbuf-push-byte! sb 32) (fx- cnt 1))))
+
+(def- make-5k-model ((sb !strbuf) (i i64)) -> str
+  (if (fx>= i 5000)
+    (strbuf-to-str sb)
+    (let ((b (cond
+               ((fx= i 0) 103)
+               ((fx= i 1) 108)
+               ((fx= i 2) 84)
+               ((fx= i 3) 70)
+               (t (fxand (fx+ (fx* i 73) 19) 255)))))
+      (make-5k-model (strbuf-push-byte! sb b) (fx+ i 1)))))
+
+(def- check-case ((counts (pair i64 i64)) (label str) (ok bool)) -> (pair i64 i64) !io
+  (if ok
+    (let ((_ (write-stdout (cat "ok   " label "\n"))))
+      (cons (fx+ (car counts) 1) (cdr counts)))
+    (let ((_ (write-stdout (cat "FAIL " label "\n"))))
+      (cons (car counts) (fx+ (cdr counts) 1)))))
+
+(def- write-mock-bob ((path str) (model-src str) (pic-src str) (json-out str)) -> bool (!fs !exec !try)
+  (let* ((sh-txt (cat "#!/bin/sh\n"
+                      "out=\"\"; ren=\"\"; cat >/dev/null\n"
+                      "while [ $# -gt 0 ]; do\n"
+                      "  case \"$1\" in\n"
+                      "    --out) out=\"$2\"; shift 2 ;;\n"
+                      "    --render) ren=\"$2\"; shift 2 ;;\n"
+                      "    *) shift ;;\n"
+                      "  esac\n"
+                      "done\n"
+                      "[ -n \"$out\" ] && cp '" model-src "' \"$out\"\n"
+                      "[ -n \"$ren\" ] && cp '" pic-src "' \"$ren\"\n"
+                      "printf '%s\\n' '" json-out "'\n"))
+         (ok (try-write-raw path sh-txt))
+         (_c (sys-exec (list "/bin/chmod" "755" path) "")))
+    ok))
+
+;; 1. model and picture come back whole (5000-byte binary model + PNG bytes + state).
+(def- test-model-and-picture ((live-bin str) (dir str) (c (pair i64 i64))) -> (pair i64 i64) (!io !exec !fs !fs-ro !try)
+  (let* ((mbin (make-5k-model (strbuf-new 5000) 0))
+         (pbin (cat (strbuf-to-str (strbuf-push-byte! (strbuf-new 16) 137)) "PNG picture"))
+         (msrc (sh/path-join dir "m5k.bin"))
+         (psrc (sh/path-join dir "pic.bin"))
+         (mock (sh/path-join dir "mock_bob1"))
+         (pipe (sh/path-join dir "chair.pipe"))
+         (outp (sh/path-join dir "chair.html"))
+         (_w1 (try-write-raw msrc mbin))
+         (_w2 (try-write-raw psrc pbin))
+         (_w3 (write-mock-bob mock msrc psrc "{\"ok\":true,\"parts\":{\"seat\":{\"faces\":6}}}"))
+         (_w4 (try-write-raw pipe "seat = box(1)\n"))
+         (r (sh/exec-env (list (cons "BOB" mock)) (list live-bin pipe "--page" outp "--cwd" dir) nil))
+         (page (if-some (d (try-read-raw outp)) d ""))
+         (sv (saved-json page))
+         (ok (if (and (fx= (at r 0) 0) (not (null sv)))
+               (let* ((mb64 (jget sv "model"))
+                      (mdec (match (b64/base64-decode mb64)
+                              ((res/Ok gz) (match (defl/gzip-decompress gz)
+                                             ((res/Ok raw) raw)
+                                             ((res/Err _) "")))
+                              ((res/Err _) "")))
+                      (puri (jget sv "picture"))
+                      (pfx "data:image/png;base64,")
+                      (pdec (if (bb/str-starts-with puri pfx)
+                              (match (b64/base64-decode (sub puri (len pfx) (len puri)))
+                                ((res/Ok raw) raw)
+                                ((res/Err _) ""))
+                              ""))
+                      (st (jget sv "state"))
+                      (parts (if (jhas st "parts") (jget st "parts") (map)))
+                      (seat (if (jhas parts "seat") (jget parts "seat") (map))))
+                 (and (equal mdec mbin)
+                      (equal pdec pbin)
+                      (equal (jget st "name") "chair")
+                      (equal (jget st "status") "ok")
+                      (json/json-null-p (get (jraw st) "error"))
+                      (fx= (jval->i64 (get (jraw seat) "faces")) 6)))
+               nil)))
+    (check-case c "test_model_and_picture_come_back_whole" ok)))
+
+;; 2. name cannot end the <script type="application/json" id="saved"> block.
+(def- test-name-escape ((live-bin str) (dir str) (c (pair i64 i64))) -> (pair i64 i64) (!io !exec !fs !fs-ro !try)
+  (let* ((tpl (if-some (d (try-read-raw "tools/live/bob-live.html")) d ""))
+         (msrc (sh/path-join dir "m_esc.bin"))
+         (psrc (sh/path-join dir "p_esc.bin"))
+         (mock (sh/path-join dir "mock_bob_esc"))
+         (evil "a<script>alert(1)<script><!--")
+         (pipe (sh/path-join dir (cat evil ".pipe")))
+         (outp (sh/path-join dir "esc.html"))
+         (_w1 (try-write-raw msrc "m"))
+         (_w2 (try-write-raw psrc ""))
+         (_w3 (write-mock-bob mock msrc psrc "{\"ok\":true,\"parts\":{}}"))
+         (_w4 (try-write-raw pipe "x = box(1)\n"))
+         (r (sh/exec-env (list (cons "BOB" mock)) (list live-bin pipe "--page" outp "--no-picture" "--cwd" dir) nil))
+         (page (if-some (d (try-read-raw outp)) d ""))
+         (sv (saved-json page))
+         (ok (and (fx= (at r 0) 0)
+                  (not (null sv))
+                  (equal (jget (jget sv "state") "name") evil)
+                  (not (bb/str-has page "<script>alert(1)"))
+                  (fx= (count-substr page "</script>" 0 0) (fx+ (count-substr tpl "</script>" 0 0) 1)))))
+    (check-case c "test_a_name_cannot_end_the_data" ok)))
+
+;; 3. CSP allows only the page's own inline script and style hashes, no connect-src.
+(def- test-csp-policy ((dir str) (c (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !try)
+  (let* ((page (if-some (d (try-read-raw (sh/path-join dir "chair.html"))) d ""))
+         (tpl (if-some (d (try-read-raw "tools/live/bob-live.html")) d ""))
+         (csp
+           (if-some
+             (p (extract-between page "Content-Security-Policy\" content=\"" "\""))
+             p
+             ""))
+         (sc (if-some (s (extract-between tpl "<script>" "</script>")) s ""))
+         (st (if-some (s (extract-between tpl "<style>" "</style>")) s ""))
+         (sc-h (cat "'sha256-" (b64/base64-encode (ch/digest sc)) "'"))
+         (st-h (cat "'sha256-" (b64/base64-encode (ch/digest st)) "'"))
+         (ok (and (fx> (len csp) 0)
+                  (bb/str-has csp "default-src 'none'")
+                  (not (bb/str-has csp "connect-src"))
+                  (bb/str-has csp sc-h)
+                  (bb/str-has csp st-h))))
+    (check-case c "test_policy_allows_only_the_pages_own_script" ok)))
+
+;; 4. camera aspect controls rendered PNG size (1.25 -> 1100x880; broken/missing -> 1.5 -> 1100x733).
+(def- check-aspect-case ((live-bin str) (dir str) (tag str) (glb-bytes str) (want-dim str)) -> bool (!exec !fs !fs-ro !try)
+  (let* ((msrc (sh/path-join dir (cat "asp_" tag ".glb")))
+         (logf (sh/path-join dir (cat "asp_" tag ".log")))
+         (mock (sh/path-join dir (cat "mock_asp_" tag)))
+         (pipe (sh/path-join dir (cat "asp_" tag ".pipe")))
+         (outp (sh/path-join dir (cat "asp_" tag ".html")))
+         (sh-txt (cat "#!/bin/sh\n"
+                      "cat >/dev/null\n"
+                      "printf '%s\\n' \"$*\" >> '" logf "'\n"
+                      "out=\"\"; ren=\"\"\n"
+                      "while [ $# -gt 0 ]; do\n"
+                      "  case \"$1\" in\n"
+                      "    --out) out=\"$2\"; shift 2 ;;\n"
+                      "    --render) ren=\"$2\"; shift 2 ;;\n"
+                      "    *) shift ;;\n"
+                      "  esac\n"
+                      "done\n"
+                      "[ -n \"$out\" ] && cp '" msrc "' \"$out\"\n"
+                      "[ -n \"$ren\" ] && printf '\\211PNG' > \"$ren\"\n"
+                      "printf '{\"ok\":true,\"parts\":{}}\\n'\n"))
+         (_w1 (try-write-raw msrc glb-bytes))
+         (_w2 (try-write-raw mock sh-txt))
+         (_c (sys-exec (list "/bin/chmod" "755" mock) ""))
+         (_w3 (try-write-raw pipe "a = box(1)\n"))
+         (r (sh/exec-env (list (cons "BOB" mock)) (list live-bin pipe "--page" outp "--cwd" dir) nil))
+         (logged (if-some (d (try-read-raw logf)) d "")))
+    (and (fx= (at r 0) 0) (bb/str-has logged want-dim))))
+
+(def- test-camera-aspect ((live-bin str) (dir str) (c (pair i64 i64))) -> (pair i64 i64) (!io !exec !fs !fs-ro !try)
+  (let ((ok (and (check-aspect-case live-bin dir "125"
+                   (make-glb-bytes "{\"cameras\":[{\"perspective\":{\"aspectRatio\":1.25}}]}")
+                   "1100x880")
+                 (check-aspect-case live-bin dir "empty" "" "1100x733")
+                 (check-aspect-case live-bin dir "junk" "not a glb at all, but long enough" "1100x733")
+                 (check-aspect-case live-bin dir "nocam" (make-glb-bytes "{}") "1100x733")
+                 (check-aspect-case live-bin dir "emptycam" (make-glb-bytes "{\"cameras\":[]}") "1100x733"))))
+    (check-case c "test_camera_aspect" ok)))
+
+;; 5. SIGTERM during --out or --render stops bob and leaves no page (pure POSIX sh mock).
+(def- wait-file-nonempty ((path str) (tries i64)) -> str (!exec !fs-ro !try)
+  (if (fx<= tries 0)
+    ""
+    (let ((d (if-some (s (try-read-raw path)) (bb/str-trim s) "")))
+      (if (fx> (len d) 0)
+        d
+        (let ((_s (sys-exec (list "/bin/sleep" "0.02") "")))
+          (wait-file-nonempty path (fx- tries 1)))))))
+
+(def- wait-pid-dead ((pid-s str) (tries i64)) -> bool !exec
+  (cond
+    ((fx<= tries 0) nil)
+    ((not (fx= (car (sys-exec (list "/bin/kill" "-0" pid-s) "")) 0)) t)
+    (t (let ((_s (sys-exec (list "/bin/sleep" "0.05") "")))
+         (wait-pid-dead pid-s (fx- tries 1))))))
+
+(def- check-signal-flag ((live-bin str) (dir str) (tag str) (slow-flag str)) -> bool (!exec !fs !fs-ro !try)
+  (let* ((sub (sh/path-join dir (cat "sig_" tag)))
+         (_m (sh/mkdir-p sub))
+         (pipe (sh/path-join sub "mug.pipe"))
+         (outp (sh/path-join sub "mug.html"))
+         (mock (sh/path-join sub "bob_slow"))
+         (cpid-f (sh/path-join sub "child.pid"))
+         (lpid-f (sh/path-join sub "live.pid"))
+         (err-f (sh/path-join sub "live.err"))
+         (rc-f (sh/path-join sub "live.rc"))
+         (sh-mock (cat "#!/bin/sh\n"
+                       "cat >/dev/null\n"
+                       "out=\"\"; slow=0\n"
+                       "while [ $# -gt 0 ]; do\n"
+                       "  if [ \"$1\" = \"" slow-flag "\" ]; then slow=1; fi\n"
+                       "  if [ \"$1\" = \"--out\" ]; then out=\"$2\"; shift 2; continue; fi\n"
+                       "  shift\n"
+                       "done\n"
+                       "if [ \"$slow\" = \"1\" ]; then\n"
+                       "  printf '%d' \"$$\" > '" cpid-f "'\n"
+                       "  exec sleep 60\n"
+                       "fi\n"
+                       "[ -n \"$out\" ] && printf 'glTF' > \"$out\"\n"
+                       "printf '{\"ok\":true}\\n'\n"))
+         (_w1 (try-write-raw pipe "mug = cyl(0.4, 1, z0=0)\n"))
+         (_w2 (try-write-raw mock sh-mock))
+         (_c (sys-exec (list "/bin/chmod" "755" mock) ""))
+         (runner (cat "BOB='" mock "' '" live-bin "' '" pipe "' --page '" outp "' --cwd '" sub "' >/dev/null 2>'" err-f "' & lp=$!; printf '%d' \"$lp\" > '" lpid-f "'; wait \"$lp\"; printf '%d' \"$?\" > '" rc-f "'"))
+         (_bg (proc-spawn (list "/bin/sh" "-c" runner)))
+         (cpid (wait-file-nonempty cpid-f 300))
+         (lpid (wait-file-nonempty lpid-f 100))
+         (_k (if (fx> (len lpid) 0) (sys-exec (list "/bin/kill" "-TERM" lpid) "") (vec 0 "" "")))
+         (rc-s (wait-file-nonempty rc-f 200))
+         (err (if-some (d (try-read-raw err-f)) d ""))
+         (cdead (if (fx> (len cpid) 0) (wait-pid-dead cpid 100) nil))
+         (_kc (if (and (not cdead) (fx> (len cpid) 0)) (sys-exec (list "/bin/kill" "-KILL" cpid) "") (vec 0 "" ""))))
+    (and (fx> (len cpid) 0)
+         (equal rc-s "1")
+         (bb/str-has err "no page was written")
+         (not (sh/exists-p outp))
+         cdead)))
+
+(def- test-signal-stops ((live-bin str) (dir str) (c (pair i64 i64))) -> (pair i64 i64) (!io !exec !fs !fs-ro !try)
+  (let ((ok (and (check-signal-flag live-bin dir "out" "--out")
+                 (check-signal-flag live-bin dir "render" "--render"))))
+    (check-case c "test_a_signal_stops_the_export (out + render)" ok)))
+
+;; 6. CLI --page command with real build/bob-alien.
+(def- test-command ((live-bin str) (bob str) (dir str) (c (pair i64 i64))) -> (pair i64 i64) (!io !exec !fs !fs-ro !try)
+  (let* ((sub (sh/path-join dir "cmd"))
+         (_m (sh/mkdir-p sub))
+         (pipe (sh/path-join sub "mug.pipe"))
+         (outp (sh/path-join sub "mug.html"))
+         (_w1 (try-write-raw pipe "mug = cyl(0.4, 1, z0=0) | nosuchop(1)\n"))
+         (bad (sh/exec-env (list (cons "BOB" bob)) (list live-bin pipe "--page" outp "--cwd" sub) nil))
+         (ok-bad (and (fx= (at bad 0) 1) (bb/str-has (at bad 2) "line 1") (not (sh/exists-p outp))))
+         (_w2 (try-write-raw pipe "mug = cyl(0.4, 1, z0=0)  # secret note\n"))
+         (good (sh/exec-env (list (cons "BOB" bob)) (list live-bin pipe "--page" outp "--cwd" sub "--json" "--no-picture") nil))
+         (gpr (json/parse (at good 1)))
+         (gdoc (if (car gpr) (jraw (cdr gpr)) (map)))
+         (page1 (if-some (d (try-read-raw outp)) d ""))
+         (sv1 (saved-json page1))
+         (m1 (if (not (null sv1))
+               (match (b64/base64-decode (jget sv1 "model"))
+                 ((res/Ok gz) (match (defl/gzip-decompress gz)
+                                ((res/Ok raw) raw)
+                                ((res/Err _) "")))
+                 ((res/Err _) ""))
+               ""))
+         (ok-np (and (fx= (at good 0) 0)
+                     (car gpr)
+                     (equal (jget gdoc "page") outp)
+                     (fx= (jval->i64 (get (jraw gdoc) "bytes")) (sh/file-size outp))
+                     (not (bb/str-has page1 "secret note"))
+                     (not (null sv1))
+                     (json/json-null-p (get (jraw sv1) "picture"))
+                     (bb/str-starts-with m1 "glTF")))
+         (good2 (sh/exec-env (list (cons "BOB" bob)) (list live-bin pipe "--page" outp "--cwd" sub) nil))
+         (page2 (if-some (d (try-read-raw outp)) d ""))
+         (sv2 (saved-json page2))
+         (ok-pic (and (fx= (at good2 0) 0)
+                      (not (null sv2))
+                      (bb/str-starts-with (jget sv2 "picture") "data:image/png;base64,iVBOR"))))
+    (check-case c "test_command" (and ok-bad ok-np ok-pic))))
+
+;; 7+8. HTTP server, 5 security headers, 421/403/404, SSE stream, live update, stdin EOF clean exit.
+(def- curl-code-hdr-body ((dir str) (tag str) (args (list (? str)))) -> (tuple i64 str str) (!exec !fs-ro !try)
+  (let* ((hf (sh/path-join dir (cat "hdr_" tag ".txt")))
+         (bf (sh/path-join dir (cat "body_" tag ".txt")))
+         ((base (list (? str))) (list "curl" "-sS" "--max-time" "5" "-D" hf "-o" bf "-w" "%{http_code}"))
+         (r (sh/exec-cmd (append base args) nil))
+         (code-s (bb/str-trim (at r 1)))
+         (code (match (bb/parse-i64 code-s) ((bb/Some v) v) (bb/None 0)))
+         (hdr (if-some (d (try-read-raw hf)) (bb/str-lower d) ""))
+         (body (if-some (d (try-read-raw bf)) d "")))
+    (vec code hdr body)))
+
+(def- wait-substr-file ((path str) (needle str) (tries i64)) -> bool (!exec !fs-ro !try)
+  (if (fx<= tries 0)
+    nil
+    (let ((d (if-some (s (try-read-raw path)) s "")))
+      (if (bb/str-has d needle)
+        t
+        (let ((_s (sys-exec (list "/bin/sleep" "0.05") "")))
+          (wait-substr-file path needle (fx- tries 1)))))))
+
+(def- wait-state-ready ((sdir str) (base-url str) (tries i64)) -> bool (!exec !fs-ro !try)
+  (if (fx<= tries 0)
+    nil
+    (let ((g (curl-code-hdr-body sdir "poll" (list (cat base-url "/state")))))
+      (if (and (fx= (at g 0) 200) (bb/str-has (at g 2) "VERIFIED_WATERTIGHT"))
+        t
+        (let ((_s (sys-exec (list "/bin/sleep" "0.05") "")))
+          (wait-state-ready sdir base-url (fx- tries 1)))))))
+
+(def- test-http-sse-eof ((live-bin str) (bob str) (dir str) (c (pair i64 i64))) -> (pair i64 i64) (!io !exec !fs !fs-ro !try)
+  (let* ((sdir (sh/path-join dir "srv"))
+         (_m (sh/mkdir-p sdir))
+         (pipe (sh/path-join sdir "live.pipe"))
+         (inf (sh/path-join sdir "stdin.log"))
+         (tpf (sh/path-join sdir "tail.pid"))
+         (lpidf (sh/path-join sdir "live.pid"))
+         (ssef (sh/path-join sdir "sse.log"))
+         (cpidf (sh/path-join sdir "curl.pid"))
+         (rcf (sh/path-join sdir "live.rc"))
+         (_w1 (try-write-raw pipe "mug = cyl(0.4, 1, z0=0)\n"))
+         (_w2 (try-write-raw inf ""))
+         (cmd (cat "(tail -n +1 -f -s 0.01 '" inf "' & echo $! > '" tpf "'; wait \"$!\") | "
+                   "BOB='" bob "' BROWSER=true '" live-bin "' '" pipe "' --json --stdin --cwd '" sdir "' 2>/dev/null; "
+                   "printf '%d' \"$?\" > '" rcf "'"))
+         (srv-wrap (cat "echo $$ > '" lpidf "'; " cmd))
+         (ph (proc-spawn (list "/bin/sh" "-c" srv-wrap)))
+         (line (proc-read-line ph))
+         (jline (if (null line) "" line))
+         (pr (json/parse jline))
+         (url (if (and (car pr) (jhas (cdr pr) "url")) (jget (cdr pr) "url") ""))
+         (base-url (if (bb/str-ends-with url "/") (sub url 0 (fx- (len url) 1)) url))
+         ;; Wait for initial background build to reach ok/VERIFIED_WATERTIGHT before HTTP checks.
+         (wait-ok (wait-state-ready sdir base-url 60))
+         ;; HTTP + security headers
+         (g-root (curl-code-hdr-body sdir "root" (list (cat base-url "/"))))
+         (hdr0 (at g-root 1))
+         (ok-http
+           (and wait-ok
+                (fx= (at g-root 0) 200)
+                (bb/str-has (at g-root 2) "<title>Bob")
+                (bb/str-has hdr0 "cache-control: no-store")
+                (bb/str-has hdr0 "x-content-type-options: nosniff")
+                (bb/str-has hdr0 "referrer-policy: no-referrer")
+                (bb/str-has hdr0 "cross-origin-resource-policy: same-origin")
+                (bb/str-has hdr0 "content-security-policy: default-src 'none'")))
+         (g-st (curl-code-hdr-body sdir "state" (list (cat base-url "/state"))))
+         (ok-st (and (fx= (at g-st 0) 200)
+                     (bb/str-has (at g-st 2) "\"status\":\"ok\"")
+                     (bb/str-has (at g-st 2) "VERIFIED_WATERTIGHT")))
+         (g-glb (curl-code-hdr-body sdir "glb" (list (cat base-url "/model.glb"))))
+         (ok-glb (and (fx= (at g-glb 0) 200)
+                      (bb/str-has (at g-glb 1) "model/gltf-binary")
+                      (bb/str-starts-with (at g-glb 2) "glTF")))
+         (g-404 (curl-code-hdr-body sdir "404" (list (cat base-url "/nope"))))
+         (g-421 (curl-code-hdr-body sdir "421" (list "-H" "Host: evil.example:1234" (cat base-url "/"))))
+         (g-403a (curl-code-hdr-body sdir "403a" (list "-H" "Origin: http://evil.example" (cat base-url "/state"))))
+         (g-403b (curl-code-hdr-body sdir "403b" (list "-X" "POST" "-d" "{}" (cat base-url "/render"))))
+         (ok-codes (and (fx= (at g-404 0) 404)
+                        (fx= (at g-421 0) 421)
+                        (fx= (at g-403a 0) 403)
+                        (fx= (at g-403b 0) 403)))
+         ;; SSE stream + live update (VERIFIED_WATERTIGHT -> EMPTY_SCENE -> 2-part reload)
+         (sse-sh (cat "curl -sS -N --max-time 8 '" base-url "/events' > '" ssef "' 2>/dev/null & echo $! > '" cpidf "'"))
+         (_sse (sys-exec (list "/bin/sh" "-c" sse-sh) ""))
+         (ok-sse0 (wait-substr-file ssef "VERIFIED_WATERTIGHT" 80))
+         (ok-retry (wait-substr-file ssef "retry: 1000" 20))
+         (_u1 (try-write-raw pipe "# empty scene\n"))
+         (ok-sse1 (wait-substr-file ssef "EMPTY_SCENE" 100))
+         (_u2 (try-write-raw pipe "p1 = box(1)\np2 = box(1, at=(3,0,0))\n"))
+         (ok-sse2 (wait-substr-file ssef "\"p2\"" 100))
+         ;; Cleanup curl SSE client, then send EOF via killing tail feeder.
+         (cpid (if-some (s (try-read-raw cpidf)) (bb/str-trim s) ""))
+         (_kc (if (fx> (len cpid) 0) (sys-exec (list "/bin/kill" "-TERM" cpid) "") (vec 0 "" "")))
+         (tpid (if-some (s (try-read-raw tpf)) (bb/str-trim s) ""))
+         (_kt (if (fx> (len tpid) 0) (sys-exec (list "/bin/kill" "-TERM" tpid) "") (vec 0 "" "")))
+         (_pw (proc-wait ph))
+         (rc-s (wait-file-nonempty rcf 60))
+         (g-after (sh/exec-cmd (list "curl" "-sS" "--max-time" "1" (cat base-url "/state")) nil))
+         (ok-eof (and (equal rc-s "0") (not (fx= (at g-after 0) 0))))
+         (c1 (check-case c "test_http_and_security_headers" (and (fx> (len base-url) 0) ok-http ok-st ok-glb ok-codes))))
+    (check-case c1 "test_sse_live_update_and_stdin_eof" (and ok-sse0 ok-retry ok-sse1 ok-sse2 ok-eof))))
+
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
+  (let* ((live-bin (bin-live))
+         (bob (bin-bob))
+         (dir (make-tmp))
+         (c0 (cons 0 0))
+         (c1 (test-model-and-picture live-bin dir c0))
+         (c2 (test-name-escape live-bin dir c1))
+         (c3 (test-csp-policy dir c2))
+         (c4 (test-camera-aspect live-bin dir c3))
+         (c5 (test-signal-stops live-bin dir c4))
+         (c6 (test-command live-bin bob dir c5))
+         (c7 (test-http-sse-eof live-bin bob dir c6))
+         (_ (sh/rm-rf dir))
+         (pass (car c7))
+         (fail (cdr c7))
+         (_p (write-stdout (cat "test_live: " (number-to-string pass) "/"
+                                (number-to-string (fx+ pass fail)) " passed, "
+                                (number-to-string fail) " failed\n"))))
+    (if (fx= fail 0) 0 1)))

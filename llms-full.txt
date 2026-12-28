@@ -1,0 +1,102 @@
+# bob-alien — Full Agent Context Manifest (`llms-full.txt`)
+
+Single-fetch machine-readable reference for AI agents onboarding developers onto `/home/antigravity/bob-alien`. Concise index: [`llms.txt`](llms.txt). Human + headless-agent home page: [`index.html`](index.html). Contract: [`AGENTS.md`](AGENTS.md).
+
+## 1. Identity, CLI & v8 Agentic DX Contract
+
+- **Project:** `bob-alien` — pure native Alien (`.aln`) rewrite of `https://github.com/Bndrwe/bob` (`v1.3.1`, commit `3cf0390`).
+- **Workspace:** `/home/antigravity/bob-alien` (local git repo; no remote attached yet).
+- **Upstream references (read-only):** `/home/antigravity/ref/bin/bob-v1.3` (`1,253,449 B`), `/home/antigravity/ref/bin/bob-v1.3.1` (`1,273,785 B`), `/home/antigravity/ref/bob`, `/home/antigravity/ref/bob-v131`.
+- **Alien toolchains:**
+  - Unified release build compiler: `/home/antigravity/.alien/v0.1.1/alien` (`alien v0.1.1`, `Makefile` default `ALIEN_HOME`, builds all `14` static zero-dep `build/bob-*` binaries incl. `build/bob-alien-fbx`).
+  - Side-by-side CI static warning gate: `/home/antigravity/.alien/main-8096f327/alien` (`--check-only --strict-types --warn=all`).
+- **CLI contract (`./build/bob-alien help`):**
+  - `bob eval [--json|--full] [--strict|--no-strict] [--strict-rollback] [--step-mode auto|analytic|faceted] [--out f.TYPE]... [--draw f.svg] [--format TYPE] [--render f.png|.gif|.y4m] [--fast] [--preview] [--scene] [--spp N] [--size WxH] [--frames N] [--fps F] [--set name=value]... [script|-]`
+  - `bob grammar` (alias `bob spec --gbnf`): deterministic llama.cpp GBNF grammar (`5,325 B`, `58` rules, `0` undefined, `0` unreachable).
+  - `bob spec [topic]` (`13/13` byte-exact vs `bob-v1.3.1`) · `bob spec --json [topic]` (structured lookup, incl. explicit `core`).
+  - `bob check <file|->` (alias `bob lint`): `--json --assert-watertight --min-clearance <mm> --perturb-eps <f> --strict-rollback`. Deterministic `verdict` precedence: `SYNTAX_ERROR > RUNTIME_ERROR > EMPTY_SCENE > NON_MANIFOLD > INTERFERENCE > FRAGILE_TOLERANCE > VERIFIED_WATERTIGHT`.
+  - `bob diff <a.bob> <b.bob> [--json]` (one side may be `-`): deterministic `{ok, changed, parts_added, parts_removed, parts_changed, totals, regressions}` (`WATERTIGHT_REGRESSION`, `PART_REMOVED`, `SHELL_COUNT_CHANGED`, `EMPTY_AFTER`).
+  - `--strict-rollback` (on `eval`/`render`/`check`): pre-validates eval, watertightness, `--assert-watertight`, `--min-clearance`, exports, and render before writing any `-o` file (leaves existing outputs untouched; exits `1` with `{"status":"ROLLED_BACK",...}`).
+  - `--step-mode auto|analytic|faceted` (default `faceted` for `test_step.py 6/6` compat): `analytic` lifts `PLANE`, `CYLINDRICAL_SURFACE`, `SPHERICAL_SURFACE`, `CONICAL_SURFACE` (`rel_err < 1e-4`, `0` dangling `#id` refs; torus & low-res curved meshes fall back to `PLANE`). Attaches `"step_brep":{planes,cylinders,spheres,cones,faceted_fallback,lifted_face_ratio,step_bytes}` under `--json`.
+  - `bob render --out f.png|.gif|.y4m [options] script` · `bob inspect [--json] FILE` · `bob convert IN OUT... [--from U] [--to U]` · `bob version` (`bob 1.3.1`).
+  - Formats: `glb|stl|obj|3mf|step|usdz|usda|ply|off|amf|dae|x3d|wrl|svg|png|gif|y4m` (+ `fbx` via `build/bob-alien-fbx`, `units() != "m"` wraps GLB roots in `"units"` metre scale node).
+- **MCP Server (`tools/mcp/bob_mcp.aln` → `build/bob-mcp`, static zero-dep Alien, `11` tools, `4,641` compact / `5,005` default schema chars, `0.37 ms` `--version`):**
+  - `spec` (+`json`/`gbnf`), `grammar`, `eval` (+`strict_rollback`/`assert_watertight`/`min_clearance`/`step_mode`), `check` (+`perturb_eps`/`auto_rollback`), `diff` (+`from_checkpoint`), `checkpoint`, `rollback`, `export_step_analytic`, `render` (+`strict_rollback`), `live_preview` (spawns `build/bob-live`), `inspect`.
+
+## 2. All 26 Source Modules (`55,682` LOC)
+
+| Layer | Module | LOC | Purity | Responsibility |
+|---|---|---:|---|---|
+| Kernel & Base | `src/bob_kernel.aln` | 412 | `--caps none`, formally verified, **IMMUTABLE** | 23 contracts, 2,365 VCs, 2,025 certs; SHA-256 `c0a99f8b5bfa4dc2828ef9bab52046916f3d72f78178c0435a38c72f496a484d` |
+| Kernel & Base | `src/bob_base.aln` | 522 | `--caps none` | Guarded `safe-f64->*` helpers (sole allowed raw `f64->int` site), string/vec utilities |
+| Kernel & Base | `src/bob_math.aln` | 598 | `--caps none` | Trig/Horner, direct ZYX `mat-euler-deg`, vectors, matrices, noise, splines |
+| Lang & CLI | `src/bob_lang_lex.aln` | 245 | `--caps none` | Lexer + IEEE `inf` overflow detection (`1e999`) |
+| Lang & CLI | `src/bob_lang_parse.aln` | 544 | `--caps none` | Parser: ternary looser than `|`, slicing, `assert a == b` split, typo hints |
+| Lang & CLI | `src/bob_lang_mat.aln` | 313 | `--caps none` | Table-driven `PRESETS`/`LOOKS` material DSL |
+| Lang & CLI | `src/bob_lang_eval.aln` | 7,807 | `--caps none` | Evaluator, `NumCtx` scalar fast-path (`#307`), `analyze-scene-check`, `--perturb-eps`, `mesh-twice-p`, `near-pairs-warning`, `arg-col-res` |
+| Lang & CLI | `src/bob_spec_data.aln` | 190 | `--caps none` | Verbatim `spec.txt` (`13/13` byte-exact), `spec-gbnf` (`58` rules), `spec-json` |
+| Lang & CLI | `src/bob_cli.aln` | 2,454 | CLI (IO caps) | CLI dispatcher, `grammar`, `check`/`lint`, `diff`, `--strict-rollback` deferred flush, `--step-mode`, `fur()` rest/warning wiring |
+| Lang & CLI | `src/bob_main.aln` | 6 | Entry | Program entrypoint |
+| Geometry & CSG | `src/bob_mesh.aln` | 2,774 | `--caps none` | `Mesh` (`MeshRaw`/`MeshRev`), spatial-grid flat `ear-clip-face`, `mesh-translate`/`scale-xyz`, `even-mesh` |
+| Geometry & CSG | `src/bob_ops_prim.aln` | 1,039 | `--caps none` | Direct `make-cyl`/`make-cone`, orient-skipping `make-sphere`, precomputed `make-thread`, `extrude2d` |
+| Geometry & CSG | `src/bob_csg.aln` | 2,914 | `--caps none` | Boolean CSG, `raygrid-from-polys`, `HALF` lofts, `cut-cells`, `untangle`, `drop-dust` |
+| Geometry & CSG | `src/bob_csg_geom.aln` | 4,359 | `--caps none` | `raygrid-from-td`, flat unboxed `RayGrid`, `grid-query`, zero-cons `weld-faces-loop`, unboxed local helpers |
+| Modifiers, B-Rep & IO | `src/bob_ops_mod.aln` | 4,623 | `--caps none` | `bevel`, `offset`, convex `shell`, `deform`, `section`, scalarized `thicken` |
+| Modifiers, B-Rep & IO | `src/bob_ops_extra.aln` | 3,731 | `--caps none` | `decimate` (dead-endpoint skip, plane prefilter), `remesh`, `blend`, `flat-extrude`, `make-gear` |
+| Modifiers, B-Rep & IO | `src/bob_step_brep.aln` | 1,763 | `--caps none` | **New in v8:** Analytic B-Rep STEP AP214 lifter (`PLANE`/`CYLINDRICAL_SURFACE`/`SPHERICAL_SURFACE`/`CONICAL_SURFACE`, `rel_err < 1e-4`, `0` dangling `#id` refs) |
+| Modifiers, B-Rep & IO | `src/bob_export_core.aln` | 2,425 | `--caps none` | `export-step-ex`/`with-stats`, GLB `inst()` mesh sharing (`#295`), GLB metres root scale, `shade()` |
+| Modifiers, B-Rep & IO | `src/bob_files.aln` | 1,628 | `--caps none` | STL/OBJ/3MF/STEP/USDZ/USDA/PLY/OFF/AMF/DAE/X3D/WRL/SVG writers |
+| Modifiers, B-Rep & IO | `src/bob_read.aln` | 1,798 | `--caps none` | 3MF/GLB/OBJ/STL/PLY readers (INT61-safe `loaded-unique-name`) |
+| Modifiers, B-Rep & IO | `src/bob_codec.aln` | 1,500 | `--caps none` | PNG/GIF/HDR/ZIP/inflate codecs (pure HW CRC32/Adler32) |
+| Modifiers, B-Rep & IO | `src/bob_uv.aln` | 1,085 | `--caps none` | UV unwrap & texture sampling |
+| Modifiers, B-Rep & IO | `src/bob_rig.aln` | 1,766 | `--caps none` | Skeleton, IK/aim/reach, animations, flat `12-f64/bone` affine `bend` |
+| Render | `src/bob_render_bvh.aln` | 3,436 | `--caps none` | SAH BVH bit-bins, hair/strand BVH, `shadow-trans-hit`, Chiang-2016 strand eval, footprint AA |
+| Render | `src/bob_render.aln` | 5,994 | `--caps none` | 4-core `pmap-vec` PT, flat `stk[604..679]`, `rough-var` fast path, weather (`snow`/`rain`/`wind`/`wet`), `fur()` rest/frame/turns/bind, 21-tap DN |
+| Render | `src/bob_render_draw.aln` | 1,756 | `--caps none` | `--fast` / `render(fast=true)` 8× MSAA CPU rasterizer |
+
+## 3. Vitals Progression (`v1 -> v8-beyond-all`) {#vitals}
+
+| Snapshot | P1 (/25) | P2 (/20) | P3 (/20) | P4 (/15) | P5 (/10) | P6 (/10) | Total | ELF (`-O2`) | `tasks_32` | `examples` | `160_dn_on` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `v1-phase1-baseline` | 0.00 | 0.00 | 0.00 | 3.50 | 6.00 | 4.50 | **14.00** | 1.432 MB | — | — | — |
+| `v2-phase4-pre-upgrade` | 25.00 | 5.52 | 6.84 | 5.32 | 7.00 | 6.32 | **56.00** | 6.939 MB | 192.1 ms | 7,573.5 ms | 1,453.4 ms |
+| `v3-wave3b-pre-issues` | 25.00 | 14.99 | 15.04 | 12.50 | 10.00 | 6.41 | **83.94** | 8.024 MB | 181.7 ms | 6,861.2 ms | 413.5 ms |
+| `v4-issues-resolved` | 25.00 | 20.00 | 19.30 | 14.82 | 9.96 | 7.15 | **96.23** | 7.384 MB | 152.6 ms | 4,019.8 ms | 312.1 ms |
+| `v5-slo-100` (vs `v1.3`) | 25.00 | 20.00 | 19.85 | 15.00 | 10.00 | 8.65 | **98.50** | 6.65 MB | 129.4 ms | 3,832.4 ms | 270.9 ms |
+| `v6-v131-parity` | 25.00 | 20.00 | 20.00 | 14.97 | 8.42 | 7.52 | **95.91** | 7.628 MB | 140.0 ms | 3,537.5 ms | 262.7 ms |
+| `v7-origin-closed` | 25.00 | 20.00 | 18.89 | 14.84 | 8.42 | 6.86 | **94.01** | 8.19 MB | 122.6 ms | 3,346.1 ms | 377.8 ms |
+| `v7-final` | 25.00 | 20.00 | 19.05 | 14.42 | 8.42 | 6.84 | **93.73** | 8.211 MB | 125.6 ms | 3,631.7 ms | 336.0 ms |
+| **`v8-beyond-all`** | **25.00** | **20.00** | **18.90** | **14.39** | **8.03** | **6.50** | **92.82** | **9.015 MB** | **108.3 ms** | **2,982.1 ms** | **390.5 ms** |
+
+Key `v8-beyond-all` measurements (`2026-12-27T21:38:43Z`, `v0.1.1 -O2`, `vfork()` exact, `swaps=0`, `majflt=0`):
+- Speed: `bench_tasks_total_ms=108.3` (`1.584×` geomean vs ref `66.31 ms`), `examples_total_ms=2,982.1` (`1.684×` geomean vs ref `2,123.1 ms`), `mp_16x_eval_only_ms=18.213`, `mod_shell_nonconvex_ms=8.012`, `mod_decimate_8k_1k_ms=89.175` (`63.89 ms` paired in `perf_full_suite`), `render_studio_160x120_dn_off_user_ratio=1.822`, `render_studio_320x240_spp8_dn_on_ms=763.59`, `render_material_spheres_160x120_spp8_ms=216.913`.
+- Memory: `cold_start_ms=0.4619` (`0.407 ms` paired), `cold_start_rss_mb=4.400`, `bicycle=31.488`, `walk_cycle=48.192`, `rig_walk_cycle_glb=105.8`, `pond_real=109.616`, `tree_real=205.952`, `mod_decimate=14.76`, `denoiser_delta_rss_kb=6,220`, `render_studio_320x240_rss_mb=72.196`.
+- Binaries (`v0.1.1` unified, `14` static ELFs): `build/bob-alien` (`-O2`, `8,998,896 B`; `9,015,480 B` at vitals run), `build/bob-alien-small` (`-Os`, `4,033,192 B`), `build/bob-alien-fbx` (`-O2`, `9,524,760 B`), `build/bob-mcp` (`2,103,304 B`), `build/bob-live` (`1,790,616 B`), `build/bob-cad` (`604,320 B`), `build/bob-vitals` (`957,720 B`), `build/bob-matrix` (`959,784 B`), `build/bob-fbx-build`, `build/bob-srgb-convert`, `build/bob-totex`, `build/bob-glb-{uv,shapes,merge}`.
+- Suites: `verify-kernel` PASS (`23` contracts, `2,365` VCs, `2,025` certs) · `unit 136/136` · `diff 206/206` · `examples 42/42` · `18/18` external upstream `ref/bob-v131/bench/test_*.py` (incl. `test_fur 8/8`, `test_step 6/6`, `test_weather 11/11`) · `test_fbx 19/19` · `test_mcp.aln 106/106` (`107/107` `BOB_FBX=1`) · `test_live.aln 8/8` · `tools/test_*.aln` (`46/46` PASS) · `redteam_suite.aln 477/477` · `stress_aggressive.aln 132/134 (0 fail)` · `test_v8_agentic_step.aln 20/20` (`bob spec 13/13` byte-exact) · `audit_bench.aln 13/15` (`0` det fail) · `unique_vec_set=1,859/1,859 (100%)`.
+
+## 4. 10-Competitor × 30-Axis Scorecard (`vitals/COMPETITOR_BENCHMARK_30_AXES.md`, schema `1.1.0`)
+
+| Rank | Engine | P1 (`22%`) | P2 (`16%`) | P3 (`20%`) | P4 (`16%`) | P5 (`14%`) | P6 (`12%`) | Total |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 | `Bndrwe/bob v1.3.1` | 90.06 | 96.50 | 76.60 | 91.62 | 79.71 | 86.00 | **86.71** |
+| **2** | **`bob-alien` (`v8-beyond-all`)** | **79.71** | **79.86** | **79.57** | **92.50** | **79.71** | **91.50** | **83.17** |
+| 3 | `Sculta 0.5.1` | — | — | — | — | — | — | 73.06 |
+| 4 | `Blender 4.0.2 (headless bpy)` | — | — | — | — | — | — | 63.63 |
+| 5 | `Zoo KCL 3.0 (KittyCAD)` | — | — | — | — | — | — | 60.79 |
+| 6 | `Manifold 4.0.0 (manifold3d)` | — | — | — | — | — | — | 59.48 |
+| 7 | `OpenSCAD 2026.11-RC1` | — | — | — | — | — | — | 55.82 |
+| 8 | `Build123d 0.15.0` | — | — | — | — | — | — | 54.94 |
+| 9 | `CadQuery 2.8.0` | — | — | — | — | — | — | 53.60 |
+| 10 | `FreeCAD 26.3` | — | — | — | — | — | — | 51.10 |
+| 11 | `JSCAD (@jscad/modeling 2.13)` | — | — | — | — | — | — | 43.54 |
+
+- **Apples-to-apples `A10` Peak RSS (`vfork()`):** `tasks_31` (excl. `chess_pawn`) = `10.176 / 1.684 MB` (`6.042×`, score `73.3`; `tasks_32` = `10.206 / 1.712 MB`, `5.961×`); `heavy_6` = `45.25 / 19.09 MB` (`2.370×`, score `85.1`) → `A10 = 79.2`.
+- **`v8` verified axis jumps vs `v7-final` (`80.45`):** `A16` `48 -> 72` (analytic STEP AP214), `A21` `74 -> 76` (`test_fur 8/8`), `A27` `80 -> 84` (`test_fbx 19/19`), `A28` `60 -> 74` (FBX + Blender addon + `glb_*` + 11-tool v8 MCP), `A29` `94 -> 97` (`bob grammar` GBNF + `spec --json`), `A30` `80 -> 86` (`check`/`diff`/`--strict-rollback`).
+
+## 5. Open Issues, Known Gaps & Runtime Notes
+
+- **Closed (5):** `ISSUE-01`, `ISSUE-03`, `ISSUE-05`, `ISSUE-06`, `ISSUE-07`.
+- **Open (2):** `ISSUE-02` (P1: `-O2` binary `8.999 MB` rebuilt / `9.015 MB` at vitals snapshot vs `5.5 MB`, `-Os` `4.033 MB`; cold RSS `4.400 MB` meets `<= 4.5 MB`), `ISSUE-04` (P1: `160x120` `390.5 ms` / `320x240` `763.6 ms`; `dn_off user_ratio=1.822×`).
+- **Analytic STEP AP214 9-shape live sweep (`0` dangling `#id` refs):** `box 5,726 B (P6)`, `cyl 3,189 B (P2 C1)`, `sphere 1,909 B (S1)`, `cone 2,709 B (P1 K1)`, `frustum 3,197 B (P2 K1)`, `box_hole 6,946 B (P6 C1)`, `box_2hole 8,341 B (P6 C2)`, `torus 418,431 B (P512 fallback)`, `sphere_lo 97,941 B (P128 fallback)`.
+- **Verified fidelity notes:** `audit_bench.aln` `13/15` (`mp_4x/8x_eval+glb` `pi_2.volume` differs because `bob-alien` shares GLB mesh `11` instead of baking `x=14,28,42` into `float32`); `studio_product` `MAE=1.256 / 39.27 dB` is verified low-`spp` MC variance from `dot`'s 512-tri emissive sphere (`no_dot=0.115 / 49.95 dB`).
+- **Runtime note (`#297`):** Nested `(with-arena ...)` resets its bump pointer on exit (`rt_w1s_arena_exit_nest`); only escaping return values remain in the outer arena. `INT61` max is `1152921504606846975`. Cross-module `f64-min`/`f64-max` box `16 B/iter` on `v0.1.1`/`main-8096f327` (use module-local helpers).

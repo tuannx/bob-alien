@@ -1,0 +1,1005 @@
+;;; test_mcp.aln -- Pure-Alien stdio MCP client test suite for build/bob-mcp.
+;;; Ports tools/mcp/test_mcp.py (all 11 tools, JSON-RPC 2025-11-25 & 2026-07-28,
+;;; batches, errors, edits, sets/scripts batch, render PNG/GIF/RGBA/zlib checks,
+;;; live_preview via build/bob-live, timeout/cancel/progress, bad workdir, HOME ~,
+;;; sets quoting, fold_copies, v8 agentic tools via POSIX sh stub, and BOB_FBX=1).
+;;; ZERO Python calls. Uses POSIX sh stubs and tail -f stdin relay.
+;;; Run: alien-run --lib-dir src --lib-dir $ALIEN_LIB tools/mcp/test_mcp.aln
+
+(import base64 :as b64)
+(import bob_base :as bb)
+(import deflate :as defl)
+(import json :as json)
+(import result :as res)
+(import sh :as sh)
+
+(def- (jraw a b) ((v a)) -> b
+  (get (map 0 v) 0))
+
+(def- (jhas a) ((obj a) (k str)) -> bool
+  (and (mapp obj) (not (null (get (jraw obj) k)))))
+
+(def- (jget a b) ((obj a) (k str)) -> b
+  (jraw (get (jraw obj) k)))
+
+(def- (jval->i64 a) ((v a)) -> i64
+  (cond
+    ((fixnump v) (jraw v))
+    ((f64p v) (bb/safe-f64->i64 (jraw v)))
+    (t 0)))
+
+(def- (jval->f64 a) ((v a)) -> f64
+  (cond
+    ((f64p v) (jraw v))
+    ((fixnump v) (f64 (jraw v)))
+    (t 0.0)))
+
+(def- write-stdout ((s str)) -> i64 !io
+  (sys-fd-write-bytes 1 s 0 (len s)))
+
+(def- bin-mcp () -> str (!exec !fs-ro)
+  (let ((e (sh/getenv-or "BOB_MCP" "")))
+    (if (fx> (len e) 0) (sh/abs-path e) (sh/abs-path "build/bob-mcp"))))
+
+(def- bin-bob () -> str (!exec !fs-ro)
+  (let ((e (sh/getenv-or "BOB" "")))
+    (cond
+      ((fx> (len e) 0) (sh/abs-path e))
+      ((sh/file-p "build/bob-alien") (sh/abs-path "build/bob-alien"))
+      (t "bob"))))
+
+(def- fbx-enabled () -> bool !exec
+  (equal (sh/getenv-or "BOB_FBX" "") "1"))
+
+(def- make-tmp () -> str (!exec !fs-ro !fs-rw !io)
+  (let* ((dir (cat "/tmp/p2c_tools_mcp_" (sh/rand-hex 4)))
+         (_ (sh/mkdir-p dir)))
+    dir))
+
+(def- try-write-raw ((path str) (data str)) -> bool (!fs !try)
+  (let ((tr (xa-try (lambda () -> bool (bytes-write-file data path 420)))))
+    (and (eq (at tr 0) 'ok) (at tr 1))))
+
+(def- try-read-raw ((path str)) -> (? str) (!fs-ro !try)
+  (let ((tr (xa-try (lambda () -> str (read-file path)))))
+    (if (eq (at tr 0) 'ok) (at tr 1) nil)))
+
+(def- append-line ((path str) (line str)) -> bool !exec
+  (fx= (at (sh/exec-cmd (list "/bin/sh" "-c" "cat >> \"$1\"" "_" path) (cat line "\n")) 0) 0))
+
+(def- check-case ((counts (pair i64 i64)) (label str) (ok bool)) -> (pair i64 i64) !io
+  (if ok
+    (let ((_ (write-stdout (cat "ok   " label "\n"))))
+      (cons (fx+ (car counts) 1) (cdr counts)))
+    (let ((_ (write-stdout (cat "FAIL " label "\n"))))
+      (cons (car counts) (fx+ (cdr counts) 1)))))
+
+;; Fixtures matching test_mcp.py
+(def- near-miss-src () -> str
+  (cat "units(\"mm\")\n"
+       "cup = cyl(40, 90, segs=48) | shell(3)\n"
+       "handle = torus(25, 5, segs=24, rings=12, rot=(90, 0, 0), at=(70.5, 0, 0))\n"))
+
+(def- joined-src () -> str
+  (cat "units(\"mm\")\n"
+       "cup = cyl(40, 90, segs=48) | shell(3)\n"
+       "  | add(torus(25, 5, segs=24, rings=12, rot=(90, 0, 0), at=(65, 0, 0)))\n"))
+
+(def- scene-src () -> str
+  (cat "plate = box(4, 2, 0.4) | bevel(vertical, 0.3, segs=4) | cut(cyl(0.5, 0.6, segs=48))\n"
+       "  | mat(\"steel\")\n"
+       "light(\"area\", at=(-3,-4,5), look=(0,0,0), power=900, size=3)\n"
+       "camera((4.2,-5.0,3.4), (0,0,0), fov=34)\n"))
+
+;; PNG helpers (pure Alien, using deflate/zlib-decompress)
+(def- rd-u32-be ((s str) (off i64)) -> i64
+  (fxor (fxshl (byte s off) 24)
+    (fxor (fxshl (byte s (fx+ off 1)) 16)
+      (fxor (fxshl (byte s (fx+ off 2)) 8)
+            (byte s (fx+ off 3))))))
+
+(def- png-magic-p ((raw str)) -> bool
+  (and (fx>= (len raw) 26)
+       (fx= (byte raw 0) 137) (fx= (byte raw 1) 80) (fx= (byte raw 2) 78) (fx= (byte raw 3) 71)
+       (fx= (byte raw 4) 13) (fx= (byte raw 5) 10) (fx= (byte raw 6) 26) (fx= (byte raw 7) 10)))
+
+(def- png-w ((raw str)) -> i64 (if (png-magic-p raw) (rd-u32-be raw 16) 0))
+(def- png-h ((raw str)) -> i64 (if (png-magic-p raw) (rd-u32-be raw 20) 0))
+(def- png-ctype ((raw str)) -> i64 (if (png-magic-p raw) (byte raw 25) -1))
+
+(def- png-idat-loop ((raw str) (pos i64) (n i64) (sb !strbuf)) -> str
+  (if (fx> (fx+ pos 8) n)
+    (strbuf-to-str sb)
+    (let* ((clen (rd-u32-be raw pos))
+           (ctype (sub raw (fx+ pos 4) (fx+ pos 8)))
+           (dstart (fx+ pos 8))
+           (dend (fx+ dstart clen))
+           (nxt (fx+ dend 4)))
+      (cond
+        ((fx> dend n) (strbuf-to-str sb))
+        ((equal ctype "IDAT")
+         (png-idat-loop raw nxt n (strbuf-push-str! sb (sub raw dstart dend))))
+        ((equal ctype "IEND") (strbuf-to-str sb))
+        (t (png-idat-loop raw nxt n sb))))))
+
+(def- png-decodes-p ((raw str) (ch i64)) -> bool
+  (if (not (png-magic-p raw))
+    nil
+    (let* ((w (png-w raw))
+           (h (png-h raw))
+           (idat (png-idat-loop raw 8 (len raw) (strbuf-new 256))))
+      (match (defl/zlib-decompress idat)
+        ((res/Ok dec) (fx= (len dec) (fx* (fx+ (fx* w ch) 1) h)))
+        ((res/Err _) nil)))))
+
+;; Interactive MCP stdio client over tail -f relay.
+(def- (mcp-start a) ((mcp-bin str) (dir str) (tag str) (cwd str) (envs (list (pair str str))))
+  -> (tuple a str str str i64) (!exec !fs !fs-ro !try)
+  (let* ((inf (sh/path-join dir (cat "mcp_" tag ".in")))
+         (tpf (sh/path-join dir (cat "mcp_" tag ".tpid")))
+         (errf (sh/path-join dir (cat "mcp_" tag ".err")))
+         (_w (try-write-raw inf ""))
+         (env-s (build-env-prefix envs ""))
+         (sh-cmd (cat "(tail -n +1 -f -s 0.01 '" inf "' & echo $! > '" tpf "'; wait \"$!\") | "
+                      "{ cd '" cwd "' && " env-s "exec '" mcp-bin "' 2>'" errf "'; }"))
+         (ph (proc-spawn (list "/bin/sh" "-c" sh-cmd))))
+    (vec (jraw ph) inf tpf errf 0)))
+
+(def- build-env-prefix ((envs (list (pair str str))) (acc str)) -> str
+  (if (null envs)
+    acc
+    (let* ((kv (car envs))
+           (part (cat (car kv) "='" (cdr kv) "' ")))
+      (build-env-prefix (cdr envs) (cat acc part)))))
+
+(def- (mcp-send a) ((cli (tuple a str str str i64)) (line str)) -> bool !exec
+  (append-line (at cli 1) line))
+
+(def- (mcp-read-raw a) ((cli (tuple a str str str i64))) -> str (!io !exec)
+  (let ((ln (proc-read-line (jraw (at cli 0)))))
+    (if (null ln) "" ln)))
+
+(def- (mcp-next-id a) ((cli (tuple a str str str i64))) -> (pair (tuple a str str str i64) i64)
+  (let ((nid (fx+ (at cli 4) 1)))
+    (cons (vec (at cli 0) (at cli 1) (at cli 2) (at cli 3) nid) nid)))
+
+(def- (mcp-read-for-id a) ((cli (tuple a str str str i64)) (rid i64) (notes (list (map str str))) (tries i64)) -> (tuple bool str (list (map str str))) (!io !exec)
+  (if (fx<= tries 0)
+    (vec nil "" (reverse notes))
+    (let* ((raw (mcp-read-raw cli))
+           (pr (json/parse raw)))
+      (cond
+        ((fx= (len raw) 0) (vec nil "" (reverse notes)))
+        ((not (car pr)) (mcp-read-for-id cli rid notes (fx- tries 1)))
+        (t
+         (let ((obj (jraw (cdr pr))))
+           (cond
+             ((and (jhas obj "id") (fx= (jval->i64 (get (jraw obj) "id")) rid))
+              (vec t raw (reverse notes)))
+             ((jhas obj "method")
+              (mcp-read-for-id cli rid (cons obj notes) (fx- tries 1)))
+             (t (mcp-read-for-id cli rid notes (fx- tries 1))))))))))
+
+(def- (mcp-req a) ((cli (tuple a str str str i64)) (method str) (params-json str))
+  -> (pair (tuple a str str str i64) (tuple bool str (list (map str str)))) (!io !exec)
+  (let* ((np (mcp-next-id cli))
+         (c1 (car np))
+         (rid (cdr np))
+         (msg (if (fx> (len params-json) 0)
+                (cat "{\"jsonrpc\":\"2.0\",\"id\":" (number-to-string rid)
+                     ",\"method\":" (json/quote-str method) ",\"params\":" params-json "}")
+                (cat "{\"jsonrpc\":\"2.0\",\"id\":" (number-to-string rid)
+                     ",\"method\":" (json/quote-str method) "}")))
+         (_s (mcp-send c1 msg)))
+    (cons c1 (mcp-read-for-id c1 rid nil 50))))
+
+(def- (mcp-call a) ((cli (tuple a str str str i64)) (name str) (args-json str))
+  -> (pair (tuple a str str str i64) (tuple bool str (list (map str str)))) (!io !exec)
+  (mcp-req cli "tools/call" (cat "{\"name\":" (json/quote-str name) ",\"arguments\":" args-json "}")))
+
+(def- (mcp-close a) ((cli (tuple a str str str i64))) -> i64 (!exec !fs-ro !io !try)
+  (let* ((tpid (if-some (s (try-read-raw (at cli 2))) (bb/str-trim s) ""))
+         (_k (if (fx> (len tpid) 0) (sys-exec (list "/bin/kill" "-TERM" tpid) "") (vec 0 "" "")))
+         (rc (proc-wait (jraw (at cli 0)))))
+    rc))
+
+;; Response helpers
+(def- parse-resp ((raw str)) -> (map str str)
+  (let ((pr (json/parse raw)))
+    (if (and (car pr) (mapp (cdr pr))) (jraw (cdr pr)) (map))))
+
+(def- resp-is-error ((raw str)) -> bool
+  (let ((r (parse-resp raw)))
+    (if (jhas r "result")
+      (let ((res (jget r "result")))
+        (and (jhas res "isError") (json/json-true-p (get (jraw res) "isError"))))
+      nil)))
+
+(def- resp-err-code ((raw str)) -> i64
+  (let ((r (parse-resp raw)))
+    (if (jhas r "error")
+      (jval->i64 (get (jraw (jget r "error")) "code"))
+      0)))
+
+(def- resp-text-loop ((items (vec (map str str))) (i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n)
+    (join-nl (reverse acc) (strbuf-new 256) t)
+    (let ((it (at items i)))
+      (if (and (jhas it "type") (equal (jget it "type") "text"))
+        (resp-text-loop items (fx+ i 1) n (cons (if (jhas it "text") (jget it "text") "") acc))
+        (resp-text-loop items (fx+ i 1) n acc)))))
+
+(def- join-nl ((xs (list str)) (sb !strbuf) (first bool)) -> str
+  (if (null xs)
+    (strbuf-to-str sb)
+    (let* (((s1 !strbuf) (if first sb (strbuf-push-byte! sb 10)))
+           ((s2 !strbuf) (strbuf-push-str! s1 (car xs))))
+      (join-nl (cdr xs) s2 nil))))
+
+(def- resp-body ((raw str)) -> str
+  (let ((r (parse-resp raw)))
+    (if (jhas r "result")
+      (let ((res (jget r "result")))
+        (if (jhas res "content")
+          (let ((ct (jget res "content")))
+            (resp-text-loop ct 0 (vec-len ct) nil))
+          ""))
+      "")))
+
+(def- resp-images-loop ((items (vec (map str str))) (i i64) (n i64) (acc (list (map str str)))) -> (vec (map str str))
+  (if (fx>= i n)
+    (bb/list-to-vec (reverse acc))
+    (let ((it (at items i)))
+      (if (and (jhas it "type") (equal (jget it "type") "image"))
+        (resp-images-loop items (fx+ i 1) n (cons it acc))
+        (resp-images-loop items (fx+ i 1) n acc)))))
+
+(def- resp-images ((raw str)) -> (vec (map str str))
+  (let ((r (parse-resp raw)))
+    (if (jhas r "result")
+      (let ((res (jget r "result")))
+        (if (jhas res "content")
+          (let ((ct (jget res "content")))
+            (resp-images-loop ct 0 (vec-len ct) nil))
+          (vec)))
+      (vec))))
+
+(def- img-b64-bytes ((img-obj (map str str))) -> str
+  (if (jhas img-obj "data")
+    (match (b64/base64-decode (jget img-obj "data"))
+      ((res/Ok s) s)
+      ((res/Err _) ""))
+    ""))
+
+(def- first-line ((s str)) -> str
+  (let ((idx (bb/str-find s "\n")))
+    (if (fx< idx 0) s (sub s 0 idx))))
+
+(def- split-lines-loop ((s str) (pos i64) (n i64) (acc (list str))) -> (vec str)
+  (let ((idx (bb/str-find-from s "\n" pos)))
+    (if (fx< idx 0)
+      (bb/list-to-vec (reverse (if (fx< pos n) (cons (sub s pos n) acc) acc)))
+      (split-lines-loop s (fx+ idx 1) n (cons (sub s pos idx) acc)))))
+
+(def- tool-names-loop ((tools (vec (map str str))) (i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n)
+    (reverse acc)
+    (tool-names-loop tools (fx+ i 1) n (cons (jget (at tools i) "name") acc))))
+
+(def- str-list-eq ((a (list str)) (b (list str))) -> bool
+  (cond
+    ((and (null a) (null b)) t)
+    ((or (null a) (null b)) nil)
+    ((equal (car a) (car b)) (str-list-eq (cdr a) (cdr b)))
+    (t nil)))
+
+(def- wait-file-nonempty ((path str) (tries i64)) -> str (!exec !fs-ro !try)
+  (if (fx<= tries 0)
+    ""
+    (let ((d (if-some (s (try-read-raw path)) (bb/str-trim s) "")))
+      (if (fx> (len d) 0)
+        d
+        (let ((_s (sys-exec (list "/bin/sleep" "0.05") "")))
+          (wait-file-nonempty path (fx- tries 1)))))))
+
+(def- wait-pid-dead ((pid-s str) (tries i64)) -> bool !exec
+  (cond
+    ((fx<= tries 0) nil)
+    ((not (fx= (car (sys-exec (list "/bin/kill" "-0" pid-s) "")) 0)) t)
+    (t (let ((_s (sys-exec (list "/bin/sleep" "0.1") "")))
+         (wait-pid-dead pid-s (fx- tries 1))))))
+
+(def- (has-id-pair a) ((arr a) (i1 i64) (i2 i64)) -> bool
+  (and (vecp arr) (fx= (len arr) 2)
+       (let* ((a0 (jval->i64 (get (jraw (at arr 0)) "id")))
+              (a1 (jval->i64 (get (jraw (at arr 1)) "id"))))
+         (or (and (fx= a0 i1) (fx= a1 i2))
+             (and (fx= a0 i2) (fx= a1 i1))))))
+
+;; --- Section 1: Protocol tests ---
+(def- (test-protocol a) ((cli (tuple a str str str i64)) (fbx bool) (c (pair i64 i64)))
+  -> (pair (tuple a str str str i64) (pair i64 i64)) (!io !exec)
+  (let* ((r1 (mcp-req cli "initialize" "{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"1\"}}"))
+         (c1 (car r1)) (w1 (at (cdr r1) 1))
+         (p1 (check-case c "initialize echoes 2025-11-25"
+               (equal (jget (jget (parse-resp w1) "result") "protocolVersion") "2025-11-25")))
+         (_n (mcp-send c1 "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"))
+         (r2 (mcp-req c1 "initialize" "{\"protocolVersion\":\"2099-01-01\",\"capabilities\":{}}"))
+         (c2 (car r2)) (w2 (at (cdr r2) 1))
+         (p2 (check-case p1 "initialize with unknown version gets 2025-11-25"
+               (equal (jget (jget (parse-resp w2) "result") "protocolVersion") "2025-11-25")))
+         (r3 (mcp-req c2 "ping" ""))
+         (c3 (car r3)) (w3 (at (cdr r3) 1))
+         (p3 (check-case p2 "ping"
+               (equal (jget (jget (parse-resp w3) "result") "resultType") "complete")))
+         (r4 (mcp-req c3 "tools/list" ""))
+         (c4 (car r4)) (w4 (at (cdr r4) 1))
+         (tools (jget (jget (parse-resp w4) "result") "tools"))
+         (want-names (list "spec" "grammar" "eval" "check" "diff" "checkpoint" "rollback"
+                           "export_step_analytic" "render" "live_preview" "inspect"))
+         (names (tool-names-loop tools 0 (vec-len tools) nil))
+         (p4 (check-case p3 "tools/list has all 11 tools in exact order" (str-list-eq names want-names)))
+         (compact-len (len (json/stringify (jraw tools))))
+         (p5 (check-case p4 (cat "tool schemas stay small (compact=" (number-to-string compact-len) " chars)")
+               (fx< compact-len 4800)))
+         (ev-tool (at tools 2))
+         (ev-props (jget (jget ev-tool "inputSchema") "properties"))
+         (ev-desc (jget ev-tool "description"))
+         (p6 (check-case p5 "eval schema matches FBX setting" (eq (jhas ev-props "shapes") fbx)))
+         (p7 (check-case p6 "eval formats match FBX setting" (eq (bb/str-has ev-desc ".fbx") fbx)))
+         (modern "{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}}")
+         (r5 (mcp-req c4 "server/discover" modern))
+         (c5 (car r5)) (w5 (at (cdr r5) 1))
+         (disc (jget (parse-resp w5) "result"))
+         (p8 (check-case p7 "server/discover (2026-07-28)"
+               (and (bb/str-has w5 "2026-07-28") (fx> (jval->i64 (get (jraw disc) "ttlMs")) 0))))
+         (r6 (mcp-req c5 "tools/list" modern))
+         (c6 (car r6)) (w6 (at (cdr r6) 1))
+         (st-list (jget (parse-resp w6) "result"))
+         (p9 (check-case p8 "stateless tools/list"
+               (and (fx= (vec-len (jget st-list "tools")) 11)
+                    (equal (jget st-list "cacheScope") "public"))))
+         (r7 (mcp-req c6 "tools/list" "{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"1999-01-01\"}}"))
+         (c7 (car r7)) (p10 (check-case p9 "unsupported version gives -32022" (fx= (resp-err-code (at (cdr r7) 1)) -32022)))
+         (r8 (mcp-req c7 "nope/nope" ""))
+         (c8 (car r8)) (p11 (check-case p10 "unknown method gives -32601" (fx= (resp-err-code (at (cdr r8) 1)) -32601)))
+         (r9 (mcp-call c8 "nope" "{}"))
+         (c9 (car r9)) (p12 (check-case p11 "unknown tool gives -32602" (fx= (resp-err-code (at (cdr r9) 1)) -32602)))
+         (r10 (mcp-req c9 "tools/call" "{\"name\":[\"spec\"],\"arguments\":{}}"))
+         (c10 (car r10)) (p13 (check-case p12 "non-string tool name gives -32602" (fx= (resp-err-code (at (cdr r10) 1)) -32602)))
+         (_bad (mcp-send c10 "{not json"))
+         (raw-bad (mcp-read-raw c10))
+         (p14 (check-case p13 "bad JSON gives -32700" (fx= (resp-err-code raw-bad) -32700)))
+         (_b1 (mcp-send c10 "[{\"jsonrpc\":\"2.0\",\"id\":101,\"method\":\"ping\"},{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"},{\"jsonrpc\":\"2.0\",\"id\":102,\"method\":\"tools/list\"}]"))
+         (bm1 (json/parse (mcp-read-raw c10)))
+         (p15 (check-case p14 "a batch is answered with one array" (and (car bm1) (has-id-pair (jraw (cdr bm1)) 101 102))))
+         (_b2 (mcp-send c10 "[]"))
+         (p16 (check-case p15 "an empty batch is an invalid request (-32600)" (fx= (resp-err-code (mcp-read-raw c10)) -32600)))
+         (_b3 (mcp-send c10 "[{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}]"))
+         (r11 (mcp-req c10 "ping" ""))
+         (c11 (car r11))
+         (p17 (check-case p16 "a notifications-only batch sends nothing" (jhas (parse-resp (at (cdr r11) 1)) "result"))))
+    (cons c11 p17)))
+
+;; --- Section 2: Tool tests (spec, eval, inspect, render, FBX) ---
+(def- (test-tools a) ((cli (tuple a str str str i64)) (d str) (fbx bool) (c (pair i64 i64))) -> (pair (tuple a str str str i64) (pair i64 i64)) (!io !exec !fs !fs-ro !try)
+  (let* ((dq (json/quote-str d))
+         (r1 (mcp-call cli "spec" "{}"))
+         (c1 (car r1))
+         (w1 (at (cdr r1) 1))
+         (p1 (check-case c "spec returns the language reference"
+               (and (bb/str-has (resp-body w1) "Bob-Pipe") (not (resp-is-error w1)))))
+         (r2 (mcp-call c1 "spec" "{\"topic\":\"materials\"}"))
+         (c2 (car r2))
+         (w2 (at (cdr r2) 1))
+         (p2 (check-case p1 "spec: one topic"
+               (and (bb/str-has (resp-body w2) "subsurface") (not (bb/str-has (resp-body w2) "Bob-Pipe")))))
+         (rfbx (if fbx (mcp-call c2 "spec" "{\"topic\":\"fbx\"}") (cons c2 (vec t "" nil))))
+         (c2b (car rfbx))
+         (p2b (if fbx
+                (check-case p2 "spec: FBX help"
+                  (and (bb/str-has (resp-body (at (cdr rfbx) 1)) "--shape")
+                       (bb/str-has (resp-body (at (cdr rfbx) 1)) "FBX 7.4")))
+                p2))
+         (r3 (mcp-call c2b "spec" "{\"topic\":\"nope\"}"))
+         (c3 (car r3))
+         (p3 (check-case p2b "spec: unknown topic is a tool error" (resp-is-error (at (cdr r3) 1))))
+         (r4 (mcp-call c3 "eval" (cat "{\"script\":\"box(10,10\",\"cwd\":" dq "}")))
+         (c4 (car r4))
+         (w4 (at (cdr r4) 1))
+         (p4 (check-case p3 "eval: syntax error comes back as tool error"
+               (and (resp-is-error w4) (bb/str-has (resp-body w4) "line"))))
+         (r5 (mcp-call c4 "eval" (cat "{\"script\":" (json/quote-str (near-miss-src)) ",\"cwd\":" dq "}")))
+         (c5 (car r5))
+         (w5 (at (cdr r5) 1))
+         (p5 (check-case p4 "eval: near-miss warning reaches the agent"
+               (and (not (resp-is-error w5)) (bb/str-has (resp-body w5) "almost touch"))))
+         (r6 (mcp-call c5 "eval" (cat "{\"script\":" (json/quote-str (joined-src)) ",\"cwd\":" dq "}")))
+         (c6 (car r6))
+         (w6 (at (cdr r6) 1))
+         (b6 (resp-body w6))
+         (p6 (check-case p5 "eval: joined handle, no warning, genus 1"
+               (and (not (bb/str-has b6 "almost touch")) (bb/str-has b6 "- cup: F=") (bb/str-has b6 "WT=ok g=1 vol="))))
+         ;; FBX or stock rejection
+         (c6b-p6b
+           (if fbx
+             (let* ((eye (json/quote-str "blink=0\neye=box(1,1,1-0.8*blink)"))
+                    (rf1 (mcp-call c6 "eval" (cat "{\"script\":" eye ",\"cwd\":" dq ",\"out\":[\"eye.fbx\"],\"shapes\":{\"blink\":1}}")))
+                    (cf1 (car rf1))
+                    (wf1 (at (cdr rf1) 1))
+                    (edata
+                      (if-some
+                        (s (try-read-raw (sh/path-join d "eye.fbx")))
+                        s
+                        ""))
+                    (pf1 (check-case p6 "eval: native FBX with a named shape"
+                           (and (not (resp-is-error wf1)) (bb/str-has edata "BlendShapeChannel"))))
+                    (rf2 (mcp-call cf1 "eval" (cat "{\"script\":" eye ",\"cwd\":" dq ",\"out\":[\"eye.fbx\"],\"shapes\":[\"blink=1\"]}")))
+                    (cf2 (car rf2))
+                    (wf2 (at (cdr rf2) 1))
+                    (pf2 (check-case pf1 "eval: bad shapes are refused"
+                           (and (resp-is-error wf2) (bb/str-has (resp-body wf2) "shapes must be an object")))))
+               (cons cf2 pf2))
+             (let* ((rs1 (mcp-call c6 "eval" (cat "{\"script\":" (json/quote-str (joined-src)) ",\"cwd\":" dq ",\"out\":[\"x.glb\"],\"shapes\":{\"test\":1}}")))
+                    (cs1 (car rs1)) (ws1 (at (cdr rs1) 1))
+                    (ps1 (check-case p6 "eval: stock server rejects shapes"
+                           (and (resp-is-error ws1) (bb/str-has (resp-body ws1) "BOB_FBX"))))
+                    (rs2 (mcp-call cs1 "eval" (cat "{\"script\":" (json/quote-str (joined-src)) ",\"cwd\":" dq ",\"out\":[\"x.fbx\"]}")))
+                    (cs2 (car rs2))
+                    (ps2 (check-case ps1 "eval: stock server rejects FBX output" (resp-is-error (at (cdr rs2) 1)))))
+               (cons cs2 ps2))))
+         (c7a (car c6b-p6b))
+         (p7a (cdr c6b-p6b))
+         (r7 (mcp-call c7a "eval" (cat "{\"script\":" (json/quote-str (near-miss-src)) ",\"cwd\":" dq ",\"out\":[\"out/mug.glb\",\"out/mug.stl\"],\"scene\":true}")))
+         (c7 (car r7))
+         (w7 (at (cdr r7) 1))
+         (mug-glb (sh/path-join d "out/mug.glb"))
+         (mug-stl (sh/path-join d "out/mug.stl"))
+         (p7 (check-case p7a "eval: exports into a new folder" (and (sh/file-p mug-glb) (sh/file-p mug-stl))))
+         (p8 (check-case p7 "eval: reports where it wrote" (bb/str-has (resp-body w7) (cat "wrote: " mug-glb))))
+         (r8 (mcp-call c7 "eval" (cat "{\"script\":" (json/quote-str (near-miss-src)) ",\"out\":[\"x.png\"],\"cwd\":" dq "}")))
+         (c8 (car r8))
+         (p9 (check-case p8 "eval: refuses an export it cannot write" (resp-is-error (at (cdr r8) 1))))
+         (r9 (mcp-call c8 "inspect" (cat "{\"path\":\"out/mug.stl\",\"cwd\":" dq "}")))
+         (c9 (car r9))
+         (w9 (at (cdr r9) 1))
+         (p10 (check-case p9 "inspect: watertight stl" (and (bb/str-has (resp-body w9) "WT=ok") (not (resp-is-error w9)))))
+         (_bt (mcp-send c9 "[{\"jsonrpc\":\"2.0\",\"id\":201,\"method\":\"tools/call\",\"params\":{\"name\":\"spec\",\"arguments\":{}}},{\"jsonrpc\":\"2.0\",\"id\":202,\"method\":\"ping\"}]"))
+         (bm2 (json/parse (mcp-read-raw c9)))
+         (p11 (check-case p10 "a batch waits for its tool call" (and (car bm2) (has-id-pair (jraw (cdr bm2)) 201 202))))
+         (r10 (mcp-call c9 "inspect" (cat "{\"path\":\"missing.stl\",\"cwd\":" dq "}")))
+         (c10 (car r10))
+         (p12 (check-case p11 "inspect: missing file is a tool error" (resp-is-error (at (cdr r10) 1))))
+         ;; Render suite
+         (sq (json/quote-str (scene-src)))
+         (r11 (mcp-call c10 "render" (cat "{\"script\":" sq ",\"out\":\"shots/plate.png\",\"size\":\"160x90\",\"spp\":4,\"cwd\":" dq "}")))
+         (c11 (car r11))
+         (w11 (at (cdr r11) 1))
+         (im11 (resp-images w11))
+         (plate-p (sh/path-join d "shots/plate.png"))
+         (p13 (check-case p12 "render: PNG written and returned"
+                (and (sh/file-p plate-p) (fx= (vec-len im11) 1) (equal (jget (at im11 0) "mimeType") "image/png"))))
+         (p14 (check-case p13 "render: small image sent as is (160x90)"
+                (and (fx= (vec-len im11) 1)
+                     (let ((rb (img-b64-bytes (at im11 0))))
+                       (and (fx= (png-w rb) 160) (fx= (png-h rb) 90))))))
+         (p15 (check-case p14 "render: reports the path" (bb/str-has (resp-body w11) (cat "wrote: " plate-p))))
+         (r12 (mcp-call c11 "render" (cat "{\"script\":" sq ",\"out\":\"wide.png\",\"size\":\"1800x120\",\"spp\":1,\"cwd\":" dq "}")))
+         (c12 (car r12))
+         (w12 (at (cdr r12) 1))
+         (im12 (resp-images w12))
+         (rb12 (if (fx= (vec-len im12) 1) (img-b64-bytes (at im12 0)) ""))
+         (p16 (check-case p15 "render: big image shrunk <=1024"
+                (and (fx= (vec-len im12) 1) (fx<= (png-w rb12) 1024) (fx> (png-h rb12) 0) (bb/str-has (resp-body w12) "shown at"))))
+         (p17 (check-case p16 "render: shrunk PNG zlib decodes cleanly" (png-decodes-p rb12 3)))
+         (r13 (mcp-call c12 "render" (cat "{\"script\":" (json/quote-str (cat (scene-src) "render(transparent=true)\n")) ",\"out\":\"clear.png\",\"size\":\"1024x576\",\"spp\":1,\"cwd\":" dq "}")))
+         (c13 (car r13))
+         (im13 (resp-images (at (cdr r13) 1)))
+         (rb13 (if (fx= (vec-len im13) 1) (img-b64-bytes (at im13 0)) ""))
+         (p18 (check-case p17 "render: transparent PNG shrunk as RGBA 512px"
+                (and (fx= (png-w rb13) 512) (fx= (png-ctype rb13) 6) (png-decodes-p rb13 4))))
+         (r14 (mcp-call c13 "render" (cat "{\"script\":" (json/quote-str (cat (scene-src) "render(size=(1280,720))\n")) ",\"out\":\"pv.png\",\"preview\":true,\"cwd\":" dq "}")))
+         (c14 (car r14))
+         (im14 (resp-images (at (cdr r14) 1)))
+         (rb14 (if (fx= (vec-len im14) 1) (img-b64-bytes (at im14 0)) ""))
+         (p19 (check-case p18 "render: preview is 400x225" (and (fx= (png-w rb14) 400) (fx= (png-h rb14) 225))))
+         (r15 (mcp-call c14 "render" (cat "{\"script\":" sq ",\"out\":\"big.png\",\"size\":\"1024x576\",\"spp\":1,\"cwd\":" dq "}")))
+         (c15 (car r15))
+         (im15 (resp-images (at (cdr r15) 1)))
+         (p20 (check-case p19 "render: shown 512 px wide by default" (and (fx= (vec-len im15) 1) (fx= (png-w (img-b64-bytes (at im15 0))) 512))))
+         (r16 (mcp-call c15 "render" (cat "{\"script\":" sq ",\"out\":\"none.png\",\"size\":\"64x36\",\"spp\":1,\"show\":0,\"cwd\":" dq "}")))
+         (c16 (car r16))
+         (w16 (at (cdr r16) 1))
+         (p21 (check-case p20 "render: show=0 sends no picture" (and (fx= (vec-len (resp-images w16)) 0) (not (resp-is-error w16)))))
+         (r17 (mcp-call c16 "render" (cat "{\"script\":" (json/quote-str (cat (scene-src) "b = box(1,1,1) | rot(0,0,90*t) | move(0,0,1)\n")) ",\"out\":\"spin.png\",\"size\":\"32x32\",\"spp\":1,\"frames\":3,\"cwd\":" dq "}")))
+         (c17 (car r17))
+         (p22 (check-case p21 "render: PNG frames written, first shown"
+                (and (sh/file-p (sh/path-join d "spin_0000.png"))
+                     (sh/file-p (sh/path-join d "spin_0001.png"))
+                     (sh/file-p (sh/path-join d "spin_0002.png"))
+                     (fx= (vec-len (resp-images (at (cdr r17) 1))) 1))))
+         (r18 (mcp-call c17 "render" (cat "{\"script\":" sq ",\"out\":\"clip.gif\",\"size\":\"32x32\",\"spp\":1,\"frames\":2,\"cwd\":" dq "}")))
+         (c18 (car r18))
+         (p23 (check-case p22 "render: GIF written, path only"
+                (and (sh/file-p (sh/path-join d "clip.gif")) (fx= (vec-len (resp-images (at (cdr r18) 1))) 0))))
+         (r19 (mcp-call c18 "render" (cat "{\"script\":" sq ",\"out\":\"a.png\",\"size\":\"huge\",\"cwd\":" dq "}")))
+         (c19 (car r19))
+         (w19 (at (cdr r19) 1))
+         (p24 (check-case p23 "render: bad size is a tool error" (and (resp-is-error w19) (bb/str-has (resp-body w19) "640x360"))))
+         (r20 (mcp-call c19 "render" (cat "{\"script\":" sq ",\"out\":\"a.png\",\"spp\":0,\"cwd\":" dq "}")))
+         (c20 (car r20))
+         (p25 (check-case p24 "render: spp 0 is a tool error" (resp-is-error (at (cdr r20) 1))))
+         (r21 (mcp-call c20 "render" (cat "{\"script\":\"x = box(1,1,1)\\nrender(size=(100000,100000))\\n\",\"out\":\"a.png\",\"cwd\":" dq "}")))
+         (c21 (car r21))
+         (w21 (at (cdr r21) 1))
+         (p26 (check-case p25 "render: bob's own error reaches the agent" (and (resp-is-error w21) (bb/str-has (resp-body w21) "at most")))))
+    (cons c21 p26)))
+
+;; --- Section 3: Edits + set_values ---
+(def- (check-bad-edits a) ((cli (tuple a str str str i64)) (dq str) (fstr str)
+                           (cases (list (pair str str))) (ok bool))
+  -> (pair (tuple a str str str i64) bool) (!io !exec !fs-ro !try)
+  (if (null cases)
+    (cons cli ok)
+    (let* ((it (car cases))
+           (r (mcp-call cli "eval" (cat "{\"path\":\"kept/cup.pipe\",\"edits\":" (car it) ",\"cwd\":" dq "}")))
+           (c1 (car r)) (w (at (cdr r) 1))
+           (cur (if-some (s (try-read-raw fstr)) s ""))
+           (tok (and (resp-is-error w) (bb/str-has (resp-body w) (cdr it)) (bb/str-has cur "r = 1\n"))))
+      (check-bad-edits c1 dq fstr (cdr cases) (and ok tok)))))
+
+(def- (check-bad-edit-args a) ((cli (tuple a str str str i64)) (cases (list (pair str str))) (ok bool))
+  -> (pair (tuple a str str str i64) bool) (!io !exec)
+  (if (null cases)
+    (cons cli ok)
+    (let* ((it (car cases))
+           (r (mcp-call cli "eval" (car it)))
+           (c1 (car r)) (w (at (cdr r) 1))
+           (tok (and (resp-is-error w) (bb/str-has (resp-body w) (cdr it)))))
+      (check-bad-edit-args c1 (cdr cases) (and ok tok)))))
+
+(def- (test-edits a) ((cli (tuple a str str str i64)) (d str) (c (pair i64 i64))) -> (pair (tuple a str str str i64) (pair i64 i64)) (!io !exec !fs !fs-ro !try)
+  (let* ((dq (json/quote-str d))
+         (fstr (sh/path-join d "kept/cup.pipe"))
+         (fq (json/quote-str fstr))
+         (txt "r = 0.5\ncup = cyl(r, 1)\n")
+         (tq (json/quote-str txt))
+         (r1 (mcp-call cli "eval" (cat "{\"path\":\"kept/cup.pipe\",\"script\":" tq ",\"cwd\":" dq "}")))
+         (c1 (car r1))
+         (w1 (at (cdr r1) 1))
+         (p1
+           (check-case c
+             "edits: path keeps the script"
+             (and (bb/str-has (resp-body w1) "vol=0.7804")
+               (equal (if-some (s (try-read-raw fstr)) s "") txt))))
+         (r2 (mcp-call c1 "eval" (cat "{\"path\":\"kept/cup.pipe\",\"cwd\":" dq "}")))
+         (c2 (car r2))
+         (p2 (check-case p1 "edits: path alone runs it again" (equal (resp-body (at (cdr r2) 1)) (resp-body w1))))
+         (r3 (mcp-call c2 "eval" (cat "{\"path\":\"kept/cup.pipe\",\"edits\":[[\"r = 0.5\",\"r = 1\"],[\"1)\",\"2)\"]],\"cwd\":" dq "}")))
+         (c3 (car r3))
+         (w3 (at (cdr r3) 1))
+         (p3
+           (check-case p2
+             "edits: done in turn, and kept"
+             (and (bb/str-has (resp-body w3) "vol=6.243")
+               (equal (if-some (s (try-read-raw fstr)) s "")
+                 "r = 1\ncup = cyl(r, 2)\n"))))
+         (r4 (mcp-call c3 "render" (cat "{\"path\":" fq ",\"edits\":[\"r, 2\",\"r, 3\"],\"out\":\"cup.png\",\"size\":\"16x16\",\"spp\":1,\"cwd\":" dq "}")))
+         (c4 (car r4))
+         (w4 (at (cdr r4) 1))
+         (p4 (check-case p3 "edits: render takes them too"
+               (and (fx= (vec-len (resp-images w4)) 1) (bb/str-has (if-some (s (try-read-raw fstr)) s "") "cyl(r, 3)"))))
+         (r5 (mcp-call c4 "eval" (cat "{\"path\":" fq ",\"sets\":[{\"r\":0.5},{\"r\":2}],\"cwd\":" dq "}")))
+         (c5 (car r5))
+         (p5 (check-case p4 "edits: a batch of a kept script" (bb/str-starts-with (resp-body (at (cdr r5) 1)) "2/2 ok")))
+         (be (check-bad-edits c5 dq fstr
+               (list (cons "[[\"r = 1\",\"r = 9\"],[\"cup = cil\",\"x\"]]" "near it: cup = cyl(r, 3)")
+                     (cons "[[\"r\",\"q\"]]" "2 times")
+                     (cons "[[\"\",\"q\"]]" "not [old, new]")
+                     (cons "[[\"r = 1\"]]" "not [old, new]")
+                     (cons "\"r\"" "a list"))
+               t))
+         (c6 (car be))
+         (p6 (check-case p5 "edits: all 5 bad edit specs refused, file intact" (cdr be)))
+         (ba (check-bad-edit-args c6
+               (list (cons (cat "{\"path\":\"none.pipe\",\"cwd\":" dq "}") "no such file")
+                     (cons (cat "{\"path\":\"cup.txt\",\"script\":" tq ",\"cwd\":" dq "}") ".pipe")
+                     (cons (cat "{\"cwd\":" dq "}") "missing argument")
+                     (cons (cat "{\"path\":" fq ",\"scripts\":{\"a\":" tq "},\"cwd\":" dq "}") "not both"))
+               t))
+         (c7 (car ba))
+         (p7 (check-case p6 "edits: all 4 bad arg combos refused" (cdr ba)))
+         (r6 (mcp-call c7 "eval" (cat "{\"script\":" tq ",\"edits\":[[\"r = 0.5\",\"r = 1\"]],\"cwd\":" dq "}")))
+         (c8 (car r6))
+         (p8 (check-case p7 "edits: inline script with edits" (bb/str-has (resp-body (at (cdr r6) 1)) "vol=3.121")))
+         (r7 (mcp-call c8 "spec" "{\"topic\":\"gear, text3d\"}"))
+         (c9 (car r7))
+         (b7 (resp-body (at (cdr r7) 1)))
+         (p9 (check-case p8 "spec: some names, just their lines"
+               (and (bb/str-has b7 "gear(teeth") (bb/str-has b7 "text3d(") (not (bb/str-has b7 "sheet(")))))
+         ;; Quote-escaping in sets (replaces module-import test_set_values via real stdio!)
+         (qsrc (json/quote-str "label = \"ok\"\nb = box(1)\n"))
+         (rq1 (mcp-call c9 "eval" (cat "{\"script\":" qsrc ",\"sets\":[{\"label\":\"a\\\"b\"},{\"label\":\"a'b\"}],\"cwd\":" dq "}")))
+         (c10 (car rq1))
+         (p10 (check-case p9 "sets: double-quote and single-quote values accepted" (not (resp-is-error (at (cdr rq1) 1)))))
+         (rq2 (mcp-call c10 "eval" (cat "{\"script\":" qsrc ",\"sets\":[{\"label\":\"a'\\\"b\"}],\"cwd\":" dq "}")))
+         (c11 (car rq2))
+         (p11 (check-case p10 "sets: value with both quotes is a tool error" (resp-is-error (at (cdr rq2) 1))))
+         ;; Fold copies via real eval batch mode (replaces module-import test_fold_copies!)
+         (fc-src (json/quote-str "k = 1\n_b = box(k,2,3)\ninst(_b, at=[(0,0,0),(1,0,0),(2,0,0),(3,0,0)])\n"))
+         (rf (mcp-call c11 "eval" (cat "{\"script\":" fc-src ",\"sets\":[{\"k\":1}],\"cwd\":" dq "}")))
+         (c12 (car rf))
+         (fb1 (resp-body (at (cdr rf) 1)))
+         (p12 (check-case p11 "copies: 4 identical instanced boxes folded"
+                (and (not (resp-is-error (at (cdr rf) 1))) (bb/str-has fb1 "\"b_0..3\":{\"copies\":4"))))
+         (fv-src (json/quote-str "k = 1\nx_1 = box(k,2,3)\nx_2 = box(3,2,1, at=(10,0,0))\nx_3 = box(2,1,3, at=(20,0,0))\n"))
+         (rfv (mcp-call c12 "eval" (cat "{\"script\":" fv-src ",\"sets\":[{\"k\":1}],\"cwd\":" dq "}")))
+         (c13 (car rfv))
+         (fbv (resp-body (at (cdr rfv) 1)))
+         (p13 (check-case p12 "copies: different boxes folded with sizes=vary"
+                (and (not (resp-is-error (at (cdr rfv) 1)))
+                     (bb/str-has fbv "\"x_1..3\":{\"parts\":3,\"sizes\":\"vary\"")))))
+    (cons c13 p13)))
+
+;; --- Section 4: Batch tests ---
+(def- (test-batch a) ((cli (tuple a str str str i64)) (d str) (fbx bool) (c (pair i64 i64))) -> (pair (tuple a str str str i64) (pair i64 i64)) (!io !exec !fs !fs-ro !try)
+  (let* ((dq (json/quote-str d))
+         (sized "w = 2\nh = 1\nplate = box(w, h, 0.2) | mat(\"steel\")\n")
+         (szq (json/quote-str sized))
+         (sz1q (json/quote-str "w = 3\nh = 2\nplate = box(w, h, 0.2) | mat(\"steel\")\n"))
+         (jq (json/quote-str (joined-src)))
+         (sq (json/quote-str (scene-src)))
+         (r1 (mcp-call cli "eval" (cat "{\"script\":" szq ",\"sets\":[{\"w\":1},{\"w\":3,\"h\":2},\"w=0\"],\"out_dir\":\"var\",\"cwd\":" dq "}")))
+         (c1 (car r1))
+         (w1 (at (cdr r1) 1))
+         (ls1 (split-lines-loop (resp-body w1) 0 (len (resp-body w1)) nil))
+         (ok1 (and (fx>= (vec-len ls1) 4)
+                   (bb/str-starts-with (vec-ref ls1 0) "2/3 ok")
+                   (resp-is-error w1)))
+         (p1 (check-case c "batch: one failing variant does not stop the others" ok1))
+         (ok2 (if (fx>= (vec-len ls1) 4)
+                (let* ((j0 (json/parse (vec-ref ls1 1)))
+                       (j1 (json/parse (vec-ref ls1 2)))
+                       (j2 (json/parse (vec-ref ls1 3))))
+                  (and (car j0) (car j1) (car j2)
+                       (equal (jget (cdr j0) "name") "model_0")
+                       (equal (jget (cdr j1) "name") "model_1")
+                       (equal (jget (cdr j2) "name") "model_2")
+                       (json/json-false-p (get (jraw (cdr j2)) "ok"))))
+                nil))
+         (p2 (check-case p1 "batch: one line per variant, in order" ok2))
+         (ok3 (if (fx>= (vec-len ls1) 3)
+                (let* ((j0 (json/parse (vec-ref ls1 1)))
+                       (j1 (json/parse (vec-ref ls1 2)))
+                       (b0 (jget (jget (jget (cdr j0) "parts") "plate") "bbox_max"))
+                       (b1 (jget (jget (jget (cdr j1) "parts") "plate") "bbox_max")))
+                  (and (f64= (jval->f64 (at b0 0)) 0.5) (f64= (jval->f64 (at b0 1)) 0.5)
+                       (f64= (jval->f64 (at b1 0)) 1.5) (f64= (jval->f64 (at b1 1)) 1.0)))
+                nil))
+         (p3 (check-case p2 "batch: sets replace the variables" ok3))
+         (r2 (mcp-call c1 "eval" (cat "{\"script\":" sz1q ",\"out\":[\"one.glb\"],\"cwd\":" dq "}")))
+         (c2 (car r2))
+         (vb1
+           (if-some (s (try-read-raw (sh/path-join d "var/model_1.glb"))) s "A"))
+         (ob1 (if-some (s (try-read-raw (sh/path-join d "one.glb"))) s "B"))
+         (p4 (check-case p3 "batch: a variant's GLB is byte-identical to the single run"
+               (and (not (resp-is-error (at (cdr r2) 1))) (equal vb1 ob1))))
+         (exts (if fbx "[\"glb\",\"stl\",\"fbx\"]" "[\"glb\",\"stl\"]"))
+         (r3 (mcp-call c2 "eval" (cat "{\"scripts\":{\"cup\":" jq ",\"plate\":" sq "},\"out_dir\":\"many\",\"ext\":" exts ",\"cwd\":" dq "}")))
+         (c3 (car r3))
+         (w3 (at (cdr r3) 1))
+         (ok-files (and (sh/file-p (sh/path-join d "many/cup.glb"))
+                        (sh/file-p (sh/path-join d "many/cup.stl"))
+                        (sh/file-p (sh/path-join d "many/plate.glb"))
+                        (sh/file-p (sh/path-join d "many/plate.stl"))
+                        (if fbx (and (sh/file-p (sh/path-join d "many/cup.fbx")) (sh/file-p (sh/path-join d "many/plate.fbx"))) t)))
+         (p5 (check-case p4 "batch: several scripts, several formats"
+               (and (not (resp-is-error w3)) (bb/str-starts-with (resp-body w3) "2/2 ok") ok-files)))
+         (tmp-chk (sh/exec-cmd (list "/bin/sh" "-c" (cat "ls -A '" d "' | grep -c '^\\.bob-batch-' || true")) nil))
+         (p6 (check-case p5 "batch: leaves no temporary scripts" (equal (bb/str-trim (at tmp-chk 1)) "0")))
+         (r4 (mcp-call c3 "eval" (cat "{\"script\":" szq ",\"sets\":[{\"depth\":1}],\"cwd\":" dq "}")))
+         (c4 (car r4))
+         (p7 (check-case p6 "batch: unknown variable is an error"
+                (and (resp-is-error (at (cdr r4) 1)) (bb/str-has (resp-body (at (cdr r4) 1)) "no top-level"))))
+         (r5 (mcp-call c4 "eval" (cat "{\"scripts\":{\"../x\":" szq "},\"cwd\":" dq "}")))
+         (c5 (car r5))
+         (p8 (check-case p7 "batch: a name with a path is refused" (resp-is-error (at (cdr r5) 1))))
+         (r6 (mcp-call c5 "eval" (cat "{\"scripts\":{\"cup\":" jq "},\"cwd\":" dq "}")))
+         (c6 (car r6))
+         (ls6 (split-lines-loop (resp-body (at (cdr r6) 1)) 0 (len (resp-body (at (cdr r6) 1))) nil))
+         (p9 (check-case p8 "batch: one script in scripts reported as JSON"
+               (and (not (resp-is-error (at (cdr r6) 1))) (fx>= (vec-len ls6) 2)
+                    (equal (vec-ref ls6 0) "1/1 ok")
+                    (let ((j6 (json/parse (vec-ref ls6 1)))) (and (car j6) (equal (jget (cdr j6) "name") "cup"))))))
+         (r7 (mcp-call c6 "eval" (cat "{\"scripts\":{\"cup\":" jq "},\"ext\":[\"stl\"],\"cwd\":" dq "}")))
+         (c7 (car r7))
+         (p10 (check-case p9 "batch: ext without out_dir writes in cwd"
+                 (and (not (resp-is-error (at (cdr r7) 1))) (sh/file-p (sh/path-join d "cup.stl")))))
+         (r8 (mcp-call c7 "eval" (cat "{\"scripts\":{\"cup\":" jq "},\"out_dir\":\"dots\",\"ext\":[\".stl\"],\"cwd\":" dq "}")))
+         (c8 (car r8))
+         (b8 (resp-body (at (cdr r8) 1)))
+         (p11 (check-case p10 "batch: files hint has no doubled dot"
+                (and (bb/str-has b8 (sh/path-join d "dots/<name>.stl")) (not (bb/str-has b8 "..stl")))))
+         (r9 (mcp-call c8 "eval" (cat "{\"script\":" szq ",\"sets\":[{\"w\":1}],\"out\":[\"a.glb\"],\"cwd\":" dq "}")))
+         (c9 (car r9))
+         (p12 (check-case p11 "batch: out is refused with sets"
+                 (and (resp-is-error (at (cdr r9) 1)) (bb/str-has (resp-body (at (cdr r9) 1)) "out_dir")
+                      (not (sh/exists-p (sh/path-join d "a.glb"))))))
+         (r10 (mcp-call c9 "eval" (cat "{\"scripts\":{\"cup\":" jq "},\"out\":[\"cup.glb\"],\"cwd\":" dq "}")))
+         (c10 (car r10))
+         (p13 (check-case p12 "batch: out is refused with scripts"
+                (and (resp-is-error (at (cdr r10) 1)) (bb/str-has (resp-body (at (cdr r10) 1)) "out_dir"))))
+         (r11 (mcp-call c10 "eval" (cat "{\"script\":" szq ",\"ext\":[\"stl\"],\"cwd\":" dq "}")))
+         (c11 (car r11))
+         (p14 (check-case p13 "batch: ext alone writes model.stl"
+                (and (not (resp-is-error (at (cdr r11) 1))) (sh/file-p (sh/path-join d "model.stl")))))
+         (r12 (mcp-call c11 "eval" (cat "{\"script\":\"render(size=(32,24), spp=1, frames=2)\\nb = box(1) | move(t,0,0)\\n\",\"ext\":[\"png\"],\"cwd\":" dq "}")))
+         (c12 (car r12))
+         (b12 (resp-body (at (cdr r12) 1)))
+         (p15 (check-case p14 "batch: files hint names numbered PNG frames"
+                (and (not (resp-is-error (at (cdr r12) 1)))
+                     (bb/str-has (first-line b12) "<name>_0000.png")
+                     (sh/file-p (sh/path-join d "model_0000.png"))
+                     (sh/file-p (sh/path-join d "model_0001.png"))))))
+    (cons c12 p15)))
+
+;; --- Section 5: live_preview (spawns build/bob-live directly, zero Python!) ---
+(def- (test-live a) ((cli (tuple a str str str i64)) (d str) (c (pair i64 i64)))
+  -> (pair (tuple a str str str i64) (pair i64 i64)) (!io !exec !fs !fs-ro !try)
+  (let* ((dq (json/quote-str d))
+         (lpath (sh/path-join d "live.pipe"))
+         (lq (json/quote-str lpath))
+         (r1 (mcp-call cli "live_preview" (cat "{\"path\":\"live.pipe\",\"script\":\"a = box(1)\\n\",\"cwd\":" dq "}")))
+         (c1 (car r1)) (b1 (resp-body (at (cdr r1) 1)))
+         (link (first-line b1))
+         (p1 (check-case c (cat "live_preview: started (" link ")")
+               (and (bb/str-starts-with link "http://127.0.0.1:") (bb/str-ends-with link "/")
+                    (bb/str-ends-with b1 "ok, 1 parts"))))
+         (pg (sh/exec-cmd (list "curl" "-sS" "--max-time" "5" link) nil))
+         (p2 (check-case p1 "live_preview: link opens the page" (and (fx= (at pg 0) 0) (bb/str-has (at pg 1) "<title>Bob"))))
+         (r2 (mcp-call c1 "live_preview" (cat "{\"path\":" lq ",\"script\":\"a = box(1)\\nb = box(1, at=(3, 0, 0))\\n\"}")))
+         (c2 (car r2)) (b2 (resp-body (at (cdr r2) 1)))
+         (p3 (check-case p2 "live_preview: same link after an update"
+               (and (bb/str-starts-with b2 (cat link "\n")) (bb/str-ends-with b2 "ok, 2 parts"))))
+         (r3 (mcp-call c2 "live_preview" (cat "{\"path\":" lq ",\"script\":\"a = boxx(1)\\n\"}")))
+         (c3 (car r3)) (w3 (at (cdr r3) 1))
+         (p4 (check-case p3 "live_preview: script error comes back"
+               (and (resp-is-error w3) (bb/str-has (resp-body w3) "did you mean 'box'"))))
+         (r4 (mcp-call c3 "live_preview" (cat "{\"path\":" lq ",\"stop\":true}")))
+         (c4 (car r4)) (p5 (check-case p4 "live_preview: closed" (equal (resp-body (at (cdr r4) 1)) "closed")))
+         (pg2 (sh/exec-cmd (list "curl" "-sS" "--max-time" "2" link) nil))
+         (p6 (check-case p5 "live_preview: nothing left running" (not (fx= (at pg2 0) 0))))
+         (r5 (mcp-call c4 "live_preview" (cat "{\"path\":\"none.pipe\",\"cwd\":" dq "}")))
+         (c5 (car r5)) (p7 (check-case p6 "live_preview: missing file is an error" (resp-is-error (at (cdr r5) 1)))))
+    (cons c5 p7)))
+
+;; --- Section 6: Timeout, cancel, progress, missing bob (POSIX sh slowbob) ---
+(def- test-timeout-and-cancel ((mcp-bin str) (d str) (c (pair i64 i64))) -> (pair i64 i64) (!io !exec !fs !fs-ro !try)
+  (let* ((pidf (sh/path-join d "slow.pid"))
+         (slow (sh/path-join d "slowbob"))
+         (_w (try-write-raw slow (cat "#!/bin/sh\nprintf '%d' \"$$\" > '" pidf "'\nexec sleep 30\n")))
+         (_ch (sys-exec (list "/bin/chmod" "755" slow) ""))
+         (dq (json/quote-str d))
+         (cli (mcp-start mcp-bin d "tmo" d (list (cons "BOB" slow) (cons "BOB_MCP_TIMEOUT" "6"))))
+         (r1 (mcp-req cli "tools/call"
+               (cat "{\"name\":\"eval\",\"_meta\":{\"progressToken\":7},\"arguments\":{\"script\":\"x = box(1,1,1)\",\"cwd\":" dq "}}")))
+         (c1 (car r1)) (w1 (at (cdr r1) 1)) (notes (at (cdr r1) 2))
+         (p1 (check-case c "timeout stops bob and says so" (and (resp-is-error w1) (bb/str-has (resp-body w1) "did not finish"))))
+         (has-prog (and (not (null notes))
+                        (jhas (car notes) "params")
+                        (fx= (jval->i64 (get (jraw (jget (car notes) "params")) "progressToken")) 7)))
+         (p2 (check-case p1 "progress notification while bob runs" has-prog))
+         (pid1 (wait-file-nonempty pidf 40))
+         (p3 (check-case p2 "timeout kills the bob process" (and (fx> (len pid1) 0) (wait-pid-dead pid1 40))))
+         (_u (sys-unlink pidf))
+         ;; Cancel in-flight request
+         (np (mcp-next-id c1))
+         (c2 (car np)) (rid (cdr np))
+         (_s1 (mcp-send c2 (cat "{\"jsonrpc\":\"2.0\",\"id\":" (number-to-string rid)
+                                ",\"method\":\"tools/call\",\"params\":{\"name\":\"eval\",\"arguments\":{\"script\":\"x = 1\",\"cwd\":" dq "}}}")))
+         (pid2 (wait-file-nonempty pidf 100))
+         (_sc (mcp-send c2 (cat "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":" (number-to-string rid) "}}")))
+         (rp (mcp-req c2 "ping" ""))
+         (c3 (car rp)) (wp (at (cdr rp) 1)) (pnotes (at (cdr rp) 2))
+         (p4 (check-case p3 "cancelled call sends no result; server still answers ping"
+               (and (jhas (parse-resp wp) "result") (null pnotes))))
+         (p5 (check-case p4 "cancel kills the bob process" (and (fx> (len pid2) 0) (wait-pid-dead pid2 50))))
+         (_cl1 (mcp-close c3))
+         ;; Missing bob
+         (cli2 (mcp-start mcp-bin d "miss" d (list (cons "BOB" (sh/path-join d "no-such-bob")))))
+         (rm (mcp-call cli2 "eval" (cat "{\"script\":\"x = box(1,1,1)\",\"cwd\":" dq "}")))
+         (cm (car rm)) (wm (at (cdr rm) 1))
+         (p6 (check-case p5 "missing bob: tool error with install hint"
+               (and (resp-is-error wm) (bb/str-has (bb/str-lower (resp-body wm)) "install"))))
+         (_cl2 (mcp-close cm)))
+    p6))
+
+;; --- Section 7: bad workdir + HOME ~ expansion ---
+(def- test-workdir-and-home ((mcp-bin str) (bob str) (d str) (c (pair i64 i64))) -> (pair i64 i64) (!io !exec !fs !fs-ro !try)
+  (let* ((bad (sh/path-join d "notadir"))
+         (_w (try-write-raw bad ""))
+         (cbad (mcp-start mcp-bin d "bwd" d (list (cons "BOB" bob) (cons "BOB_MCP_DIR" bad))))
+         (rb (mcp-call cbad "eval" "{\"script\":\"x = 1\"}"))
+         (wb (at (cdr rb) 1))
+         (_clb (mcp-close (car rb)))
+         (p1 (check-case c "a working directory that is a file is a tool error"
+               (and (resp-is-error wb) (not (bb/str-has (resp-body wb) "internal error")) (bb/str-has (resp-body wb) bad))))
+         (hm (sh/path-join d "home"))
+         (wk (sh/path-join d "home_work"))
+         (_m1 (sh/mkdir-p hm))
+         (_m2 (sh/mkdir-p wk))
+         (wq (json/quote-str wk))
+         (chm (mcp-start mcp-bin d "home" wk (list (cons "BOB" bob) (cons "HOME" hm) (cons "USERPROFILE" hm))))
+         (rh1 (mcp-call chm "eval" (cat "{\"script\":\"x = box(1, 1, 1)\\n\",\"out\":[\"~/a.stl\"],\"cwd\":" wq "}")))
+         (ch1 (car rh1)) (p2 (check-case p1 "home: eval out writes in ~"
+                               (and (sh/file-p (sh/path-join hm "a.stl"))
+                                    (bb/str-has (resp-body (at (cdr rh1) 1)) (cat "wrote: " (sh/path-join hm "a.stl"))))))
+         (rh2 (mcp-call ch1 "eval" (cat "{\"script\":\"x = box(1, 1, 1)\\n\",\"out\":[" (json/quote-str (sh/path-join hm "b.stl")) "],\"cwd\":" wq "}")))
+         (ch2 (car rh2))
+         (rh3 (mcp-call ch2 "inspect" (cat "{\"path\":\"~/b.stl\",\"cwd\":" wq "}")))
+         (ch3 (car rh3)) (p3 (check-case p2 "home: inspect path ~"
+                               (and (not (resp-is-error (at (cdr rh3) 1))) (bb/str-has (resp-body (at (cdr rh3) 1)) "WT=ok"))))
+         (rh4 (mcp-call ch3 "eval" (cat "{\"scripts\":{\"cup\":" (json/quote-str (joined-src)) "},\"out_dir\":\"~/many\",\"cwd\":" wq "}")))
+         (ch4 (car rh4)) (p4 (check-case p3 "home: batch out_dir writes in ~ and names it"
+                               (and (sh/file-p (sh/path-join hm "many/cup.glb"))
+                                    (bb/str-has (first-line (resp-body (at (cdr rh4) 1))) (sh/path-join hm "many/<name>.glb")))))
+         (rh5 (mcp-call ch4 "render" (cat "{\"script\":" (json/quote-str (scene-src)) ",\"out\":\"~/a.png\",\"size\":\"32x32\",\"spp\":1,\"cwd\":" wq "}")))
+         (ch5 (car rh5)) (wh5 (at (cdr rh5) 1))
+         (p5 (check-case p4 "home: render out writes in ~, names it and shows it"
+               (and (sh/file-p (sh/path-join hm "a.png"))
+                    (bb/str-has (resp-body wh5) (cat "wrote: " (sh/path-join hm "a.png")))
+                    (fx= (vec-len (resp-images wh5)) 1))))
+         (p6 (check-case p5 "home: nothing written under cwd/~/" (not (sh/exists-p (sh/path-join wk "~")))))
+         (_clh (mcp-close ch5)))
+    p6))
+
+;; --- Section 8: v8 agentic tools via pure POSIX sh stub (zero Python!) ---
+(def- v8-stub-script () -> str
+  (cat "#!/bin/sh\n"
+       "if [ \"$1\" = \"grammar\" ] && [ $# -eq 1 ]; then printf 'root ::= stmt+\\n'; exit 0; fi\n"
+       "if [ \"$1\" = \"spec\" ] && [ \"$2\" = \"--json\" ]; then\n"
+       "  t=\"${3:-all}\"\n"
+       "  printf '{\"ok\":true,\"version\":\"1.3.1\",\"topic\":\"%s\",\"text\":\"ok\"}\\n' \"$t\"; exit 0\n"
+       "fi\n"
+       "if [ \"$1\" = \"check\" ]; then\n"
+       "  src=$(cat)\n"
+       "  case \"$src\" in\n"
+       "    *boxx*) printf '{\"ok\":false,\"verdict\":\"SYNTAX_ERROR\",\"exit_code\":1,\"errors\":[{\"line\":1,\"col\":5,\"code\":\"UNKNOWN_FN\",\"message\":\"unknown fn boxx\",\"did_you_mean\":\"box\",\"fix_hint\":\"use box(...)\"}],\"warnings\":[],\"scene\":{\"parts\":0,\"faces\":0,\"verts\":0,\"watertight\":false,\"bbox\":[[0,0,0],[0,0,0]],\"volume\":0.0,\"near_misses\":0,\"empty\":true}}\\n'; exit 1 ;;\n"
+       "  esac\n"
+       "  v=VERIFIED_WATERTIGHT\n"
+       "  case \"$*\" in *--perturb-eps*) case \"$src\" in *fragile*) v=FRAGILE_TOLERANCE ;; esac ;; esac\n"
+       "  printf '{\"ok\":true,\"verdict\":\"%s\",\"exit_code\":0,\"errors\":[],\"warnings\":[],\"scene\":{\"parts\":1,\"faces\":12,\"verts\":8,\"watertight\":true,\"bbox\":[[0,0,0],[1,1,1]],\"volume\":1.0,\"near_misses\":0,\"empty\":false}}\\n' \"$v\"; exit 0\n"
+       "fi\n"
+       "if [ \"$1\" = \"diff\" ]; then\n"
+       "  if cmp -s \"$3\" \"$4\"; then\n"
+       "    printf '{\"ok\":true,\"changed\":false,\"parts_added\":[],\"parts_removed\":[],\"parts_changed\":[],\"totals\":{\"face_delta\":0,\"vert_delta\":0,\"volume_delta\":0.0},\"regressions\":[]}\\n'\n"
+       "  else\n"
+       "    printf '{\"ok\":true,\"changed\":true,\"parts_added\":[],\"parts_removed\":[],\"parts_changed\":[{\"name\":\"a\",\"face_delta\":4,\"vert_delta\":2,\"volume_delta\":0.5,\"bbox_shift_max\":0.0,\"watertight_before\":true,\"watertight_after\":true,\"color_changed\":false}],\"totals\":{\"face_delta\":4,\"vert_delta\":2,\"volume_delta\":0.5},\"regressions\":[]}\\n'\n"
+       "  fi\n"
+       "  exit 0\n"
+       "fi\n"
+       "if [ \"$1\" = \"eval\" ]; then\n"
+       "  src=$(cat); out=\"\"; sr=0\n"
+       "  while [ $# -gt 0 ]; do\n"
+       "    if [ \"$1\" = \"--out\" ]; then out=\"$2\"; shift 2; continue; fi\n"
+       "    if [ \"$1\" = \"--strict-rollback\" ]; then sr=1; fi\n"
+       "    shift\n"
+       "  done\n"
+       "  case \"$out\" in\n"
+       "    *.step)\n"
+       "      ref='#2'; case \"$src\" in *dangling*) ref='#999' ;; esac\n"
+       "      printf 'ISO-10303-21;\\nDATA;\\n#1=MANIFOLD_SOLID_BREP(\\047a\\047,#2);\\n#2=ADVANCED_FACE(\\047\\047,(%s));\\n#3=PLANE(\\047\\047,#2);\\n#4=CYLINDRICAL_SURFACE(\\047\\047,#2,1.0);\\n#5=SPHERICAL_SURFACE(\\047\\047,#2,1.0);\\n#6=CONICAL_SURFACE(\\047\\047,#2,1.0,0.2);\\nENDSEC;\\nEND-ISO-10303-21;\\n' \"$ref\" > \"$out\" ;;\n"
+       "  esac\n"
+       "  if [ \"$sr\" = \"1\" ]; then\n"
+       "    case \"$src\" in *fail_rb*) printf '{\"ok\":false,\"status\":\"ROLLED_BACK\",\"reason\":\"non-watertight\",\"failing_part\":\"a\",\"code\":\"NON_MANIFOLD\",\"hint\":\"close mesh\"}\\n'; exit 1 ;; esac\n"
+       "  fi\n"
+       "  printf 'OK [0.1 ms]\\na: 12 faces  WT=yes\\n'; exit 0\n"
+       "fi\n"
+       "exit 2\n"))
+
+(def- test-v8-agent-tools ((mcp-bin str) (d str) (c (pair i64 i64))) -> (pair i64 i64) (!io !exec !fs !fs-ro !try)
+  (let* ((sdir (sh/path-join d "v8_stub"))
+         (_m (sh/mkdir-p sdir))
+         (stub (sh/path-join sdir "bob-stub"))
+         (_w (try-write-raw stub (v8-stub-script)))
+         (_ch (sys-exec (list "/bin/chmod" "755" stub) ""))
+         (dq (json/quote-str sdir))
+         (cli (mcp-start mcp-bin d "v8" sdir (list (cons "BOB" stub))))
+         (r1 (mcp-call cli "grammar" "{}"))
+         (c1 (car r1)) (p1 (check-case c "grammar tool returns GBNF"
+                             (and (not (resp-is-error (at (cdr r1) 1))) (bb/str-has (resp-body (at (cdr r1) 1)) "root ::= stmt+"))))
+         (r2 (mcp-call c1 "spec" "{\"json\":true,\"topic\":\"core\"}"))
+         (c2 (car r2)) (j2 (json/parse (resp-body (at (cdr r2) 1))))
+         (p2 (check-case p1 "spec json=true" (and (not (resp-is-error (at (cdr r2) 1))) (car j2) (equal (jget (cdr j2) "topic") "core"))))
+         (r3 (mcp-call c2 "spec" "{\"gbnf\":true}"))
+         (c3 (car r3)) (p3 (check-case p2 "spec gbnf=true delegates to grammar"
+                              (and (not (resp-is-error (at (cdr r3) 1))) (bb/str-has (resp-body (at (cdr r3) 1)) "root ::= stmt+"))))
+         (r4 (mcp-call c3 "check" (cat "{\"script\":\"a = box(1,1,1)\",\"cwd\":" dq "}")))
+         (c4 (car r4)) (j4 (json/parse (resp-body (at (cdr r4) 1))))
+         (p4 (check-case p3 "check verified watertight"
+               (and (not (resp-is-error (at (cdr r4) 1))) (car j4) (equal (jget (cdr j4) "verdict") "VERIFIED_WATERTIGHT"))))
+         (r5 (mcp-call c4 "check" (cat "{\"script\":\"a = box(1,1,1) # fragile\",\"perturb_eps\":0.0001,\"cwd\":" dq "}")))
+         (c5 (car r5)) (j5 (json/parse (resp-body (at (cdr r5) 1))))
+         (p5 (check-case p4 "check perturb_eps fragile"
+               (and (not (resp-is-error (at (cdr r5) 1))) (car j5) (equal (jget (cdr j5) "verdict") "FRAGILE_TOLERANCE"))))
+         (ppath (sh/path-join sdir "part.pipe"))
+         (r6 (mcp-call c5 "checkpoint" (cat "{\"path\":\"part.pipe\",\"script\":\"a = box(1,1,1)\",\"cwd\":" dq "}")))
+         (c6 (car r6)) (j6 (json/parse (resp-body (at (cdr r6) 1))))
+         (ck-sha (if (car j6) (jget (cdr j6) "sha256") ""))
+         (p6 (check-case p5 "checkpoint saves verified script"
+               (and (not (resp-is-error (at (cdr r6) 1))) (car j6)
+                    (json/json-true-p (get (jraw (cdr j6)) "saved")) (fx= (len ck-sha) 64))))
+         (r7 (mcp-call c6 "checkpoint" (cat "{\"script\":\"a = boxx(1,1,1)\",\"label\":\"bad\",\"cwd\":" dq "}")))
+         (c7 (car r7)) (j7 (json/parse (resp-body (at (cdr r7) 1))))
+         (p7 (check-case p6 "checkpoint rejects failing script without force"
+               (and (resp-is-error (at (cdr r7) 1)) (car j7) (json/json-false-p (get (jraw (cdr j7)) "saved")))))
+         (r8 (mcp-call c7 "diff" (cat "{\"from_checkpoint\":true,\"b_script\":\"a = box(2,1,1)\",\"cwd\":" dq "}")))
+         (c8 (car r8)) (j8 (json/parse (resp-body (at (cdr r8) 1))))
+         (p8 (check-case p7 "diff from checkpoint"
+               (and (not (resp-is-error (at (cdr r8) 1))) (car j8)
+                    (json/json-true-p (get (jraw (cdr j8)) "changed"))
+                    (fx= (jval->i64 (get (jraw (jget (cdr j8) "totals")) "face_delta")) 4))))
+         (r9 (mcp-call c8 "check" (cat "{\"path\":\"part.pipe\",\"script\":\"a = boxx(1,1,1)\",\"auto_rollback\":true,\"cwd\":" dq "}")))
+         (c9 (car r9)) (j9 (json/parse (resp-body (at (cdr r9) 1))))
+         (p9 (check-case p8 "check auto_rollback restores checkpoint"
+               (and (resp-is-error (at (cdr r9) 1)) (car j9)
+                    (json/json-true-p (get (jraw (cdr j9)) "rolled_back"))
+                    (equal (jget (cdr j9) "restored_sha256") ck-sha))))
+         (p10 (check-case p9 "auto_rollback restored file content"
+                (equal (if-some (s (try-read-raw ppath)) s "") "a = box(1,1,1)")))
+         (_mw (try-write-raw ppath "a = box(9,9,9)"))
+         (r10 (mcp-call c9 "rollback" (cat "{\"cwd\":" dq "}")))
+         (c10 (car r10)) (j10 (json/parse (resp-body (at (cdr r10) 1))))
+         (p11 (check-case p10 "rollback restores saved file"
+                (and (not (resp-is-error (at (cdr r10) 1))) (car j10)
+                     (equal (jget (cdr j10) "status") "ROLLED_BACK")
+                     (equal (if-some (s (try-read-raw ppath)) s "") "a = box(1,1,1)"))))
+         (r11 (mcp-call c10 "export_step_analytic" (cat "{\"script\":\"a = cyl(1,2)\",\"out\":\"part.step\",\"cwd\":" dq "}")))
+         (c11 (car r11)) (j11 (json/parse (resp-body (at (cdr r11) 1))))
+         (ent (if (car j11) (jget (cdr j11) "entities") (map)))
+         (p12 (check-case p11 "export_step_analytic counts surfaces and audits refs"
+                (and (not (resp-is-error (at (cdr r11) 1))) (car j11)
+                     (json/json-true-p (get (jraw (cdr j11)) "valid_refs"))
+                     (fx= (jval->i64 (get (jraw ent) "planes")) 1)
+                     (fx= (jval->i64 (get (jraw ent) "cylinders")) 1)
+                     (fx= (jval->i64 (get (jraw ent) "spheres")) 1)
+                     (fx= (jval->i64 (get (jraw ent) "cones")) 1))))
+         (r12 (mcp-call c11 "export_step_analytic" (cat "{\"script\":\"dangling\",\"out\":\"bad.step\",\"cwd\":" dq "}")))
+         (c12 (car r12)) (j12 (json/parse (resp-body (at (cdr r12) 1))))
+         (p13 (check-case p12 "export_step_analytic detects dangling STEP refs"
+                (and (resp-is-error (at (cdr r12) 1)) (car j12)
+                     (json/json-false-p (get (jraw (cdr j12)) "valid_refs"))
+                     (fx= (vec-len (jget (cdr j12) "dangling_refs")) 1)
+                     (equal (at (jget (cdr j12) "dangling_refs") 0) "999"))))
+         (r13 (mcp-call c12 "eval" (cat "{\"script\":\"fail_rb\",\"out\":[\"keep.glb\"],\"strict_rollback\":true,\"cwd\":" dq "}")))
+         (c13 (car r13))
+         (p14 (check-case p13 "eval forwards --strict-rollback"
+                (and (resp-is-error (at (cdr r13) 1)) (bb/str-has (resp-body (at (cdr r13) 1)) "ROLLED_BACK"))))
+         (_cl (mcp-close c13)))
+    p14))
+
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
+  (let* ((mcp-bin (bin-mcp))
+         (bob (bin-bob))
+         (fbx (fbx-enabled))
+         (d (make-tmp))
+         (_b (write-stdout (cat "bob: " bob (if fbx " (BOB_FBX=1)\n" "\n"))))
+         (c0 (cons 0 0))
+         (base-env (list (cons "BOB" bob) (cons "BROWSER" "true") (cons "BOB_FBX" (if fbx "1" "0"))))
+         (cli0 (mcp-start mcp-bin d "main" d base-env))
+         (s1 (test-protocol cli0 fbx c0))
+         (s2 (test-tools (car s1) d fbx (cdr s1)))
+         (s3 (test-edits (car s2) d (cdr s2)))
+         (s4 (test-batch (car s3) d fbx (cdr s3)))
+         (s5 (test-live (car s4) d (cdr s4)))
+         (_cl (mcp-close (car s5)))
+         (c6 (test-timeout-and-cancel mcp-bin d (cdr s5)))
+         (c7 (test-workdir-and-home mcp-bin bob d c6))
+         (c8 (test-v8-agent-tools mcp-bin d c7))
+         (_rm (sh/rm-rf d))
+         (pass (car c8))
+         (fail (cdr c8))
+         (_p (write-stdout (cat "test_mcp: " (number-to-string pass) "/"
+                                (number-to-string (fx+ pass fail)) " passed, "
+                                (number-to-string fail) " failed\n"))))
+    (if (fx= fail 0) 0 1)))

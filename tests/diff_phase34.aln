@@ -1,0 +1,1260 @@
+;;; diff_phase34.aln -- Differential test suite comparing bob-alien against bob-v1.3 / v1.3.1 (Phases 3 & 4).
+;;; Pure native Alien port of tests/diff_phase34.py (zero Python calls, 74 cases).
+
+(import bob_base :as bb)
+(import image :as img)
+(import json :as json)
+(import png_decode :as pngd)
+(import result :as res)
+(import sh :as sh)
+(import zip_checked :as zipc)
+
+(type JV dyn)
+
+(def- (jv-cast a b) ((x a)) -> b
+  (let ((k__ 1)) (vec-ref (vec 0 x) k__)))
+
+(def- (jv-has a) ((m a) (k str)) -> bool
+  (and (mapp m) (map-has (jv-cast m) k)))
+
+(def- (jv-get a) ((m a) (k str)) -> JV
+  (map-get (jv-cast m) k))
+
+(def- (jv-keys a) ((m a)) -> (list str)
+  (if (mapp m) (map-keys (jv-cast m)) nil))
+
+(def- jv-num-p ((v JV)) -> bool
+  (or (f64p v) (fixnump v)))
+
+(def- jv-to-f64 ((v JV)) -> f64
+  (if (f64p v) (jv-cast v) (f64 (jv-cast v))))
+
+(def- jv-to-i64 ((v JV) (dflt i64)) -> i64
+  (if (fixnump v) (jv-cast v) dflt))
+
+(def- write-stdout ((s str)) -> i64 !io
+  (sys-fd-write-bytes 1 s 0 (len s)))
+
+(def- write-stderr ((s str)) -> i64 !io
+  (sys-fd-write-bytes 2 s 0 (len s)))
+
+(def- str-eq ((a str) (b str)) -> bool
+  (equal a b))
+
+(def- usage () -> str
+  "Usage: diff_phase34 [--bob-alien PATH] [--bob-ref PATH] [--ref-repo PATH] [--only GROUPS]\n")
+
+(def- parse-args ((args (list str)) (ba str) (br str) (rr str) (only str))
+  -> (tuple bool str str str str str)
+  (if (null args)
+    (vec t ba br rr only "")
+    (let ((arg (car args))
+          (rest (cdr args)))
+      (cond
+        ((or (str-eq arg "-h") (str-eq arg "--help"))
+         (vec nil "" "" "" "" "HELP"))
+        ((str-eq arg "--bob-alien")
+         (if (null rest)
+           (vec nil "" "" "" "" "missing value for --bob-alien")
+           (parse-args (cdr rest) (car rest) br rr only)))
+        ((str-eq arg "--bob-ref")
+         (if (null rest)
+           (vec nil "" "" "" "" "missing value for --bob-ref")
+           (parse-args (cdr rest) ba (car rest) rr only)))
+        ((str-eq arg "--ref-repo")
+         (if (null rest)
+           (vec nil "" "" "" "" "missing value for --ref-repo")
+           (parse-args (cdr rest) ba br (car rest) only)))
+        ((str-eq arg "--only")
+         (if (null rest)
+           (vec nil "" "" "" "" "missing value for --only")
+           (parse-args (cdr rest) ba br rr (car rest))))
+        (t (vec nil "" "" "" "" (cat "unknown argument: " arg)))))))
+
+;; --- Basic helpers ---
+
+(def- str-in-list ((s str) (xs (list str))) -> bool
+  (cond ((null xs) nil) ((str-eq s (car xs)) t) (t (str-in-list s (cdr xs)))))
+
+(def- str-lt-loop ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool
+  (cond
+    ((fx>= i na) (fx< na nb))
+    ((fx>= i nb) nil)
+    ((fx< (byte a i) (byte b i)) t)
+    ((fx> (byte a i) (byte b i)) nil)
+    (t (str-lt-loop a b (fx+ i 1) na nb))))
+
+(def- str-lt ((a str) (b str)) -> bool
+  (str-lt-loop a b 0 (len a) (len b)))
+
+(def- insert-str ((xs (list str)) (v str)) -> (list str)
+  (cond
+    ((null xs) (list v))
+    ((str-lt v (car xs)) (cons v xs))
+    (t (cons (car xs) (insert-str (cdr xs) v)))))
+
+(def- sort-strs ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs) acc (sort-strs (cdr xs) (insert-str acc (car xs)))))
+
+(def- set-inter ((a (list str)) (b (list str)) (acc (list str))) -> (list str)
+  (if (null a)
+    (sort-strs acc nil)
+    (set-inter (cdr a) b (if (str-in-list (car a) b) (cons (car a) acc) acc))))
+
+(def- same-str-list ((a (list str)) (b (list str))) -> bool
+  (cond
+    ((and (null a) (null b)) t)
+    ((or (null a) (null b)) nil)
+    ((not (str-eq (car a) (car b))) nil)
+    (t (same-str-list (cdr a) (cdr b)))))
+
+(def- fmt-py-list ((xs (list str)) (first bool)) -> str
+  (if (null xs)
+    ""
+    (cat (if first "" ", ") "'" (car xs) "'" (fmt-py-list (cdr xs) nil))))
+
+(def- join-semi ((xs (list str)) (rem i64) (first bool)) -> str
+  (if (or (null xs) (fx<= rem 0))
+    ""
+    (cat (if first "" "; ") (car xs) (join-semi (cdr xs) (fx- rem 1) nil))))
+
+(def- slice-max ((s str) (n i64)) -> str
+  (if (fx<= (len s) n) s (sub s 0 n)))
+
+(def- write-text-file ((path str) (content str)) -> bool (!fs !try)
+  (let ((tr (xa-try (lambda () -> bool (bytes-write-file content path 420)))))
+    (and (eq (at tr 0) 'ok) (at tr 1))))
+
+(def- read-bytes-opt ((path str)) -> (bb/Opt str) (!fs-ro !try)
+  (let ((tr (xa-try (lambda () -> str (read-file path)))))
+    (if (eq (at tr 0) 'ok) (bb/Some (at tr 1)) (bb/None))))
+
+(def- trim-list ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs)
+    (reverse acc)
+    (let ((s (bb/str-trim (car xs))))
+      (trim-list (cdr xs) (if (fx= (len s) 0) acc (cons s acc))))))
+
+(def- parse-wanted ((only str)) -> (list str)
+  (if (fx= (len (bb/str-trim only)) 0)
+    nil
+    (trim-list (bb/vec-to-list (bb/str-split-char only 44)) nil)))
+
+(def- want-group ((wanted (list str)) (grp str)) -> bool
+  (or (null wanted) (str-in-list grp wanted)))
+
+(def- exec-to ((argv (list (? str))) (stdin str)) -> (tuple i64 str str) (!fs-ro !exec)
+  (sh/exec-timeout 180 nil argv stdin))
+
+(def- exec-cwd-to ((dir str) (argv (list (? str))) (stdin str)) -> (tuple i64 str str) (!fs-ro !exec)
+  (let ((tbin (sh/sys-which "timeout")))
+    (if (null tbin)
+      (sh/exec-in-dir dir nil argv stdin)
+      (sh/exec-in-dir dir nil (cons tbin (cons "-k" (cons "2" (cons "--" (cons "180" argv))))) stdin))))
+
+(def- f64-le ((a f64) (b f64)) -> bool
+  (or (f64< a b) (f64= a b)))
+
+(def- isclose ((a f64) (b f64) (rel f64) (abs-tol f64)) -> bool
+  (let ((d (bb/f64-abs (f64- a b)))
+        (m (bb/f64-max (bb/f64-abs a) (bb/f64-abs b))))
+    (or (f64-le d abs-tol) (f64-le d (f64* rel m)))))
+
+(def- approx-num ((a JV) (b JV) (rel f64) (abs-tol f64)) -> bool
+  (and (jv-num-p a) (jv-num-p b) (isclose (jv-to-f64 a) (jv-to-f64 b) rel abs-tol)))
+
+;; --- Eval JSON comparison ---
+
+(def- compare-exact-keys ((pname str) (rp JV) (gp JV) (keys (list str)) (acc (list str))) -> (list str)
+  (if (null keys)
+    acc
+    (let ((k (car keys)))
+      (if (not (jv-has rp k))
+        (compare-exact-keys pname rp gp (cdr keys) acc)
+        (let ((rv (jv-get rp k))
+              (gv (if (jv-has gp k) (jv-get gp k) (jv-cast 'json-null))))
+          (if (equal rv gv)
+            (compare-exact-keys pname rp gp (cdr keys) acc)
+            (compare-exact-keys pname rp gp (cdr keys)
+                                (append acc (list (cat pname "." k ": ref=" (json/stringify rv)
+                                                       " got=" (json/stringify gv)))))))))))
+
+(def- compare-float-keys ((pname str) (rp JV) (gp JV) (keys (list str)) (rel f64) (abs-tol f64) (acc (list str))) -> (list str)
+  (if (null keys)
+    acc
+    (let ((k (car keys)))
+      (if (not (jv-has rp k))
+        (compare-float-keys pname rp gp (cdr keys) rel abs-tol acc)
+        (let ((rv (jv-get rp k))
+              (gv (if (jv-has gp k) (jv-get gp k) (jv-cast 'json-null))))
+          (if (approx-num rv gv rel abs-tol)
+            (compare-float-keys pname rp gp (cdr keys) rel abs-tol acc)
+            (compare-float-keys pname rp gp (cdr keys) rel abs-tol
+                                (append acc (list (cat pname "." k ": ref=" (json/stringify rv)
+                                                       " got=" (json/stringify gv)))))))))))
+
+(def- compare-bbox-elems ((pname str) (k str) (rv (vec JV)) (gv (vec JV)) (i i64) (n i64)
+                          (rel f64) (abs-tol f64) (acc (list str))) -> (list str)
+  (if (fx>= i n)
+    acc
+    (let ((rc (vec-ref rv i))
+          (gc (vec-ref gv i)))
+      (if (approx-num rc gc rel abs-tol)
+        (compare-bbox-elems pname k rv gv (fx+ i 1) n rel abs-tol acc)
+        (compare-bbox-elems pname k rv gv (fx+ i 1) n rel abs-tol
+                            (append acc (list (cat pname "." k "[" (number-to-string i) "]: ref="
+                                                   (json/stringify rc) " got=" (json/stringify gc)))))))))
+
+(def- compare-bbox-keys ((pname str) (rp JV) (gp JV) (keys (list str)) (rel f64) (abs-tol f64) (acc (list str))) -> (list str)
+  (if (null keys)
+    acc
+    (let ((k (car keys)))
+      (if (not (jv-has rp k))
+        (compare-bbox-keys pname rp gp (cdr keys) rel abs-tol acc)
+        (let ((rv (jv-get rp k))
+              (gv (if (jv-has gp k) (jv-get gp k) (jv-cast 'json-null))))
+          (if (not (and (vecp rv) (vecp gv) (fx= (vec-len (jv-cast rv)) (vec-len (jv-cast gv)))))
+            (compare-bbox-keys pname rp gp (cdr keys) rel abs-tol
+                               (append acc (list (cat pname "." k ": ref=" (json/stringify rv)
+                                                      " got=" (json/stringify gv)))))
+            (let ((ds (compare-bbox-elems pname k (jv-cast rv) (jv-cast gv) 0 (vec-len (jv-cast rv)) rel abs-tol acc)))
+              (compare-bbox-keys pname rp gp (cdr keys) rel abs-tol ds))))))))
+
+(def- compare-part ((pname str) (rp JV) (gp JV) (rel f64) (abs-tol f64)) -> (list str)
+  (->> nil
+    (compare-exact-keys pname
+      rp
+      gp
+      (list "watertight" "components" "genus" "boundary_edges" "non_manifold_edges"))
+    (compare-float-keys pname rp gp (list "volume" "surface_area") rel abs-tol)
+    (compare-bbox-keys pname rp gp (list "bbox_min" "bbox_max") rel abs-tol)))
+
+(def- compare-part-list ((pns (list str)) (rps JV) (gps JV) (rel f64) (abs-tol f64) (acc (list str))) -> (list str)
+  (if (null pns)
+    acc
+    (let* ((pn (car pns))
+           (ds (compare-part pn (jv-get rps pn) (jv-get gps pn) rel abs-tol)))
+      (compare-part-list (cdr pns) rps gps rel abs-tol (append acc ds)))))
+
+(def- compare-eval-json ((rj JV) (gj JV) (rel f64) (abs-tol f64)) -> (list str)
+  (let ((rok (if (jv-has rj "ok") (jv-get rj "ok") (jv-cast 'json-null)))
+        (gok (if (jv-has gj "ok") (jv-get gj "ok") (jv-cast 'json-null))))
+    (if (not (equal rok gok))
+      (list (cat "ok: ref=" (json/stringify rok) " got=" (json/stringify gok)))
+      (let* ((rps (if (and (jv-has rj "parts") (mapp (jv-get rj "parts"))) (jv-get rj "parts") (jv-cast (make-map))))
+             (gps (if (and (jv-has gj "parts") (mapp (jv-get gj "parts"))) (jv-get gj "parts") (jv-cast (make-map))))
+             (rns (sort-strs (jv-keys rps) nil))
+             (gns (sort-strs (jv-keys gps) nil))
+             (d0 (if (same-str-list rns gns)
+                   nil
+                   (list (cat "parts keys: ref=[" (fmt-py-list rns t) "] got=[" (fmt-py-list gns t) "]"))))
+             (both (set-inter rns gns nil)))
+        (compare-part-list both rps gps rel abs-tol d0)))))
+
+(def- first-part-val ((parts JV)) -> JV
+  (let ((ks (jv-keys parts)))
+    (if (null ks) (jv-cast (make-map)) (jv-get parts (car ks)))))
+
+(def- norm-single-part ((doc JV)) -> JV
+  (let* ((p (first-part-val (jv-get doc "parts")))
+         (m (map-put (make-map) "mesh" p)))
+    (jv-cast (map-put (jv-cast doc) "parts" (jv-cast m)))))
+
+;; --- GLB v2 JSON chunk parser ---
+
+(def- read-u32-le ((s str) (off i64)) -> i64
+  (fxand (bytes-u32-at s off) 4294967295))
+
+(def- parse-glb-json ((path str)) -> (bb/Res JV str) (!fs-ro !try)
+  (match (read-bytes-opt path)
+    (bb/None (bb/Err (cat "cannot read " path)))
+    ((bb/Some data)
+     (cond
+       ((or (fx< (len data) 20) (not (str-eq (sub data 0 4) "glTF")))
+        (bb/Err "invalid GLB magic"))
+       (t
+        (let ((ver (read-u32-le data 4))
+              (total (read-u32-le data 8))
+              (clen (read-u32-le data 12))
+              (ctype (read-u32-le data 16)))
+          (cond
+            ((or (not (fx= ver 2)) (not (fx= total (len data))))
+             (bb/Err (cat "bad GLB header version=" (number-to-string ver)
+                          " total_len=" (number-to-string total))))
+            ((not (fx= ctype 1313821514))
+             (bb/Err "first GLB chunk is not JSON"))
+            ((fx> (fx+ 20 clen) (len data))
+             (bb/Err "truncated GLB JSON chunk"))
+            (t
+             (let ((pr (json/parse (sub data 20 (fx+ 20 clen)))))
+               (if (car pr) (bb/Ok (cdr pr)) (bb/Err (str (cdr pr)))))))))))))
+
+;; --- Minimal strict XML validator (root tag, well-formed stack, child tags, root attrs) ---
+
+(def- xml-ws-p ((c i64)) -> bool
+  (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13)))
+
+(def- xml-skip-ws ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (xml-ws-p (byte s i)))
+    (xml-skip-ws s (fx+ i 1) n)
+    i))
+
+(def- xml-name-char-p ((c i64)) -> bool
+  (or (and (fx>= c 97) (fx<= c 122))
+      (and (fx>= c 65) (fx<= c 90))
+      (and (fx>= c 48) (fx<= c 57))
+      (fx= c 95) (fx= c 45) (fx= c 58) (fx= c 46)))
+
+(def- xml-scan-name ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (xml-name-char-p (byte s i)))
+    (xml-scan-name s (fx+ i 1) n)
+    i))
+
+(def- xml-find-str ((s str) (needle str) (from i64)) -> i64
+  (bb/str-find-from s needle from))
+
+(def- xml-parse-attrs ((s str) (i i64) (n i64) (attrs (list (pair str str))))
+  -> (tuple bool i64 bool (list (pair str str)))
+  (let ((p (xml-skip-ws s i n)))
+    (cond
+      ((fx>= p n) (vec nil p nil attrs))
+      ((fx= (byte s p) 62) (vec t (fx+ p 1) nil attrs))
+      ((and (fx= (byte s p) 47) (fx< (fx+ p 1) n) (fx= (byte s (fx+ p 1)) 62))
+       (vec t (fx+ p 2) t attrs))
+      (t
+       (let ((ne (xml-scan-name s p n)))
+         (if (fx= ne p)
+           (vec nil p nil attrs)
+           (let* ((aname (sub s p ne))
+                  (p1 (xml-skip-ws s ne n)))
+             (if (or (fx>= p1 n) (not (fx= (byte s p1) 61)))
+               (vec nil p1 nil attrs)
+               (let ((p2 (xml-skip-ws s (fx+ p1 1) n)))
+                 (if (or (fx>= p2 n) (and (not (fx= (byte s p2) 34)) (not (fx= (byte s p2) 39))))
+                   (vec nil p2 nil attrs)
+                   (let* ((q (byte s p2))
+                          (qe (xml-scan-quoted s (fx+ p2 1) n q)))
+                     (if (fx< qe 0)
+                       (vec nil p2 nil attrs)
+                       (xml-parse-attrs s (fx+ qe 1) n (cons (cons aname (sub s (fx+ p2 1) qe)) attrs))))))))))))))
+
+(def- xml-scan-quoted ((s str) (i i64) (n i64) (q i64)) -> i64
+  (cond
+    ((fx>= i n) -1)
+    ((fx= (byte s i) q) i)
+    (t (xml-scan-quoted s (fx+ i 1) n q))))
+
+(def- xml-local-name ((tag str)) -> str
+  (let ((idx (bb/str-find tag ":")))
+    (if (fx>= idx 0) (sub tag (fx+ idx 1) (len tag)) tag)))
+
+(def- xml-parse-loop ((s str) (i i64) (n i64) (stack (list str))
+                      (root str) (root-attrs (list (pair str str)))
+                      (tags (list str)) (saw-root bool)) -> (tuple bool str (list (pair str str)) (list str))
+  (let ((lt (xml-find-str s "<" i)))
+    (cond
+      ((fx< lt 0) (vec (and saw-root (null stack)) root root-attrs tags))
+      ((and (fx<= (fx+ lt 4) n) (str-eq (sub s lt (fx+ lt 4)) "<!--"))
+       (let ((end (xml-find-str s "-->" (fx+ lt 4))))
+         (if (fx< end 0)
+           (vec nil root root-attrs tags)
+           (xml-parse-loop s (fx+ end 3) n stack root root-attrs tags saw-root))))
+      ((and (fx<= (fx+ lt 2) n) (str-eq (sub s lt (fx+ lt 2)) "<?"))
+       (let ((end (xml-find-str s "?>" (fx+ lt 2))))
+         (if (fx< end 0)
+           (vec nil root root-attrs tags)
+           (xml-parse-loop s (fx+ end 2) n stack root root-attrs tags saw-root))))
+      ((and (fx<= (fx+ lt 2) n) (str-eq (sub s lt (fx+ lt 2)) "<!"))
+       (let ((end (xml-find-str s ">" (fx+ lt 2))))
+         (if (fx< end 0)
+           (vec nil root root-attrs tags)
+           (xml-parse-loop s (fx+ end 1) n stack root root-attrs tags saw-root))))
+      ((and (fx<= (fx+ lt 2) n) (str-eq (sub s lt (fx+ lt 2)) "</"))
+       (let* ((ne (xml-scan-name s (fx+ lt 2) n))
+              (cname (sub s (fx+ lt 2) ne))
+              (gt (xml-skip-ws s ne n)))
+         (if (or (null stack) (not (str-eq cname (car stack)))
+                 (fx>= gt n) (not (fx= (byte s gt) 62)))
+           (vec nil root root-attrs tags)
+           (xml-parse-loop s (fx+ gt 1) n (cdr stack) root root-attrs tags saw-root))))
+      (t
+       (let* ((ne (xml-scan-name s (fx+ lt 1) n))
+              (tname (sub s (fx+ lt 1) ne)))
+         (if (fx= ne (fx+ lt 1))
+           (vec nil root root-attrs tags)
+           (let ((ar (xml-parse-attrs s ne n nil)))
+             (if (not (at ar 0))
+               (vec nil root root-attrs tags)
+               (let* ((next (at ar 1))
+                      (self-close (at ar 2))
+                      (attrs (at ar 3))
+                      (is-root (not saw-root))
+                      (nroot (if is-root tname root))
+                      (nrattrs (if is-root attrs root-attrs))
+                      (ntags (cons (xml-local-name tname) tags))
+                      (nstack (if self-close stack (cons tname stack))))
+                 (if (and saw-root (null stack))
+                   (vec nil root root-attrs tags)
+                   (xml-parse-loop s next n nstack nroot nrattrs ntags t)))))))))))
+
+(def- xml-parse ((s str)) -> (tuple bool str (list (pair str str)) (list str))
+  (xml-parse-loop s 0 (len s) nil "" nil nil nil))
+
+(def- assoc-get-str ((xs (list (pair str str))) (k str)) -> str
+  (cond
+    ((null xs) "")
+    ((str-eq (car (car xs)) k) (cdr (car xs)))
+    (t (assoc-get-str (cdr xs) k))))
+
+;; --- USDZ archive checker using Alien stdlib zip_checked ---
+
+(def- usdz-find-entry ((buf &u8-vec) (n i64) (cd-off i64) (cd-end i64)
+                       (cd-pos i64) (rem i64) (emeta !i64-vec)) -> (bb/Res str str)
+  (if (fx<= rem 0)
+    (bb/Err "model.usda not found in USDZ")
+    (let* (((m1 !i64-vec) (zipc/zip-validate-entry-header-into buf 0 n cd-off cd-end cd-pos 0 100 emeta))
+           (rc (i64-vec-ref m1 0)))
+      (if (fx< rc 0)
+        (bb/Err (cat "invalid zip entry rc=" (number-to-string rc)))
+        (let* ((data-off (i64-vec-ref m1 3))
+               (comp-sz (i64-vec-ref m1 4))
+               (uncomp-sz (i64-vec-ref m1 5))
+               (crc-exp (i64-vec-ref m1 6))
+               (method (i64-vec-ref m1 7))
+               (name-off (i64-vec-ref m1 8))
+               (name-len (i64-vec-ref m1 9))
+               (name (u8-vec-slice-str buf name-off name-len)))
+          (if (str-eq name "model.usda")
+            (cond
+              ((not (fx= method 0))
+               (bb/Err (cat "unsupported USDZ compression method=" (number-to-string method))))
+              ((not (fx= comp-sz uncomp-sz))
+               (bb/Err "STORED size mismatch"))
+              ((not (fx= (zipc/zip-crc32 buf data-off uncomp-sz) crc-exp))
+               (bb/Err "model.usda CRC32 mismatch"))
+              (t (bb/Ok (u8-vec-slice-str buf data-off uncomp-sz))))
+            (usdz-find-entry buf n cd-off cd-end rc (fx- rem 1) m1)))))))
+
+(def- u8-vec-slice-str ((buf &u8-vec) (off i64) (slen i64)) -> str
+  (let (((sb !strbuf) (strbuf-new slen)))
+    (u8-slice-loop buf off (fx+ off slen) sb)))
+
+(def- u8-slice-loop ((buf &u8-vec) (i i64) (end i64) (sb !strbuf)) -> str
+  (if (fx>= i end)
+    (strbuf-to-str sb)
+    (u8-slice-loop buf (fx+ i 1) end (strbuf-push-byte! sb (u8-vec-ref buf i)))))
+
+(def- read-usdz-model ((path str)) -> (bb/Res str str) (!fs-ro !try)
+  (match (read-bytes-opt path)
+    (bb/None (bb/Err (cat "cannot read " path)))
+    ((bb/Some raw)
+     (let* ((buf (bb/str->u8-vec raw))
+            (n (u8-vec-len buf))
+            ((meta !i64-vec) (zipc/zip-meta-new))
+            ((m1 !i64-vec) (zipc/zip-validate-archive-into buf 0 n 0 128 134217728 100 meta))
+            (rc (i64-vec-ref m1 0)))
+       (if (fx< rc 0)
+         (bb/Err (cat "invalid ZIP archive rc=" (number-to-string rc)))
+         (let* ((entries (i64-vec-ref m1 1))
+                (cd-off (i64-vec-ref m1 2))
+                (cd-sz (i64-vec-ref m1 3))
+                ((emeta !i64-vec) (zipc/zip-meta-new)))
+           (usdz-find-entry buf n cd-off (fx+ cd-off cd-sz) cd-off entries emeta)))))))
+
+;; --- PNG decode & MAE using Alien stdlib png_decode + image ---
+
+(def- image-mae-loop ((a img/Image) (b img/Image) (i i64) (n i64) (sum i64)) -> f64
+  (if (fx>= i n)
+    (f64/ (f64 sum) (f64 n))
+    (let* ((va (img/image-byte-at a i))
+           (vb (img/image-byte-at b i))
+           (d (if (fx>= va vb) (fx- va vb) (fx- vb va))))
+      (image-mae-loop a b (fx+ i 1) n (fx+ sum d)))))
+
+(def- image-mae ((a img/Image) (b img/Image)) -> f64
+  (let ((na (img/image-total-bytes a))
+        (nb (img/image-total-bytes b)))
+    (if (or (fx= na 0) (not (fx= na nb)))
+      999.0
+      (image-mae-loop a b 0 na 0))))
+
+;; --- Visibility JSON comparison ---
+
+(def- compare-vis-bbox ((pn str) (rbb JV) (gbb JV)) -> (list str)
+  (let ((rn (eq rbb 'json-null))
+        (gn (eq gbb 'json-null)))
+    (cond
+      ((not (eq rn gn)) (list (cat "vis." pn ".visible_bbox_px: ref=" (json/stringify rbb) " got=" (json/stringify gbb))))
+      (rn nil)
+      ((or (not (vecp rbb)) (not (vecp gbb)) (not (fx= (vec-len (jv-cast gbb)) 4)) (not (fx= (vec-len (jv-cast rbb)) 4)))
+       (list (cat "vis." pn ".visible_bbox_px: ref=" (json/stringify rbb) " got=" (json/stringify gbb))))
+      (t
+       (let* ((rv (jv-cast rbb))
+              (gv (jv-cast gbb))
+              (bad (or (fx> (abs-i64 (fx- (jv-to-i64 (vec-ref rv 0) 0) (jv-to-i64 (vec-ref gv 0) 0))) 2)
+                       (fx> (abs-i64 (fx- (jv-to-i64 (vec-ref rv 1) 0) (jv-to-i64 (vec-ref gv 1) 0))) 2)
+                       (fx> (abs-i64 (fx- (jv-to-i64 (vec-ref rv 2) 0) (jv-to-i64 (vec-ref gv 2) 0))) 2)
+                       (fx> (abs-i64 (fx- (jv-to-i64 (vec-ref rv 3) 0) (jv-to-i64 (vec-ref gv 3) 0))) 2))))
+         (if bad
+           (list (cat "vis." pn ".visible_bbox_px: ref=" (json/stringify rbb) " got=" (json/stringify gbb)))
+           nil))))))
+
+(def- abs-i64 ((v i64)) -> i64
+  (if (fx< v 0) (fx- 0 v) v))
+
+(def- compare-vis-parts ((pns (list str)) (rp JV) (gp JV) (acc (list str))) -> (list str)
+  (if (null pns)
+    acc
+    (let* ((pn (car pns))
+           (rpo (jv-get rp pn))
+           (gpo (jv-get gp pn))
+           (rpx (if (jv-has rpo "visible_pixels") (jv-to-i64 (jv-get rpo "visible_pixels") -1) -1))
+           (gpx (if (jv-has gpo "visible_pixels") (jv-to-i64 (jv-get gpo "visible_pixels") -1) -1))
+           (maxp (if (fx> rpx 1) rpx 1))
+           (tol-raw (bb/safe-f64->i64-floor (f64* 0.03 (f64 maxp))))
+           (tol (if (fx> tol-raw 4) tol-raw 4))
+           (d1 (if (or (not (eq (fx= rpx 0) (fx= gpx 0))) (fx> (abs-i64 (fx- rpx gpx)) tol))
+                 (list (cat "vis." pn ".visible_pixels: ref=" (number-to-string rpx) " got=" (number-to-string gpx)))
+                 nil))
+           (rbb (if (jv-has rpo "visible_bbox_px") (jv-get rpo "visible_bbox_px") (jv-cast 'json-null)))
+           (gbb (if (jv-has gpo "visible_bbox_px") (jv-get gpo "visible_bbox_px") (jv-cast 'json-null)))
+           (d2 (compare-vis-bbox pn rbb gbb)))
+      (compare-vis-parts (cdr pns) rp gp (append acc (append d1 d2))))))
+
+(def- compare-visibility ((rv JV) (gv JV)) -> (list str)
+  (let* ((rw (jv-to-i64 (jv-get rv "width") -1))
+         (rh (jv-to-i64 (jv-get rv "height") -1))
+         (gw (jv-to-i64 (jv-get gv "width") -2))
+         (gh (jv-to-i64 (jv-get gv "height") -2))
+         (d0 (if (or (not (fx= rw gw)) (not (fx= rh gh)))
+               (list (cat "size: ref=(" (number-to-string rw) "," (number-to-string rh)
+                          ") got=(" (number-to-string gw) "," (number-to-string gh) ")"))
+               nil))
+         (rp (if (and (jv-has rv "parts") (mapp (jv-get rv "parts"))) (jv-get rv "parts") (jv-cast (make-map))))
+         (gp (if (and (jv-has gv "parts") (mapp (jv-get gv "parts"))) (jv-get gv "parts") (jv-cast (make-map))))
+         (rks (sort-strs (jv-keys rp) nil))
+         (gks (sort-strs (jv-keys gp) nil))
+         (d1 (if (same-str-list rks gks)
+               d0
+               (append d0 (list (cat "vis parts keys: ref=[" (fmt-py-list rks t) "] got=[" (fmt-py-list gks t) "]")))))
+         (both (set-inter rks gks nil)))
+    (compare-vis-parts both rp gp d1)))
+
+;; --- Record pass/fail ---
+
+(def- record ((c (pair i64 i64)) (label str) (ok bool) (detail str)) -> (pair i64 i64) !io
+  (if ok
+    (cons (fx+ (car c) 1) (cdr c))
+    (let ((_ (write-stdout (cat "FAIL [" label "]: " detail "\n"))))
+      (cons (car c) (fx+ (cdr c) 1)))))
+
+;; --- Case tables ---
+
+(def- base-scene () -> str
+  (cat "\na = box(1.2, 0.8, 0.6) | mat(\"steel\")\n"
+       "b = sphere(0.4, at=(1.2, 0, 0)) | mat(\"gold\")\n"
+       "camera((3, -3, 2), (0.5, 0, 0), fov=40)\n"))
+
+(struct RigCase
+  (name str)
+  (src str)
+  (export-glb bool)
+  (req-keys (list str)))
+
+(def- rig-anim-cases () -> (list RigCase)
+  (list
+    (make-rigcase "rig_pose_reach_bone"
+                  (cat "\nr = skeleton(\"biped\", 1.7)\n"
+                       "_leg = tube([(0.1,0,0.9),(0.09,0,0.5),(0.09,0,0.05)], [0.08,0.06,0.05])\n"
+                       "_body = join(_leg, _leg | mirror(x), tube([(0,0,0.85),(0,0,1.45)], [0.13,0.12]), sphere(0.11, at=(0,0,1.6))) | remesh(0.05)\n"
+                       "p = pose(r, hips=(0,5,0), arm_l=(0,-45,0), forearm_l=(0,-30,0))\n"
+                       "p = reach(p, \"foot_l\", (0.1, 0.0, 0.08), bend=(0,-1,0), turn=(0,0,0))\n"
+                       "h = bone(p, \"head\", along=0.5)\n"
+                       "marker = sphere(0.05, at=h)\n"
+                       "eyes = sphere(0.02, at=[(0.04,-0.1,1.62),(-0.04,-0.1,1.62)]) | bind(p, \"head\")\n"
+                       "body = _body | bind(p) | mat(\"skin\")\n")
+                  nil nil)
+    (make-rigcase "rig_cycle_walk_glb"
+                  (cat "\nrender(frames=4, fps=24)\n"
+                       "r = skeleton(\"biped\", 1.7)\n"
+                       "_leg = tube([(0.1,0,0.9),(0.09,0,0.5),(0.09,0,0.05)], [0.08,0.06,0.05])\n"
+                       "_body = join(_leg, _leg | mirror(x), tube([(0,0,0.85),(0,0,1.45)], [0.13,0.12]), sphere(0.11, at=(0,0,1.6))) | remesh(0.05)\n"
+                       "p = cycle(r, \"walk\", t)\n"
+                       "body = _body | bind(p)\n")
+                  t (list "skins" "animations"))
+    (make-rigcase "rig_clips_glb"
+                  (cat "\nclips(\"idle\", \"walk\")\n"
+                       "r = skeleton(\"biped\", 1.7)\n"
+                       "_body = tube([(0,0,0.85),(0,0,1.5)], [0.14,0.12])\n"
+                       "p = cycle(r, clip)\n"
+                       "body = _body | bind(p)\n")
+                  t (list "skins" "animations"))
+    (make-rigcase "rig_quadruped_bird_jiggle"
+                  (cat "\nrender(frames=4, fps=24)\n"
+                       "q = skeleton(\"quadruped\", 0.9)\n"
+                       "pq = cycle(q, \"run\", 0.25)\n"
+                       "pq = jiggle(pq, [\"tail\"], stiffness=4, damping=0.3)\n"
+                       "dog = tube([(0,-0.4,0.5),(0,0.4,0.5)], [0.15,0.13]) | bind(pq)\n"
+                       "bd = skeleton(\"bird\", 1.2)\n"
+                       "pb = cycle(bd, \"flap\", 0.25)\n"
+                       "bird = box(0.8, 0.2, 0.1, at=(2, 0, 1)) | bind(pb)\n")
+                  nil nil)
+    (make-rigcase "rig_bind_decimate"
+                  (cat "\nr = skeleton(\"biped\", 1.7)\n"
+                       "_b = tube([(0,0,0.85),(0,0,1.5)], [0.14,0.12], segs=24)\n"
+                       "p = pose(r, spine=(15, 0, 0))\n"
+                       "body_lod0 = _b | bind(p)\n"
+                       "body_lod1 = _b | bind(p) | decimate(0.5) | move(1, 0, 0)\n")
+                  nil nil)
+    (make-rigcase "anim_keys_follow_glb"
+                  (cat "\nrender(frames=4, fps=12)\n"
+                       "_way = [(2,0,0),(0,2,0),(-2,0,0),(0,-2,0),(2,0,0)]\n"
+                       "car = box(0.5, 1.0, 0.3) | follow(_way, t, bank=2)\n"
+                       "ball = sphere(0.2) | move(keys(t, [(0,(0,0,1.0)), (1,(0,0,0.2),\"bounce\")], loop=\"pingpong\"))\n"
+                       "camera(keys(t, [(0,(5,-4,3)), (1,(4,-5,2))]), follow(_way, t)[0])\n")
+                  t (list "animations"))))
+
+(def- vis-cases () -> (list (pair str str))
+  (list
+    (cons "vis_separated"
+          (cat "\na = box(1.2, 0.8, 0.6) | mat(\"steel\")\n"
+               "b = sphere(0.4, at=(1.2, 0, 0)) | mat(\"gold\")\n"
+               "camera((3, -3, 2), (0.5, 0, 0), fov=40)\n"))
+    (cons "vis_occluded"
+          (cat "\nwall = box(4.0, 0.2, 4.0, at=(0, -1, 0))\n"
+               "hidden = sphere(0.3, at=(0, 2, 0))\n"
+               "camera((0, -5, 0), (0, 0, 0), fov=40)\n"))
+    (cons "vis_glass_front"
+          (cat "\npane = box(2.0, 0.1, 2.0, at=(0, -1, 0)) | mat(\"glass\")\n"
+               "back = sphere(0.35, at=(0, 1.5, 0)) | mat(\"red_plastic\")\n"
+               "camera((0, -4.5, 0), (0, 0, 0), fov=40)\n"))))
+
+(struct RenderCase
+  (name str)
+  (src str)
+  (flags (list (? str)))
+  (exp-ct i64)
+  (max-mae f64))
+
+(def- render-cases () -> (list RenderCase)
+  (list
+    (make-rendercase "render_studio_rgb"
+                     (cat "\na = box(1.0, 1.0, 1.0, z0=0) | mat(\"red_plastic\")\n"
+                          "b = sphere(0.45, at=(1.3, 0, 0.45)) | mat(\"gold\")\n"
+                          "camera((2.8, -3.2, 2.0), (0.5, 0, 0.5), fov=40)\n")
+                     (list "--size" "64x48" "--spp" "8") 2 22.0)
+    (make-rendercase "render_transparent_rgba"
+                     (cat "\nrender(transparent=true)\n"
+                          "a = sphere(0.8) | mat(\"copper\")\n"
+                          "camera((0, -3.0, 0), (0, 0, 0), fov=40)\n")
+                     (list "--size" "48x48" "--spp" "6") 6 22.0)
+    (make-rendercase "render_outdoor_sky_glass"
+                     (cat "\nworld(physical=2, sun=(0.5, -0.6, 0.4))\n"
+                          "ground(color=(0.35, 0.38, 0.32), roughness=0.8)\n"
+                          "a = sphere(0.5, at=(-0.7, 0, 0.5)) | mat(\"chrome\")\n"
+                          "b = box(0.8, 0.8, 0.8, z0=0, at=(0.7, 0, 0)) | mat(\"glass\")\n"
+                          "camera((0, -3.5, 1.4), (0, 0, 0.5), fov=42)\n")
+                     (list "--size" "64x48" "--spp" "8") 2 28.0)
+    (make-rendercase "render_shaders_emissive"
+                     (cat "\na = box(1.2, 1.2, 0.6, z0=0, at=(-0.8, 0, 0)) | mat(\"checker\", color=(0.8,0.2,0.2), color2=(0.9,0.9,0.9), scale=3)\n"
+                          "b = cyl(0.4, 1.0, z0=0, at=(0.8, 0, 0)) | mat(\"wood\", color=(0.5,0.3,0.15), color2=(0.25,0.12,0.05))\n"
+                          "lamp = sphere(0.25, at=(0, -0.5, 1.6)) | mat(\"neon\", emissive=(1.0, 0.9, 0.7), emission=8)\n"
+                          "camera((0, -3.5, 1.8), (0, 0, 0.5), fov=42)\n")
+                     (list "--size" "64x48" "--spp" "8") 2 28.0)))
+
+(def- examples-subset () -> (list str)
+  (list "acoustic_guitar.pipe"
+        "animation.pipe"
+        "bicycle.pipe"
+        "bird_flight.pipe"
+        "character.pipe"
+        "emissive_lights.pipe"
+        "furnace_test.pipe"
+        "game_character.pipe"
+        "gear_train.pipe"
+        "material_spheres.pipe"
+        "office_chair.pipe"
+        "outdoor_sun_sky.pipe"
+        "physical_sky_sunset.pipe"
+        "shader_showcase.pipe"
+        "sketch_hinge.pipe"
+        "studio_product.pipe"
+        "table_lamp.pipe"
+        "teapot.pipe"
+        "terrain_alpine.pipe"
+        "v8_engine.pipe"
+        "walk_cycle.pipe"
+        "wear_and_dirt.pipe"))
+
+;; --- Group runners ---
+
+(def- gen-ref-fixtures ((ref str) (base-pipe str) (ref-dir str) (exts (list str))) -> (pair bool str) (!fs-ro !exec)
+  (if (null exts)
+    (cons t "")
+    (let* ((ext (car exts))
+           (out (sh/path-join ref-dir (cat "m." ext)))
+           (r (exec-to (list ref "eval" base-pipe "--scene" "--out" out "-q") "")))
+      (if (not (fx= (at r 0) 0))
+        (cons nil (cat "FATAL: bob-ref failed generating fixture m." ext ": " (at r 2)))
+        (gen-ref-fixtures ref base-pipe ref-dir (cdr exts))))))
+
+(def- run-inspect-group ((c (pair i64 i64)) (alien str) (ref str) (tmp str) (ref-dir str) (exts (list str)))
+  -> (pair i64 i64) (!io !fs-ro !exec)
+  (if (null exts)
+    (let* ((miss (sh/path-join tmp "does_not_exist.stl"))
+           (gr (exec-to (list alien "inspect" "--json" miss) ""))
+           (out (bb/str-trim (at gr 1)))
+           (ok-err (if (and (not (fx= (at gr 0) 0)) (fx> (len out) 0))
+                     (let ((pr (json/parse out)))
+                       (if (car pr)
+                         (let ((ej (cdr pr)))
+                           (and (jv-has ej "ok") (eq (jv-get ej "ok") 'json-false)
+                                (jv-has ej "error") (stringp (jv-get ej "error"))
+                                (fx> (len (jv-cast (jv-get ej "error"))) 0)))
+                         nil))
+                     nil)))
+      (record c "inspect.missing_error_json" ok-err
+              (cat "rc=" (number-to-string (at gr 0)) " out=" out " err=" (bb/str-trim (at gr 2)))))
+    (let* ((ext (car exts))
+           (fp (sh/path-join ref-dir (cat "m." ext)))
+           (rr (exec-to (list ref "inspect" "--json" fp) ""))
+           (gr (exec-to (list alien "inspect" "--json" fp) ""))
+           (label (cat "inspect." ext)))
+      (if (or (not (fx= (at rr 0) 0)) (not (fx= (at gr 0) 0)))
+        (run-inspect-group
+          (record c label nil
+                  (cat "rc ref=" (number-to-string (at rr 0)) " got=" (number-to-string (at gr 0))
+                       " err=" (bb/str-trim (at gr 2)) " out=" (bb/str-trim (at gr 1))))
+          alien ref tmp ref-dir (cdr exts))
+        (let ((rpr (json/parse (at rr 1)))
+              (gpr (json/parse (at gr 1))))
+          (if (or (not (car rpr)) (not (car gpr)))
+            (run-inspect-group (record c label nil (cat "bad JSON got=" (slice-max (at gr 1) 200)))
+                               alien ref tmp ref-dir (cdr exts))
+            (let ((diffs (compare-eval-json (cdr rpr) (cdr gpr) 1e-4 1e-4)))
+              (run-inspect-group (record c label (null diffs) (join-semi diffs 8 t))
+                                 alien ref tmp ref-dir (cdr exts)))))))))
+
+(def- check-export-one ((c (pair i64 i64)) (alien str) (ref str) (base-pipe str) (ref-dir str) (got-dir str)
+                         (read-exts (list str)) (ext str))
+  -> (pair i64 i64) (!io !fs-ro !exec !try)
+  (let* ((rf (sh/path-join ref-dir (cat "exp." ext)))
+         (gf (sh/path-join got-dir (cat "exp." ext)))
+         (flag (if (str-eq ext "svg") "--draw" "--out"))
+         (rr (exec-to (list ref "eval" base-pipe "--scene" flag rf "--json") ""))
+         (gr (exec-to (list alien "eval" base-pipe "--scene" flag gf "--json") ""))
+         (label (cat "export." ext)))
+    (cond
+      ((or (not (fx= (at rr 0) 0)) (not (fx= (at gr 0) 0)) (not (sh/exists-p gf)))
+       (record c label nil
+               (cat "rc ref=" (number-to-string (at rr 0)) " got=" (number-to-string (at gr 0))
+                    " err=" (bb/str-trim (at gr 2)) " out=" (slice-max (bb/str-trim (at gr 1)) 160))))
+      ((str-in-list ext read-exts)
+       (let* ((ir (exec-to (list ref "inspect" "--json" rf) ""))
+              (ig (exec-to (list ref "inspect" "--json" gf) "")))
+         (if (or (not (fx= (at ir 0) 0)) (not (fx= (at ig 0) 0)))
+           (record c label nil (cat "bob-ref inspect failed: " (slice-max (bb/str-trim (at ig 1)) 160)))
+           (let ((rpr (json/parse (at ir 1)))
+                 (gpr (json/parse (at ig 1))))
+             (if (or (not (car rpr)) (not (car gpr)))
+               (record c label nil "inspect json parse error")
+               (let* ((norm (or (str-eq ext "stl") (str-eq ext "obj") (str-eq ext "ply") (str-eq ext "off")))
+                      (rj (if norm (norm-single-part (cdr rpr)) (cdr rpr)))
+                      (gj (if norm (norm-single-part (cdr gpr)) (cdr gpr)))
+                      (diffs (compare-eval-json rj gj 1e-3 1e-3)))
+                 (record c label (null diffs) (join-semi diffs 8 t))))))))
+      ((str-eq ext "step")
+       (match (read-bytes-opt gf)
+         ((bb/Some txt)
+          (record c label
+                  (and (bb/str-starts-with txt "ISO-10303-21;")
+                       (bb/str-has txt "MANIFOLD_SOLID_BREP")
+                       (bb/str-has txt "CLOSED_SHELL")
+                       (bb/str-has txt "END-ISO-10303-21;"))
+                  (cat "len=" (number-to-string (len txt)))))
+         (bb/None (record c label nil "unreadable"))))
+      ((str-eq ext "amf")
+       (match (read-bytes-opt gf)
+         ((bb/Some txt)
+          (let ((xp (xml-parse txt)))
+            (record c label (and (at xp 0) (str-eq (at xp 1) "amf") (str-in-list "triangle" (at xp 3)))
+                    (cat "ok=" (if (at xp 0) "t" "f") " root=" (at xp 1)))))
+         (bb/None (record c label nil "unreadable"))))
+      ((str-eq ext "dae")
+       (match (read-bytes-opt gf)
+         ((bb/Some txt)
+          (let ((xp (xml-parse txt)))
+            (record c label (and (at xp 0) (bb/str-ends-with (at xp 1) "COLLADA") (bb/str-has txt "geometry"))
+                    (cat "ok=" (if (at xp 0) "t" "f") " root=" (at xp 1)))))
+         (bb/None (record c label nil "unreadable"))))
+      ((str-eq ext "x3d")
+       (match (read-bytes-opt gf)
+         ((bb/Some txt)
+          (let ((xp (xml-parse txt)))
+            (record c label (and (at xp 0) (str-eq (at xp 1) "X3D") (str-in-list "IndexedTriangleSet" (at xp 3)))
+                    (cat "ok=" (if (at xp 0) "t" "f") " root=" (at xp 1)))))
+         (bb/None (record c label nil "unreadable"))))
+      ((str-eq ext "wrl")
+       (match (read-bytes-opt gf)
+         ((bb/Some txt)
+          (record c label (and (bb/str-starts-with txt "#VRML V2.0 utf8") (bb/str-has txt "IndexedFaceSet"))
+                  (cat "head=" (slice-max txt 40))))
+         (bb/None (record c label nil "unreadable"))))
+      ((str-eq ext "usda")
+       (match (read-bytes-opt gf)
+         ((bb/Some txt)
+          (record c label (and (bb/str-starts-with txt "#usda 1.0")
+                               (bb/str-has txt "def Mesh")
+                               (bb/str-has txt "UsdPreviewSurface"))
+                  (cat "head=" (slice-max txt 40))))
+         (bb/None (record c label nil "unreadable"))))
+      ((str-eq ext "usdz")
+       (match (read-usdz-model gf)
+         ((bb/Ok usda)
+          (record c label (and (bb/str-starts-with usda "#usda 1.0") (bb/str-has usda "def Mesh"))
+                  (cat "usda_len=" (number-to-string (len usda)))))
+         ((bb/Err e) (record c label nil e))))
+      ((str-eq ext "svg")
+       (let ((ro (read-bytes-opt rf))
+             (go (read-bytes-opt gf)))
+         (match ro
+           ((bb/Some rtxt)
+            (match go
+              ((bb/Some gtxt)
+               (let* ((rxp (xml-parse rtxt))
+                      (gxp (xml-parse gtxt))
+                      (rw (assoc-get-str (at rxp 2) "width"))
+                      (rh (assoc-get-str (at rxp 2) "height"))
+                      (gw (assoc-get-str (at gxp 2) "width"))
+                      (gh (assoc-get-str (at gxp 2) "height"))
+                      (ok (and (at rxp 0) (at gxp 0)
+                               (bb/str-ends-with (at gxp 1) "svg")
+                               (bb/str-has gtxt "<path")
+                               (bb/str-has gtxt "<text")
+                               (str-eq rw gw) (str-eq rh gh))))
+                 (record c label ok (cat "ref=(" rw "," rh ") got=(" gw "," gh ")"))))
+              (bb/None (record c label nil "unreadable got"))))
+           (bb/None (record c label nil "unreadable ref")))))
+      (t (record c label nil (cat "unknown ext " ext))))))
+
+(def- run-export-group ((c (pair i64 i64)) (alien str) (ref str) (base-pipe str) (ref-dir str) (got-dir str)
+                        (read-exts (list str)) (exts (list str)))
+  -> (pair i64 i64) (!io !fs-ro !exec !try)
+  (if (null exts)
+    (let* ((src-glb (sh/path-join ref-dir "m.glb"))
+           (r-conv (sh/path-join ref-dir "conv_mm.stl"))
+           (g-conv (sh/path-join got-dir "conv_mm.stl"))
+           (g-conv-obj (sh/path-join got-dir "conv_mm.obj"))
+           (rr (exec-to (list ref "convert" src-glb r-conv "--from" "m" "--to" "mm" "--json") ""))
+           (gr (exec-to (list alien "convert" src-glb g-conv g-conv-obj "--from" "m" "--to" "mm" "--json") "")))
+      (if (or (not (fx= (at rr 0) 0)) (not (fx= (at gr 0) 0))
+              (not (sh/exists-p g-conv)) (not (sh/exists-p g-conv-obj)))
+        (record c "convert.glb_to_stl_obj_mm" nil
+                (cat "rc ref=" (number-to-string (at rr 0)) " got=" (number-to-string (at gr 0))
+                     " err=" (bb/str-trim (at gr 2)) " out=" (slice-max (bb/str-trim (at gr 1)) 160)))
+        (let* ((ir (exec-to (list ref "inspect" "--json" r-conv) ""))
+               (ig (exec-to (list ref "inspect" "--json" g-conv) ""))
+               (rpr (json/parse (at ir 1)))
+               (gpr (json/parse (at ig 1))))
+          (if (or (not (fx= (at ir 0) 0)) (not (fx= (at ig 0) 0)) (not (car rpr)) (not (car gpr)))
+            (record c "convert.glb_to_stl_obj_mm" nil "inspect failed")
+            (let ((diffs (compare-eval-json (norm-single-part (cdr rpr)) (norm-single-part (cdr gpr)) 1e-3 1.0)))
+              (record c "convert.glb_to_stl_obj_mm" (null diffs) (join-semi diffs 8 t)))))))
+    (run-export-group
+      (check-export-one c alien ref base-pipe ref-dir got-dir read-exts (car exts))
+      alien ref base-pipe ref-dir got-dir read-exts (cdr exts))))
+
+(def- run-load-cases ((c (pair i64 i64)) (alien str) (ref str) (cases (list (pair str str))))
+  -> (pair i64 i64) (!io !fs-ro !exec)
+  (if (null cases)
+    c
+    (let* ((name (car (car cases)))
+           (src (cdr (car cases)))
+           (label (cat "load." name))
+           (rr (exec-to (list ref "eval" "--json" "--full" "-") src))
+           (gr (exec-to (list alien "eval" "--json" "--full" "-") src)))
+      (if (or (not (fx= (at rr 0) 0)) (not (fx= (at gr 0) 0)))
+        (run-load-cases
+          (record c label nil
+                  (cat "rc ref=" (number-to-string (at rr 0)) " got=" (number-to-string (at gr 0))
+                       " err=" (bb/str-trim (at gr 2)) " out=" (slice-max (bb/str-trim (at gr 1)) 160)))
+          alien ref (cdr cases))
+        (let ((rpr (json/parse (at rr 1)))
+              (gpr (json/parse (at gr 1))))
+          (if (or (not (car rpr)) (not (car gpr)))
+            (run-load-cases (record c label nil "bad json") alien ref (cdr cases))
+            (let ((diffs (compare-eval-json (cdr rpr) (cdr gpr) 1e-3 1e-3)))
+              (run-load-cases (record c label (null diffs) (join-semi diffs 8 t)) alien ref (cdr cases)))))))))
+
+(def- glb-has-uv-p ((doc JV)) -> bool
+  (if (not (and (jv-has doc "meshes") (vecp (jv-get doc "meshes"))))
+    nil
+    (glb-meshes-uv (jv-cast (jv-get doc "meshes")) 0)))
+
+(def- glb-meshes-uv ((ms (vec JV)) (i i64)) -> bool
+  (if (fx>= i (vec-len ms))
+    nil
+    (let ((m (vec-ref ms i)))
+      (if (and (jv-has m "primitives") (vecp (jv-get m "primitives"))
+               (glb-prims-uv (jv-cast (jv-get m "primitives")) 0))
+        t
+        (glb-meshes-uv ms (fx+ i 1))))))
+
+(def- glb-prims-uv ((ps (vec JV)) (i i64)) -> bool
+  (if (fx>= i (vec-len ps))
+    nil
+    (let ((p (vec-ref ps i)))
+      (if (and (jv-has p "attributes") (mapp (jv-get p "attributes"))
+               (jv-has (jv-get p "attributes") "TEXCOORD_0"))
+        t
+        (glb-prims-uv ps (fx+ i 1))))))
+
+(def- run-unwrap-group ((c (pair i64 i64)) (alien str) (ref str) (got-dir str))
+  -> (pair i64 i64) (!io !fs-ro !exec !try)
+  (let* ((src-uv "b = box(1.2, 0.8, 0.6) | bevel(all, 0.06) | unwrap(45, 0.01) | mat(\"wood\")\n")
+         (uglb (sh/path-join got-dir "unwrapped.glb"))
+         (rr (exec-to (list ref "eval" "--json" "--full" "-") src-uv))
+         (gr (exec-to (list alien "eval" "--json" "--full" "--out" uglb "-") src-uv))
+         (c1 (if (or (not (fx= (at rr 0) 0)) (not (fx= (at gr 0) 0)) (not (sh/exists-p uglb)))
+               (record c "unwrap.glb_texcoord" nil
+                       (cat "rc ref=" (number-to-string (at rr 0)) " got=" (number-to-string (at gr 0))
+                            " out=" (slice-max (bb/str-trim (at gr 1)) 160)))
+               (let ((rpr (json/parse (at rr 1)))
+                     (gpr (json/parse (at gr 1))))
+                 (if (or (not (car rpr)) (not (car gpr)))
+                   (record c "unwrap.glb_texcoord" nil "bad json")
+                   (let* ((d0 (compare-eval-json (cdr rpr) (cdr gpr) 1e-3 1e-4))
+                          (d1 (match (parse-glb-json uglb)
+                                ((bb/Ok gj) (if (glb-has-uv-p gj) d0 (append d0 (list "GLB missing TEXCOORD_0 after unwrap()"))))
+                                ((bb/Err e) (append d0 (list (cat "GLB parse error: " e)))))))
+                     (record c "unwrap.glb_texcoord" (null d1) (join-semi d1 8 t)))))))
+         (ge (exec-to (list alien "eval" "--json" "-") "b = box(1) | unwrap(-5)\n"))
+         (epr (json/parse (at ge 1)))
+         (ok-err (and (not (fx= (at ge 0) 0))
+                      (car epr)
+                      (jv-has (cdr epr) "ok")
+                      (eq (jv-get (cdr epr) "ok") 'json-false))))
+    (record c1 "unwrap.invalid_angle_err" ok-err
+            (cat "rc=" (number-to-string (at ge 0)) " out=" (slice-max (bb/str-trim (at ge 1)) 120)))))
+
+(def- check-glb-req-keys ((gj JV) (keys (list str)) (acc (list str))) -> (list str)
+  (if (null keys)
+    acc
+    (let* ((rk (car keys))
+           (ok (and (jv-has gj rk) (vecp (jv-get gj rk)) (fx> (vec-len (jv-cast (jv-get gj rk))) 0))))
+      (check-glb-req-keys gj (cdr keys)
+                          (if ok acc (append acc (list (cat "GLB missing non-empty '" rk "'"))))))))
+
+(def- anim-names-loop ((as (vec JV)) (i i64) (acc (list str))) -> (list str)
+  (if (fx>= i (vec-len as))
+    (reverse acc)
+    (let* ((a (vec-ref as i))
+           (nm (if (and (jv-has a "name") (stringp (jv-get a "name"))) (jv-cast (jv-get a "name")) "")))
+      (anim-names-loop as (fx+ i 1) (cons nm acc)))))
+
+(def- run-rig-group ((c (pair i64 i64)) (alien str) (ref str) (got-dir str) (cases (list RigCase)))
+  -> (pair i64 i64) (!io !fs-ro !exec !try)
+  (if (null cases)
+    c
+    (let* ((rc (car cases))
+           (name (rigcase-name rc))
+           (src (rigcase-src rc))
+           (exp-glb (rigcase-export-glb rc))
+           (gpath (sh/path-join got-dir (cat name ".glb")))
+           (label (cat "rig." name))
+           (g-cmd (if exp-glb
+                    (list alien "eval" "--json" "--full" "--scene" "--out" gpath "-")
+                    (list alien "eval" "--json" "--full" "-")))
+           (rr (exec-to (list ref "eval" "--json" "--full" "-") src))
+           (gr (exec-to g-cmd src)))
+      (if (or (not (fx= (at rr 0) 0)) (not (fx= (at gr 0) 0)))
+        (run-rig-group
+          (record c label nil
+                  (cat "rc ref=" (number-to-string (at rr 0)) " got=" (number-to-string (at gr 0))
+                       " err=" (bb/str-trim (at gr 2)) " out=" (slice-max (bb/str-trim (at gr 1)) 160)))
+          alien ref got-dir (cdr cases))
+        (let ((rpr (json/parse (at rr 1)))
+              (gpr (json/parse (at gr 1))))
+          (if (or (not (car rpr)) (not (car gpr)))
+            (run-rig-group (record c label nil "bad json") alien ref got-dir (cdr cases))
+            (let* ((d0 (compare-eval-json (cdr rpr) (cdr gpr) 2e-3 1e-3))
+                   (d1 (if exp-glb
+                         (match (parse-glb-json gpath)
+                           ((bb/Ok gj)
+                            (let ((dr (check-glb-req-keys gj (rigcase-req-keys rc) d0)))
+                              (if (str-eq name "rig_clips_glb")
+                                (let ((an (if (and (jv-has gj "animations") (vecp (jv-get gj "animations")))
+                                            (anim-names-loop (jv-cast (jv-get gj "animations")) 0 nil)
+                                            nil)))
+                                  (if (same-str-list an (list "idle" "walk"))
+                                    dr
+                                    (append dr (list (cat "GLB clip names=[" (fmt-py-list an t) "], expected ['idle', 'walk']")))))
+                                dr)))
+                           ((bb/Err e) (append d0 (list (cat "GLB parse error: " e)))))
+                         d0)))
+              (run-rig-group (record c label (null d1) (join-semi d1 8 t)) alien ref got-dir (cdr cases)))))))))
+
+(def- run-vis-group ((c (pair i64 i64)) (alien str) (ref str) (cases (list (pair str str))))
+  -> (pair i64 i64) (!io !fs-ro !exec)
+  (if (null cases)
+    c
+    (let* ((name (car (car cases)))
+           (src (cdr (car cases)))
+           (label (cat "vis." name))
+           (rr (exec-to (list ref "eval" "--visibility" "--size" "64x48" "--json" "-") src))
+           (gr (exec-to (list alien "eval" "--visibility" "--size" "64x48" "--json" "-") src)))
+      (if (or (not (fx= (at rr 0) 0)) (not (fx= (at gr 0) 0)))
+        (run-vis-group
+          (record c label nil
+                  (cat "rc ref=" (number-to-string (at rr 0)) " got=" (number-to-string (at gr 0))
+                       " out=" (slice-max (bb/str-trim (at gr 1)) 160)))
+          alien ref (cdr cases))
+        (let ((rpr (json/parse (at rr 1)))
+              (gpr (json/parse (at gr 1))))
+          (cond
+            ((or (not (car rpr)) (not (car gpr)))
+             (run-vis-group (record c label nil "bad json") alien ref (cdr cases)))
+            ((not (jv-has (cdr gpr) "visibility"))
+             (run-vis-group (record c label nil "missing 'visibility' field in JSON") alien ref (cdr cases)))
+            (t
+             (let ((diffs (compare-visibility (jv-get (cdr rpr) "visibility") (jv-get (cdr gpr) "visibility"))))
+               (run-vis-group (record c label (null diffs) (join-semi diffs 8 t)) alien ref (cdr cases))))))))))
+
+(def- check-render-case ((c (pair i64 i64)) (alien str) (ref str) (ref-dir str) (got-dir str) (rc RenderCase))
+  -> (pair i64 i64) (!io !fs-ro !exec !try)
+  (let* ((name (rendercase-name rc))
+         (rp (sh/path-join ref-dir (cat name ".png")))
+         (gp (sh/path-join got-dir (cat name ".png")))
+         (label (cat "render." name))
+         (rcmd (cons ref (cons "render" (cons "--out" (cons rp (cons "--json" (append (rendercase-flags rc) (list "-"))))))))
+         (gcmd (cons alien (cons "render" (cons "--out" (cons gp (cons "--json" (append (rendercase-flags rc) (list "-"))))))))
+         (rr (exec-to rcmd (rendercase-src rc)))
+         (gr (exec-to gcmd (rendercase-src rc))))
+    (if (or (not (fx= (at rr 0) 0)) (not (fx= (at gr 0) 0)) (not (sh/exists-p gp)))
+      (record c label nil
+              (cat "rc ref=" (number-to-string (at rr 0)) " got=" (number-to-string (at gr 0))
+                   " err=" (bb/str-trim (at gr 2)) " out=" (slice-max (bb/str-trim (at gr 1)) 160)))
+      (let ((rb-opt (read-bytes-opt rp))
+            (gb-opt (read-bytes-opt gp)))
+        (match rb-opt
+          (bb/None (record c label nil "unreadable ref PNG"))
+          ((bb/Some rbytes)
+           (match gb-opt
+             (bb/None (record c label nil "unreadable got PNG"))
+             ((bb/Some gbytes)
+              (match (pngd/png-decode rbytes)
+                ((res/Err e) (record c label nil (cat "ref PNG decode failed: " e)))
+                ((res/Ok rdec)
+                 (match (pngd/png-decode gbytes)
+                   ((res/Err e) (record c label nil (cat "got PNG decode failed: " e)))
+                   ((res/Ok gdec)
+                    (let* ((rim (pngd/pngdecoded-image rdec))
+                           (gim (pngd/pngdecoded-image gdec))
+                           (rw (img/image-width rim))
+                           (rh (img/image-height rim))
+                           (rct (pngd/pngdecoded-color-type rdec))
+                           (gw (img/image-width gim))
+                           (gh (img/image-height gim))
+                           (gct (pngd/pngdecoded-color-type gdec))
+                           (exp-ct (rendercase-exp-ct rc))
+                           (d0 (if (or (not (fx= rw gw)) (not (fx= rh gh)) (not (fx= rct gct)) (not (fx= gct exp-ct)))
+                                 (list (cat "IHDR mismatch ref=(" (number-to-string rw) "," (number-to-string rh)
+                                            ",ct=" (number-to-string rct) ") got=(" (number-to-string gw) ","
+                                            (number-to-string gh) ",ct=" (number-to-string gct)
+                                            ") exp_ct=" (number-to-string exp-ct)))
+                                 (let* ((mae (image-mae rim gim))
+                                        (dm (if (f64> mae (rendercase-max-mae rc))
+                                              (list (cat "MAE=" (bb/fmt-fixed mae 2) " > " (bb/fmt-fixed (rendercase-max-mae rc) 2)))
+                                              nil)))
+                                   (if (fx= exp-ct 6)
+                                     (let* ((c-alpha (img/image-byte-at gim 3))
+                                            (mid-idx (fx+ (fx* (fx+ (fx* (fx/ gh 2) gw) (fx/ gw 2)) 4) 3))
+                                            (m-alpha (img/image-byte-at gim mid-idx)))
+                                       (if (or (not (fx= c-alpha 0)) (fx< m-alpha 200))
+                                         (append dm (list (cat "RGBA alpha check failed: corner=" (number-to-string c-alpha)
+                                                               " center=" (number-to-string m-alpha))))
+                                         dm))
+                                     dm))))
+                           (gpr (json/parse (at gr 1)))
+                           (d1 (if (and (car gpr) (jv-has (cdr gpr) "render") (stringp (jv-get (cdr gpr) "render"))
+                                        (fx> (len (jv-cast (jv-get (cdr gpr) "render"))) 0))
+                                 d0
+                                 (append d0 (list "JSON missing non-empty 'render' stats string")))))
+                      (record c label (null d1) (join-semi d1 8 t)))))))))))))))
+
+(def- run-render-cases ((c (pair i64 i64)) (alien str) (ref str) (ref-dir str) (got-dir str) (cases (list RenderCase)))
+  -> (pair i64 i64) (!io !fs-ro !exec !try)
+  (if (null cases)
+    c
+    (run-render-cases
+      (check-render-case c alien ref ref-dir got-dir (car cases))
+      alien ref ref-dir got-dir (cdr cases))))
+
+(def- check-anim-magic ((c (pair i64 i64)) (alien str) (got-dir str) (src str) (ext str) (magic str))
+  -> (pair i64 i64) (!io !fs-ro !exec !try)
+  (let* ((go (sh/path-join got-dir (cat "clip." ext)))
+         (gr (exec-to (list alien "render" "--out" go "--size" "32x24" "--spp" "2" "--json" "-") src))
+         (label (cat "render.anim_" ext)))
+    (if (or (not (fx= (at gr 0) 0)) (not (sh/exists-p go)))
+      (record c label nil (cat "rc=" (number-to-string (at gr 0)) " out=" (slice-max (bb/str-trim (at gr 1)) 160)))
+      (match (read-bytes-opt go)
+        ((bb/Some data)
+         (let ((sz (len data))
+               (ok (and (fx> (len data) 100) (bb/str-starts-with data magic))))
+           (record c label ok (cat "sz=" (number-to-string sz)))))
+        (bb/None (record c label nil "unreadable"))))))
+
+(def- run-render-group ((c (pair i64 i64)) (alien str) (ref str) (ref-dir str) (got-dir str))
+  -> (pair i64 i64) (!io !fs-ro !exec !try)
+  (let* ((c1 (run-render-cases c alien ref ref-dir got-dir (render-cases)))
+         (prev-src "render(size=(800, 600), spp=32)\na = box(1, 1, 1)\n")
+         (gp-prev (sh/path-join got-dir "preview.png"))
+         (gr (exec-to (list alien "render" "--preview" "--out" gp-prev "--json" "-") prev-src))
+         (c2 (if (or (not (fx= (at gr 0) 0)) (not (sh/exists-p gp-prev)))
+               (record c1 "render.preview_cap" nil
+                       (cat "rc=" (number-to-string (at gr 0)) " out=" (slice-max (bb/str-trim (at gr 1)) 160)))
+               (match (read-bytes-opt gp-prev)
+                 ((bb/Some pbytes)
+                  (match (pngd/png-decode pbytes)
+                    ((res/Err e) (record c1 "render.preview_cap" nil e))
+                    ((res/Ok dec)
+                     (let* ((im (pngd/pngdecoded-image dec))
+                            (w (img/image-width im))
+                            (h (img/image-height im))
+                            (ct (pngd/pngdecoded-color-type dec)))
+                       (record c1 "render.preview_cap" (and (fx= w 400) (fx= h 300) (fx= ct 2))
+                               (cat "got=(" (number-to-string w) "," (number-to-string h) ",ct=" (number-to-string ct) ")"))))))
+                 (bb/None (record c1 "render.preview_cap" nil "unreadable")))))
+         (anim-src "render(frames=2, fps=10)\na = box(1, 1, 1) | rot(0, 0, 45 * frame)\n")
+         (c3 (check-anim-magic c2 alien got-dir anim-src "gif" "GIF89a")))
+    (check-anim-magic c3 alien got-dir anim-src "y4m" "YUV4MPEG2")))
+
+(def- run-batch-group ((c (pair i64 i64)) (alien str) (ref str) (tmp str))
+  -> (pair i64 i64) (!io !fs !fs-ro !exec !try)
+  (let* ((param-p (sh/path-join tmp "param.pipe"))
+         (_w (write-text-file param-p "w = 1.0\nb = box(w, 1.0, 1.0)\n"))
+         (rr (exec-to (list ref "eval" param-p "--set" "w=2.5" "--json" "--full") ""))
+         (gr (exec-to (list alien "eval" param-p "--set" "w=2.5" "--json" "--full") ""))
+         (c1 (if (or (not (fx= (at rr 0) 0)) (not (fx= (at gr 0) 0)))
+               (record c "batch.set_override" nil
+                       (cat "rc ref=" (number-to-string (at rr 0)) " got=" (number-to-string (at gr 0))))
+               (let ((rpr (json/parse (at rr 1)))
+                     (gpr (json/parse (at gr 1))))
+                 (if (or (not (car rpr)) (not (car gpr)))
+                   (record c "batch.set_override" nil "bad json")
+                   (let ((diffs (compare-eval-json (cdr rpr) (cdr gpr) 1e-4 1e-4)))
+                     (record c "batch.set_override" (null diffs) (join-semi diffs 8 t)))))))
+         (bdir (sh/path-join tmp "batch_out"))
+         (_md (sh/mkdir-p bdir))
+         (gb (exec-to (list alien "eval" param-p "--out-dir" bdir "--ext" "glb" "--variant" "w=1.0" "--variant" "w=2.0") ""))
+         (lines (trim-list (bb/vec-to-list (bb/str-split-char (at gb 1) 10)) nil))
+         (ok0 (and (fx= (at gb 0) 0)
+                   (fx= (list-len-str lines 0) 2)
+                   (sh/exists-p (sh/path-join bdir "param_0.glb"))
+                   (sh/exists-p (sh/path-join bdir "param_1.glb"))))
+         (ok1 (if ok0
+                (let ((p0 (json/parse (car lines)))
+                      (p1 (json/parse (car (cdr lines)))))
+                  (if (and (car p0) (car p1))
+                    (let* ((j0 (cdr p0))
+                           (j1 (cdr p1))
+                           (v0 (jv-get (jv-get (jv-get j0 "parts") "b") "volume"))
+                           (v1 (jv-get (jv-get (jv-get j1 "parts") "b") "volume")))
+                      (and (jv-has j0 "ok") (eq (jv-get j0 "ok") 'json-true)
+                           (jv-has j1 "ok") (eq (jv-get j1 "ok") 'json-true)
+                           (jv-num-p v0) (isclose (jv-to-f64 v0) 1.0 1e-3 1e-4)
+                           (jv-num-p v1) (isclose (jv-to-f64 v1) 2.0 1e-3 1e-4)))
+                    nil))
+                nil)))
+    (record c1 "batch.variants_outdir" ok1
+            (cat "rc=" (number-to-string (at gb 0)) " lines=" (number-to-string (list-len-str lines 0))))))
+
+(def- list-len-str ((xs (list str)) (n i64)) -> i64
+  (if (null xs) n (list-len-str (cdr xs) (fx+ n 1))))
+
+(def- run-examples-group ((c (pair i64 i64)) (alien str) (ref str) (ref-repo str) (files (list str)))
+  -> (pair i64 i64) (!io !fs-ro !exec)
+  (if (null files)
+    c
+    (let* ((fn (car files))
+           (fp (sh/path-join (sh/path-join ref-repo "examples") fn))
+           (label (cat "example." fn)))
+      (if (not (sh/exists-p fp))
+        (run-examples-group (record c label nil (cat "missing " fp)) alien ref ref-repo (cdr files))
+        (let* ((rr (exec-cwd-to ref-repo (list ref "eval" fp "--json" "--full") ""))
+               (gr (exec-cwd-to ref-repo (list alien "eval" fp "--json" "--full") "")))
+          (if (or (not (fx= (at rr 0) 0)) (not (fx= (at gr 0) 0)))
+            (run-examples-group
+              (record c label nil
+                      (cat "rc ref=" (number-to-string (at rr 0)) " got=" (number-to-string (at gr 0))
+                           " err=" (slice-max (bb/str-trim (at gr 2)) 120)
+                           " out=" (slice-max (bb/str-trim (at gr 1)) 160)))
+              alien ref ref-repo (cdr files))
+            (let ((rpr (json/parse (at rr 1)))
+                  (gpr (json/parse (at gr 1))))
+              (if (or (not (car rpr)) (not (car gpr)))
+                (run-examples-group (record c label nil "bad json") alien ref ref-repo (cdr files))
+                (let ((diffs (compare-eval-json (cdr rpr) (cdr gpr) 2e-3 1e-3)))
+                  (run-examples-group (record c label (null diffs) (join-semi diffs 5 t)) alien ref ref-repo (cdr files)))))))))))
+
+(def- run-suite ((alien str) (ref str) (ref-repo str) (only str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((wanted (parse-wanted only))
+         (tmp (sh/mktemp-dir "p2c_diff_p34_")))
+    (if (null tmp)
+      (let ((_ (write-stderr "diff_phase34: failed to create temp dir\n"))) 1)
+      (let* ((base-pipe (sh/path-join tmp "base.pipe"))
+             (_wb (write-text-file base-pipe (base-scene)))
+             (ref-dir (sh/path-join tmp "ref_out"))
+             (got-dir (sh/path-join tmp "got_out"))
+             (_mr (sh/mkdir-p ref-dir))
+             (_mg (sh/mkdir-p got-dir))
+             (read-exts (list "stl" "obj" "glb" "3mf" "ply" "off"))
+             (all-exts (list "stl" "obj" "glb" "3mf" "step" "ply" "off" "amf" "dae" "x3d" "wrl" "usda" "usdz" "svg"))
+             (need-fix (or (want-group wanted "inspect") (want-group wanted "export") (want-group wanted "load")))
+             (fx-res (if need-fix (gen-ref-fixtures ref base-pipe ref-dir read-exts) (cons t ""))))
+        (if (not (car fx-res))
+          (let ((_rm (sh/rm-rf tmp))
+                (_ (write-stdout (cat (cdr fx-res) "\n"))))
+            2)
+          (let* ((c0 (cons 0 0))
+                 (c1 (if (want-group wanted "inspect") (run-inspect-group c0 alien ref tmp ref-dir read-exts) c0))
+                 (c2 (if (want-group wanted "export") (run-export-group c1 alien ref base-pipe ref-dir got-dir read-exts all-exts) c1))
+                 (load-cases
+                   (list
+                     (cons "load_stl" (cat "m = load(\"" (sh/path-join ref-dir "m.stl") "\")\n"))
+                     (cons "load_obj" (cat "m = load(\"" (sh/path-join ref-dir "m.obj") "\")\n"))
+                     (cons "load_glb_all" (cat "m = load(\"" (sh/path-join ref-dir "m.glb") "\")\n"))
+                     (cons "load_glb_part" (cat "m = load(\"" (sh/path-join ref-dir "m.glb") "\", part=\"b\")\n"))
+                     (cons "load_3mf" (cat "m = load(\"" (sh/path-join ref-dir "m.3mf") "\")\n"))
+                     (cons "load_ply" (cat "m = load(\"" (sh/path-join ref-dir "m.ply") "\")\n"))
+                     (cons "load_off" (cat "m = load(\"" (sh/path-join ref-dir "m.off") "\")\n"))
+                     (cons "import_yup" (cat "m = import(\"" (sh/path-join ref-dir "m.stl") "\", yup=true)\n"))
+                     (cons "load_parts_scale" (cat "load(\"" (sh/path-join ref-dir "m.glb") "\", parts=true, from=\"m\", to=\"cm\")\n"))
+                     (cons "load_then_csg" (cat "m = load(\"" (sh/path-join ref-dir "m.glb") "\", part=\"a\") | cut(cyl(0.2, 2.0, segs=24))\n"))))
+                 (c3 (if (want-group wanted "load") (run-load-cases c2 alien ref load-cases) c2))
+                 (c4 (if (want-group wanted "unwrap") (run-unwrap-group c3 alien ref got-dir) c3))
+                 (c5 (if (want-group wanted "rig") (run-rig-group c4 alien ref got-dir (rig-anim-cases)) c4))
+                 (c6 (if (want-group wanted "vis") (run-vis-group c5 alien ref (vis-cases)) c5))
+                 (c7 (if (want-group wanted "render") (run-render-group c6 alien ref ref-dir got-dir) c6))
+                 (c8 (if (want-group wanted "batch") (run-batch-group c7 alien ref tmp) c7))
+                 (c9 (if (want-group wanted "examples") (run-examples-group c8 alien ref ref-repo (examples-subset)) c8))
+                 (_rm (sh/rm-rf tmp))
+                 (_s (write-stdout (cat "\nPhase 3/4 differential tests: "
+                                        (number-to-string (car c9)) " passed, "
+                                        (number-to-string (cdr c9)) " failed\n"))))
+            (if (fx= (cdr c9) 0) 0 1)))))))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((raw (sys-argv))
+         (args (if (null raw) nil (cdr raw)))
+         (pa (parse-args args "build/bob-alien" "/home/antigravity/ref/bin/bob-v1.3" "/home/antigravity/ref/bob" "")))
+    (if (not (at pa 0))
+      (if (str-eq (at pa 5) "HELP")
+        (let ((_ (write-stdout (usage)))) 0)
+        (let ((_ (write-stderr (cat "diff_phase34: " (at pa 5) "\n" (usage))))) 2))
+      (let ((alien (sh/abs-path (at pa 1)))
+            (ref (sh/abs-path (at pa 2)))
+            (rr (sh/abs-path (at pa 3))))
+        (if (or (null alien) (null ref) (null rr))
+          (let ((_ (write-stderr "diff_phase34: failed to resolve paths\n"))) 1)
+          (run-suite alien ref rr (at pa 4)))))))

@@ -1,0 +1,2425 @@
+;;; bob_export_core.aln -- Crease-aware shading and STL / OBJ / GLB exporters.
+;;; Pure --caps none --strict-types module matching Bob v1.3 export.rt.
+;;; Final GLB container packing delegates to formally verified bob_kernel/glb-build.
+
+(module bob_export_core
+  (export Shaded make-shaded shaded-p shaded-pos shaded-nrm shaded-idx
+          GlbLight make-glblight glblight-p glblight-kind glblight-ty
+          glblight-pos glblight-dir glblight-color glblight-power glblight-angle glblight-blend
+          GlbCamera make-glbcamera glbcamera-p glbcamera-set glbcamera-pos glbcamera-target glbcamera-fov
+          GlbGroupTag make-glbgrouptag glbgrouptag-p glbgrouptag-part glbgrouptag-path glbgrouptag-origin
+          GlbScene make-glbscene glbscene-p
+          glbscene-lights glbscene-camera glbscene-width glbscene-height
+          glbscene-sun-dir glbscene-sun-color glbscene-sun-strength
+          glbscene-tags glbscene-pivot-default glbscene-units
+          yup quat-of quat-look
+          shade weld-shaded export-stl export-obj export-glb
+          GlbTake make-glbtake glbtake-p glbtake-name glbtake-rest glbtake-bind
+          glbtake-poses glbtake-key glbtake-path
+          GlbClip make-glbclip glbclip-p glbclip-name glbclip-secs glbclip-loops
+          glbclip-at glbclip-n glbclip-speed glbclip-open
+          GlbExtras make-glbextras glbextras-p glbextras-uvs glbextras-images
+          glbextras-tex-paths glbextras-takes glbextras-clips glbextras-fps
+          glb-extras-empty
+          GlbExportOut make-glbexportout glbexportout-p glbexportout-bytes glbexportout-clips
+          glb-seen export-glb-ex
+          encode-png encode-y4m-frame encode-y4m encode-gif-frame encode-gif
+          StepBrepStats make-stepbrepstats stepbrepstats-p
+          stepbrepstats-planes stepbrepstats-cylinders stepbrepstats-spheres
+          stepbrepstats-cones stepbrepstats-faceted-fallback
+          stepbrepstats-lifted-face-ratio stepbrepstats-step-bytes
+          stepbrepstats-to-json
+          export-step-ex export-step-unit-ex export-step-with-stats step-brep-stats)
+
+  (import bob_base :as bb)
+  (import bob_math :as bm)
+  (import bob_codec :as bcd)
+  (import bob_mesh :as bms)
+  (import bob_kernel :as bk)
+  (import bob_rig :as rig)
+  (import bob_uv :as buv)
+  (import bob_step_brep :as sbp)
+
+  (struct Shaded (pos (vec bm/V3)) (nrm (vec bm/V3)) (idx (vec i64)))
+
+  ;; Light descriptor for GLB KHR_lights_punctual export (ty: 0=sun, 1=point, 2=spot, 3=area).
+  (struct GlbLight
+    (kind str)
+    (ty i64)
+    (pos bm/V3)
+    (dir bm/V3)
+    (color bm/V3)
+    (power f64)
+    (angle f64)
+    (blend f64))
+
+  (struct GlbCamera (set bool) (pos bm/V3) (target bm/V3) (fov f64))
+
+  ;; Group membership / group pivot tag matching Scene::tags (part="", path=g, origin=v sets group pivot).
+  (struct GlbGroupTag (part str) (path str) (origin bm/V3))
+
+  (struct GlbScene
+    (lights (vec GlbLight))
+    (camera GlbCamera)
+    (width i64)
+    (height i64)
+    (sun-dir bm/V3)
+    (sun-color bm/V3)
+    (sun-strength f64)
+    (tags (vec GlbGroupTag))
+    (pivot-default i64)
+    (units str))
+
+  ;; Convert Bob Z-up to glTF Y-up: (x, z, -y).
+  (def yup ((p bm/V3)) -> bm/V3
+    (bm/v3 (bm/v3-x p) (bm/v3-z p) (bm/f64-neg (bm/v3-y p))))
+
+  (def- canon-f64 ((x f64)) -> f64 (f64+ x 0.0))
+
+  (def- round-f32 ((x f64)) -> f64
+    (f32-bits->f64 (f64->f32-bits x)))
+
+  (def- norm-factor ((x f64)) -> f64
+    (cond
+      ((and (f64= x 0.0) (f64> x 1.0)) (norm-factor x))
+      ((not (bb/f64-finite-p x)) 0.0)
+      ((f64< x 0.0) 0.0)
+      ((f64> x 1.0) 1.0)
+      (t x)))
+
+  (def- jf ((x f64)) -> str
+    (cond
+      ((and (f64= x 0.0) (f64> x 1.0)) (jf x))
+      ((bb/f64-finite-p x) (bb/fmt-f64 x))
+      (t "0")))
+
+  (def- atan2-ni ((y f64) (x f64)) -> f64
+    (if (and (f64= y 0.0) (f64> y 1.0))
+      (atan2-ni y x)
+      (bm/m-atan2 y x)))
+
+  (def- json-q-ni ((s str) (g i64)) -> str
+    (if (fx< g 0) (json-q-ni s 0) (bb/json-quote s nil)))
+
+  (def- sb-byte-ni! ((sb !strbuf) (b i64)) -> !strbuf
+    (if (fx< b -9999) (sb-byte-ni! sb 0) (strbuf-push-byte! sb b)))
+
+  (def- sb-str-ni! ((sb !strbuf) (s str)) -> !strbuf
+    (if (fx< (len s) 0) (sb-str-ni! sb "") (strbuf-push-str! sb s)))
+
+  (def- sb-i64-ni! ((sb !strbuf) (v i64)) -> !strbuf
+    (if (and (fx< v -999999999999) (fx> v 0)) (sb-i64-ni! sb 0) (strbuf-push-i64! sb v)))
+
+  (def- sb-f32-ni! ((sb !strbuf) (x f64)) -> !strbuf
+    (if (and (f64= x 0.0) (f64> x 1.0))
+      (sb-f32-ni! sb x)
+      (strbuf-push-f32! sb x)))
+
+  (def- sb-f32x3-yup! ((sb !strbuf) (x f64) (y f64) (z f64)) -> !strbuf
+    (if (and (f64= x 0.0) (f64> x 1.0))
+      (sb-f32x3-yup! sb x y z)
+      (sb-f32-ni! (sb-f32-ni! (sb-f32-ni! sb x) z) (bm/f64-neg y))))
+
+  (def- sb-sep! ((sb !strbuf) (first bool)) -> !strbuf
+    (if first sb (sb-byte-ni! sb 44)))
+
+  (def- sb-jf! ((sb !strbuf) (x f64)) -> !strbuf
+    (if (and (f64= x 0.0) (f64> x 1.0))
+      (sb-jf! sb x)
+      (sb-str-ni! sb (jf x))))
+
+  (def- sb-jfs3! ((sb !strbuf) (a f64) (b f64) (c f64)) -> !strbuf
+    (if (and (f64= a 0.0) (f64> a 1.0))
+      (sb-jfs3! sb a b c)
+      (sb-jf! (sb-byte-ni! (sb-jf! (sb-byte-ni! (sb-jf! sb a) 44) b) 44) c)))
+
+  (def- sb-yup-arr! ((sb !strbuf) (p bm/V3)) -> !strbuf
+    (if (and (f64= (bm/v3-x p) 0.0) (f64> (bm/v3-x p) 1.0))
+      (sb-yup-arr! sb p)
+      (let ((q (yup p)))
+        (sb-byte-ni! (sb-jfs3! (sb-byte-ni! sb 91) (bm/v3-x q) (bm/v3-y q) (bm/v3-z q)) 93))))
+
+  (def- sb-kv-pfx! ((sb !strbuf) (first bool) (k str)) -> !strbuf
+    (if (fx< (len k) 0)
+      (sb-kv-pfx! sb first k)
+      (sb-str-ni! (sb-byte-ni! (sb-str-ni! (sb-byte-ni! (sb-sep! sb first) 34) k) 34) ":")))
+
+  (def- sb-kv-f64! ((sb !strbuf) (first bool) (k str) (v f64)) -> !strbuf
+    (if (fx< (len k) 0) (sb-kv-f64! sb first k v) (sb-jf! (sb-kv-pfx! sb first k) v)))
+
+  (def- sb-kv-i64! ((sb !strbuf) (first bool) (k str) (v i64)) -> !strbuf
+    (if (fx< (len k) 0) (sb-kv-i64! sb first k v) (sb-i64-ni! (sb-kv-pfx! sb first k) v)))
+
+  (def- sb-kv-str! ((sb !strbuf) (first bool) (k str) (v str)) -> !strbuf
+    (if (fx< (len k) 0) (sb-kv-str! sb first k v) (sb-str-ni! (sb-kv-pfx! sb first k) (json-q-ni v 0))))
+
+  (def- sb-kv-v3! ((sb !strbuf) (first bool) (k str) (v bm/V3)) -> !strbuf
+    (if (fx< (len k) 0)
+      (sb-kv-v3! sb first k v)
+      (sb-byte-ni! (sb-jfs3! (sb-byte-ni! (sb-kv-pfx! sb first k) 91) (bm/v3-x v) (bm/v3-y v) (bm/v3-z v)) 93)))
+
+  (def- sb-kv-q4! ((sb !strbuf) (first bool) (k str) (q (tuple f64 f64 f64 f64))) -> !strbuf
+    (if (fx< (len k) 0)
+      (sb-kv-q4! sb first k q)
+      (sb-byte-ni!
+        (sb-jf! (sb-byte-ni! (sb-jfs3! (sb-byte-ni! (sb-kv-pfx! sb first k) 91) (at q 0) (at q 1) (at q 2)) 44) (at q 3))
+        93)))
+
+  (def- sb-kv-v3-norm! ((sb !strbuf) (first bool) (k str) (v bm/V3) (extra bool) (ev f64)) -> !strbuf
+    (if (fx< (len k) 0)
+      (sb-kv-v3-norm! sb first k v extra ev)
+      (let* (((s1 !strbuf) (sb-jfs3! (sb-byte-ni! (sb-kv-pfx! sb first k) 91)
+                             (norm-factor (bm/v3-x v)) (norm-factor (bm/v3-y v)) (norm-factor (bm/v3-z v))))
+             ((s2 !strbuf) (if extra (sb-jf! (sb-byte-ni! s1 44) ev) s1)))
+        (sb-byte-ni! s2 93))))
+
+  (def- sb-csv-strs-ni! ((sb !strbuf) (xs (list str)) (first bool)) -> !strbuf
+    (if (null xs)
+      sb
+      (sb-csv-strs-ni! (sb-str-ni! (sb-sep! sb first) (car xs)) (cdr xs) nil)))
+
+  (def- sb-json-list-sec! ((sb !strbuf) (k str) (xs (list str))) -> !strbuf
+    (cond
+      ((fx< (len k) 0) (sb-json-list-sec! sb k xs))
+      ((null xs) sb)
+      (t
+       (sb-byte-ni! (sb-csv-strs-ni! (sb-byte-ni! (sb-kv-pfx! sb nil k) 91) xs t) 93))))
+
+  (def- q4-norm-tup ((qx f64) (qy f64) (qz f64) (qw f64)) -> (tuple f64 f64 f64 f64)
+    (if (and (f64= qx 0.0) (f64> qx 1.0))
+      (q4-norm-tup qx qy qz qw)
+      (let ((l (f64sqrt (f64+ (f64+ (f64+ (f64* qx qx) (f64* qy qy)) (f64* qz qz)) (f64* qw qw)))))
+        (if (f64> l 0.0)
+          (vec (f64/ qx l) (f64/ qy l) (f64/ qz l) (f64/ qw l))
+          (vec 0.0 0.0 0.0 1.0)))))
+
+  ;; Quaternion (x, y, z, w) from orthonormal basis (export.rt::quat_of).
+  (def quat-of ((x bm/V3) (y bm/V3) (z bm/V3)) -> (tuple f64 f64 f64 f64)
+    (if (and (f64= (bm/v3-x x) 0.0) (f64> (bm/v3-x x) 1.0))
+      (quat-of x y z)
+      (let* ((m00 (bm/v3-x x)) (m01 (bm/v3-x y)) (m02 (bm/v3-x z))
+             (m10 (bm/v3-y x)) (m11 (bm/v3-y y)) (m12 (bm/v3-y z))
+             (m20 (bm/v3-z x)) (m21 (bm/v3-z y)) (m22 (bm/v3-z z))
+             (tr (f64+ (f64+ m00 m11) m22)))
+        (cond
+          ((f64> tr 0.0)
+           (let ((s (f64* (f64sqrt (f64+ tr 1.0)) 2.0)))
+             (q4-norm-tup (f64/ (f64- m21 m12) s) (f64/ (f64- m02 m20) s) (f64/ (f64- m10 m01) s) (f64* 0.25 s))))
+          ((and (f64> m00 m11) (f64> m00 m22))
+           (let ((s (f64* (f64sqrt (f64- (f64- (f64+ 1.0 m00) m11) m22)) 2.0)))
+             (q4-norm-tup (f64* 0.25 s) (f64/ (f64+ m01 m10) s) (f64/ (f64+ m02 m20) s) (f64/ (f64- m21 m12) s))))
+          ((f64> m11 m22)
+           (let ((s (f64* (f64sqrt (f64- (f64- (f64+ 1.0 m11) m00) m22)) 2.0)))
+             (q4-norm-tup (f64/ (f64+ m01 m10) s) (f64* 0.25 s) (f64/ (f64+ m12 m21) s) (f64/ (f64- m02 m20) s))))
+          (t
+           (let ((s (f64* (f64sqrt (f64- (f64- (f64+ 1.0 m22) m00) m11)) 2.0)))
+             (q4-norm-tup (f64/ (f64+ m02 m20) s) (f64/ (f64+ m12 m21) s) (f64* 0.25 s) (f64/ (f64- m10 m01) s))))))))
+
+  (def quat-look ((d bm/V3)) -> (tuple f64 f64 f64 f64)
+    (let* ((f (bm/v3-norm d))
+           (r0 (bm/v3-cross f (bm/v3 0.0 1.0 0.0)))
+           (r1 (if (f64< (bm/v3-len r0) 1.0e-6) (bm/v3 1.0 0.0 0.0) r0))
+           (r (bm/v3-norm r1))
+           (u (bm/v3-cross r f)))
+      (quat-of r u (bm/v3-neg f))))
+
+  ;; --------------------------------------------------------------------------
+  ;; Crease-aware shading + integer-hashed weld (in-place packed, zero-copy)
+  ;; --------------------------------------------------------------------------
+
+  (struct PackedShaded
+    (vcount i64)
+    (pos3 f64-vec)
+    (nrm3 f64-vec)
+    (idx i64-vec)
+    (orig-v i64-vec))
+
+  (def- fx->i64 ((x int)) -> i64 (if (fixnump x) x 0))
+
+  (def- i64-div3 ((x i64)) -> i64
+    (fx->i64 (/ x 3)))
+
+  (def- next-pow2 ((cap i64) (need i64)) -> i64
+    (if (or (fx>= cap need) (fx>= cap 16777216))
+      cap
+      (next-pow2 (fxshl cap 1) need)))
+
+  (def- uf-find-off ((ws &i64-vec) (off i64) (x i64)) -> i64
+    (let ((px (i64-vec-ref ws (fx+ off x))))
+      (if (fx= px x) x (uf-find-off ws off px))))
+
+  (def- uf-compress-off ((ws !i64-vec) (off i64) (x i64) (root i64)) -> !i64-vec
+    (let ((px (i64-vec-ref ws (fx+ off x))))
+      (if (or (fx= px x) (fx= px root))
+        ws
+        (uf-compress-off (i64-vec-set ws (fx+ off x) root) off px root))))
+
+  (def- uf-unite-off ((ws !i64-vec) (off i64) (a i64) (b i64)) -> !i64-vec
+    (if (fx< off 0)
+      (uf-unite-off ws 0 a b)
+      (let* ((pa (uf-find-off ws off a))
+             (pb (uf-find-off ws off b)))
+        (if (fx= pa pb)
+          ws
+          (let* ((lo (if (fx< pa pb) pa pb))
+                 (hi (if (fx< pa pb) pb pa)))
+            (uf-compress-off (uf-compress-off (i64-vec-set ws (fx+ off hi) lo) off a lo) off b lo))))))
+
+  (def- iota-off-fill ((ws !i64-vec) (off i64) (i i64) (n i64)) -> !i64-vec
+    (if (fx>= i n)
+      ws
+      (iota-off-fill (i64-vec-set ws (fx+ off i) i) off (fx+ i 1) n)))
+
+  (def- copy-i64-off ((dst !i64-vec) (dst-off i64) (src &i64-vec) (i i64) (n i64)) -> !i64-vec
+    (if (fx>= i n)
+      dst
+      (copy-i64-off (i64-vec-set dst (fx+ dst-off i) (i64-vec-ref src i)) dst-off src (fx+ i 1) n)))
+
+  ;; Build packed face normals and doubled areas: [nx, ny, nz, area2] per triangle.
+  (def- build-fnorms-fill ((vs (&vec bm/V3)) (ts &i64-vec) (out !f64-vec) (i i64) (nt i64)) -> !f64-vec
+    (if (fx>= i nt)
+      out
+      (let* ((o (fx* i 3))
+             (a (vec-ref vs (i64-vec-ref ts o)))
+             (b (vec-ref vs (i64-vec-ref ts (fx+ o 1))))
+             (c (vec-ref vs (i64-vec-ref ts (fx+ o 2))))
+             (abx (f64- (bm/v3-x b) (bm/v3-x a)))
+             (aby (f64- (bm/v3-y b) (bm/v3-y a)))
+             (abz (f64- (bm/v3-z b) (bm/v3-z a)))
+             (acx (f64- (bm/v3-x c) (bm/v3-x a)))
+             (acy (f64- (bm/v3-y c) (bm/v3-y a)))
+             (acz (f64- (bm/v3-z c) (bm/v3-z a)))
+             (cx (f64- (f64* aby acz) (f64* abz acy)))
+             (cy (f64- (f64* abz acx) (f64* abx acz)))
+             (cz (f64- (f64* abx acy) (f64* aby acx)))
+             (ar (f64sqrt (f64+ (f64+ (f64* cx cx) (f64* cy cy)) (f64* cz cz))))
+             (inv (if (f64> ar 1.0e-300) (f64/ 1.0 ar) 0.0))
+             (fo (fxshl i 2))
+             ((o1 !f64-vec) (f64-vec-set out fo (f64* cx inv)))
+             ((o2 !f64-vec) (f64-vec-set o1 (fx+ fo 1) (f64* cy inv)))
+             ((o3 !f64-vec) (f64-vec-set o2 (fx+ fo 2) (f64* cz inv)))
+             ((o4 !f64-vec) (f64-vec-set o3 (fx+ fo 3) ar)))
+        (build-fnorms-fill vs ts o4 (fx+ i 1) nt))))
+
+  (def- count-inc ((ts &i64-vec) (cnt !i64-vec) (c i64) (nc i64)) -> !i64-vec
+    (if (fx>= c nc)
+      cnt
+      (let* ((slot (fx+ (i64-vec-ref ts c) 1))
+             (prev (i64-vec-ref cnt slot)))
+        (count-inc ts (i64-vec-set cnt slot (fx+ prev 1)) (fx+ c 1) nc))))
+
+  (def- prefix-inc ((cnt !i64-vec) (v i64) (nv i64)) -> !i64-vec
+    (if (fx>= v nv)
+      cnt
+      (let* ((v1 (fx+ v 1))
+             (s (fx+ (i64-vec-ref cnt v1) (i64-vec-ref cnt v))))
+        (prefix-inc (i64-vec-set cnt v1 s) v1 nv))))
+
+  ;; inc-pack layout: [fill (nv+1) | inc (nc)].
+  (def- fill-inc-packed ((ts &i64-vec) (inc-pack !i64-vec) (inc-off i64) (c i64) (nc i64)) -> !i64-vec
+    (if (fx>= c nc)
+      inc-pack
+      (let* ((v (i64-vec-ref ts c))
+             (f (i64-vec-ref inc-pack v))
+             ((p1 !i64-vec) (i64-vec-set inc-pack v (fx+ f 1)))
+             ((p2 !i64-vec) (i64-vec-set p1 (fx+ inc-off f) c)))
+        (fill-inc-packed ts p2 inc-off (fx+ c 1) nc))))
+
+  (def- tri-has-vert ((ts &i64-vec) (y i64) (b i64)) -> i64
+    (let ((o (fx* y 3)))
+      (cond
+        ((fx= (i64-vec-ref ts o) b) 0)
+        ((fx= (i64-vec-ref ts (fx+ o 1)) b) 1)
+        ((fx= (i64-vec-ref ts (fx+ o 2)) b) 2)
+        (t -1))))
+
+  (def- fn4-dot ((fn4 &f64-vec) (x i64) (y i64)) -> f64
+    (let ((xo (fxshl x 2)) (yo (fxshl y 2)))
+      (f64+ (f64+ (f64* (f64-vec-ref fn4 xo) (f64-vec-ref fn4 yo))
+                  (f64* (f64-vec-ref fn4 (fx+ xo 1)) (f64-vec-ref fn4 (fx+ yo 1))))
+            (f64* (f64-vec-ref fn4 (fx+ xo 2)) (f64-vec-ref fn4 (fx+ yo 2))))))
+
+  ;; ws layout: [fill (nv+1) | fan (nc) | flat (flat-len) | bent-cnt (1) | bent-quads (4*max-bent)].
+  (def- shade-edge-inner-ws ((ts &i64-vec) (fn4 &f64-vec) (inc-pack &i64-vec) (inc-off i64)
+                              (fan-off i64) (flat-off i64) (bcnt-off i64) (bent-off i64) (max-bent i64)
+                              (x i64) (p i64) (q i64) (b i64) (k i64) (end i64)
+                              (cos-t f64) (auto bool) (ws !i64-vec)) -> !i64-vec
+    (if (fx>= k end)
+      ws
+      (let* ((r (i64-vec-ref inc-pack (fx+ inc-off k)))
+             (y (i64-div3 r))
+             (s (tri-has-vert ts y b)))
+        (if (or (fx< s 0) (fx= y x))
+          (shade-edge-inner-ws ts fn4 inc-pack inc-off fan-off flat-off bcnt-off bent-off max-bent
+            x p q b (fx+ k 1) end cos-t auto ws)
+          (let* ((c (fn4-dot fn4 x y))
+                 (ax (f64-vec-ref fn4 (fx+ (fxshl x 2) 3)))
+                 (ay (f64-vec-ref fn4 (fx+ (fxshl y 2) 3)))
+                 ((w1 !i64-vec) (if (f64> c 0.99999) (uf-unite-off ws flat-off x y) ws))
+                 (smooth-ok (or (bm/f64<= ax 1.0e-300)
+                                (bm/f64<= ay 1.0e-300)
+                                (and (bm/f64>= c cos-t) (or (not auto) (f64> c 0.99999)))))
+                 (qs (fx+ (fx* y 3) s))
+                 ((w2 !i64-vec) (if smooth-ok (uf-unite-off (uf-unite-off w1 fan-off p r) fan-off q qs) w1))
+                 (is-bent (and auto (bm/f64>= c cos-t) (bm/f64<= c 0.99999)))
+                 (bc (i64-vec-ref w2 bcnt-off))
+                 ((w3 !i64-vec) (if (and is-bent (fx< bc max-bent))
+                                  (let* ((bo (fx+ bent-off (fxshl bc 2)))
+                                         ((wb0 !i64-vec) (i64-vec-set w2 bo p))
+                                         ((wb1 !i64-vec) (i64-vec-set wb0 (fx+ bo 1) r))
+                                         ((wb2 !i64-vec) (i64-vec-set wb1 (fx+ bo 2) q))
+                                         ((wb3 !i64-vec) (i64-vec-set wb2 (fx+ bo 3) qs)))
+                                    (i64-vec-set wb3 bcnt-off (fx+ bc 1)))
+                                  w2)))
+            (shade-edge-inner-ws ts fn4 inc-pack inc-off fan-off flat-off bcnt-off bent-off max-bent
+              x p q b (fx+ k 1) end cos-t auto w3))))))
+
+  (def- shade-edges-tri-ws ((ts &i64-vec) (fn4 &f64-vec) (start &i64-vec) (inc-pack &i64-vec) (inc-off i64)
+                            (fan-off i64) (flat-off i64) (bcnt-off i64) (bent-off i64) (max-bent i64)
+                            (x i64) (edge i64) (cos-t f64) (auto bool) (ws !i64-vec)) -> !i64-vec
+    (if (fx>= edge 3)
+      ws
+      (let* ((o (fx* x 3))
+             (p (fx+ o edge))
+             (q (fx+ o (fxmod (fx+ edge 1) 3)))
+             (a (i64-vec-ref ts p))
+             (b (i64-vec-ref ts q))
+             (k (fx+ (i64-vec-ref ws a) 1))
+             (end (i64-vec-ref start (fx+ a 1)))
+             ((w1 !i64-vec) (i64-vec-set ws a k))
+             ((w2 !i64-vec) (shade-edge-inner-ws ts fn4 inc-pack inc-off fan-off flat-off bcnt-off bent-off max-bent
+                              x p q b k end cos-t auto w1)))
+        (shade-edges-tri-ws ts fn4 start inc-pack inc-off fan-off flat-off bcnt-off bent-off max-bent
+          x (fx+ edge 1) cos-t auto w2))))
+
+  (def- shade-edges-all-ws ((ts &i64-vec) (fn4 &f64-vec) (start &i64-vec) (inc-pack &i64-vec) (inc-off i64)
+                            (fan-off i64) (flat-off i64) (bcnt-off i64) (bent-off i64) (max-bent i64)
+                            (x i64) (nt i64) (cos-t f64) (auto bool) (ws !i64-vec)) -> !i64-vec
+    (if (fx>= x nt)
+      ws
+      (shade-edges-all-ws ts fn4 start inc-pack inc-off fan-off flat-off bcnt-off bent-off max-bent
+        (fx+ x 1) nt cos-t auto
+        (shade-edges-tri-ws ts fn4 start inc-pack inc-off fan-off flat-off bcnt-off bent-off max-bent
+          x 0 cos-t auto ws))))
+
+  ;; mark layout: [fx, fy, fz, flag] per face root (flag > 0.0 means bent).
+  (def- mark-bends-one ((ws &i64-vec) (flat-off i64) (fn4 &f64-vec) (x i64) (y i64) (mark !f64-vec)) -> !f64-vec
+    (if (fx< flat-off 0)
+      (mark-bends-one ws 0 fn4 x y mark)
+      (let* ((r (uf-find-off ws flat-off x))
+             (ro (fxshl r 2))
+             (yo (fxshl y 2))
+             (mx (f64-vec-ref fn4 yo))
+             (my (f64-vec-ref fn4 (fx+ yo 1)))
+             (mz (f64-vec-ref fn4 (fx+ yo 2)))
+             (fx0 (f64-vec-ref mark ro))
+             (fy0 (f64-vec-ref mark (fx+ ro 1)))
+             (fz0 (f64-vec-ref mark (fx+ ro 2)))
+             (len2 (f64+ (f64+ (f64* fx0 fx0) (f64* fy0 fy0)) (f64* fz0 fz0))))
+        (cond
+          ((bm/f64<= len2 0.0)
+           (f64-vec-set (f64-vec-set (f64-vec-set mark ro mx) (fx+ ro 1) my) (fx+ ro 2) mz))
+          ((bm/f64<= (f64+ (f64+ (f64* fx0 mx) (f64* fy0 my)) (f64* fz0 mz)) 0.99999)
+           (f64-vec-set mark (fx+ ro 3) 1.0))
+          (t mark)))))
+
+  (def- mark-bends-loop ((ws &i64-vec) (flat-off i64) (bent-off i64) (fn4 &f64-vec) (i i64) (bc i64) (mark !f64-vec)) -> !f64-vec
+    (if (fx>= i bc)
+      mark
+      (let* ((bo (fx+ bent-off (fxshl i 2)))
+             (x (i64-div3 (i64-vec-ref ws bo)))
+             (y (i64-div3 (i64-vec-ref ws (fx+ bo 1))))
+             ((m1 !f64-vec) (mark-bends-one ws flat-off fn4 x y mark))
+             ((m2 !f64-vec) (mark-bends-one ws flat-off fn4 y x m1)))
+        (mark-bends-loop ws flat-off bent-off fn4 (fx+ i 1) bc m2))))
+
+  (def- apply-bends-loop ((mark &f64-vec) (fan-off i64) (flat-off i64) (bent-off i64) (i i64) (bc i64) (ws !i64-vec)) -> !i64-vec
+    (if (fx>= i bc)
+      ws
+      (let* ((bo (fx+ bent-off (fxshl i 2)))
+             (p0 (i64-vec-ref ws bo))
+             (p1 (i64-vec-ref ws (fx+ bo 1)))
+             (p2 (i64-vec-ref ws (fx+ bo 2)))
+             (p3 (i64-vec-ref ws (fx+ bo 3)))
+             (x (uf-find-off ws flat-off (i64-div3 p0)))
+             (y (uf-find-off ws flat-off (i64-div3 p1)))
+             (bx (f64-vec-ref mark (fx+ (fxshl x 2) 3)))
+             (by (f64-vec-ref mark (fx+ (fxshl y 2) 3)))
+             ((w1 !i64-vec) (if (f64> (f64+ bx by) 0.0)
+                              (uf-unite-off (uf-unite-off ws fan-off p0 p1) fan-off p2 p3)
+                              ws)))
+        (apply-bends-loop mark fan-off flat-off bent-off (fx+ i 1) bc w1))))
+
+  (def- fill-roots ((ws &i64-vec) (fan-off i64) (c i64) (nc i64) (roots !i64-vec)) -> !i64-vec
+    (if (fx>= c nc)
+      roots
+      (let ((r (uf-find-off ws fan-off c)))
+        (fill-roots ws fan-off (fx+ c 1) nc (i64-vec-set roots c r)))))
+
+  (def- sum-flat-area ((fn4 &f64-vec) (flat-roots &i64-vec) (t0 i64) (nt i64) (area !f64-vec)) -> !f64-vec
+    (if (fx>= t0 nt)
+      area
+      (let* ((r (i64-vec-ref flat-roots t0))
+             (a (f64+ (f64-vec-ref area r) (f64-vec-ref fn4 (fx+ (fxshl t0 2) 3)))))
+        (sum-flat-area fn4 flat-roots (fx+ t0 1) nt (f64-vec-set area r a)))))
+
+  (def- mark-mixed-fans ((fn4 &f64-vec) (roots &i64-vec) (c i64) (nc i64) (mixed !u8-vec)) -> !u8-vec
+    (if (fx>= c nc)
+      mixed
+      (let ((r (i64-vec-ref roots c)))
+        (if (and (not (fx= c r)) (f64< (fn4-dot fn4 (i64-div3 c) (i64-div3 r)) 0.999999999999))
+          (mark-mixed-fans fn4 roots (fx+ c 1) nc (u8-vec-set mixed r 1))
+          (mark-mixed-fans fn4 roots (fx+ c 1) nc mixed)))))
+
+  (def- accum-fan-normals-fill ((vs (&vec bm/V3)) (ts &i64-vec) (fn4 &f64-vec)
+                                 (roots &i64-vec) (flat-roots &i64-vec) (flat-area &f64-vec) (mixed &u8-vec)
+                                 (c i64) (nc i64) (raw !f64-vec)) -> !f64-vec
+    (if (fx>= c nc)
+      raw
+      (let ((r (i64-vec-ref roots c)))
+        (if (fx= (u8-vec-ref mixed r) 0)
+          (if (fx= c r)
+            (let* ((fo (fxshl (i64-div3 c) 2))
+                   (ro (fx* r 3))
+                   ((r1 !f64-vec) (f64-vec-set raw ro (f64-vec-ref fn4 fo)))
+                   ((r2 !f64-vec) (f64-vec-set r1 (fx+ ro 1) (f64-vec-ref fn4 (fx+ fo 1))))
+                   ((r3 !f64-vec) (f64-vec-set r2 (fx+ ro 2) (f64-vec-ref fn4 (fx+ fo 2)))))
+              (accum-fan-normals-fill vs ts fn4 roots flat-roots flat-area mixed (fx+ c 1) nc r3))
+            (accum-fan-normals-fill vs ts fn4 roots flat-roots flat-area mixed (fx+ c 1) nc raw))
+          (let* ((t0 (i64-div3 c))
+                 (i (fxmod c 3))
+                 (o (fx* t0 3))
+                 (p (vec-ref vs (i64-vec-ref ts c)))
+                 (p1 (vec-ref vs (i64-vec-ref ts (fx+ o (fxmod (fx+ i 1) 3)))))
+                 (p2 (vec-ref vs (i64-vec-ref ts (fx+ o (fxmod (fx+ i 2) 3)))))
+                 (e1x (f64- (bm/v3-x p1) (bm/v3-x p)))
+                 (e1y (f64- (bm/v3-y p1) (bm/v3-y p)))
+                 (e1z (f64- (bm/v3-z p1) (bm/v3-z p)))
+                 (e2x (f64- (bm/v3-x p2) (bm/v3-x p)))
+                 (e2y (f64- (bm/v3-y p2) (bm/v3-y p)))
+                 (e2z (f64- (bm/v3-z p2) (bm/v3-z p)))
+                 (dot (f64+ (f64+ (f64* e1x e2x) (f64* e1y e2y)) (f64* e1z e2z)))
+                 (fo (fxshl t0 2))
+                 (tri-w (f64-vec-ref fn4 (fx+ fo 3)))
+                 (reg-w (f64-vec-ref flat-area (i64-vec-ref flat-roots t0)))
+                 (wa (f64* reg-w (atan2-ni tri-w dot)))
+                 (ro (fx* r 3))
+                 (rx (f64+ (f64-vec-ref raw ro) (f64* (f64-vec-ref fn4 fo) wa)))
+                 (ry (f64+ (f64-vec-ref raw (fx+ ro 1)) (f64* (f64-vec-ref fn4 (fx+ fo 1)) wa)))
+                 (rz (f64+ (f64-vec-ref raw (fx+ ro 2)) (f64* (f64-vec-ref fn4 (fx+ fo 2)) wa)))
+                 ((r1 !f64-vec) (f64-vec-set raw ro rx))
+                 ((r2 !f64-vec) (f64-vec-set r1 (fx+ ro 1) ry))
+                 ((r3 !f64-vec) (f64-vec-set r2 (fx+ ro 2) rz)))
+            (accum-fan-normals-fill vs ts fn4 roots flat-roots flat-area mixed (fx+ c 1) nc r3))))))
+
+  ;; Snap near-zero components to avoid -0.0 / 1e-6 normal noise (export.rt::snap_nrm).
+  (def- snap-c ((x f64)) -> f64
+    (canon-f64 (f64* (bm/f64-round (f64* x 1.0e6)) 1.0e-6)))
+
+  (def- hash-mix-f64 ((h int) (x f64)) -> int
+    (u64* (u64-xor h (f64->bits x)) 11400714819323198485))
+
+  (def- weld-hash ((px f64) (py f64) (pz f64) (nx f64) (ny f64) (nz f64) (mask i64)) -> i64
+    (let* ((h1 (hash-mix-f64 0 px))
+           (h2 (hash-mix-f64 h1 py))
+           (h3 (hash-mix-f64 h2 pz))
+           (h4 (hash-mix-f64 h3 nx))
+           (h5 (hash-mix-f64 h4 ny))
+           (h6 (hash-mix-f64 h5 nz))
+           (b (u64-and (u64-shr h6 40) mask)))
+      (if (fixnump b) b 0)))
+
+  (def- ht-find-match ((ht &i64-vec) (out-pn &f64-vec) (before-off i64) (c i64)
+                        (px f64) (py f64) (pz f64) (nx f64) (ny f64) (nz f64)) -> i64
+    (if (fx< c 0)
+      -1
+      (let ((o (fx* c 6)))
+        (if (and (f64= (f64-vec-ref out-pn o) px)
+                 (f64= (f64-vec-ref out-pn (fx+ o 1)) py)
+                 (f64= (f64-vec-ref out-pn (fx+ o 2)) pz)
+                 (f64= (f64-vec-ref out-pn (fx+ o 3)) nx)
+                 (f64= (f64-vec-ref out-pn (fx+ o 4)) ny)
+                 (f64= (f64-vec-ref out-pn (fx+ o 5)) nz))
+          c
+          (ht-find-match ht out-pn before-off (i64-vec-ref ht (fx+ before-off c)) px py pz nx ny nz)))))
+
+  (def- copy-pn-pos ((dst !f64-vec) (src &f64-vec) (i i64) (cnt i64)) -> !f64-vec
+    (if (fx>= i cnt)
+      dst
+      (let* ((so (fx* i 6)) (do (fx* i 3))
+             ((d1 !f64-vec) (f64-vec-set dst do (f64-vec-ref src so)))
+             ((d2 !f64-vec) (f64-vec-set d1 (fx+ do 1) (f64-vec-ref src (fx+ so 1))))
+             ((d3 !f64-vec) (f64-vec-set d2 (fx+ do 2) (f64-vec-ref src (fx+ so 2)))))
+        (copy-pn-pos d3 src (fx+ i 1) cnt))))
+
+  (def- copy-pn-nrm ((dst !f64-vec) (src &f64-vec) (i i64) (cnt i64)) -> !f64-vec
+    (if (fx>= i cnt)
+      dst
+      (let* ((so (fx+ (fx* i 6) 3)) (do (fx* i 3))
+             ((d1 !f64-vec) (f64-vec-set dst do (f64-vec-ref src so)))
+             ((d2 !f64-vec) (f64-vec-set d1 (fx+ do 1) (f64-vec-ref src (fx+ so 1))))
+             ((d3 !f64-vec) (f64-vec-set d2 (fx+ do 2) (f64-vec-ref src (fx+ so 2)))))
+        (copy-pn-nrm d3 src (fx+ i 1) cnt))))
+
+  (def- slice-i64-off ((dst !i64-vec) (src &i64-vec) (src-off i64) (i i64) (cnt i64)) -> !i64-vec
+    (if (fx>= i cnt)
+      dst
+      (slice-i64-off (i64-vec-set dst i (i64-vec-ref src (fx+ src-off i))) src src-off (fx+ i 1) cnt)))
+
+  (def- finish-packed-shaded ((ht &i64-vec) (out-pn &f64-vec) (idx-off i64) (orig-off i64)
+                              (nc i64) (cnt i64)) -> PackedShaded
+    (let* ((pos3 (copy-pn-pos (f64-vec-make (fx* cnt 3) 0.0) out-pn 0 cnt))
+           (nrm3 (copy-pn-nrm (f64-vec-make (fx* cnt 3) 0.0) out-pn 0 cnt))
+           (idx (slice-i64-off (i64-vec-make nc 0) ht idx-off 0 nc))
+           (orig (slice-i64-off (i64-vec-make cnt 0) ht orig-off 0 cnt)))
+      (make-packedshaded cnt pos3 nrm3 idx orig)))
+
+  (def- f64-set-ni! ((arr !f64-vec) (i i64) (v f64)) -> !f64-vec
+    (if (fx< i 0) (f64-set-ni! arr 0 v) (f64-vec-set arr i v)))
+
+  (def- weld-store-pn! ((out-pn !f64-vec) (po i64) (px f64) (py f64) (pz f64) (nx f64) (ny f64) (nz f64)) -> !f64-vec
+    (if (fx< po 0)
+      (weld-store-pn! out-pn 0 px py pz nx ny nz)
+      (let* (((p1 !f64-vec) (f64-set-ni! out-pn po px))
+             ((p2 !f64-vec) (f64-set-ni! p1 (fx+ po 1) py))
+             ((p3 !f64-vec) (f64-set-ni! p2 (fx+ po 2) pz))
+             ((p4 !f64-vec) (f64-set-ni! p3 (fx+ po 3) nx))
+             ((p5 !f64-vec) (f64-set-ni! p4 (fx+ po 4) ny)))
+        (f64-set-ni! p5 (fx+ po 5) nz))))
+
+  ;; ht layout: [last (cap) | before (nc) | out-idx (nc) | orig-v (nc)].
+  (def- weld-packed-loop ((vs (&vec bm/V3)) (ts &i64-vec) (fn4 &f64-vec)
+                          (use-smooth bool) (roots &i64-vec) (raw &f64-vec)
+                          (before-off i64) (idx-off i64) (orig-off i64) (mask i64)
+                          (i i64) (nc i64) (cnt i64) (ht !i64-vec) (out-pn !f64-vec)) -> PackedShaded
+    (if (fx>= i nc)
+      (finish-packed-shaded ht out-pn idx-off orig-off nc cnt)
+      (let ((r (if use-smooth (i64-vec-ref roots i) i)))
+        (if (and use-smooth (fx< r i))
+          (let* ((prev-c (i64-vec-ref ht (fx+ idx-off r)))
+                 ((h1 !i64-vec) (i64-vec-set ht (fx+ idx-off i) prev-c)))
+            (weld-packed-loop vs ts fn4 use-smooth roots raw before-off idx-off orig-off mask
+              (fx+ i 1) nc cnt h1 out-pn))
+          (let* ((vi (i64-vec-ref ts i))
+                 (p (vec-ref vs vi))
+                 (px (canon-f64 (bm/v3-x p)))
+                 (py (canon-f64 (bm/v3-y p)))
+                 (pz (canon-f64 (bm/v3-z p)))
+                 (rn0 (if use-smooth
+                        (let ((ro (fx* r 3))) (f64-vec-ref raw ro))
+                        (let ((fo (fxshl (i64-div3 i) 2))) (f64-vec-ref fn4 fo))))
+                 (rn1 (if use-smooth
+                        (let ((ro (fx* r 3))) (f64-vec-ref raw (fx+ ro 1)))
+                        (let ((fo (fxshl (i64-div3 i) 2))) (f64-vec-ref fn4 (fx+ fo 1)))))
+                 (rn2 (if use-smooth
+                        (let ((ro (fx* r 3))) (f64-vec-ref raw (fx+ ro 2)))
+                        (let ((fo (fxshl (i64-div3 i) 2))) (f64-vec-ref fn4 (fx+ fo 2)))))
+                 (rl (f64sqrt (f64+ (f64+ (f64* rn0 rn0) (f64* rn1 rn1)) (f64* rn2 rn2))))
+                 (ri (if (f64> rl 0.0) (f64/ 1.0 rl) 0.0))
+                 (sx (snap-c (f64* rn0 ri)))
+                 (sy (snap-c (f64* rn1 ri)))
+                 (sz (snap-c (f64* rn2 ri)))
+                 (sl (f64sqrt (f64+ (f64+ (f64* sx sx) (f64* sy sy)) (f64* sz sz))))
+                 (si (if (f64> sl 0.0) (f64/ 1.0 sl) 0.0))
+                 (nx (f64* sx si))
+                 (ny (f64* sy si))
+                 (nz (f64* sz si))
+                 (bkt (weld-hash px py pz nx ny nz mask))
+                 (head (i64-vec-ref ht bkt))
+                 (hit (ht-find-match ht out-pn before-off head px py pz nx ny nz)))
+            (if (fx>= hit 0)
+              (let (((h1 !i64-vec) (i64-vec-set ht (fx+ idx-off i) hit)))
+                (weld-packed-loop vs ts fn4 use-smooth roots raw before-off idx-off orig-off mask
+                  (fx+ i 1) nc cnt h1 out-pn))
+              (let* (((p6 !f64-vec) (weld-store-pn! out-pn (fx* cnt 6) px py pz nx ny nz))
+                     ((h1 !i64-vec) (i64-vec-set ht (fx+ before-off cnt) head))
+                     ((h2 !i64-vec) (i64-vec-set h1 bkt cnt))
+                     ((h3 !i64-vec) (i64-vec-set h2 (fx+ orig-off cnt) vi))
+                     ((h4 !i64-vec) (i64-vec-set h3 (fx+ idx-off i) cnt)))
+                (weld-packed-loop vs ts fn4 use-smooth roots raw before-off idx-off orig-off mask
+                  (fx+ i 1) nc (fx+ cnt 1) h4 p6))))))))
+
+  (def- shade-build-smooth ((vs (&vec bm/V3)) (ts &i64-vec) (fn4 &f64-vec) (nv i64) (nt i64) (nc i64)
+                            (crease f64) (smooth f64)) -> (tuple i64-vec f64-vec)
+    (let* ((start (prefix-inc (count-inc ts (i64-vec-make (fx+ nv 1) 0) 0 nc) 0 nv))
+           (inc-off (fx+ nv 1))
+           ((inc-pack0 !i64-vec) (copy-i64-off (i64-vec-make (fx+ inc-off nc) 0) 0 start 0 inc-off))
+           (inc-pack (fill-inc-packed ts inc-pack0 inc-off 0 nc))
+           (auto (f64= smooth 0.0))
+           (cos-t (bm/m-cos (bm/deg crease)))
+           (fan-off inc-off)
+           (flat-off (fx+ fan-off nc))
+           (flat-len nt)
+           (bcnt-off (fx+ flat-off flat-len))
+           (bent-off (fx+ bcnt-off 1))
+           (max-bent (if auto (fx* nt 3) 0))
+           (ws-len (fx+ bent-off (fxshl max-bent 2)))
+           ((ws0 !i64-vec) (copy-i64-off (i64-vec-make ws-len 0) 0 start 0 inc-off))
+           ((ws1 !i64-vec) (iota-off-fill ws0 fan-off 0 nc))
+           ((ws2 !i64-vec) (iota-off-fill ws1 flat-off 0 nt))
+           ((ws3 !i64-vec) (shade-edges-all-ws ts fn4 start inc-pack inc-off fan-off flat-off bcnt-off bent-off max-bent
+                             0 nt cos-t auto ws2))
+           (bc (i64-vec-ref ws3 bcnt-off))
+           ((ws4 !i64-vec) (if (fx> bc 0)
+                             (let ((mark (mark-bends-loop ws3 flat-off bent-off fn4 0 bc (f64-vec-make (fxshl nt 2) 0.0))))
+                               (apply-bends-loop mark fan-off flat-off bent-off 0 bc ws3))
+                             ws3))
+           (flat-roots (fill-roots ws4 flat-off 0 nt (i64-vec-make nt 0)))
+           (flat-area (sum-flat-area fn4 flat-roots 0 nt (f64-vec-make nt 0.0)))
+           (roots (fill-roots ws4 fan-off 0 nc (i64-vec-make nc 0)))
+           (mixed (mark-mixed-fans fn4 roots 0 nc (u8-vec-make nc 0)))
+           (raw (accum-fan-normals-fill vs ts fn4 roots flat-roots flat-area mixed 0 nc (f64-vec-make (fx* nc 3) 0.0))))
+      (vec roots raw)))
+
+  (def- shade-weld-packed ((m bms/Mesh)) -> PackedShaded
+    (with-arena
+      (let* ((tm (bms/even-mesh m))
+             (vs (bms/trimesh-verts tm))
+             (ts (bms/trimesh-tris tm))
+             (tlen (i64-vec-len ts))
+             (nt (i64-div3 tlen)))
+        (if (fx= nt 0)
+          (make-packedshaded 0 (f64-vec-make 0 0.0) (f64-vec-make 0 0.0) (i64-vec-make 0 0) (i64-vec-make 0 0))
+          (let* ((nv (vec-len vs))
+                 (nc (fx* nt 3))
+                 (fn4 (build-fnorms-fill vs ts (f64-vec-make (fxshl nt 2) 0.0) 0 nt))
+                 (crease (bms/mesh-crease m))
+                 (use-smooth (f64> crease 0.0))
+                 (cap (next-pow2 16 nc))
+                 (mask (fx- cap 1))
+                 (before-off cap)
+                 (idx-off (fx+ cap nc))
+                 (orig-off (fx+ idx-off nc))
+                 (ht0-len (fx+ orig-off nc))
+                 (out-pn-len (fx* nc 6)))
+            (if (not use-smooth)
+              (weld-packed-loop vs ts fn4 nil (i64-vec-make 0 0) (f64-vec-make 0 0.0)
+                before-off idx-off orig-off mask 0 nc 0
+                (i64-vec-make ht0-len -1) (f64-vec-make out-pn-len 0.0))
+              (let ((sm (shade-build-smooth vs ts fn4 nv nt nc crease (bms/mesh-smooth m))))
+                (weld-packed-loop vs ts fn4 t (at sm 0) (at sm 1)
+                  before-off idx-off orig-off mask 0 nc 0
+                  (i64-vec-make ht0-len -1) (f64-vec-make out-pn-len 0.0)))))))))
+
+  (def- unpack-v3-vec ((arr &f64-vec) (i i64) (cnt i64) (acc (list bm/V3))) -> (vec bm/V3)
+    (if (fx>= i cnt)
+      (bb/list-to-vec (reverse acc))
+      (let ((o (fx* i 3)))
+        (unpack-v3-vec arr (fx+ i 1) cnt
+          (cons (bm/v3 (f64-vec-ref arr o) (f64-vec-ref arr (fx+ o 1)) (f64-vec-ref arr (fx+ o 2))) acc)))))
+
+  (def- unpack-i64-vec ((arr &i64-vec) (i i64) (n i64) (acc (list i64))) -> (vec i64)
+    (if (fx>= i n)
+      (bb/list-to-vec (reverse acc))
+      (unpack-i64-vec arr (fx+ i 1) n (cons (i64-vec-ref arr i) acc))))
+
+  (def shade ((m bms/Mesh)) -> Shaded
+    (let* ((ps (shade-weld-packed m))
+           (vc (packedshaded-vcount ps))
+           (pos (unpack-v3-vec (packedshaded-pos3 ps) 0 vc nil))
+           (nrm (unpack-v3-vec (packedshaded-nrm3 ps) 0 vc nil))
+           (idx (unpack-i64-vec (packedshaded-idx ps) 0 (i64-vec-len (packedshaded-idx ps)) nil)))
+      (make-shaded pos nrm idx)))
+
+  (def weld-shaded ((sh Shaded)) -> Shaded
+    sh)
+
+  ;; --------------------------------------------------------------------------
+  ;; Binary STL export (export.rt::stl)
+  ;; --------------------------------------------------------------------------
+
+  (def- stl-header-loop ((sb !strbuf) (hdr str) (i i64)) -> !strbuf
+    (if (fx>= i 80)
+      sb
+      (stl-header-loop (strbuf-push-byte! sb (if (fx< i (len hdr)) (byte hdr i) 0)) hdr (fx+ i 1))))
+
+  (def- stl-push-v3! ((sb !strbuf) (p bm/V3)) -> !strbuf
+    (sb-f32-ni! (sb-f32-ni! (sb-f32-ni! sb (bm/v3-x p)) (bm/v3-y p)) (bm/v3-z p)))
+
+  (def- stl-tris-loop ((sb !strbuf) (vs (vec bm/V3)) (ts i64-vec) (i i64) (tlen i64)) -> !strbuf
+    (if (fx>= i tlen)
+      sb
+      (let* ((a (vec-ref vs (i64-vec-ref ts i)))
+             (b (vec-ref vs (i64-vec-ref ts (fx+ i 1))))
+             (c (vec-ref vs (i64-vec-ref ts (fx+ i 2))))
+             (n (bm/v3-norm (bm/v3-cross (bm/v3-sub b a) (bm/v3-sub c a)))))
+        (stl-tris-loop
+          (strbuf-push-u16! (stl-push-v3! (stl-push-v3! (stl-push-v3! (stl-push-v3! sb n) a) b) c) 0)
+          vs ts (fx+ i 3) tlen))))
+
+  (def- stl-count-tris ((tms (list bms/TriMesh)) (acc i64)) -> i64
+    (if (null tms)
+      acc
+      (stl-count-tris (cdr tms) (fx+ acc (fx->i64 (/ (i64-vec-len (bms/trimesh-tris (car tms))) 3))))))
+
+  (def- stl-write-all ((sb !strbuf) (tms (list bms/TriMesh))) -> !strbuf
+    (if (null tms)
+      sb
+      (let ((tm (car tms)))
+        (stl-write-all
+          (stl-tris-loop sb (bms/trimesh-verts tm) (bms/trimesh-tris tm) 0 (i64-vec-len (bms/trimesh-tris tm)))
+          (cdr tms)))))
+
+  (def- stl-collect-tms ((parts (vec bms/Mesh)) (i i64) (n i64) (acc (list bms/TriMesh))) -> (list bms/TriMesh)
+    (if (fx>= i n)
+      (reverse acc)
+      (stl-collect-tms parts (fx+ i 1) n (cons (bms/stl-mesh (vec-ref parts i)) acc))))
+
+  (def export-stl ((parts (vec bms/Mesh))) -> str
+    (let* ((tms (stl-collect-tms parts 0 (vec-len parts) nil))
+           (nt (stl-count-tris tms 0))
+           ((sb0 !strbuf) (strbuf-new (fx+ 84 (fx* nt 50)))))
+      (strbuf-to-str
+        (stl-write-all
+          (strbuf-push-u32! (stl-header-loop sb0 "bob binary stl" 0) nt)
+          tms))))
+
+  ;; --------------------------------------------------------------------------
+  ;; Wavefront OBJ export (export.rt::obj)
+  ;; --------------------------------------------------------------------------
+
+  (def- obj-verts-loop ((sb !strbuf) (vs (vec bm/V3)) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n)
+      sb
+      (let ((p (vec-ref vs i)))
+        (obj-verts-loop
+          (strbuf-push-byte!
+            (strbuf-push-str!
+              (strbuf-push-byte!
+                (strbuf-push-str!
+                  (strbuf-push-byte!
+                    (strbuf-push-str! (strbuf-push-str! sb "v ") (bb/fmt-f64 (bm/v3-x p)))
+                    32)
+                  (bb/fmt-f64 (bm/v3-y p)))
+                32)
+              (bb/fmt-f64 (bm/v3-z p)))
+            10)
+          vs (fx+ i 1) n))))
+
+  (def- obj-face-indices ((sb !strbuf) (f (vec i64)) (base i64) (j i64) (k i64)) -> !strbuf
+    (if (fx>= j k)
+      (strbuf-push-byte! sb 10)
+      (obj-face-indices
+        (strbuf-push-i64! (strbuf-push-byte! sb 32) (fx+ (vec-ref f j) base))
+        f base (fx+ j 1) k)))
+
+  (def- obj-faces-loop ((sb !strbuf) (fs (vec (vec i64))) (base i64) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n)
+      sb
+      (obj-faces-loop
+        (obj-face-indices (strbuf-push-byte! sb 102) (vec-ref fs i) base 0 (vec-len (vec-ref fs i)))
+        fs base (fx+ i 1) n)))
+
+  (def- obj-parts-loop ((sb !strbuf) (parts (vec (pair str bms/Mesh))) (i i64) (n i64) (base i64)) -> !strbuf
+    (if (fx>= i n)
+      sb
+      (let* ((entry (vec-ref parts i))
+             (name (car entry))
+             (m (cdr entry))
+             (vs (bms/mesh-verts m))
+             (fs (bms/mesh-faces m)))
+        (obj-parts-loop
+          (obj-faces-loop
+            (obj-verts-loop
+              (strbuf-push-byte! (strbuf-push-str! (strbuf-push-str! sb "o ") name) 10)
+              vs 0 (vec-len vs))
+            fs base 0 (vec-len fs))
+          parts (fx+ i 1) n (fx+ base (vec-len vs))))))
+
+  (def export-obj ((parts (vec (pair str bms/Mesh)))) -> str
+    (let (((sb0 !strbuf) (strbuf-new 256)))
+      (strbuf-to-str (obj-parts-loop (strbuf-push-str! sb0 "# bob\n") parts 0 (vec-len parts) 1))))
+
+  ;; --------------------------------------------------------------------------
+  ;; glTF 2.0 binary (GLB) export (export.rt::glb -> bob_kernel/glb-build)
+  ;; --------------------------------------------------------------------------
+
+  (def- part-pivot ((m bms/Mesh) (dflt-mode i64)) -> bm/V3
+    (let* ((pv (bms/mesh-pivot m))
+           (mode (match pv ((bb/Some p) (bms/pivot-mode p)) (bb/None dflt-mode)))
+           (at0 (match pv ((bb/Some p) (bms/pivot-at p)) (bb/None (bm/v3-zero)))))
+      (cond
+        ((fx= mode 1) at0)
+        ((or (fx= mode 0) (fx= mode 2)) (bm/v3-zero))
+        (t
+         (let* ((bb (bms/mesh-bbox m))
+                (c (bm/v3-lerp (bm/aabb-lo bb) (bm/aabb-hi bb) 0.5)))
+           (if (fx= mode 3) c (bm/v3 (bm/v3-x c) (bm/v3-y c) (bm/v3-z (bm/aabb-lo bb)))))))))
+
+  (def- group-of-loop ((tags (vec GlbGroupTag)) (name str) (i i64) (n i64) (best str)) -> str
+    (if (fx>= i n)
+      best
+      (let ((t0 (vec-ref tags i)))
+        (group-of-loop tags name (fx+ i 1) n
+          (if (equal (glbgrouptag-part t0) name) (glbgrouptag-path t0) best)))))
+
+  (def- parent-path ((g str)) -> str
+    (let ((idx (last-slash g (fx- (len g) 1))))
+      (if (fx<= idx 0) "" (sub g 0 idx))))
+
+  (def- last-slash ((s str) (i i64)) -> i64
+    (cond
+      ((fx< i 0) -1)
+      ((fx= (byte s i) 47) i)
+      (t (last-slash s (fx- i 1)))))
+
+  (def- origin-of-loop ((tags (vec GlbGroupTag)) (g str) (i i64) (n i64) (best-len i64) (best-v bm/V3)) -> bm/V3
+    (if (fx>= i n)
+      best-v
+      (let* ((t0 (vec-ref tags i))
+             (h (glbgrouptag-path t0))
+             (hl (len h))
+             (gl (len g))
+             (hit (and (fx= (len (glbgrouptag-part t0)) 0)
+                       (fx>= hl best-len)
+                       (fx<= hl gl)
+                       (string-eq-at g 0 h)
+                       (or (fx= hl gl) (fx= (byte g hl) 47)))))
+        (origin-of-loop tags g (fx+ i 1) n (if hit hl best-len) (if hit (glbgrouptag-origin t0) best-v)))))
+
+  (def- add-ext ((exts (list str)) (name str)) -> (list str)
+    (if (list-contains-str exts name) exts (cons name exts)))
+
+  (def- list-contains-str ((xs (list str)) (name str)) -> bool
+    (cond
+      ((null xs) nil)
+      ((equal (car xs) name) t)
+      (t (list-contains-str (cdr xs) name))))
+
+  (def- push-yup-points-f64! ((bin !strbuf) (arr &f64-vec) (fx0 f64) (fy0 f64) (fz0 f64) (i i64) (cnt i64)) -> !strbuf
+    (if (fx>= i cnt)
+      bin
+      (let ((o (fx* i 3)))
+        (push-yup-points-f64!
+          (sb-f32x3-yup! bin (f64- (f64-vec-ref arr o) fx0)
+            (f64- (f64-vec-ref arr (fx+ o 1)) fy0)
+            (f64- (f64-vec-ref arr (fx+ o 2)) fz0))
+          arr fx0 fy0 fz0 (fx+ i 1) cnt))))
+
+  (def- push-twin-yup-points! ((bin !strbuf) (vs (&vec bm/V3)) (from &i64-vec) (fx0 f64) (fy0 f64) (fz0 f64)
+                               (i i64) (cnt i64)) -> !strbuf
+    (if (fx>= i cnt)
+      bin
+      (let ((p (vec-ref vs (i64-vec-ref from i))))
+        (push-twin-yup-points!
+          (sb-f32x3-yup! bin (f64- (canon-f64 (bm/v3-x p)) fx0)
+            (f64- (canon-f64 (bm/v3-y p)) fy0)
+            (f64- (canon-f64 (bm/v3-z p)) fz0))
+          vs from fx0 fy0 fz0 (fx+ i 1) cnt))))
+
+  (def- push-indices-i64! ((bin !strbuf) (idx &i64-vec) (short bool) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n)
+      bin
+      (let ((v (i64-vec-ref idx i)))
+        (push-indices-i64!
+          (if short
+            (strbuf-push-u16! bin (if (fx<= v 65535) v 65535))
+            (strbuf-push-u32! bin v))
+          idx short (fx+ i 1) n))))
+
+  (def- pad4! ((bin !strbuf)) -> !strbuf
+    (if (fx= (fxmod (strbuf-len bin) 4) 0)
+      bin
+      (pad4! (strbuf-push-byte! bin 0))))
+
+  (def- yup-bounds-f64 ((arr &f64-vec) (fx0 f64) (fy0 f64) (fz0 f64) (i i64) (cnt i64)
+                         (lox f64) (loy f64) (loz f64) (hix f64) (hiy f64) (hiz f64)) -> (tuple bm/V3 bm/V3)
+    (if (fx>= i cnt)
+      (vec (bm/v3 (round-f32 lox) (round-f32 loy) (round-f32 loz))
+           (bm/v3 (round-f32 hix) (round-f32 hiy) (round-f32 hiz)))
+      (let* ((o (fx* i 3))
+             (x (f64- (f64-vec-ref arr o) fx0))
+             (y (f64- (f64-vec-ref arr (fx+ o 2)) fz0))
+             (z (bm/f64-neg (f64- (f64-vec-ref arr (fx+ o 1)) fy0))))
+        (yup-bounds-f64 arr fx0 fy0 fz0 (fx+ i 1) cnt
+          (bm/fmin lox x) (bm/fmin loy y) (bm/fmin loz z)
+          (bm/fmax hix x) (bm/fmax hiy y) (bm/fmax hiz z)))))
+
+  (def- twin-yup-bounds ((vs (&vec bm/V3)) (from &i64-vec) (fx0 f64) (fy0 f64) (fz0 f64) (i i64) (cnt i64)
+                         (lox f64) (loy f64) (loz f64) (hix f64) (hiy f64) (hiz f64)) -> (tuple bm/V3 bm/V3)
+    (if (fx>= i cnt)
+      (vec (bm/v3 (round-f32 lox) (round-f32 loy) (round-f32 loz))
+           (bm/v3 (round-f32 hix) (round-f32 hiy) (round-f32 hiz)))
+      (let* ((p (vec-ref vs (i64-vec-ref from i)))
+             (x (f64- (canon-f64 (bm/v3-x p)) fx0))
+             (y (f64- (canon-f64 (bm/v3-z p)) fz0))
+             (z (bm/f64-neg (f64- (canon-f64 (bm/v3-y p)) fy0))))
+        (twin-yup-bounds vs from fx0 fy0 fz0 (fx+ i 1) cnt
+          (bm/fmin lox x) (bm/fmin loy y) (bm/fmin loz z)
+          (bm/fmax hix x) (bm/fmax hiy y) (bm/fmax hiz z)))))
+
+  (struct TwinEntry
+    (mesh bms/Mesh)
+    (from i64-vec)
+    (nrm-acc i64)
+    (idx-acc i64)
+    (vcount i64)
+    (icount i64)
+    (short bool)
+    (mesh-idx i64)
+    (mat-i i64)
+    (piv bm/V3)
+    (stem str))
+
+  (def- same-i64-v ((a (&vec i64)) (b (&vec i64)) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((fx= (vec-ref a i) (vec-ref b i)) (same-i64-v a b (fx+ i 1) n))
+      (t nil)))
+
+  (def- same-faces-v ((a (&vec (vec i64))) (b (&vec (vec i64))) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let* ((fa (vec-ref a i)) (fb (vec-ref b i)) (ka (vec-len fa)))
+        (if (and (fx= ka (vec-len fb)) (same-i64-v fa fb 0 ka))
+          (same-faces-v a b (fx+ i 1) n)
+          nil))))
+
+  (def- same-verts-sq ((a (&vec bm/V3)) (b (&vec bm/V3)) (bx f64) (by f64) (bz f64)
+                       (tol2 f64) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let* ((va (vec-ref a i))
+             (vb (vec-ref b i))
+             (dx (f64- (f64- (bm/v3-x vb) (bm/v3-x va)) bx))
+             (dy (f64- (f64- (bm/v3-y vb) (bm/v3-y va)) by))
+             (dz (f64- (f64- (bm/v3-z vb) (bm/v3-z va)) bz))
+             (d2 (f64+ (f64+ (f64* dx dx) (f64* dy dy)) (f64* dz dz))))
+        (if (f64> d2 tol2)
+          nil
+          (same-verts-sq a b bx by bz tol2 (fx+ i 1) n)))))
+
+  (def- from-in-range-p ((from &i64-vec) (nv i64) (i i64) (cnt i64)) -> bool
+    (cond
+      ((fx>= i cnt) t)
+      ((fx>= (i64-vec-ref from i) nv) nil)
+      (t (from-in-range-p from nv (fx+ i 1) cnt))))
+
+  (def- find-twin-list ((known (list TwinEntry)) (m bms/Mesh) (nv i64) (nf i64) (rem i64)) -> (bb/Opt TwinEntry)
+    (if (or (null known) (fx<= rem 0))
+      (bb/None)
+      (let* ((te (car known))
+             (o (twinentry-mesh te)))
+        (if (and (fx= (vec-len (bms/mesh-verts o)) nv)
+                 (fx= (vec-len (bms/mesh-faces o)) nf)
+                 (f64= (bms/mesh-smooth o) (bms/mesh-smooth m))
+                 (f64= (bms/mesh-crease o) (bms/mesh-crease m))
+                 (let* ((va (bms/mesh-verts o))
+                        (vb (bms/mesh-verts m))
+                        (p0 (vec-ref vb 0))
+                        (q0 (vec-ref va 0))
+                        (bx (f64- (bm/v3-x p0) (bm/v3-x q0)))
+                        (by (f64- (bm/v3-y p0) (bm/v3-y q0)))
+                        (bz (f64- (bm/v3-z p0) (bm/v3-z q0)))
+                        (pl (vec-ref vb (fx- nv 1)))
+                        (sx (f64- (bm/v3-x pl) (bm/v3-x p0)))
+                        (sy (f64- (bm/v3-y pl) (bm/v3-y p0)))
+                        (sz (f64- (bm/v3-z pl) (bm/v3-z p0)))
+                        (tol2 (f64* (f64+ (f64+ (f64* sx sx) (f64* sy sy)) (f64* sz sz)) 1.0e-20)))
+                   (and (same-verts-sq va vb bx by bz tol2 0 nv)
+                        (same-faces-v (bms/mesh-faces o) (bms/mesh-faces m) 0 nf))))
+          (bb/Some te)
+          (find-twin-list (cdr known) m nv nf (fx- rem 1))))))
+
+  (def- push-view! ((sb !strbuf) (first bool) (off i64) (length i64) (target i64)) -> !strbuf
+    (if (fx< off 0)
+      (push-view! sb first 0 length target)
+      (let* (((s1 !strbuf) (sb-kv-i64! (strbuf-push-byte! (sb-sep! sb first) 123) t "buffer" 0))
+             ((s2 !strbuf) (sb-kv-i64! s1 nil "byteOffset" off))
+             ((s3 !strbuf) (sb-kv-i64! s2 nil "byteLength" length))
+             ((s4 !strbuf) (if (fx> target 0) (sb-kv-i64! s3 nil "target" target) s3)))
+        (strbuf-push-byte! s4 125))))
+
+  (def- push-acc-hdr! ((sb !strbuf) (first bool) (bv i64) (ctype str) (count i64) (atype str)) -> !strbuf
+    (if (fx< bv 0)
+      (push-acc-hdr! sb first 0 ctype count atype)
+      (let* (((s1 !strbuf) (sb-kv-i64! (strbuf-push-byte! (sb-sep! sb first) 123) t "bufferView" bv))
+             ((s2 !strbuf) (strbuf-push-str! (sb-kv-pfx! s1 nil "componentType") ctype))
+             ((s3 !strbuf) (sb-kv-i64! s2 nil "count" count)))
+        (sb-kv-str! s3 nil "type" atype))))
+
+  (def- push-acc-str ((bv i64) (ctype i64) (count i64) (atype str) (has-mm bool) (lo bm/V3) (hi bm/V3)) -> str
+    (if (fx< bv 0)
+      (push-acc-str 0 ctype count atype has-mm lo hi)
+      (let* (((s0 !strbuf) (push-acc-hdr! (strbuf-new 96) t bv (number-to-string ctype) count atype))
+             ((s1 !strbuf) (if has-mm (sb-kv-v3! (sb-kv-v3! s0 nil "min" lo) nil "max" hi) s0)))
+        (strbuf-to-str (strbuf-push-byte! s1 125)))))
+
+  (def- push-view-str ((off i64) (length i64) (target i64)) -> str
+    (if (fx< off 0) (push-view-str 0 length target) (strbuf-to-str (push-view! (strbuf-new 64) t off length target))))
+
+  (def- push-list-strs ((sb !strbuf) (xs (list str)) (first bool)) -> !strbuf
+    (if (null xs)
+      sb
+      (push-list-strs (sb-str-ni! (sb-sep! sb first) (json-q-ni (car xs) 0)) (cdr xs) nil)))
+
+  (def- glb-unit-mm ((unit str)) -> f64
+    (let* ((u (bb/str-lower (bb/str-trim unit)))
+           (n (len u))
+           (c0 (if (fx> n 0) (byte u 0) 0))
+           (c1 (if (fx> n 1) (byte u 1) 0))
+           (c2 (if (fx> n 2) (byte u 2) 0)))
+      (cond
+        ((or (fx= c0 117) (and (fx= c0 109) (fx= c1 105) (fx= c2 99))) 0.001)
+        ((and (fx= c0 109) (or (fx= c1 109) (fx= c1 105))) 1.0)
+        ((fx= c0 99) 10.0)
+        ((fx= c0 105) 25.4)
+        ((fx= c0 102) 304.8)
+        (t 1000.0))))
+
+  ;; Build lights JSON + nodes + root ids.
+  (def- glb-lights-loop ((lights (vec GlbLight)) (i i64) (n i64) (has-sun bool)
+                         (sun-dir bm/V3) (sun-col bm/V3) (sun-str f64) (m2 f64)
+                         (node-idx i64) (lj (list str)) (nj (list str)) (rj (list i64)))
+                         -> (tuple i64 (list str) (list str) (list i64))
+    (let ((total (if has-sun (fx+ n 1) n)))
+      (if (fx>= i total)
+        (vec node-idx (reverse lj) (reverse nj) (reverse rj))
+        (let* ((l (if (fx< i n)
+                    (vec-ref lights i)
+                    (make-glblight "sun" 0 (bm/v3-zero) (bm/v3-neg sun-dir) sun-col sun-str 0.0 0.0)))
+               (lt (glblight-ty l))
+               (ty (cond ((fx= lt 0) "directional") ((or (fx= lt 2) (fx= lt 3)) "spot") (t "point")))
+               (is-area (fx= lt 3))
+               (intensity (cond
+                            ((fx= lt 0) (glblight-power l))
+                            (is-area (f64/ (f64* (glblight-power l) m2) (bm/tau)))
+                            (t (f64/ (f64* (glblight-power l) m2) (f64* 2.0 (bm/tau))))))
+               ((lsb0 !strbuf) (strbuf-new 128))
+               ((lsb1 !strbuf) (sb-kv-str! (sb-byte-ni! lsb0 123) t "name" (cat (glblight-kind l) "_" (number-to-string i))))
+               ((lsb2 !strbuf) (sb-kv-str! lsb1 nil "type" ty))
+               ((lsb3 !strbuf) (sb-kv-v3! lsb2 nil "color" (glblight-color l)))
+               ((lsb4 !strbuf) (sb-kv-f64! lsb3 nil "intensity" intensity))
+               ((lsb5 !strbuf) (if (or (fx= lt 2) is-area)
+                                 (let* ((inner (if is-area 0.0 (f64* (bm/deg (f64* (glblight-angle l) 0.5)) (f64- 1.0 (glblight-blend l)))))
+                                        (outer (if is-area 1.5707 (bm/fmin (bm/deg (f64* (glblight-angle l) 0.5)) 1.5707))))
+                                   (sb-byte-ni! (sb-kv-f64! (sb-kv-f64! (sb-byte-ni! (sb-kv-pfx! lsb4 nil "spot") 123) t "innerConeAngle" inner) nil "outerConeAngle" outer) 125))
+                                 lsb4))
+               (lentry (strbuf-to-str (sb-byte-ni! lsb5 125)))
+               (q (quat-look (yup (glblight-dir l))))
+               ((nsb0 !strbuf) (strbuf-new 128))
+               ((nsb1 !strbuf) (sb-kv-str! (sb-byte-ni! nsb0 123) t "name" (cat "light_" (number-to-string i))))
+               ((nsb2 !strbuf) (sb-kv-v3! nsb1 nil "translation" (yup (glblight-pos l))))
+               ((nsb3 !strbuf) (sb-kv-q4! nsb2 nil "rotation" q))
+               ((nsb4 !strbuf) (sb-str-ni! (sb-kv-i64! (sb-str-ni! nsb3 ",\"extensions\":{\"KHR_lights_punctual\":{") t "light" i) "}}}"))
+               (nentry (strbuf-to-str nsb4)))
+          (glb-lights-loop lights (fx+ i 1) n has-sun sun-dir sun-col sun-str m2
+            (fx+ node-idx 1) (cons lentry lj) (cons nentry nj) (cons node-idx rj))))))
+
+  ;; Collect unique group paths and ancestors in parent-first order.
+  (def- add-group-ancestors ((g str) (i i64) (gl i64) (paths (list str))) -> (list str)
+    (if (fx> i gl)
+      paths
+      (let* ((at-sep (or (fx= i gl) (fx= (byte g i) 47)))
+             (np (if at-sep
+                   (let ((p (sub g 0 i)))
+                     (if (list-contains-str paths p) paths (cons p paths)))
+                   paths)))
+        (add-group-ancestors g (fx+ i 1) gl np))))
+
+  (def- collect-group-paths ((grouped (list (pair str i64))) (paths (list str))) -> (list str)
+    (if (null grouped)
+      (reverse paths)
+      (let ((g (car (car grouped))))
+        (collect-group-paths (cdr grouped) (add-group-ancestors g 1 (len g) paths)))))
+
+  (def- kids-for-group ((grouped (list (pair str i64))) (g str) (acc (list i64))) -> (list i64)
+    (if (null grouped)
+      (reverse acc)
+      (let ((e (car grouped)))
+        (kids-for-group (cdr grouped) g (if (equal (car e) g) (cons (cdr e) acc) acc)))))
+
+  (def- child-groups-for ((all-paths (vec str)) (g str) (base-node i64) (i i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i n)
+      (reverse acc)
+      (child-groups-for all-paths g base-node (fx+ i 1) n
+        (if (equal (parent-path (vec-ref all-paths i)) g)
+          (cons (fx+ base-node i) acc)
+          acc))))
+
+  (def- join-ints-csv ((xs (list i64)) (first bool) (sb !strbuf)) -> !strbuf
+    (if (null xs)
+      sb
+      (join-ints-csv (cdr xs) nil (strbuf-push-i64! (sb-sep! sb first) (car xs)))))
+
+  (def- build-group-nodes ((all-paths (vec str)) (grouped (list (pair str i64))) (tags (vec GlbGroupTag))
+                           (base-node i64) (j i64) (n i64)
+                           (nj (list str)) (rj (list i64))) -> (tuple (list str) (list i64))
+    (if (fx>= j n)
+      (vec (reverse nj) (reverse rj))
+      (let* ((g (vec-ref all-paths j))
+             (up (parent-path g))
+             (seg (if (fx= (len up) 0) g (sub g (fx+ (len up) 1) (len g))))
+             (kids1 (kids-for-group grouped g nil))
+             (kids2 (child-groups-for all-paths g base-node 0 n nil))
+             (all-kids (append kids1 kids2))
+             (kcsv (strbuf-to-str (join-ints-csv all-kids t (strbuf-new 32))))
+             (t0 (bm/v3-sub (origin-of-loop tags g 0 (vec-len tags) 0 (bm/v3-zero))
+                            (origin-of-loop tags up 0 (vec-len tags) 0 (bm/v3-zero))))
+             (ts (strbuf-to-str (sb-yup-arr! (strbuf-new 48) t0)))
+             (node-s (cat "{\"name\":" (bb/json-quote seg nil) ",\"translation\":" ts ",\"children\":[" kcsv "]}"))
+             (nrj (if (fx= (len up) 0) (cons (fx+ base-node j) rj) rj)))
+        (build-group-nodes all-paths grouped tags base-node (fx+ j 1) n (cons node-s nj) nrj))))
+
+  ;; ==========================================================================
+  ;; Phase 3 & 4 Extensions: PNG, Y4M, GIF89a (delegated to bob_codec) & GLB-EX
+  ;; ==========================================================================
+
+  (def encode-png ((w i64) (h i64) (channels i64) (px u8-vec)) -> u8-vec
+    (bcd/encode-png w h channels px))
+
+  (def encode-y4m-frame ((w i64) (h i64) (fps i64) (px u8-vec) (head bool)) -> u8-vec
+    (bcd/encode-y4m-frame w h fps px head))
+
+  (def encode-y4m ((w i64) (h i64) (fps i64) (frames (vec u8-vec))) -> u8-vec
+    (bcd/encode-y4m w h fps frames))
+
+  (def encode-gif-frame ((w i64) (h i64) (fps i64) (px u8-vec) (k i64)) -> u8-vec
+    (bcd/encode-gif-frame w h fps px k))
+
+  (def encode-gif ((w i64) (h i64) (fps i64) (frames (vec u8-vec))) -> u8-vec
+    (bcd/encode-gif w h fps frames))
+
+  ;; --------------------------------------------------------------------------
+  ;; Phase 3/4 GLB Extended Structs & UV/Skin-aware Welding
+  ;; --------------------------------------------------------------------------
+
+  (struct GlbTake
+    (name str)
+    (rest bms/Mesh)
+    (bind (bb/Opt rig/Bind))
+    (poses (vec rig/Rig))
+    (key int)
+    (path (vec rig/Moved)))
+
+  (struct GlbClip
+    (name str)
+    (secs f64)
+    (loops bool)
+    (at i64)
+    (n i64)
+    (speed f64)
+    (open f64))
+
+  (struct GlbExtras
+    (uvs (map str (vec bm/V3)))
+    (images (vec buv/Img))
+    (tex-paths (vec str))
+    (takes (vec GlbTake))
+    (clips (vec GlbClip))
+    (fps i64))
+
+  (def glb-extras-empty () -> GlbExtras
+    (make-glbextras (map) (vec) (vec) (vec) (vec) 24))
+
+  (struct GlbExportOut
+    (bytes str)
+    (clips (vec GlbClip)))
+
+  (def glb-seen ((c GlbCamera)) -> rig/Moved
+    (let ((q (quat-look (yup (bm/v3-norm (bm/v3-sub (glbcamera-target c) (glbcamera-pos c)))))))
+      (rig/make-moved
+        (rig/make-quat (at q 3) (bm/v3 (at q 0) (bm/f64-neg (at q 2)) (at q 1)))
+        (bm/v3-splat 1.0)
+        (glbcamera-pos c))))
+
+  ;; UV & skin-aware packed welding (matching export.rt::weld with uv & src).
+  (struct PackedShadedEx
+    (vcount i64)
+    (pos3 f64-vec)
+    (nrm3 f64-vec)
+    (uv2 f64-vec)
+    (idx i64-vec)
+    (orig-v i64-vec))
+
+  (def- f32-eq ((a f64) (b f64)) -> bool
+    (= (f64->f32-bits a) (f64->f32-bits b)))
+
+  (def- weld-hash-ex ((px f64) (py f64) (pz f64) (nx f64) (ny f64) (nz f64)
+                      (has-uv bool) (ux f64) (uy f64) (uz f64) (mask i64)) -> i64
+    (let* ((h1 (hash-mix-f64 0 px))
+           (h2 (hash-mix-f64 h1 py))
+           (h3 (hash-mix-f64 h2 pz))
+           (h4 (hash-mix-f64 h3 nx))
+           (h5 (hash-mix-f64 h4 ny))
+           (h6 (hash-mix-f64 h5 nz))
+           (h7 (if has-uv (hash-mix-f64 (hash-mix-f64 (hash-mix-f64 h6 ux) uy) uz) h6))
+           (b (u64-and (u64-shr h7 40) mask)))
+      (if (fixnump b) b 0)))
+
+  (def- ht-find-ex ((ht &i64-vec) (out-pnu &f64-vec) (before-off i64) (orig-off i64) (c i64)
+                    (px f64) (py f64) (pz f64) (nx f64) (ny f64) (nz f64)
+                    (has-uv bool) (ux f64) (uy f64) (uz f64) (keep-src bool) (vi i64)) -> i64
+    (if (fx< c 0)
+      -1
+      (let ((o (fx* c 9)))
+        (if (and (f32-eq (f64-vec-ref out-pnu o) px)
+                 (f32-eq (f64-vec-ref out-pnu (fx+ o 1)) py)
+                 (f32-eq (f64-vec-ref out-pnu (fx+ o 2)) pz)
+                 (f32-eq (f64-vec-ref out-pnu (fx+ o 3)) nx)
+                 (f32-eq (f64-vec-ref out-pnu (fx+ o 4)) ny)
+                 (f32-eq (f64-vec-ref out-pnu (fx+ o 5)) nz)
+                 (or (not keep-src) (fx= (i64-vec-ref ht (fx+ orig-off c)) vi))
+                 (or (not has-uv)
+                     (and (f32-eq (f64-vec-ref out-pnu (fx+ o 6)) ux)
+                          (f32-eq (f64-vec-ref out-pnu (fx+ o 7)) uy)
+                          (f32-eq (f64-vec-ref out-pnu (fx+ o 8)) uz))))
+          c
+          (ht-find-ex ht out-pnu before-off orig-off (i64-vec-ref ht (fx+ before-off c))
+            px py pz nx ny nz has-uv ux uy uz keep-src vi)))))
+
+  (def- copy-pnu-pos ((dst !f64-vec) (src &f64-vec) (i i64) (cnt i64)) -> !f64-vec
+    (if (fx>= i cnt)
+      dst
+      (let* ((so (fx* i 9)) (do (fx* i 3))
+             ((d1 !f64-vec) (f64-vec-set dst do (f64-vec-ref src so)))
+             ((d2 !f64-vec) (f64-vec-set d1 (fx+ do 1) (f64-vec-ref src (fx+ so 1)))))
+        (copy-pnu-pos (f64-vec-set d2 (fx+ do 2) (f64-vec-ref src (fx+ so 2))) src (fx+ i 1) cnt))))
+
+  (def- copy-pnu-nrm ((dst !f64-vec) (src &f64-vec) (i i64) (cnt i64)) -> !f64-vec
+    (if (fx>= i cnt)
+      dst
+      (let* ((so (fx+ (fx* i 9) 3)) (do (fx* i 3))
+             ((d1 !f64-vec) (f64-vec-set dst do (f64-vec-ref src so)))
+             ((d2 !f64-vec) (f64-vec-set d1 (fx+ do 1) (f64-vec-ref src (fx+ so 1)))))
+        (copy-pnu-nrm (f64-vec-set d2 (fx+ do 2) (f64-vec-ref src (fx+ so 2))) src (fx+ i 1) cnt))))
+
+  (def- copy-pnu-uv2 ((dst !f64-vec) (src &f64-vec) (i i64) (cnt i64)) -> !f64-vec
+    (if (fx>= i cnt)
+      dst
+      (let* ((so (fx+ (fx* i 9) 6)) (do (fxshl i 1))
+             ((d1 !f64-vec) (f64-vec-set dst do (f64-vec-ref src so))))
+        (copy-pnu-uv2 (f64-vec-set d1 (fx+ do 1) (f64- 1.0 (f64-vec-ref src (fx+ so 1)))) src (fx+ i 1) cnt))))
+
+  (def- weld-store-pnu! ((out-pnu !f64-vec) (po i64) (px f64) (py f64) (pz f64)
+                         (nx f64) (ny f64) (nz f64) (ux f64) (uy f64) (uz f64)) -> !f64-vec
+    (if (fx< po 0)
+      (weld-store-pnu! out-pnu 0 px py pz nx ny nz ux uy uz)
+      (let* (((p1 !f64-vec) (weld-store-pn! out-pnu po px py pz nx ny nz))
+             ((p2 !f64-vec) (f64-set-ni! p1 (fx+ po 6) ux))
+             ((p3 !f64-vec) (f64-set-ni! p2 (fx+ po 7) uy)))
+        (f64-set-ni! p3 (fx+ po 8) uz))))
+
+  (def- weld-ex-loop ((vs (&vec bm/V3)) (ts &i64-vec) (fn4 &f64-vec) (uvs (&vec bm/V3))
+                      (has-uv bool) (keep-src bool) (use-smooth bool) (roots &i64-vec) (raw &f64-vec)
+                      (before-off i64) (idx-off i64) (orig-off i64) (mask i64)
+                      (i i64) (nc i64) (cnt i64) (ht !i64-vec) (out-pnu !f64-vec)) -> PackedShadedEx
+    (if (fx>= i nc)
+      (let* ((pos3 (copy-pnu-pos (f64-vec-make (fx* cnt 3) 0.0) out-pnu 0 cnt))
+             (nrm3 (copy-pnu-nrm (f64-vec-make (fx* cnt 3) 0.0) out-pnu 0 cnt))
+             (uv2 (if has-uv (copy-pnu-uv2 (f64-vec-make (fxshl cnt 1) 0.0) out-pnu 0 cnt) (f64-vec-make 0 0.0)))
+             (idx (slice-i64-off (i64-vec-make nc 0) ht idx-off 0 nc))
+             (orig (slice-i64-off (i64-vec-make cnt 0) ht orig-off 0 cnt)))
+        (make-packedshadedex cnt pos3 nrm3 uv2 idx orig))
+      (let ((r (if use-smooth (i64-vec-ref roots i) i)))
+        (if (and use-smooth (not has-uv) (not keep-src) (fx< r i))
+          (let* ((prev-c (i64-vec-ref ht (fx+ idx-off r)))
+                 ((h1 !i64-vec) (i64-vec-set ht (fx+ idx-off i) prev-c)))
+            (weld-ex-loop vs ts fn4 uvs has-uv keep-src use-smooth roots raw before-off idx-off orig-off mask
+              (fx+ i 1) nc cnt h1 out-pnu))
+          (let* ((vi (i64-vec-ref ts i))
+                 (p (vec-ref vs vi))
+                 (px (canon-f64 (bm/v3-x p)))
+                 (py (canon-f64 (bm/v3-y p)))
+                 (pz (canon-f64 (bm/v3-z p)))
+                 (rn0 (if use-smooth (f64-vec-ref raw (fx* r 3)) (f64-vec-ref fn4 (fxshl (i64-div3 i) 2))))
+                 (rn1 (if use-smooth (f64-vec-ref raw (fx+ (fx* r 3) 1)) (f64-vec-ref fn4 (fx+ (fxshl (i64-div3 i) 2) 1))))
+                 (rn2 (if use-smooth (f64-vec-ref raw (fx+ (fx* r 3) 2)) (f64-vec-ref fn4 (fx+ (fxshl (i64-div3 i) 2) 2))))
+                 (rl (f64sqrt (f64+ (f64+ (f64* rn0 rn0) (f64* rn1 rn1)) (f64* rn2 rn2))))
+                 (ri (if (f64> rl 0.0) (f64/ 1.0 rl) 0.0))
+                 (sx (snap-c (f64* rn0 ri)))
+                 (sy (snap-c (f64* rn1 ri)))
+                 (sz (snap-c (f64* rn2 ri)))
+                 (sl (f64sqrt (f64+ (f64+ (f64* sx sx) (f64* sy sy)) (f64* sz sz))))
+                 (si (if (f64> sl 0.0) (f64/ 1.0 sl) 0.0))
+                 (nx (f64* sx si)) (ny (f64* sy si)) (nz (f64* sz si))
+                 (uvp (if (and has-uv (fx< i (vec-len uvs))) (vec-ref uvs i) (bm/v3-zero)))
+                 (ux (bm/v3-x uvp)) (uy (bm/v3-y uvp)) (uz (bm/v3-z uvp))
+                 (bkt (weld-hash-ex px py pz nx ny nz has-uv ux uy uz mask))
+                 (head (i64-vec-ref ht bkt))
+                 (hit (ht-find-ex ht out-pnu before-off orig-off head px py pz nx ny nz has-uv ux uy uz keep-src vi)))
+            (if (fx>= hit 0)
+              (let (((h1 !i64-vec) (i64-vec-set ht (fx+ idx-off i) hit)))
+                (weld-ex-loop vs ts fn4 uvs has-uv keep-src use-smooth roots raw before-off idx-off orig-off mask
+                  (fx+ i 1) nc cnt h1 out-pnu))
+              (let* (((p3 !f64-vec) (weld-store-pnu! out-pnu (fx* cnt 9) px py pz nx ny nz ux uy uz))
+                     ((h1 !i64-vec) (i64-vec-set ht (fx+ before-off cnt) head))
+                     ((h2 !i64-vec) (i64-vec-set h1 bkt cnt))
+                     ((h3 !i64-vec) (i64-vec-set h2 (fx+ orig-off cnt) vi))
+                     ((h4 !i64-vec) (i64-vec-set h3 (fx+ idx-off i) cnt)))
+                (weld-ex-loop vs ts fn4 uvs has-uv keep-src use-smooth roots raw before-off idx-off orig-off mask
+                  (fx+ i 1) nc (fx+ cnt 1) h4 p3))))))))
+
+  (def- shade-weld-ex ((m bms/Mesh) (uvs (vec bm/V3)) (keep-src bool)) -> PackedShadedEx
+    (with-arena
+      (let* ((tm (bms/tri-mesh m))
+             (vs (bms/trimesh-verts tm))
+             (ts (bms/trimesh-tris tm))
+             (nc (i64-vec-len ts))
+             (nt (i64-div3 nc)))
+        (if (fx= nt 0)
+          (make-packedshadedex 0 (f64-vec-make 0 0.0) (f64-vec-make 0 0.0) (f64-vec-make 0 0.0)
+            (i64-vec-make 0 0) (i64-vec-make 0 0))
+          (let* ((nv (vec-len vs))
+                 (has-uv (fx> (vec-len uvs) 0))
+                 (fn4 (build-fnorms-fill vs ts (f64-vec-make (fxshl nt 2) 0.0) 0 nt))
+                 (crease (bms/mesh-crease m))
+                 (use-smooth (f64> crease 0.0))
+                 (cap (next-pow2 16 nc))
+                 (mask (fx- cap 1))
+                 (before-off cap)
+                 (idx-off (fx+ cap nc))
+                 (orig-off (fx+ idx-off nc))
+                 (ht-len (fx+ orig-off nc)))
+            (if (not use-smooth)
+              (weld-ex-loop vs ts fn4 uvs has-uv keep-src nil (i64-vec-make 0 0) (f64-vec-make 0 0.0)
+                before-off idx-off orig-off mask 0 nc 0
+                (i64-vec-make ht-len -1) (f64-vec-make (fx* nc 9) 0.0))
+              (let ((sm (shade-build-smooth vs ts fn4 nv nt nc crease (bms/mesh-smooth m))))
+                (weld-ex-loop vs ts fn4 uvs has-uv keep-src t (at sm 0) (at sm 1)
+                  before-off idx-off orig-off mask 0 nc 0
+                  (i64-vec-make ht-len -1) (f64-vec-make (fx* nc 9) 0.0)))))))))
+
+  ;; --------------------------------------------------------------------------
+  ;; Texture embedding & extended material JSON (export.rt:646-710, 891-950)
+  ;; --------------------------------------------------------------------------
+
+  (def- level-u8 ((x f64) (light bool)) -> i64
+    (let* ((v (if light (bcd/lin-to-srgb (bm/fclamp x 0.0 1.0)) x))
+           (i (bb/safe-f64->i64-floor (f64+ (f64* v 255.0) 0.5))))
+      (cond ((fx< i 0) 0) ((fx> i 255) 255) (t i))))
+
+  (def- pic-rgb-fill ((im buv/Img) (k i64) (i i64) (np i64) (out !u8-vec)) -> !u8-vec
+    (if (fx>= i np)
+      out
+      (let* ((c (buv/img-sample-at im i))
+             (o (fx* i 3))
+             (r (if (fx= k 1) 255 (level-u8 (bm/v3-x c) (fx= k 0))))
+             (g (if (fx= k 1) (level-u8 (bm/v3-lum c) nil) (level-u8 (bm/v3-y c) (fx= k 0))))
+             (b (if (fx= k 1) 255 (level-u8 (bm/v3-z c) (fx= k 0)))))
+        (pic-rgb-fill im k (fx+ i 1) np
+          (u8-vec-set (u8-vec-set (u8-vec-set out o r) (fx+ o 1) g) (fx+ o 2) b)))))
+
+  (def- find-or-add-pic ((pics (list i64)) (id i64) (idx i64)) -> (tuple i64 (list i64))
+    (cond
+      ((null pics) (vec idx (list id)))
+      ((fx= (car pics) id) (vec idx pics))
+      (t
+       (let ((r (find-or-add-pic (cdr pics) id (fx+ idx 1))))
+         (vec (at r 0) (cons (car pics) (at r 1)))))))
+
+  (def- mt-ti-at ((mt bms/Material) (k i64)) -> i64
+    (let ((ti (bms/material-ti mt)))
+      (if (and (fx>= k 0) (fx< k (vec-len ti))) (vec-ref ti k) 0)))
+
+  (def- tex-path-at ((paths (&vec str)) (idx i64)) -> str
+    (if (and (fx> idx 0) (fx<= idx (vec-len paths)))
+      (vec-ref paths (fx- idx 1))
+      ""))
+
+  (def- sb-tex-slot! ((sb !strbuf) (k str) (idx i64) (has-sc bool) (sc f64)) -> !strbuf
+    (if (fx< idx 0)
+      (sb-tex-slot! sb k 0 has-sc sc)
+      (let* (((s1 !strbuf) (sb-kv-i64! (sb-byte-ni! (sb-kv-pfx! sb t k) 123) t "index" idx))
+             ((s2 !strbuf) (if has-sc (sb-kv-f64! s1 nil "scale" sc) (sb-kv-i64! s1 nil "texCoord" 0))))
+        (sb-str-ni! s2 "},"))))
+
+  (def- build-material-json-ex ((mt bms/Material) (sheet bool) (has-imgs bool) (tex-paths (&vec str))
+                                (pics (list i64)) (exts (list str)))
+    -> (tuple str (list i64) (list str))
+    (let* ((on (and sheet has-imgs))
+           (ti0 (mt-ti-at mt 0)) (ti1 (mt-ti-at mt 1)) (ti2 (mt-ti-at mt 2)) (ti4 (mt-ti-at mt 4))
+           (em (bms/material-emissive mt))
+           ((sb0 !strbuf) (sb-kv-str! (sb-byte-ni! (strbuf-new 256) 123) t "name" (bms/material-name mt)))
+           ((sb1 !strbuf) (sb-byte-ni! sb0 44))
+           (p-em (if (and on (fx> ti0 0) (f64> (bm/v3-max-comp em) 0.0))
+                   (find-or-add-pic pics (fx* ti0 8) 0)
+                   (vec -1 pics)))
+           ((sb1a !strbuf) (if (fx>= (at p-em 0) 0) (sb-tex-slot! sb1 "emissiveTexture" (at p-em 0) nil 0.0) sb1))
+           (p-nm (if (and on (fx> ti4 0))
+                   (find-or-add-pic (at p-em 1) (fx+ (fx* ti4 8) 4) 0)
+                   (vec -1 (at p-em 1))))
+           ((sb1b !strbuf) (if (fx>= (at p-nm 0) 0)
+                             (sb-tex-slot! sb1a "normalTexture" (at p-nm 0) t (if (f64> (bms/material-bump mt) 0.0) (bms/material-bump mt) 1.0))
+                             sb1a))
+           ((sb2 !strbuf) (sb-str-ni! sb1b "\"pbrMetallicRoughness\":{"))
+           (p-bc (if (and on (fx> ti0 0))
+                   (find-or-add-pic (at p-nm 1) (fx* ti0 8) 0)
+                   (vec -1 (at p-nm 1))))
+           ((sb2a !strbuf) (if (fx>= (at p-bc 0) 0) (sb-tex-slot! sb2 "baseColorTexture" (at p-bc 0) nil 0.0) sb2))
+           (p-mr (if (and on (fx> ti1 0))
+                   (find-or-add-pic (at p-bc 1) (fx+ (fx* ti1 8) 1) 0)
+                   (vec -1 (at p-bc 1))))
+           ((sb2b !strbuf) (if (fx>= (at p-mr 0) 0) (sb-tex-slot! sb2a "metallicRoughnessTexture" (at p-mr 0) nil 0.0) sb2a))
+           (pics4 (at p-mr 1))
+           (base (if (fx= (len (bms/material-shader mt)) 0)
+                   (bms/material-color mt)
+                   (bm/v3-scale (bm/v3-add (bms/material-color mt) (bms/material-color2 mt)) 0.5)))
+           (alpha (norm-factor (bms/material-alpha mt)))
+           (rough (if (and sheet (fx> ti1 0)) 1.0 (norm-factor (bms/material-roughness mt))))
+           ((sb3 !strbuf) (sb-kv-v3-norm! sb2b t "baseColorFactor" base t alpha))
+           ((sb4 !strbuf) (sb-kv-f64! sb3 nil "metallicFactor" (norm-factor (bms/material-metallic mt))))
+           ((sb5 !strbuf) (sb-kv-f64! sb4 nil "roughnessFactor" rough))
+           ((sb6 !strbuf) (sb-kv-v3-norm! (sb-byte-ni! sb5 125) nil "emissiveFactor" em nil 0.0))
+           ((sb7 !strbuf) (if (f64< alpha 1.0) (sb-kv-str! sb6 nil "alphaMode" "BLEND") sb6))
+           (es (bms/material-emission-strength mt))
+           (tr (bms/material-transmission mt))
+           (cc (bms/material-clearcoat mt))
+           (sh (bms/material-sheen mt))
+           (col (bms/material-color mt))
+           (has-em-ext (and (not (f64= es 1.0)) (f64> (bm/v3-max-comp em) 0.0)))
+           (has-tr (f64> tr 0.0))
+           (has-cc (f64> cc 0.0))
+           (has-sh (f64> sh 0.0))
+           (exts1 (if has-em-ext (add-ext exts "KHR_materials_emissive_strength") exts))
+           (exts2 (if has-tr (add-ext (add-ext exts1 "KHR_materials_transmission") "KHR_materials_ior") exts1))
+           (exts3 (if has-cc (add-ext exts2 "KHR_materials_clearcoat") exts2))
+           (exts4 (if has-sh (add-ext exts3 "KHR_materials_sheen") exts3))
+           ((sb8 !strbuf)
+            (if (or has-em-ext has-tr has-cc has-sh)
+              (let* (((e0 !strbuf) (sb-str-ni! sb7 ",\"extensions\":{"))
+                     ((e1 !strbuf) (if has-em-ext
+                                     (sb-byte-ni! (sb-kv-f64! (sb-str-ni! e0 "\"KHR_materials_emissive_strength\":{") t "emissiveStrength" es) 125)
+                                     e0))
+                     ((e2 !strbuf) (if has-tr
+                                     (let* ((ef (not has-em-ext))
+                                            ((et !strbuf) (sb-byte-ni! (sb-kv-f64! (sb-byte-ni! (sb-kv-pfx! e1 ef "KHR_materials_transmission") 123) t "transmissionFactor" tr) 125)))
+                                       (sb-byte-ni! (sb-kv-f64! (sb-byte-ni! (sb-kv-pfx! et nil "KHR_materials_ior") 123) t "ior" (bms/material-ior mt)) 125))
+                                     e1))
+                     ((e3 !strbuf) (if has-cc
+                                     (let ((ef (not (or has-em-ext has-tr))))
+                                       (sb-byte-ni! (sb-kv-f64! (sb-kv-f64! (sb-byte-ni! (sb-kv-pfx! e2 ef "KHR_materials_clearcoat") 123) t "clearcoatFactor" cc) nil "clearcoatRoughnessFactor" 0.05) 125))
+                                     e2))
+                     ((e4 !strbuf) (if has-sh
+                                     (let ((ef (not (or has-em-ext has-tr has-cc))))
+                                       (sb-byte-ni! (sb-kv-f64! (sb-kv-v3! (sb-byte-ni! (sb-kv-pfx! e3 ef "KHR_materials_sheen") 123) t "sheenColorFactor" (bm/v3-scale col sh)) nil "sheenRoughnessFactor" 0.5) 125))
+                                     e3)))
+                (sb-byte-ni! e4 125))
+              sb7))
+           (sh-name (bms/material-shader mt))
+           (tp0 (if sheet "" (tex-path-at tex-paths ti0)))
+           (tp1 (if sheet "" (tex-path-at tex-paths ti1)))
+           (tp2 (if sheet "" (tex-path-at tex-paths ti2)))
+           (has-shn (fx> (len sh-name) 0))
+           (has-box (or (fx> (len tp0) 0) (fx> (len tp1) 0) (fx> (len tp2) 0)))
+           ((sb9 !strbuf)
+            (if (or has-shn has-box)
+              (let* (((x0 !strbuf) (sb-str-ni! sb8 ",\"extras\":{"))
+                     ((x1 !strbuf) (if has-shn
+                                     (sb-kv-f64!
+                                       (sb-kv-v3!
+                                         (sb-kv-v3!
+                                           (sb-kv-str! x0 t "bob_shader" sh-name)
+                                           nil "bob_color" col)
+                                         nil "bob_color2" (bms/material-color2 mt))
+                                       nil "bob_scale" (bm/fabs (bms/material-shader-scale mt)))
+                                     x0))
+                     ((x2 !strbuf) (if has-box
+                                     (let* (((t0 !strbuf) (sb-kv-f64! x1 (not has-shn) "bob_tscale" (bms/material-tscale mt)))
+                                            ((t1 !strbuf) (if (fx> (len tp0) 0) (sb-kv-str! t0 nil "bob_texture" tp0) t0))
+                                            ((t2 !strbuf) (if (fx> (len tp1) 0) (sb-kv-str! t1 nil "bob_rough_tex" tp1) t1)))
+                                       (if (fx> (len tp2) 0) (sb-kv-str! t2 nil "bob_bump_tex" tp2) t2))
+                                     x1)))
+                (sb-byte-ni! x2 125))
+              sb8)))
+      (vec (strbuf-to-str (sb-byte-ni! sb9 125)) pics4 exts4)))
+
+  ;; --------------------------------------------------------------------------
+  ;; Skeletal skinning & animation emission (export.rt:1151-1422)
+  ;; --------------------------------------------------------------------------
+
+  (def- push-uv2-f32! ((bin !strbuf) (uv2 &f64-vec) (i i64) (cnt i64)) -> !strbuf
+    (if (fx>= i cnt)
+      bin
+      (let ((o (fxshl i 1)))
+        (push-uv2-f32!
+          (sb-f32-ni! (sb-f32-ni! bin (f64-vec-ref uv2 o)) (f64-vec-ref uv2 (fx+ o 1)))
+          uv2 (fx+ i 1) cnt))))
+
+  (def- push-joint-one! ((bin !strbuf) (rest (&vec rig/Rest)) (vi i64)) -> !strbuf
+    (if (fx< vi 0)
+      (push-joint-one! bin rest 0)
+      (let* ((s (rig/rest-s (vec-ref rest vi)))
+             (j0 (if (f64> (rig/share-w0 s) 0.0) (fxand (rig/share-b0 s) 255) 0))
+             (j1 (if (f64> (rig/share-w1 s) 0.0) (fxand (rig/share-b1 s) 255) 0))
+             (j2 (if (f64> (rig/share-w2 s) 0.0) (fxand (rig/share-b2 s) 255) 0))
+             (j3 (if (f64> (rig/share-w3 s) 0.0) (fxand (rig/share-b3 s) 255) 0)))
+        (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! bin j0) j1) j2) j3))))
+
+  (def- push-joints-u8! ((bin !strbuf) (rest (&vec rig/Rest)) (orig &i64-vec) (i i64) (cnt i64)) -> !strbuf
+    (if (fx>= i cnt)
+      bin
+      (push-joints-u8! (push-joint-one! bin rest (i64-vec-ref orig i)) rest orig (fx+ i 1) cnt)))
+
+  (def- push-weight-one! ((bin !strbuf) (rest (&vec rig/Rest)) (vi i64)) -> !strbuf
+    (if (fx< vi 0)
+      (push-weight-one! bin rest 0)
+      (let ((s (rig/rest-s (vec-ref rest vi))))
+        (sb-f32-ni! (sb-f32-ni! (sb-f32-ni! (sb-f32-ni! bin (rig/share-w0 s))
+                                            (rig/share-w1 s))
+                                (rig/share-w2 s))
+                    (rig/share-w3 s)))))
+
+  (def- push-weights-f32! ((bin !strbuf) (rest (&vec rig/Rest)) (orig &i64-vec) (i i64) (cnt i64)) -> !strbuf
+    (if (fx>= i cnt)
+      bin
+      (push-weights-f32! (push-weight-one! bin rest (i64-vec-ref orig i)) rest orig (fx+ i 1) cnt)))
+
+  (def- push-view-notarget! ((sb !strbuf) (off i64) (length i64)) -> !strbuf
+    (if (fx< off 0)
+      (push-view-notarget! sb 0 length)
+      (sb-byte-ni! (sb-kv-i64! (sb-kv-i64! (sb-kv-i64! (sb-byte-ni! sb 123) t "buffer" 0) nil "byteOffset" off) nil "byteLength" length) 125)))
+
+  (def- find-take-poses ((takes (&vec GlbTake)) (name str) (i i64) (n i64)) -> (bb/Opt GlbTake)
+    (if (fx>= i n)
+      (bb/None)
+      (let ((t0 (vec-ref takes i)))
+        (if (and (fx> (vec-len (glbtake-poses t0)) 0) (equal (glbtake-name t0) name))
+          (bb/Some t0)
+          (find-take-poses takes name (fx+ i 1) n)))))
+
+  (def- find-take-path ((takes (&vec GlbTake)) (name str) (i i64) (n i64)) -> (bb/Opt GlbTake)
+    (if (fx>= i n)
+      (bb/None)
+      (let ((t0 (vec-ref takes i)))
+        (if (and (fx> (vec-len (glbtake-path t0)) 0) (equal (glbtake-name t0) name))
+          (bb/Some t0)
+          (find-take-path takes name (fx+ i 1) n)))))
+
+  (def- find-or-add-skin ((skins (list GlbTake)) (t0 GlbTake) (idx i64)) -> (tuple i64 (list GlbTake))
+    (cond
+      ((null skins) (vec idx (list t0)))
+      ((= (glbtake-key (car skins)) (glbtake-key t0)) (vec idx skins))
+      (t
+       (let ((r (find-or-add-skin (cdr skins) t0 (fx+ idx 1))))
+         (vec (at r 0) (cons (car skins) (at r 1)))))))
+
+  (struct GlbMover
+    (node i64)
+    (origin bm/V3)
+    (above bm/V3)
+    (path (vec rig/Moved)))
+
+  ;; Bone track (export.rt::track): rotation (path=0) or translation (path=1) relative to parent, Y-up.
+  (def- bone-track ((r rig/Rig) (i i64) (path i64)) -> (tuple f64 f64 f64 f64)
+    (let* ((bs (rig/rig-bones r))
+           (n (vec-len bs))
+           (b (vec-ref bs (fxmod i n)))
+           (up (rig/bone-up b))
+           (from (if (fx< up 0) (bm/v3-zero) (rig/bone-head (vec-ref bs up))))
+           (q (if (fx< i n) (rig/bone-q b) (rig/quat-half (rig/bone-q b))))
+           (v (yup (if (fx= path 0) (rig/quat-v q) (bm/v3-sub (bm/v3-add (rig/bone-head b) (rig/bone-mv b)) from)))))
+      (vec (bm/v3-x v) (bm/v3-y v) (bm/v3-z v) (if (fx= path 0) (rig/quat-w q) 0.0))))
+
+  (def- rig-rest-for-glb ((t0 GlbTake) (named bool)) -> rig/Rig
+    (let* ((r0 (vec-ref (glbtake-poses t0) 0)))
+      (if (not named)
+        r0
+        (let* ((bs (rig/rig-bones r0))
+               (n (vec-len bs)))
+          (if (fx= n 0)
+            r0
+            (rig/rig-with-bones r0 (reset-bones-loop bs 0 n (vec-make n (vec-ref bs 0)))))))))
+
+  (def- reset-bones-loop ((bs (&vec rig/Bone)) (i i64) (n i64) (out (!vec rig/Bone))) -> (!vec rig/Bone)
+    (if (fx>= i n)
+      out
+      (let* ((b (vec-ref bs i))
+             (b1 (rig/bone-with-mv (rig/bone-with-q b (rig/quat-one)) (bm/v3-zero))))
+        (reset-bones-loop bs (fx+ i 1) n (vec-set out i b1)))))
+
+  (def- push-ibm-f32! ((bin !strbuf) (p bm/V3)) -> !strbuf
+    (let* (((b1 !strbuf) (sb-f32-ni! (sb-f32-ni! (sb-f32-ni! (sb-f32-ni! bin 1.0) 0.0) 0.0) 0.0))
+           ((b2 !strbuf) (sb-f32-ni! (sb-f32-ni! (sb-f32-ni! (sb-f32-ni! b1 0.0) 1.0) 0.0) 0.0))
+           ((b3 !strbuf) (sb-f32-ni! (sb-f32-ni! (sb-f32-ni! (sb-f32-ni! b2 0.0) 0.0) 1.0) 0.0)))
+      (sb-f32-ni! (sb-f32-ni! (sb-f32-ni! (sb-f32-ni! b3
+                                                       (bm/f64-neg (bm/v3-x p)))
+                                          (bm/f64-neg (bm/v3-y p)))
+                              (bm/f64-neg (bm/v3-z p)))
+                  1.0)))
+
+  (def- bone-children-loop ((bs (&vec rig/Bone)) (n i64) (top i64) (i i64) (k i64) (lim i64)
+                            (acc (list i64))) -> (list i64)
+    (if (fx>= k lim)
+      (reverse acc)
+      (let ((up (rig/bone-up (vec-ref bs (fxmod k n)))))
+        (bone-children-loop bs n top i (fx+ k 1) lim
+          (if (fx= up i) (cons (fx+ (fx+ top 1) k) acc) acc)))))
+
+  (def- sb-kv-ints! ((sb !strbuf) (first bool) (k str) (xs (list i64))) -> !strbuf
+    (strbuf-push-byte! (join-ints-csv xs t (strbuf-push-byte! (sb-kv-pfx! sb first k) 91)) 93))
+
+  (def- emit-skin-bones ((r rig/Rig) (bs (&vec rig/Bone)) (n i64) (top i64) (i i64) (lim i64)
+                         (bin !strbuf) (kids (list i64)) (joints (list i64)) (bnodes (list str)))
+    -> (tuple str (list i64) (list i64) (list str))
+    (if (fx>= i lim)
+      (vec (strbuf-to-str bin) (reverse kids) (reverse joints) (reverse bnodes))
+      (let* ((half (fx>= i n))
+             (bi (fxmod i n))
+             (b (vec-ref bs bi))
+             (me (fx+ (fx+ top 1) i))
+             ((bin1 !strbuf) (push-ibm-f32! bin (yup (rig/bone-head b))))
+             (under (if half nil (bone-children-loop bs n top i 0 lim nil)))
+             (kids1 (if (fx< (rig/bone-up b) 0) (cons me kids) kids))
+             (nm (if half (cat (rig/rig-alias r bi) "_half") (rig/rig-alias r bi)))
+             (tr (bone-track r i 1))
+             (rt (bone-track r i 0))
+             ((s0 !strbuf) (sb-kv-str! (strbuf-push-byte! (strbuf-new 128) 123) t "name" nm))
+             ((s1 !strbuf) (strbuf-push-byte! (sb-jfs3! (strbuf-push-byte! (sb-kv-pfx! s0 nil "translation") 91) (at tr 0) (at tr 1) (at tr 2)) 93))
+             ((s2 !strbuf) (sb-kv-q4! s1 nil "rotation" rt))
+             ((s3 !strbuf) (if (null under) s2 (sb-kv-ints! s2 nil "children" under)))
+             (nd (strbuf-to-str (strbuf-push-byte! s3 125))))
+        (emit-skin-bones r bs n top (fx+ i 1) lim bin1 kids1 (cons me joints) (cons nd bnodes)))))
+
+  (def- emit-all-skins ((skins (&vec GlbTake)) (i i64) (ns i64) (named bool) (top i64) (n-acc i64)
+                        (base-off i64) (bin !strbuf) (views (list str)) (accs (list str))
+                        (nodes (list str)) (roots (list i64)) (skins-j (list str)))
+    -> (tuple str i64 (list str) (list str) (list str) (list i64) (list str))
+    (if (fx>= i ns)
+      (vec (strbuf-to-str bin) n-acc views accs nodes roots (reverse skins-j))
+      (let* ((t0 (vec-ref skins i))
+             (r (rig-rest-for-glb t0 named))
+             (bs (rig/rig-bones r))
+             (n (vec-len bs))
+             (lim (fx* n 2))
+             (at-off (fx+ base-off (strbuf-len bin)))
+             (er (emit-skin-bones r bs n top 0 lim (strbuf-new (fx* lim 64)) nil nil nil))
+             (ibm-s (at er 0))
+             (kids (at er 1))
+             (joints (at er 2))
+             (bnodes (at er 3))
+             ((bin1 !strbuf) (strbuf-push-str! bin ibm-s))
+             (ibm-len (len ibm-s))
+             (skel-nd (strbuf-to-str (strbuf-push-byte! (sb-kv-ints! (sb-kv-str! (strbuf-push-byte! (strbuf-new 64) 123) t "name" "skeleton") nil "children" kids) 125)))
+             (v-s (strbuf-to-str (push-view-notarget! (strbuf-new 64) at-off ibm-len)))
+             (a-s (push-acc-str n-acc 5126 lim "MAT4" nil (bm/v3-zero) (bm/v3-zero)))
+             (sk-s (strbuf-to-str (strbuf-push-byte! (sb-kv-ints! (sb-kv-i64! (sb-kv-i64! (strbuf-push-byte! (strbuf-new 64) 123) t "skeleton" top) nil "inverseBindMatrices" n-acc) nil "joints" joints) 125)))
+             (nodes1 (rev-prepend-str (cons skel-nd bnodes) nodes)))
+        (emit-all-skins skins (fx+ i 1) ns named (fx+ (fx+ top 1) lim) (fx+ n-acc 1)
+          base-off bin1 (cons v-s views) (cons a-s accs) nodes1 (cons top roots) (cons sk-s skins-j)))))
+
+  (def- rev-prepend-str ((xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs) acc (rev-prepend-str (cdr xs) (cons (car xs) acc))))
+
+  ;; Curve keyframe compression & emission (export.rt:1288-1380).
+  (def- q4-apart ((a (tuple f64 f64 f64 f64)) (b (tuple f64 f64 f64 f64)) (s f64) (n i64)) -> f64
+    (if (fx< n 0)
+      (q4-apart a b s 3)
+      (let* ((d0 (bm/fabs (f64- (at a 0) (f64* (at b 0) s))))
+             (d1 (bm/fmax d0 (bm/fabs (f64- (at a 1) (f64* (at b 1) s)))))
+             (d2 (bm/fmax d1 (bm/fabs (f64- (at a 2) (f64* (at b 2) s))))))
+        (if (fx> n 3)
+          (bm/fmax d2 (bm/fabs (f64- (at a 3) (f64* (at b 3) s))))
+          d2))))
+
+  (def- q4-mix ((a (tuple f64 f64 f64 f64)) (b (tuple f64 f64 f64 f64)) (x f64)) -> (tuple f64 f64 f64 f64)
+    (vec (f64+ (at a 0) (f64* (f64- (at b 0) (at a 0)) x))
+         (f64+ (at a 1) (f64* (f64- (at b 1) (at a 1)) x))
+         (f64+ (at a 2) (f64* (f64- (at b 2) (at a 2)) x))
+         (f64+ (at a 3) (f64* (f64- (at b 3) (at a 3)) x))))
+
+  (def- sample-bone-frames ((poses (&vec rig/Rig)) (at0 i64) (k i64) (path i64) (f i64) (nf i64)
+                            (prev (tuple f64 f64 f64 f64)) (out (!vec (tuple f64 f64 f64 f64))))
+    -> (!vec (tuple f64 f64 f64 f64))
+    (if (fx>= f nf)
+      out
+      (let* ((p0 (bone-track (vec-ref poses (fx+ at0 f)) k path))
+             (p (if (and (fx= path 0) (f64< (q4-apart p0 prev -1.0 4) (q4-apart p0 prev 1.0 4)))
+                  (vec (bm/f64-neg (at p0 0)) (bm/f64-neg (at p0 1)) (bm/f64-neg (at p0 2)) (bm/f64-neg (at p0 3)))
+                  p0)))
+        (sample-bone-frames poses at0 k path (fx+ f 1) nf p (vec-set out f p)))))
+
+  (def- mover-sample-one ((mv GlbMover) (f i64) (what i64)) -> (tuple f64 f64 f64 f64)
+    (let* ((m (vec-ref (glbmover-path mv) f))
+           (v (cond
+                ((fx= what 0) (yup (rig/quat-v (rig/moved-q m))))
+                ((fx= what 1) (yup (bm/v3-sub (rig/moved-of m (glbmover-origin mv)) (glbmover-above mv))))
+                (t (let ((s (rig/moved-s m))) (bm/v3 (bm/v3-x s) (bm/v3-z s) (bm/v3-y s)))))))
+      (vec (bm/v3-x v) (bm/v3-y v) (bm/v3-z v) (rig/quat-w (rig/moved-q m)))))
+
+  (def- sample-mover-frames ((mv GlbMover) (at0 i64) (what i64) (f i64) (nf i64)
+                             (prev (tuple f64 f64 f64 f64)) (out (!vec (tuple f64 f64 f64 f64))))
+    -> (!vec (tuple f64 f64 f64 f64))
+    (if (fx>= f nf)
+      out
+      (let* ((p0 (mover-sample-one mv (fx+ at0 f) what))
+             (p (if (and (fx= what 0) (f64< (q4-apart p0 prev -1.0 4) (q4-apart p0 prev 1.0 4)))
+                  (vec (bm/f64-neg (at p0 0)) (bm/f64-neg (at p0 1)) (bm/f64-neg (at p0 2)) (bm/f64-neg (at p0 3)))
+                  p0)))
+        (sample-mover-frames mv at0 what (fx+ f 1) nf p (vec-set out f p)))))
+
+  (def- curve-all-still ((qs (&vec (tuple f64 f64 f64 f64))) (q0 (tuple f64 f64 f64 f64))
+                         (n i64) (i i64) (nf i64)) -> bool
+    (cond
+      ((fx>= i nf) t)
+      ((f64< (q4-apart (vec-ref qs i) q0 1.0 n) 1.0e-9) (curve-all-still qs q0 n (fx+ i 1) nf))
+      (t nil)))
+
+  (def- curve-span-ok ((qs (&vec (tuple f64 f64 f64 f64))) (qk (tuple f64 f64 f64 f64))
+                       (qto (tuple f64 f64 f64 f64)) (k i64) (to i64) (m i64) (n i64)) -> bool
+    (if (fx>= m to)
+      t
+      (let ((x (f64/ (f64 (fx- m k)) (f64 (fx- to k)))))
+        (if (f64< (q4-apart (q4-mix qk qto x) (vec-ref qs m) 1.0 n) 1.0e-4)
+          (curve-span-ok qs qk qto k to (fx+ m 1) n)
+          nil))))
+
+  (def- curve-thin-keys ((qs (&vec (tuple f64 f64 f64 f64))) (n i64) (nf i64) (end i64)
+                         (f i64) (last-k i64) (acc (list i64))) -> (list i64)
+    (if (fx>= f nf)
+      (reverse acc)
+      (let* ((to0 (fx+ f 1))
+             (to (if (fx< to0 end) to0 end))
+             (ok (and (fx< f end)
+                      (curve-span-ok qs (vec-ref qs last-k) (vec-ref qs to) last-k to (fx+ last-k 1) n))))
+        (if ok
+          (curve-thin-keys qs n nf end (fx+ f 1) last-k acc)
+          (curve-thin-keys qs n nf end (fx+ f 1) f (cons f acc))))))
+
+  (def- push-times-f32! ((sb !strbuf) (ks (list i64)) (fps f64)) -> !strbuf
+    (if (null ks)
+      sb
+      (push-times-f32! (sb-f32-ni! sb (f64/ (f64 (car ks)) fps)) (cdr ks) fps)))
+
+  (def- push-qvals-f32! ((sb !strbuf) (qs (&vec (tuple f64 f64 f64 f64))) (ks (list i64)) (n i64)) -> !strbuf
+    (if (null ks)
+      sb
+      (let* ((p (vec-ref qs (car ks)))
+             ((s1 !strbuf) (sb-f32-ni! (sb-f32-ni! (sb-f32-ni! sb (at p 0)) (at p 1)) (at p 2)))
+             ((s2 !strbuf) (if (fx> n 3) (sb-f32-ni! s1 (at p 3)) s1)))
+        (push-qvals-f32! s2 qs (cdr ks) n))))
+
+  (def- last-i64 ((ks (list i64)) (cur i64)) -> i64
+    (if (null ks) cur (last-i64 (cdr ks) (car ks))))
+
+  ;; Holds mutable-by-threading animation building state (no ! inside struct!).
+  (struct AnimState
+    (bin-chunks (list str))
+    (bin-len i64)
+    (n-acc i64)
+    (views (list str))
+    (accs (list str))
+    (time-map (map str i64))
+    (samples i64)
+    (channels (list str))
+    (samplers (list str))
+    (span-open f64))
+
+  (def- emit-curve ((st AnimState) (qs0 (vec (tuple f64 f64 f64 f64))) (loops bool) (free bool)
+                    (node i64) (path i64) (home (tuple f64 f64 f64 f64)) (fps f64)) -> AnimState
+    (let* ((nf (vec-len qs0))
+           (n (if (fx= path 0) 4 3)))
+      (if (fx= nf 0)
+        st
+        (let* ((end (fx- nf 1))
+               (q0 (vec-ref qs0 0))
+               (qend (vec-ref qs0 end))
+               (d-loop (if (and loops (not free)) (q4-apart q0 qend 1.0 n) 0.0))
+               (open1 (if (and loops (not free)) (bm/fmax (animstate-span-open st) d-loop) (animstate-span-open st)))
+               (qs (if (and loops (not free) (f64< d-loop 0.002) (fx> end 0))
+                     (let (((out (!vec (tuple f64 f64 f64 f64))) (vec-make nf q0)))
+                       (vec-set (copy-q4-vec out qs0 0 nf) end q0))
+                     qs0))
+               (still (curve-all-still qs q0 n 0 nf)))
+          (if (and still (f64< (q4-apart home q0 1.0 n) 1.0e-9))
+            (make-animstate (animstate-bin-chunks st) (animstate-bin-len st) (animstate-n-acc st)
+              (animstate-views st) (animstate-accs st) (animstate-time-map st)
+              (animstate-samples st) (animstate-channels st) (animstate-samplers st) open1)
+            (let* ((ks (if still (list 0) (curve-thin-keys qs n nf end 1 0 (list 0))))
+                   (nks (length ks))
+                   (tbytes (strbuf-to-str (push-times-f32! (strbuf-new (fx* nks 4)) ks fps)))
+                   (tmap (animstate-time-map st))
+                   (has-t (map-has tmap tbytes))
+                   (t-acc (if has-t (map-get-or tmap tbytes 0) (animstate-n-acc st)))
+                   (bchunks1 (if has-t (animstate-bin-chunks st) (cons tbytes (animstate-bin-chunks st))))
+                   (blen1 (if has-t (animstate-bin-len st) (fx+ (animstate-bin-len st) (len tbytes))))
+                   (nacc1 (if has-t (animstate-n-acc st) (fx+ (animstate-n-acc st) 1)))
+                   (tmap1 (if has-t tmap (map-put tmap tbytes t-acc)))
+                   (views1 (if has-t
+                             (animstate-views st)
+                             (cons (strbuf-to-str (push-view-notarget! (strbuf-new 64) (animstate-bin-len st) (len tbytes)))
+                                   (animstate-views st))))
+                   (accs1 (if has-t
+                            (animstate-accs st)
+                            (let* ((tmax (f64/ (f64 (last-i64 ks 0)) fps))
+                                   ((asb !strbuf) (push-acc-hdr! (strbuf-new 96) t t-acc "5126" nks "SCALAR"))
+                                   ((asb1 !strbuf) (strbuf-push-str! (sb-jf! (strbuf-push-str! asb ",\"min\":[0],\"max\":[") tmax) "]}")))
+                              (cons (strbuf-to-str asb1) (animstate-accs st)))))
+                   (vbytes (strbuf-to-str (push-qvals-f32! (strbuf-new (fx* (fx* nks n) 4)) qs ks n)))
+                   (v-acc nacc1)
+                   (v-view (strbuf-to-str (push-view-notarget! (strbuf-new 64) blen1 (len vbytes))))
+                   (v-a (push-acc-str v-acc 5126 nks (if (fx= path 0) "VEC4" "VEC3") nil (bm/v3-zero) (bm/v3-zero)))
+                   (smp-s (strbuf-to-str (strbuf-push-byte! (sb-kv-i64! (sb-kv-i64! (strbuf-push-byte! (strbuf-new 48) 123) t "input" t-acc) nil "output" v-acc) 125)))
+                   (p-name (cond ((fx= path 0) "rotation") ((fx= path 1) "translation") (t "scale")))
+                   (ch-s (strbuf-to-str (strbuf-push-str! (sb-kv-str! (sb-kv-i64! (strbuf-push-str! (sb-kv-i64! (strbuf-push-byte! (strbuf-new 64) 123) t "sampler" (animstate-samples st)) ",\"target\":{") t "node" node) nil "path" p-name) "}}"))))
+              (make-animstate (cons vbytes bchunks1) (fx+ blen1 (len vbytes)) (fx+ nacc1 1)
+                (cons v-view views1) (cons v-a accs1) tmap1
+                (fx+ (animstate-samples st) 1) (cons ch-s (animstate-channels st))
+                (cons smp-s (animstate-samplers st)) open1)))))))
+
+  (def- copy-q4-vec ((dst (!vec (tuple f64 f64 f64 f64))) (src (&vec (tuple f64 f64 f64 f64)))
+                     (i i64) (n i64)) -> (!vec (tuple f64 f64 f64 f64))
+    (if (fx>= i n) dst (copy-q4-vec (vec-set dst i (vec-ref src i)) src (fx+ i 1) n)))
+
+  (def- anim-skin-curves ((t0 GlbTake) (r rig/Rig) (nb i64) (base-b i64) (top i64) (span GlbClip)
+                          (fps f64) (i i64) (lim i64) (st AnimState)) -> AnimState
+    (if (fx>= i lim)
+      st
+      (let* ((k (fxshr i 1))
+             (path (fxand i 1))
+             (home (bone-track r k path))
+             (nf (glbclip-n span))
+             (qs (sample-bone-frames (glbtake-poses t0) (glbclip-at span) k path 0 nf home (vec-make nf home)))
+             (st1 (emit-curve st qs (glbclip-loops span) (fx= (fxmod k nb) base-b) (fx+ (fx+ top 1) k) path home fps)))
+        (anim-skin-curves t0 r nb base-b top span fps (fx+ i 1) lim st1))))
+
+  (def- anim-all-skins ((skins (&vec GlbTake)) (i i64) (ns i64) (named bool) (top i64)
+                        (span GlbClip) (fps f64) (st AnimState)) -> AnimState
+    (if (fx>= i ns)
+      st
+      (let* ((t0 (vec-ref skins i))
+             (r (rig-rest-for-glb t0 named))
+             (nb (vec-len (rig/rig-bones r)))
+             (st1 (anim-skin-curves t0 r nb (rig/rig-base r) top span fps 0 (fx* nb 4) st)))
+        (anim-all-skins skins (fx+ i 1) ns named (fx+ (fx+ top 1) (fx* nb 2)) span fps st1))))
+
+  (def- anim-mover-paths ((mv GlbMover) (span GlbClip) (fps f64) (what i64) (st AnimState)) -> AnimState
+    (if (or (fx>= what 3) (fx= (vec-len (glbmover-path mv)) 0))
+      st
+      (let* ((home (mover-sample-one mv 0 what))
+             (nf (glbclip-n span))
+             (qs (sample-mover-frames mv (glbclip-at span) what 0 nf home (vec-make nf home)))
+             (st1 (emit-curve st qs (glbclip-loops span) nil (glbmover-node mv) what home fps)))
+        (anim-mover-paths mv span fps (fx+ what 1) st1))))
+
+  (def- anim-all-movers ((movers (&vec GlbMover)) (i i64) (nm i64) (span GlbClip) (fps f64) (st AnimState)) -> AnimState
+    (if (fx>= i nm)
+      st
+      (anim-all-movers movers (fx+ i 1) nm span fps (anim-mover-paths (vec-ref movers i) span fps 0 st))))
+
+  (def- anim-all-clips ((skins (&vec GlbTake)) (movers (&vec GlbMover)) (clips (&vec GlbClip))
+                        (i i64) (nc i64) (named bool) (base-node i64) (fps f64)
+                        (st AnimState) (clips-j (list str)) (clips-out (list GlbClip)))
+    -> (tuple AnimState (list str) (vec GlbClip))
+    (if (fx>= i nc)
+      (vec st (reverse clips-j) (bb/list-to-vec (reverse clips-out)))
+      (let* ((sp0 (vec-ref clips i))
+             (st0 (make-animstate (animstate-bin-chunks st) (animstate-bin-len st) (animstate-n-acc st)
+                    (animstate-views st) (animstate-accs st) (animstate-time-map st)
+                    0 nil nil (glbclip-open sp0)))
+             (st1 (anim-all-skins skins 0 (vec-len skins) named base-node sp0 fps st0))
+             (st2 (anim-all-movers movers 0 (vec-len movers) sp0 fps st1))
+             (sp1 (make-glbclip (glbclip-name sp0) (glbclip-secs sp0) (glbclip-loops sp0)
+                    (glbclip-at sp0) (glbclip-n sp0) (glbclip-speed sp0) (animstate-span-open st2)))
+             (cj (if (null (animstate-samplers st2))
+                   clips-j
+                   (let* ((nm (if named (glbclip-name sp1) "clip"))
+                          ((s0 !strbuf) (sb-kv-str! (strbuf-push-byte! (strbuf-new 128) 123) t "name" nm))
+                          ((s1 !strbuf) (if named
+                                          (strbuf-push-byte! (sb-kv-f64! (strbuf-push-str! s0 (if (glbclip-loops sp1) ",\"extras\":{\"loop\":true" ",\"extras\":{\"loop\":false")) nil "speed" (glbclip-speed sp1)) 125)
+                                          s0))
+                          ((s2 !strbuf) (sb-json-list-sec! s1 "channels" (reverse (animstate-channels st2))))
+                          ((s3 !strbuf) (sb-json-list-sec! s2 "samplers" (reverse (animstate-samplers st2)))))
+                     (cons (strbuf-to-str (strbuf-push-byte! s3 125)) clips-j)))))
+        (anim-all-clips skins movers clips (fx+ i 1) nc named base-node fps st2 cj (cons sp1 clips-out)))))
+
+  ;; Emit embedded PNG textures (export.rt:675-710) supporting compact buv/Img without V3 expansion.
+  (def- emit-pictures-loop ((images (&vec buv/Img)) (pics (list i64)) (idx i64) (base-bv i64)
+                            (bin !strbuf) (views (list str)) (imgs-j (list str)) (texs-j (list str)))
+    -> (tuple str (list str) (list str) (list str))
+    (if (null pics)
+      (vec (strbuf-to-str bin) views (reverse imgs-j) (reverse texs-j))
+      (let* ((id (car pics))
+             ((b0 !strbuf) (pad4! bin))
+             (at-off (strbuf-len b0))
+             (im-idx (fx- (fxshr id 3) 1))
+             (k (fxand id 7))
+             ((b1 !strbuf)
+              (if (and (fx>= im-idx 0) (fx< im-idx (vec-len images)))
+                (let* ((im (vec-ref images im-idx))
+                       (iw (buv/img-w im)) (ih (buv/img-h im))
+                       (np (fx* iw ih))
+                       (rgb (match im
+                              ((buv/ImgPng p _)
+                               (if (and (fx= k 0) (bcd/pngimg-srgb p))
+                                 (bcd/pngimg-rgb p)
+                                 (pic-rgb-fill im k 0 np (u8-vec-make (fx* np 3) 0))))
+                              (_ (pic-rgb-fill im k 0 np (u8-vec-make (fx* np 3) 0)))))
+                       (png (bcd/encode-png iw ih 3 rgb)))
+                  (strbuf-push-str! b0 (bb/u8-vec->str png)))
+                b0))
+             (plen (fx- (strbuf-len b1) at-off))
+             (v-s (strbuf-to-str (push-view-notarget! (strbuf-new 64) at-off plen)))
+             (im-s (strbuf-to-str (strbuf-push-byte! (sb-kv-i64! (sb-kv-str! (strbuf-push-byte! (strbuf-new 48) 123) t "mimeType" "image/png") nil "bufferView" (fx+ base-bv idx)) 125)))
+             (tx-s (strbuf-to-str (strbuf-push-byte! (sb-kv-i64! (strbuf-push-byte! (strbuf-new 24) 123) t "source" idx) 125))))
+        (emit-pictures-loop images (cdr pics) (fx+ idx 1) base-bv b1 (cons v-s views) (cons im-s imgs-j) (cons tx-s texs-j)))))
+
+  (def- glb-mesh-json ((name str) (pos-acc i64) (nrm-acc i64) (idx-acc i64) (mat-i i64)
+                       (has-skin bool) (j-acc i64) (w-acc i64)
+                       (emit-uv bool) (uv-acc i64)) -> str
+    (if (fx< pos-acc 0)
+      (glb-mesh-json name 0 nrm-acc idx-acc mat-i has-skin j-acc w-acc emit-uv uv-acc)
+      (let* (((s0 !strbuf) (sb-kv-str! (sb-byte-ni! (strbuf-new 160) 123) t "name" name))
+             ((s1 !strbuf) (sb-kv-i64! (sb-str-ni! s0 ",\"primitives\":[{\"attributes\":{") t "POSITION" pos-acc))
+             ((s2 !strbuf) (sb-kv-i64! s1 nil "NORMAL" nrm-acc))
+             ((s3 !strbuf) (if has-skin (sb-kv-i64! (sb-kv-i64! s2 nil "JOINTS_0" j-acc) nil "WEIGHTS_0" w-acc) s2))
+             ((s4 !strbuf) (if emit-uv (sb-kv-i64! s3 nil "TEXCOORD_0" uv-acc) s3))
+             ((s5 !strbuf) (sb-kv-i64! (sb-kv-i64! (sb-byte-ni! s4 125) nil "indices" idx-acc) nil "material" mat-i)))
+        (strbuf-to-str (sb-str-ni! s5 "}]}")))))
+
+  (def- all-digits-from ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((and (fx>= (byte s i) 48) (fx<= (byte s i) 57)) (all-digits-from s (fx+ i 1) n))
+      (t nil)))
+
+  (def- last-underscore ((s str) (i i64)) -> i64
+    (cond
+      ((fx< i 0) -1)
+      ((fx= (byte s i) 95) i)
+      (t (last-underscore s (fx- i 1)))))
+
+  (def- inst-stem ((name str)) -> str
+    (let* ((n (len name))
+           (u-pos (last-underscore name (fx- n 1))))
+      (if (and (fx> u-pos 0) (fx< (fx+ u-pos 1) n) (all-digits-from name (fx+ u-pos 1) n))
+        (sub name 0 u-pos)
+        "")))
+
+  (def- sb-matrix-tr! ((sb !strbuf) (t-yup bm/V3)) -> !strbuf
+    (let* (((s1 !strbuf) (sb-str-ni! (sb-kv-pfx! sb nil "matrix") "[1,0,0,0,0,1,0,0,0,0,1,0,"))
+           ((s2 !strbuf) (sb-jfs3! s1 (bm/v3-x t-yup) (bm/v3-y t-yup) (bm/v3-z t-yup))))
+      (sb-str-ni! s2 ",1]")))
+
+  (def- glb-node-matrix-json ((name str) (has-tr bool) (tr bm/V3) (mi i64)) -> str
+    (let* (((s0 !strbuf) (sb-kv-str! (sb-byte-ni! (strbuf-new 128) 123) t "name" name))
+           ((s1 !strbuf) (if has-tr (sb-matrix-tr! s0 (yup tr)) s0))
+           ((s2 !strbuf) (sb-kv-i64! s1 nil "mesh" mi)))
+      (strbuf-to-str (sb-byte-ni! s2 125))))
+
+  (def- glb-node-json ((name str) (has-shift bool) (shift bm/V3) (has-mesh bool) (mi i64)
+                       (has-take bool) (skin-idx i64)) -> str
+    (if (fx< mi 0)
+      (glb-node-json name has-shift shift has-mesh 0 has-take skin-idx)
+      (let* (((s0 !strbuf) (sb-kv-str! (sb-byte-ni! (strbuf-new 96) 123) t "name" name))
+             ((s1 !strbuf) (if has-shift (sb-yup-arr! (sb-kv-pfx! s0 nil "translation") shift) s0))
+             ((s2 !strbuf) (if has-mesh (sb-kv-i64! s1 nil "mesh" mi) s1))
+             ((s3 !strbuf) (if (and has-mesh has-take) (sb-kv-i64! s2 nil "skin" skin-idx) s2)))
+        (strbuf-to-str (sb-byte-ni! s3 125)))))
+
+  (def- est-glb-bin-bytes ((parts (&vec (pair str bms/Mesh))) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      (fx+ acc 4096)
+      (let ((m (cdr (vec-ref parts i))))
+        (est-glb-bin-bytes parts (fx+ i 1) n (fx+ acc (fx* (vec-len (bms/mesh-verts m)) 48))))))
+
+  ;; Unified per-part GLB loop (fast-paths shade-weld-packed when still; supports UVs, skins, movers, PNGs).
+  (def- glb-parts-ex-loop ((parts (vec (pair str bms/Mesh))) (i i64) (n i64)
+                           (tags (vec GlbGroupTag)) (dflt-piv i64)
+                           (uvs-map (map str (vec bm/V3))) (has-imgs bool) (tex-paths (&vec str))
+                           (takes (&vec GlbTake))
+                           (bin !strbuf) (mesh-acc (list str)) (mat-acc (list str))
+                           (mat-keys (map str i64)) (mat-cnt i64)
+                           (acc-acc (list str)) (view-acc (list str)) (node-acc (list str))
+                           (root-ids (list i64)) (grouped (list (pair str i64)))
+                           (exts (list str)) (known (list TwinEntry))
+                           (pics (list i64)) (skins (list GlbTake)) (movers (list GlbMover))
+                           (n-acc i64) (mi i64))
+    -> (tuple str (list str) (list str) (list str) (list str) (list str)
+              (list i64) (list (pair str i64)) (list str) (list i64) (list GlbTake) (list GlbMover) i64)
+    (if (fx>= i n)
+      (vec (strbuf-to-str (pad4! bin))
+           (reverse mesh-acc) (reverse mat-acc) acc-acc view-acc
+           (reverse node-acc) (reverse root-ids) (reverse grouped)
+           (reverse exts) pics skins (reverse movers) n-acc)
+      (let* ((entry (vec-ref parts i))
+             (name (car entry))
+             (stem (inst-stem name))
+             (orig-m (cdr entry))
+             (ntakes (vec-len takes))
+             (take-opt (if (fx= ntakes 0) (bb/None) (find-take-poses takes name 0 ntakes)))
+             (path-opt (if (fx= ntakes 0) (bb/None) (find-take-path takes name 0 ntakes)))
+             (has-take (bb/opt-is-some take-opt))
+             (m (match take-opt ((bb/Some tk) (glbtake-rest tk)) (bb/None orig-m)))
+             (g (if has-take "" (group-of-loop tags name 0 (vec-len tags) "")))
+             (base-p (origin-of-loop tags g 0 (vec-len tags) 0 (bm/v3-zero)))
+             (piv (cond
+                    (has-take base-p)
+                    ((fx= (len g) 0) (part-pivot m dflt-piv))
+                    ((bb/opt-is-some (bms/mesh-pivot m)) (part-pivot m 0))
+                    (t base-p)))
+             (movers1 (match path-opt
+                        ((bb/Some pt) (cons (make-glbmover i piv base-p (glbtake-path pt)) movers))
+                        (bb/None movers)))
+             (shift (bm/v3-sub piv base-p))
+             (has-shift (or (not (f64= (bm/v3-x shift) 0.0))
+                            (not (f64= (bm/v3-y shift) 0.0))
+                            (not (f64= (bm/v3-z shift) 0.0))))
+             (nroot (if (fx= (len g) 0) (cons i root-ids) root-ids))
+             (ngrouped (if (fx= (len g) 0) grouped (cons (cons g i) grouped)))
+             (uv-soup (if (fx= (map-len uvs-map) 0) (vec) (map-get-or uvs-map name (vec))))
+             (has-uv (fx> (vec-len uv-soup) 0))
+             (still (and (not has-take) (not has-uv)))
+             (mv (bms/mesh-verts m))
+             (mnv (vec-len mv))
+             (mnf (vec-len (bms/mesh-faces m)))
+             (twin-opt (if (and still (fx> mnv 0)) (find-twin-list known m mnv mnf 256) (bb/None))))
+        (match twin-opt
+          ((bb/Some te)
+           (let* ((mr (build-material-json-ex (bms/mesh-mat m) nil has-imgs tex-paths pics exts))
+                  (mat-j (at mr 0)) (pics1 (at mr 1)) (exts1 (at mr 2))
+                  (has-mat (map-has mat-keys mat-j))
+                  (mat-i (if has-mat (map-get-or mat-keys mat-j 0) mat-cnt))
+                  (n-mat-keys (if has-mat mat-keys (map-put mat-keys mat-j mat-cnt)))
+                  (n-mat-acc (if has-mat mat-acc (cons mat-j mat-acc)))
+                  (n-mat-cnt (if has-mat mat-cnt (fx+ mat-cnt 1)))
+                  (share-inst (and (fx> (len stem) 0)
+                                   (equal stem (twinentry-stem te))
+                                   (fx= mat-i (twinentry-mat-i te))
+                                   (bb/opt-is-none path-opt))))
+             (if share-inst
+               (let* ((va0 (vec-ref (bms/mesh-verts (twinentry-mesh te)) 0))
+                      (vb0 (vec-ref mv 0))
+                      (bx (bm/v3-sub vb0 va0))
+                      (tr (bm/v3-sub (bm/v3-add (twinentry-piv te) bx) base-p))
+                      (has-tr (or (not (f64= (bm/v3-x tr) 0.0))
+                                  (not (f64= (bm/v3-y tr) 0.0))
+                                  (not (f64= (bm/v3-z tr) 0.0))))
+                      (node-j (glb-node-matrix-json name has-tr tr (twinentry-mesh-idx te))))
+                 (glb-parts-ex-loop parts (fx+ i 1) n tags dflt-piv uvs-map has-imgs tex-paths takes bin
+                   mesh-acc n-mat-acc n-mat-keys n-mat-cnt
+                   acc-acc view-acc (cons node-j node-acc)
+                   nroot ngrouped exts1 known pics1 skins movers1 n-acc mi))
+               (let* ((from (twinentry-from te))
+                      (vc (twinentry-vcount te))
+                      (px0 (bm/v3-x piv)) (py0 (bm/v3-y piv)) (pz0 (bm/v3-z piv))
+                      (bounds (twin-yup-bounds mv from px0 py0 pz0 0 vc
+                                1.0e300 1.0e300 1.0e300 -1.0e300 -1.0e300 -1.0e300))
+                      (off-p (strbuf-len bin))
+                      ((b1 !strbuf) (push-twin-yup-points! bin mv from px0 py0 pz0 0 vc))
+                      (len-p (fx- (strbuf-len b1) off-p))
+                      ((b2 !strbuf) (pad4! b1))
+                      (vp (push-view-str off-p len-p 34962))
+                      (ap (push-acc-str n-acc 5126 vc "VEC3" t (at bounds 0) (at bounds 1)))
+                      (mesh-j (glb-mesh-json name n-acc (twinentry-nrm-acc te) (twinentry-idx-acc te) mat-i nil 0 0 nil 0))
+                      (node-j (if (and (fx> (len stem) 0) has-shift)
+                                (glb-node-matrix-json name t shift mi)
+                                (glb-node-json name has-shift shift t mi nil 0)))
+                      (nknown (if (fx> (len stem) 0)
+                                (cons (make-twinentry m from (twinentry-nrm-acc te) (twinentry-idx-acc te)
+                                        vc (twinentry-icount te) (twinentry-short te) mi mat-i piv stem) known)
+                                known)))
+                 (glb-parts-ex-loop parts (fx+ i 1) n tags dflt-piv uvs-map has-imgs tex-paths takes b2
+                   (cons mesh-j mesh-acc) n-mat-acc n-mat-keys n-mat-cnt
+                   (cons ap acc-acc) (cons vp view-acc) (cons node-j node-acc)
+                   nroot ngrouped exts1 nknown pics1 skins movers1 (fx+ n-acc 1) (fx+ mi 1))))))
+          (bb/None
+           (let* ((sh-packed (if still (shade-weld-packed m)
+                               (make-packedshaded 0 (f64-vec-make 0 0.0) (f64-vec-make 0 0.0) (i64-vec-make 0 0) (i64-vec-make 0 0))))
+                  (sh-ex (if still
+                           (make-packedshadedex 0 (f64-vec-make 0 0.0) (f64-vec-make 0 0.0) (f64-vec-make 0 0.0) (i64-vec-make 0 0) (i64-vec-make 0 0))
+                           (shade-weld-ex m (if has-uv (buv/uv-extract m uv-soup) (vec)) has-take)))
+                  (vc (if still (packedshaded-vcount sh-packed) (packedshadedex-vcount sh-ex)))
+                  (spos (if still (packedshaded-pos3 sh-packed) (packedshadedex-pos3 sh-ex)))
+                  (snrm (if still (packedshaded-nrm3 sh-packed) (packedshadedex-nrm3 sh-ex)))
+                  (suv2 (if still (f64-vec-make 0 0.0) (packedshadedex-uv2 sh-ex)))
+                  (sidx (if still (packedshaded-idx sh-packed) (packedshadedex-idx sh-ex)))
+                  (sorig (if still (packedshaded-orig-v sh-packed) (packedshadedex-orig-v sh-ex)))
+                  (icnt (i64-vec-len sidx)))
+             (if (fx= icnt 0)
+               (glb-parts-ex-loop parts (fx+ i 1) n tags dflt-piv uvs-map has-imgs tex-paths takes bin
+                 mesh-acc mat-acc mat-keys mat-cnt acc-acc view-acc
+                 (cons (glb-node-json name has-shift shift nil 0 nil 0) node-acc)
+                 nroot ngrouped exts known pics skins movers1 n-acc mi)
+               (let* ((px0 (bm/v3-x piv)) (py0 (bm/v3-y piv)) (pz0 (bm/v3-z piv))
+                      (bounds (yup-bounds-f64 spos px0 py0 pz0 0 vc
+                                1.0e300 1.0e300 1.0e300 -1.0e300 -1.0e300 -1.0e300))
+                      (short (fx<= vc 65535))
+                      (off-p (strbuf-len bin))
+                      ((b1 !strbuf) (push-yup-points-f64! bin spos px0 py0 pz0 0 vc))
+                      (len-p (fx- (strbuf-len b1) off-p))
+                      (off-n (strbuf-len b1))
+                      ((b2 !strbuf) (push-yup-points-f64! b1 snrm 0.0 0.0 0.0 0 vc))
+                      (len-n (fx- (strbuf-len b2) off-n))
+                      (off-i (strbuf-len b2))
+                      ((b3 !strbuf) (push-indices-i64! b2 sidx short 0 icnt))
+                      (len-i (fx- (strbuf-len b3) off-i))
+                      ((b4 !strbuf) (pad4! b3))
+                      (vp (push-view-str off-p len-p 34962))
+                      (vn (push-view-str off-n len-n 34962))
+                      (vi (push-view-str off-i len-i 34963))
+                      (ap (push-acc-str n-acc 5126 vc "VEC3" t (at bounds 0) (at bounds 1)))
+                      (an (push-acc-str (fx+ n-acc 1) 5126 vc "VEC3" nil (bm/v3-zero) (bm/v3-zero)))
+                      (ai (push-acc-str (fx+ n-acc 2) (if short 5123 5125) icnt "SCALAR" nil (bm/v3-zero) (bm/v3-zero)))
+                      (accs1 (cons ai (cons an (cons ap acc-acc))))
+                      (views1 (cons vi (cons vn (cons vp view-acc))))
+                      (bind-opt (match take-opt ((bb/Some tk) (glbtake-bind tk)) (bb/None (bb/None))))
+                      (has-skin (and has-take (bb/opt-is-some bind-opt)))
+                      (sk-r (match take-opt
+                              ((bb/Some tk) (find-or-add-skin skins tk 0))
+                              (bb/None (vec -1 skins))))
+                      (skin-idx (at sk-r 0))
+                      (skins1 (at sk-r 1))
+                      (off-j (strbuf-len b4))
+                      ((b5 !strbuf)
+                       (match bind-opt
+                         ((bb/Some bd)
+                          (if has-skin
+                            (let* ((rest (rig/bind-rest bd))
+                                   ((bj !strbuf) (push-joints-u8! b4 rest sorig 0 vc)))
+                              (push-weights-f32! bj rest sorig 0 vc))
+                            b4))
+                         (bb/None b4)))
+                      (j-acc (fx+ n-acc 3))
+                      (w-acc (fx+ n-acc 4))
+                      (accs2 (if has-skin
+                               (cons (push-acc-str w-acc 5126 vc "VEC4" nil (bm/v3-zero) (bm/v3-zero))
+                                     (cons (push-acc-str j-acc 5121 vc "VEC4" nil (bm/v3-zero) (bm/v3-zero)) accs1))
+                               accs1))
+                      (views2 (if has-skin
+                                (cons (push-view-str (fx+ off-j (fx* vc 4)) (fx* vc 16) 34962)
+                                      (cons (push-view-str off-j (fx* vc 4) 34962) views1))
+                                views1))
+                      (more (if has-skin 5 3))
+                      (uv-acc (fx+ n-acc more))
+                      (off-u (strbuf-len b5))
+                      (emit-uv (fx> (f64-vec-len suv2) 0))
+                      ((b6 !strbuf) (if emit-uv (push-uv2-f32! b5 suv2 0 vc) b5))
+                      (accs3 (if emit-uv (cons (push-acc-str uv-acc 5126 vc "VEC2" nil (bm/v3-zero) (bm/v3-zero)) accs2) accs2))
+                      (views3 (if emit-uv (cons (push-view-str off-u (fx* vc 8) 34962) views2) views2))
+                      (next-acc (fx+ (fx+ n-acc more) (if emit-uv 1 0)))
+                      (mr (build-material-json-ex (bms/mesh-mat m) has-uv has-imgs tex-paths pics exts))
+                      (mat-j (at mr 0)) (pics1 (at mr 1)) (exts1 (at mr 2))
+                      (has-mat (map-has mat-keys mat-j))
+                      (mat-i (if has-mat (map-get-or mat-keys mat-j 0) mat-cnt))
+                      (n-mat-keys (if has-mat mat-keys (map-put mat-keys mat-j mat-cnt)))
+                      (n-mat-acc (if has-mat mat-acc (cons mat-j mat-acc)))
+                      (n-mat-cnt (if has-mat mat-cnt (fx+ mat-cnt 1)))
+                      (mesh-j (glb-mesh-json name n-acc (fx+ n-acc 1) (fx+ n-acc 2) mat-i has-skin j-acc w-acc emit-uv uv-acc))
+                      (node-j (if (and still (fx> (len stem) 0) has-shift)
+                                (glb-node-matrix-json name t shift mi)
+                                (glb-node-json name has-shift shift t mi has-take skin-idx)))
+                      (nknown (if (and still (from-in-range-p sorig mnv 0 vc))
+                                (cons (make-twinentry m sorig (fx+ n-acc 1) (fx+ n-acc 2) vc icnt short mi mat-i piv stem) known)
+                                known)))
+                 (glb-parts-ex-loop parts (fx+ i 1) n tags dflt-piv uvs-map has-imgs tex-paths takes b6
+                   (cons mesh-j mesh-acc) n-mat-acc n-mat-keys n-mat-cnt
+                   accs3 views3 (cons node-j node-acc)
+                   nroot ngrouped exts1 nknown pics1 skins1 movers1 next-acc (fx+ mi 1))))))))))
+
+  (def- sb-push-rev-list! ((sb !strbuf) (xs (list str))) -> !strbuf
+    (if (null xs) sb (sb-push-rev-list! (strbuf-push-str! sb (car xs)) (cdr xs))))
+
+  (def- glb-camera-json ((c GlbCamera) (w i64) (h i64)) -> (tuple str str)
+    (let* ((aspect (f64/ (f64 w) (f64 h)))
+           ((csb0 !strbuf) (sb-jf! (strbuf-push-str! (strbuf-new 96) "\"cameras\":[{\"type\":\"perspective\",\"perspective\":{\"yfov\":") (bm/deg (glbcamera-fov c))))
+           ((csb1 !strbuf) (strbuf-push-str! (sb-jf! (strbuf-push-str! csb0 ",\"znear\":0.01,\"aspectRatio\":") aspect) "}}],"))
+           (q (quat-look (yup (bm/v3-norm (bm/v3-sub (glbcamera-target c) (glbcamera-pos c))))))
+           ((nsb0 !strbuf) (sb-kv-i64! (sb-kv-str! (strbuf-push-byte! (strbuf-new 128) 123) t "name" "camera") nil "camera" 0))
+           ((nsb1 !strbuf) (sb-kv-q4! (sb-kv-v3! nsb0 nil "translation" (yup (glbcamera-pos c))) nil "rotation" q)))
+      (vec (strbuf-to-str csb1) (strbuf-to-str (strbuf-push-byte! nsb1 125)))))
+
+  (def export-glb-ex ((parts (vec (pair str bms/Mesh))) (scene-opt (bb/Opt GlbScene)) (extras GlbExtras))
+    -> GlbExportOut
+    (let* ((uvs-map (glbextras-uvs extras))
+           (images (glbextras-images extras))
+           (tex-paths (glbextras-tex-paths extras))
+           (takes (glbextras-takes extras))
+           (clips0 (glbextras-clips extras))
+           (fps0 (glbextras-fps extras))
+           (fps (if (fx> fps0 0) fps0 24))
+           (tags (match scene-opt ((bb/Some s) (glbscene-tags s)) (bb/None (vec))))
+           (dflt-piv (match scene-opt ((bb/Some s) (glbscene-pivot-default s)) (bb/None 0)))
+           (metres (match scene-opt ((bb/Some s) (f64* (glb-unit-mm (glbscene-units s)) 0.001)) (bb/None 1.0)))
+           (m2 (f64* metres metres))
+           (est-bin (est-glb-bin-bytes parts 0 (vec-len parts) 0))
+           (pr (glb-parts-ex-loop parts 0 (vec-len parts) tags dflt-piv uvs-map
+                 (fx> (vec-len images) 0) tex-paths takes (strbuf-new est-bin)
+                 nil nil (map) 0 nil nil nil nil nil nil nil nil nil nil 0 0))
+             (bin0-s (at pr 0))
+             (meshes-l (at pr 1))
+             (mats-l (at pr 2))
+             (accs-rev (at pr 3))
+             (views-rev (at pr 4))
+             (nodes0 (at pr 5))
+             (roots0 (at pr 6))
+             (grouped (at pr 7))
+             (exts0 (at pr 8))
+             (pics (at pr 9))
+             (skins-vec (bb/list-to-vec (at pr 10)))
+             (movers0 (at pr 11))
+             (n-acc0 (at pr 12))
+             (n0 (vec-len parts))
+             (lr (match scene-opt
+                   ((bb/Some sc)
+                    (let ((hs (f64> (glbscene-sun-strength sc) 0.0)))
+                      (if (or hs (fx> (vec-len (glbscene-lights sc)) 0))
+                        (glb-lights-loop (glbscene-lights sc) 0 (vec-len (glbscene-lights sc)) hs
+                          (glbscene-sun-dir sc) (glbscene-sun-color sc) (glbscene-sun-strength sc) m2
+                          n0 nil nil nil)
+                        (vec n0 nil nil nil))))
+                   (bb/None (vec n0 nil nil nil))))
+             (n1 (at lr 0)) (lights-l (at lr 1)) (lnodes (at lr 2)) (lroots (at lr 3))
+             (exts1 (if (null lights-l) exts0 (add-ext exts0 "KHR_lights_punctual")))
+             (cam-r (match scene-opt
+                      ((bb/Some sc)
+                       (let ((c (glbscene-camera sc)))
+                         (if (glbcamera-set c)
+                           (let* ((cp (glb-camera-json c (glbscene-width sc) (glbscene-height sc)))
+                                  (cm-opt (if (fx= (vec-len takes) 0) (bb/None) (find-take-path takes "" 0 (vec-len takes))))
+                                  (mv1 (match cm-opt
+                                         ((bb/Some ct) (cons (make-glbmover n1 (bm/v3-zero) (bm/v3-zero) (glbtake-path ct)) movers0))
+                                         (bb/None movers0))))
+                             (vec (at cp 0) (fx+ n1 1) (list (at cp 1)) (list n1) mv1))
+                           (vec "" n1 nil nil movers0))))
+                      (bb/None (vec "" n1 nil nil movers0))))
+             (cams-s (at cam-r 0)) (n2 (at cam-r 1)) (cnodes (at cam-r 2)) (croots (at cam-r 3))
+             (movers-vec (bb/list-to-vec (at cam-r 4)))
+             (gpaths (collect-group-paths grouped nil))
+             (gr (if (null gpaths)
+                   (vec nil nil)
+                   (let ((pv (bb/list-to-vec gpaths)))
+                     (build-group-nodes pv grouped tags n2 0 (vec-len pv) nil nil))))
+             (gnodes (at gr 0)) (groots (at gr 1))
+             (base-skel-node (fx+ n2 (length gpaths)))
+             (named (and (fx> (vec-len clips0) 0) (fx> (len (glbclip-name (vec-ref clips0 0))) 0)))
+             (nskins (vec-len skins-vec))
+             (bin0-len (len bin0-s))
+             (skr (if (fx= nskins 0)
+                    (vec "" n-acc0 views-rev accs-rev nil nil nil)
+                    (emit-all-skins skins-vec 0 nskins named base-skel-node n-acc0
+                      bin0-len (strbuf-new 2048)
+                      views-rev accs-rev nil nil nil)))
+             (skin-bin-s (at skr 0))
+             (n-acc1 (at skr 1))
+             (views1 (at skr 2))
+             (accs1 (at skr 3))
+             (sk-nodes (reverse (at skr 4)))
+             (sk-roots (reverse (at skr 5)))
+             (skins-j (at skr 6))
+             (nclips (vec-len clips0))
+             (ast0 (make-animstate nil (fx+ bin0-len (len skin-bin-s)) n-acc1 views1 accs1 (map) 0 nil nil 0.0))
+             (anr (if (fx= nclips 0)
+                    (vec ast0 nil clips0)
+                    (anim-all-clips skins-vec movers-vec clips0 0 nclips named base-skel-node (f64 fps) ast0 nil nil)))
+             (ast1 (at anr 0))
+             (clips-j (at anr 1))
+             (clips-out (at anr 2))
+             (has-skin-bin (fx> (len skin-bin-s) 0))
+             (has-anim-bin (not (null (animstate-bin-chunks ast1))))
+             (has-pics (not (null pics)))
+             (pic-r
+               (if (not has-pics)
+                 (let ((bf (if (or has-skin-bin has-anim-bin)
+                             (strbuf-to-str (pad4! (sb-push-rev-list!
+                                                     (strbuf-push-str! (strbuf-push-str! (strbuf-new (fx+ (animstate-bin-len ast1) 16)) bin0-s) skin-bin-s)
+                                                     (reverse (animstate-bin-chunks ast1)))))
+                             bin0-s)))
+                   (vec bf (animstate-views ast1) nil nil))
+                 (let* (((bin2-sb !strbuf)
+                         (if (or has-skin-bin has-anim-bin)
+                           (sb-push-rev-list!
+                             (strbuf-push-str! (strbuf-push-str! (strbuf-new (fx+ (animstate-bin-len ast1) 1024)) bin0-s) skin-bin-s)
+                             (reverse (animstate-bin-chunks ast1)))
+                           (strbuf-push-str! (strbuf-new (fx+ bin0-len 1024)) bin0-s)))
+                        (pr1 (emit-pictures-loop images pics 0 (animstate-n-acc ast1) bin2-sb (animstate-views ast1) nil nil))
+                        (bs1 (at pr1 0))
+                        (bf (if (fx= (fxmod (len bs1) 4) 0)
+                              bs1
+                              (strbuf-to-str (pad4! (strbuf-push-str! (strbuf-new (fx+ (len bs1) 4)) bs1))))))
+                   (vec bf (at pr1 1) (at pr1 2) (at pr1 3)))))
+             (bin-final-s (at pic-r 0))
+             (views-final (reverse (at pic-r 1)))
+             (accs-final (reverse (animstate-accs ast1)))
+             (imgs-j (at pic-r 2))
+             (texs-j (at pic-r 3))
+             (all-nodes0 (append nodes0 (append lnodes (append cnodes (append gnodes sk-nodes)))))
+             (all-roots0 (append roots0 (append lroots (append croots (append groots sk-roots)))))
+             (wrap-units (and (not (f64= metres 1.0)) (not (null all-roots0))))
+             (all-nodes
+               (if wrap-units
+                 (let* (((usb0 !strbuf) (sb-kv-str! (sb-byte-ni! (strbuf-new 96) 123) t "name" "units"))
+                        ((usb1 !strbuf) (sb-kv-v3! usb0 nil "scale" (bm/v3-splat metres)))
+                        ((usb2 !strbuf) (sb-byte-ni! (sb-kv-ints! usb1 nil "children" all-roots0) 125)))
+                   (append all-nodes0 (list (strbuf-to-str usb2))))
+                 all-nodes0))
+             (all-roots (if wrap-units (list (length all-nodes0)) all-roots0))
+             (bin-len (len bin-final-s))
+             ((js0 !strbuf) (sb-str-ni! (strbuf-new 1024) "{\"asset\":{\"version\":\"2.0\",\"generator\":\"bob\"},"))
+             ((js1 !strbuf) (if (null exts1) js0 (sb-str-ni! (push-list-strs (sb-str-ni! js0 "\"extensionsUsed\":[") exts1 t) "],")))
+             ((js2 !strbuf) (sb-str-ni! (sb-str-ni! js1 cams-s) "\"scene\":0,\"scenes\":[{"))
+             ((js3 !strbuf) (sb-str-ni! (if (null all-roots) js2 (sb-kv-ints! js2 t "nodes" all-roots)) "}]"))
+             ((js4 !strbuf) (sb-json-list-sec! js3 "nodes" all-nodes))
+             ((js5 !strbuf)
+              (if (fx= bin-len 0)
+                js4
+                (let* (((g1 !strbuf) (sb-json-list-sec! js4 "meshes" meshes-l))
+                       ((g2 !strbuf) (sb-json-list-sec! g1 "materials" mats-l))
+                       ((g3 !strbuf) (sb-json-list-sec! g2 "accessors" accs-final))
+                       ((g4 !strbuf) (sb-json-list-sec! g3 "bufferViews" views-final)))
+                  (sb-str-ni! (sb-kv-i64! (sb-str-ni! g4 ",\"buffers\":[{") t "byteLength" bin-len) "}]"))))
+             ((js6 !strbuf) (sb-json-list-sec! (sb-json-list-sec! js5 "images" imgs-j) "textures" texs-j))
+             ((js7 !strbuf) (sb-json-list-sec! (sb-json-list-sec! js6 "skins" skins-j) "animations" clips-j))
+             ((js8 !strbuf) (if (null lights-l)
+                              js7
+                              (sb-str-ni! (sb-csv-strs-ni! (sb-str-ni! js7 ",\"extensions\":{\"KHR_lights_punctual\":{\"lights\":[") lights-l t) "]}}")))
+             (json-s (strbuf-to-str (sb-byte-ni! js8 125)))
+             (juv (bb/str->u8-vec json-s))
+             (buv (bb/str->u8-vec bin-final-s))
+             (out-s (match (bk/glb-build juv buv)
+                      ((bk/GlbSome out-uv) (bb/u8-vec->str out-uv))
+                      (bk/GlbNone ""))))
+        (make-glbexportout out-s clips-out)))
+
+  (def export-glb ((parts (vec (pair str bms/Mesh))) (scene-opt (bb/Opt GlbScene))) -> str
+    (glbexportout-bytes (export-glb-ex parts scene-opt (glb-extras-empty))))
+
+  ;; --------------------------------------------------------------------------
+  ;; Analytic B-Rep STEP AP214 wrappers (delegates to pure bob_step_brep)
+  ;; --------------------------------------------------------------------------
+
+  (struct StepBrepStats
+    (planes i64)
+    (cylinders i64)
+    (spheres i64)
+    (cones i64)
+    (faceted-fallback i64)
+    (lifted-face-ratio f64)
+    (step-bytes i64))
+
+  (def- wrap-sbp-stats ((s sbp/StepBrepStats)) -> StepBrepStats
+    (make-stepbrepstats
+      (sbp/stepbrepstats-planes s)
+      (sbp/stepbrepstats-cylinders s)
+      (sbp/stepbrepstats-spheres s)
+      (sbp/stepbrepstats-cones s)
+      (sbp/stepbrepstats-faceted-fallback s)
+      (sbp/stepbrepstats-lifted-face-ratio s)
+      (sbp/stepbrepstats-step-bytes s)))
+
+  (def stepbrepstats-to-json ((st StepBrepStats)) -> str
+    (sbp/stepbrepstats-to-json
+      (sbp/make-stepbrepstats
+        (stepbrepstats-planes st)
+        (stepbrepstats-cylinders st)
+        (stepbrepstats-spheres st)
+        (stepbrepstats-cones st)
+        (stepbrepstats-faceted-fallback st)
+        (stepbrepstats-lifted-face-ratio st)
+        (stepbrepstats-step-bytes st))))
+
+  (def export-step-with-stats ((parts (vec (pair str bms/Mesh))) (unit str) (mode str))
+    -> (bb/Res (tuple str StepBrepStats) str)
+    (match (sbp/export-step-with-stats parts unit mode)
+      ((bb/Err e) (bb/Err e))
+      ((bb/Ok pair-res) (bb/Ok (vec (at pair-res 0) (wrap-sbp-stats (at pair-res 1)))))))
+
+  (def export-step-unit-ex ((parts (vec (pair str bms/Mesh))) (unit str) (mode str)) -> (bb/Res str str)
+    (sbp/export-step-unit-ex parts unit mode))
+
+  (def export-step-ex ((parts (vec (pair str bms/Mesh))) (mode str)) -> (bb/Res str str)
+    (sbp/export-step-ex parts mode))
+
+  (def step-brep-stats ((parts (vec (pair str bms/Mesh))) (unit str) (mode str)) -> StepBrepStats
+    (wrap-sbp-stats (sbp/step-brep-stats parts unit mode))))
+

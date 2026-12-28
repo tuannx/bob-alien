@@ -1,0 +1,575 @@
+;;; diff_phase2.aln -- Differential test suite comparing bob-alien against bob-v1.3 / v1.3.1 (Phase 2).
+;;; Pure native Alien port of tests/diff_phase2.py (zero Python calls, 75 cases).
+
+(import bob_base :as bb)
+(import json :as json)
+(import sh :as sh)
+
+(type JV dyn)
+
+(def- (jv-cast a b) ((x a)) -> b
+  (let ((k__ 1)) (vec-ref (vec 0 x) k__)))
+
+(def- (jv-has a) ((m a) (k str)) -> bool
+  (and (mapp m) (map-has (jv-cast m) k)))
+
+(def- (jv-get a) ((m a) (k str)) -> JV
+  (map-get (jv-cast m) k))
+
+(def- (jv-keys a) ((m a)) -> (list str)
+  (if (mapp m) (map-keys (jv-cast m)) nil))
+
+(def- jv-num-p ((v JV)) -> bool
+  (or (f64p v) (fixnump v)))
+
+(def- jv-to-f64 ((v JV)) -> f64
+  (if (f64p v) (jv-cast v) (f64 (jv-cast v))))
+
+(def- write-stdout ((s str)) -> i64 !io
+  (sys-fd-write-bytes 1 s 0 (len s)))
+
+(def- write-stderr ((s str)) -> i64 !io
+  (sys-fd-write-bytes 2 s 0 (len s)))
+
+(def- str-eq ((a str) (b str)) -> bool
+  (equal a b))
+
+(def- usage () -> str
+  "Usage: diff_phase2 --bob-alien PATH --bob-ref PATH --ref-repo PATH [--only SUBSTR]\n")
+
+(def- parse-args ((args (list str)) (ba str) (br str) (rr str) (only str))
+  -> (tuple bool str str str str str)
+  (if (null args)
+    (cond
+      ((fx= (len ba) 0) (vec nil "" "" "" "" "missing required --bob-alien"))
+      ((fx= (len br) 0) (vec nil "" "" "" "" "missing required --bob-ref"))
+      ((fx= (len rr) 0) (vec nil "" "" "" "" "missing required --ref-repo"))
+      (t (vec t ba br rr only "")))
+    (let ((arg (car args))
+          (rest (cdr args)))
+      (cond
+        ((or (str-eq arg "-h") (str-eq arg "--help"))
+         (vec nil "" "" "" "" "HELP"))
+        ((str-eq arg "--bob-alien")
+         (if (null rest)
+           (vec nil "" "" "" "" "missing value for --bob-alien")
+           (parse-args (cdr rest) (car rest) br rr only)))
+        ((str-eq arg "--bob-ref")
+         (if (null rest)
+           (vec nil "" "" "" "" "missing value for --bob-ref")
+           (parse-args (cdr rest) ba (car rest) rr only)))
+        ((str-eq arg "--ref-repo")
+         (if (null rest)
+           (vec nil "" "" "" "" "missing value for --ref-repo")
+           (parse-args (cdr rest) ba br (car rest) only)))
+        ((str-eq arg "--only")
+         (if (null rest)
+           (vec nil "" "" "" "" "missing value for --only")
+           (parse-args (cdr rest) ba br rr (car rest))))
+        (t (vec nil "" "" "" "" (cat "unknown argument: " arg)))))))
+
+;; --- String / list / filesystem helpers ---
+
+(def- str-in-list ((s str) (xs (list str))) -> bool
+  (cond ((null xs) nil) ((str-eq s (car xs)) t) (t (str-in-list s (cdr xs)))))
+
+(def- str-lt-loop ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool
+  (cond
+    ((fx>= i na) (fx< na nb))
+    ((fx>= i nb) nil)
+    ((fx< (byte a i) (byte b i)) t)
+    ((fx> (byte a i) (byte b i)) nil)
+    (t (str-lt-loop a b (fx+ i 1) na nb))))
+
+(def- str-lt ((a str) (b str)) -> bool
+  (str-lt-loop a b 0 (len a) (len b)))
+
+(def- insert-str ((xs (list str)) (v str)) -> (list str)
+  (cond
+    ((null xs) (list v))
+    ((str-lt v (car xs)) (cons v xs))
+    (t (cons (car xs) (insert-str (cdr xs) v)))))
+
+(def- sort-strs ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs) acc (sort-strs (cdr xs) (insert-str acc (car xs)))))
+
+(def- set-inter ((a (list str)) (b (list str)) (acc (list str))) -> (list str)
+  (if (null a)
+    (sort-strs acc nil)
+    (set-inter (cdr a) b (if (str-in-list (car a) b) (cons (car a) acc) acc))))
+
+(def- same-str-list ((a (list str)) (b (list str))) -> bool
+  (cond
+    ((and (null a) (null b)) t)
+    ((or (null a) (null b)) nil)
+    ((not (str-eq (car a) (car b))) nil)
+    (t (same-str-list (cdr a) (cdr b)))))
+
+(def- list-len-str ((xs (list str)) (n i64)) -> i64
+  (if (null xs) n (list-len-str (cdr xs) (fx+ n 1))))
+
+(def- fmt-py-list ((xs (list str)) (first bool)) -> str
+  (if (null xs)
+    ""
+    (cat (if first "" ", ") "'" (car xs) "'" (fmt-py-list (cdr xs) nil))))
+
+(def- join-semi ((xs (list str)) (rem i64) (first bool)) -> str
+  (if (or (null xs) (fx<= rem 0))
+    ""
+    (cat (if first "" "; ") (car xs) (join-semi (cdr xs) (fx- rem 1) nil))))
+
+(def- write-text-file ((path str) (content str)) -> bool (!fs !try)
+  (let ((tr (xa-try (lambda () -> bool (bytes-write-file content path 420)))))
+    (and (eq (at tr 0) 'ok) (at tr 1))))
+
+(def- filter-pipe-files ((xs (list str)) (dir str) (acc (list str))) -> (list str)
+  (if (null xs)
+    (sort-strs acc nil)
+    (let ((fn (bb/str-trim (car xs))))
+      (if (and (fx> (len fn) 0) (bb/str-ends-with fn ".pipe"))
+        (filter-pipe-files (cdr xs) dir (cons fn acc))
+        (filter-pipe-files (cdr xs) dir acc)))))
+
+(def- list-pipe-files ((dir str)) -> (list str) !exec
+  (let ((r (sh/exec-cmd (list "ls" "-1" "--" dir) "")))
+    (if (not (fx= (at r 0) 0))
+      nil
+      (filter-pipe-files (bb/vec-to-list (bb/str-split-char (at r 1) 10)) dir nil))))
+
+(def- strip-ext ((fn str)) -> str
+  (let ((dot (bb/str-last-dot fn)))
+    (if (fx> dot 0) (sub fn 0 dot) fn)))
+
+(def- match-filter ((only str) (name str)) -> bool
+  (or (fx= (len only) 0) (bb/str-has name only)))
+
+;; --- Comparison (matching diff_phase2.py exactly) ---
+
+(def- f64-le ((a f64) (b f64)) -> bool
+  (or (f64< a b) (f64= a b)))
+
+(def- isclose ((a f64) (b f64) (rel f64) (abs-tol f64)) -> bool
+  (let ((d (bb/f64-abs (f64- a b)))
+        (m (bb/f64-max (bb/f64-abs a) (bb/f64-abs b))))
+    (or (f64-le d abs-tol) (f64-le d (f64* rel m)))))
+
+(def- approx-num ((a JV) (b JV) (rel f64) (abs-tol f64)) -> bool
+  (and (jv-num-p a) (jv-num-p b) (isclose (jv-to-f64 a) (jv-to-f64 b) rel abs-tol)))
+
+(def- compare-exact-keys ((pname str) (rp JV) (gp JV) (keys (list str)) (acc (list str))) -> (list str)
+  (if (null keys)
+    acc
+    (let ((k (car keys)))
+      (if (not (jv-has rp k))
+        (compare-exact-keys pname rp gp (cdr keys) acc)
+        (let ((rv (jv-get rp k))
+              (gv (if (jv-has gp k) (jv-get gp k) (jv-cast 'json-null))))
+          (if (equal rv gv)
+            (compare-exact-keys pname rp gp (cdr keys) acc)
+            (compare-exact-keys pname rp gp (cdr keys)
+                                (append acc (list (cat pname "." k ": ref=" (json/stringify rv)
+                                                       " got=" (json/stringify gv)))))))))))
+
+(def- compare-float-keys ((pname str) (rp JV) (gp JV) (keys (list str)) (rel f64) (abs-tol f64) (acc (list str))) -> (list str)
+  (if (null keys)
+    acc
+    (let ((k (car keys)))
+      (if (not (jv-has rp k))
+        (compare-float-keys pname rp gp (cdr keys) rel abs-tol acc)
+        (let ((rv (jv-get rp k))
+              (gv (if (jv-has gp k) (jv-get gp k) (jv-cast 'json-null))))
+          (if (approx-num rv gv rel abs-tol)
+            (compare-float-keys pname rp gp (cdr keys) rel abs-tol acc)
+            (compare-float-keys pname rp gp (cdr keys) rel abs-tol
+                                (append acc (list (cat pname "." k ": ref=" (json/stringify rv)
+                                                       " got=" (json/stringify gv)))))))))))
+
+(def- compare-bbox-elems ((pname str) (k str) (rv (vec JV)) (gv (vec JV)) (i i64) (n i64)
+                          (rel f64) (abs-tol f64) (acc (list str))) -> (list str)
+  (if (fx>= i n)
+    acc
+    (let ((rc (vec-ref rv i))
+          (gc (vec-ref gv i)))
+      (if (approx-num rc gc rel abs-tol)
+        (compare-bbox-elems pname k rv gv (fx+ i 1) n rel abs-tol acc)
+        (compare-bbox-elems pname k rv gv (fx+ i 1) n rel abs-tol
+                            (append acc (list (cat pname "." k "[" (number-to-string i) "]: ref="
+                                                   (json/stringify rc) " got=" (json/stringify gc)))))))))
+
+(def- compare-bbox-keys ((pname str) (rp JV) (gp JV) (keys (list str)) (rel f64) (abs-tol f64) (acc (list str))) -> (list str)
+  (if (null keys)
+    acc
+    (let ((k (car keys)))
+      (if (not (jv-has rp k))
+        (compare-bbox-keys pname rp gp (cdr keys) rel abs-tol acc)
+        (let ((rv (jv-get rp k))
+              (gv (if (jv-has gp k) (jv-get gp k) (jv-cast 'json-null))))
+          (if (not (and (vecp rv) (vecp gv) (fx= (vec-len (jv-cast rv)) (vec-len (jv-cast gv)))))
+            (compare-bbox-keys pname rp gp (cdr keys) rel abs-tol
+                               (append acc (list (cat pname "." k ": ref=" (json/stringify rv)
+                                                      " got=" (json/stringify gv)))))
+            (let ((ds (compare-bbox-elems pname k (jv-cast rv) (jv-cast gv) 0 (vec-len (jv-cast rv)) rel abs-tol acc)))
+              (compare-bbox-keys pname rp gp (cdr keys) rel abs-tol ds))))))))
+
+(def- compare-part ((pname str) (rp JV) (gp JV) (rel f64) (abs-tol f64) (b-rel f64) (b-abs f64)) -> (list str)
+  (->> nil
+    (compare-exact-keys pname
+      rp
+      gp
+      (list "watertight" "components" "genus" "boundary_edges" "non_manifold_edges"))
+    (compare-float-keys pname rp gp (list "volume" "surface_area") rel abs-tol)
+    (compare-bbox-keys pname rp gp (list "bbox_min" "bbox_max") b-rel b-abs)))
+
+(def- compare-part-list ((pns (list str)) (rps JV) (gps JV) (rel f64) (abs-tol f64) (b-rel f64) (b-abs f64) (acc (list str))) -> (list str)
+  (if (null pns)
+    acc
+    (let* ((pn (car pns))
+           (ds (compare-part pn (jv-get rps pn) (jv-get gps pn) rel abs-tol b-rel b-abs)))
+      (compare-part-list (cdr pns) rps gps rel abs-tol b-rel b-abs (append acc ds)))))
+
+(def- compare-eval-result ((rj JV) (gj JV) (rel f64) (abs-tol f64) (b-rel f64) (b-abs f64)) -> (list str)
+  (let ((rok (if (jv-has rj "ok") (jv-get rj "ok") (jv-cast 'json-null)))
+        (gok (if (jv-has gj "ok") (jv-get gj "ok") (jv-cast 'json-null))))
+    (if (not (equal rok gok))
+      (list (cat "ok: ref=" (json/stringify rok) " got=" (json/stringify gok)))
+      (let* ((rps (if (and (jv-has rj "parts") (mapp (jv-get rj "parts"))) (jv-get rj "parts") (jv-cast (make-map))))
+             (gps (if (and (jv-has gj "parts") (mapp (jv-get gj "parts"))) (jv-get gj "parts") (jv-cast (make-map))))
+             (rns (sort-strs (jv-keys rps) nil))
+             (gns (sort-strs (jv-keys gps) nil))
+             (d0 (if (same-str-list rns gns)
+                   nil
+                   (list (cat "parts keys: ref=[" (fmt-py-list rns t) "] got=[" (fmt-py-list gns t) "]"))))
+             (both (set-inter rns gns nil)))
+        (compare-part-list both rps gps rel abs-tol b-rel b-abs d0)))))
+
+(def- first-part-val ((parts JV)) -> JV
+  (let ((ks (jv-keys parts)))
+    (if (null ks) (jv-cast (make-map)) (jv-get parts (car ks)))))
+
+(def- norm-single-part ((doc JV)) -> JV
+  (let* ((p (first-part-val (jv-get doc "parts")))
+         (m (map-put (make-map) "mesh" p)))
+    (jv-cast (map-put (jv-cast doc) "parts" (jv-cast m)))))
+
+;; --- Tally struct ---
+
+(struct Tally
+  (passed i64)
+  (failed i64)
+  (bench-passed i64)
+  (bench-total i64))
+
+(def- check ((tly Tally) (name str) (ok bool) (detail str) (is-bench bool)) -> Tally !io
+  (let ((bt (if is-bench (fx+ (tally-bench-total tly) 1) (tally-bench-total tly))))
+    (if ok
+      (let ((_ (write-stdout (cat "[PASS] " name "\n"))))
+        (make-tally (fx+ (tally-passed tly) 1) (tally-failed tly)
+                    (if is-bench (fx+ (tally-bench-passed tly) 1) (tally-bench-passed tly)) bt))
+      (let ((_ (write-stdout (cat "[FAIL] " name ": " detail "\n"))))
+        (make-tally (tally-passed tly) (fx+ (tally-failed tly) 1)
+                    (tally-bench-passed tly) bt)))))
+
+;; --- Cases ---
+
+(struct ExtraCase
+  (name str)
+  (code str)
+  (rel f64)
+  (abs-tol f64)
+  (bbox-tol f64))
+
+(def- export-subset () -> (list str)
+  (list "arched_bridge.pipe"
+        "beveled_enclosure.pipe"
+        "dice.pipe"
+        "flange_plate.pipe"
+        "hex_nut.pipe"
+        "pipe_tee.pipe"
+        "shelled_box.pipe"
+        "subdiv_blob.pipe"))
+
+(def- extra-phase2-cases () -> (list ExtraCase)
+  (list
+    (make-extracase "inset_inward" "m = box(2, 2, 1) | inset(top, 0.2, -0.15)\n" 1e-4 1e-5 -1.0)
+    (make-extracase "inset_outward" "m = box(2, 2, 1) | inset('top', 0.2, 0.15)\n" 1e-4 1e-5 -1.0)
+    (make-extracase "solidify_hollow_shell_closed"
+                    (cat "a = box(2, 2, 1) | solidify(0.1)\n"
+                         "b = box(2, 2, 1) | hollow(0.1) | move(3, 0, 0)\n"
+                         "c = box(2, 2, 1) | shell(0.1, open_top=false) | move(6, 0, 0)\n")
+                    1e-4 1e-5 -1.0)
+    (make-extracase "fillet_chamfer_bevel_bot"
+                    (cat "a = box(2, 2, 1) | fillet(all, 0.12)\n"
+                         "b = box(2, 2, 1) | chamfer(top_rim, 0.1) | move(3, 0, 0)\n"
+                         "c = box(2, 2, 1) | bevel(bottom_rim, 0.1, segs=2) | move(6, 0, 0)\n")
+                    1e-4 1e-5 -1.0)
+    (make-extracase "bisect_ops"
+                    (cat "a = box(2, 2, 2) | bisect((0, 0, 1), 0.2)\n"
+                         "b = box(2, 2, 2) | bisect((1, 1, 0), 0.0, clear_inner=true) | move(4, 0, 0)\n")
+                    1e-4 1e-5 -1.0)
+    (make-extracase "offset_3d"
+                    (cat "a = box(1, 1, 1) | offset(0.1)\n"
+                         "b = box(2, 2, 2) | offset(-0.1) | move(4, 0, 0)\n")
+                    1e-4 1e-5 -1.0)
+    (make-extracase "deform_bend_twist_taper"
+                    (cat "a = box(0.5, 0.5, 4) | deform('bend', axis=z, angle=60, subdivs=8)\n"
+                         "b = box(1, 1, 3) | deform('twist', axis=z, angle=90, subdivs=8) | move(3, 0, 0)\n"
+                         "c = box(1, 1, 2) | deform('taper', axis=z, factor=0.4, subdivs=4) | move(6, 0, 0)\n")
+                    1e-4 1e-5 -1.0)
+    (make-extracase "deform_shear_lattice_curve"
+                    (cat "a = box(1, 1, 2) | deform('shear', axis=z, dir=x, factor=0.5)\n"
+                         "b = box(1, 1, 1) | deform('lattice', [(-0.5,-0.5,-0.5),(0.5,-0.5,-0.5),(-0.5,0.5,-0.5),(0.5,0.5,-0.5),(-0.3,-0.3,0.6),(0.3,-0.3,0.6),(-0.3,0.3,0.6),(0.3,0.3,0.6)]) | move(3, 0, 0)\n"
+                         "c = box(0.3, 0.3, 3) | deform('curve', [(0,0,0),(0,0,1.5),(1,0,3)], axis=z, subdivs=8) | move(6, 0, 0)\n")
+                    1e-4 1e-5 -1.0)
+    (make-extracase "deform_noise_roughen"
+                    "m = box(2, 2, 2) | deform('noise', amount=0.08, scale=1.5, seed=7, octaves=3, subdivs=2)\n"
+                    1e-4 1e-5 -1.0)
+    (make-extracase "section_queries"
+                    (cat "w = cyl(1.0, 2.0, segs=48) | cut(cyl(0.5, 2.5, segs=48))\n"
+                         "s = section(w, 0.0)\n"
+                         "a = section_area(w, 0.0)\n"
+                         "l = section_loops(w, 0.0)\n"
+                         "assert l == 2\n"
+                         "assert a > 2.0\n")
+                    1e-4 1e-5 -1.0)
+    (make-extracase "remesh_op"
+                    "m = box(1, 1, 1) | add(sphere(0.65, at=(0.4, 0, 0))) | remesh(0.1)\n"
+                    1e-3 1e-4 -1.0)
+    (make-extracase "decimate_ratio_exact"
+                    "a = icosphere(1.0, 2) | scale(1.3, 0.9, 0.7) | decimate(0.5)\n"
+                    1e-4 1e-5 -1.0)
+    (make-extracase "decimate_faces_uvsphere"
+                    (cat "a = sphere(1.0, segs=32, rings=16) | decimate(0.5)\n"
+                         "b = sphere(1.0, segs=32, rings=16) | decimate(faces=200) | move(3, 0, 0)\n")
+                    1e-3 1e-4 0.03)
+    (make-extracase "repair_op"
+                    "m = box(2, 2, 2) | repair(0.001)\n"
+                    1e-4 1e-5 -1.0)
+    (make-extracase "scatter_and_noise"
+                    (cat "b = box(2, 2, 1)\n"
+                         "pts = scatter(b, 8, seed=42, faces='top')\n"
+                         "dots = [sphere(0.08, 12, at=p) for p in pts]\n"
+                         "n = noise(1.2, 3.4, 5.6, seed=7)\n"
+                         "ind = box(1 + abs(n), 1, 1, at=(4, 0, 0))\n")
+                    1e-4 1e-5 -1.0)
+    (make-extracase "sheet_op"
+                    (cat "rows = [[(x*0.5, y*0.5, 0.15*sin(x + y)) for x in range(5)] for y in range(5)]\n"
+                         "s = sheet(rows, t=0.08)\n")
+                    1e-4 1e-5 -1.0)
+    (make-extracase "loft_ops"
+                    (cat "a = loft([(0, rect2d(2, 2)), (1.5, circle2d(0.7, segs=16))])\n"
+                         "b = loft([(0, rect2d(2, 2)), (1.5, rect2d(1.2, 1.2))], t=0.1) | move(4, 0, 0)\n"
+                         "c = loft([[(-1,-1,0),(1,-1,0),(1,1,0),(-1,1,0)], [(-0.5,-0.5,1.5),(0.5,-0.5,1.5),(0.5,0.5,1.5),(-0.5,0.5,1.5)]]) | move(-4, 0, 0)\n")
+                    1e-4 1e-5 -1.0)
+    (make-extracase "sketch_2d_ops"
+                    (cat "r = rect2d(2, 1.2, r=0.15, segs=4)\n"
+                         "c = circle2d(0.4, at=(0.5, 0), segs=16)\n"
+                         "u = union2d(r, c)\n"
+                         "k = cut2d(r, c)\n"
+                         "i = intersect2d(r, c)\n"
+                         "o = offset2d(r, 0.1, join='round', segs=4)\n"
+                         "m1 = extrude2d(u, 0, 0.5)\n"
+                         "m2 = extrude2d(k, 0, 0.5) | move(4, 0, 0)\n"
+                         "m3 = extrude2d(o, 0, 0.5) | move(-4, 0, 0)\n"
+                         "m4 = extrude2d(i, 0, 0.5) | move(0, -4, 0)\n"
+                         "m5 = extrude2d(rect2d(2, 2), 0, 0.4, holes=circle2d(0.5, segs=24)) | move(0, 4, 0)\n")
+                    1e-4 1e-5 -1.0)
+    (make-extracase "gear_ops"
+                    (cat "a = gear(12, module=0.5, h=0.4)\n"
+                         "b = gear(16, module=0.5, h=0.4, pressure_angle=20, bore=1.5) | move(12, 0, 0)\n")
+                    1e-4 1e-5 -1.0)
+    (make-extracase "text3d_op"
+                    "t = text3d('BOB', size=1.0, depth=0.2)\n"
+                    1e-4 1e-5 -1.0)
+    (make-extracase "smooth_booleans"
+                    (cat "a = box(1.5, 1.5, 1.5) | smooth_add(sphere(0.9, at=(0.6, 0, 0)), r=0.25, voxel_size=0.08)\n"
+                         "b = box(1.5, 1.5, 1.5) | smooth_cut(sphere(0.8, at=(0.5, 0, 0)), r=0.2, voxel_size=0.08) | move(4, 0, 0)\n"
+                         "c = box(1.5, 1.5, 1.5) | smooth_intersect(sphere(1.0, at=(0.3, 0, 0)), r=0.2, voxel_size=0.08) | move(-4, 0, 0)\n")
+                    1e-3 1e-4 -1.0)
+    (make-extracase "overlap_mirror_array_radial"
+                    (cat "a = box(1.0, 1.0, 1.0, at=(0.3, 0, 0)) | mirror(x)\n"
+                         "b = box(1.0, 1.0, 1.0) | array(3, (0.6, 0, 0)) | move(0, 3, 0)\n"
+                         "c = box(0.8, 0.4, 0.5, at=(0.3, 0, 0)) | radial(4, 0.0) | move(0, -3, 0)\n")
+                    1e-4 1e-5 -1.0)
+    (make-extracase "mesh_binops_and_subsurf_crease"
+                    (cat "a = box(1, 1, 1)\n"
+                         "b = box(1, 1, 1, at=(0.5, 0, 0))\n"
+                         "u = a + b\n"
+                         "d = a - b | move(3, 0, 0)\n"
+                         "i = a * b | move(6, 0, 0)\n"
+                         "s = box(1, 1, 1) | subsurf(2, crease=true) | move(0, 3, 0)\n")
+                    1e-4 1e-5 -1.0)
+    (make-extracase "err_bisect_zero_normal" "m = box(1, 1, 1) | bisect((0, 0, 0), 0.0)\n" 1e-4 1e-5 -1.0)
+    (make-extracase "err_gear_bore_too_big" "m = gear(8, module=1.0, h=0.5, bore=3.5)\n" 1e-4 1e-5 -1.0)
+    (make-extracase "err_solidify_bad_offset" "m = box(1, 1, 1) | solidify(0.1, offset=1)\n" 1e-4 1e-5 -1.0)
+    (make-extracase "err_bevel_bad_selector" "m = box(1, 1, 1) | bevel(bogus_sel, 0.1)\n" 1e-4 1e-5 -1.0)))
+
+;; --- Runners ---
+
+(def- run-bench-tasks ((tly Tally) (alien str) (ref str) (tasks-dir str) (only str) (files (list str)))
+  -> Tally (!io !fs-ro !exec)
+  (if (null files)
+    tly
+    (let* ((tname (car files))
+           (label (cat "bench/" tname)))
+      (if (not (match-filter only label))
+        (run-bench-tasks tly alien ref tasks-dir only (cdr files))
+        (let* ((tp (sh/path-join tasks-dir tname))
+               (rr (sh/exec-timeout 120 nil (list ref "eval" "--json" "--full" tp) ""))
+               (aa (sh/exec-timeout 120 nil (list alien "eval" "--json" "--full" tp) "")))
+          (if (or (not (fx= (at rr 0) 0)) (not (fx= (at aa 0) 0)))
+            (run-bench-tasks
+              (check tly label nil
+                     (cat "rc=(" (number-to-string (at rr 0)) "," (number-to-string (at aa 0))
+                          ") ref_out=" (bb/str-trim (at rr 1)) " got_out=" (bb/str-trim (at aa 1))
+                          " got_err=" (bb/str-trim (at aa 2)))
+                     t)
+              alien ref tasks-dir only (cdr files))
+            (let ((rpr (json/parse (at rr 1)))
+                  (apr (json/parse (at aa 1))))
+              (if (or (not (car rpr)) (not (car apr)))
+                (run-bench-tasks (check tly label nil (cat "json parse err got=" (at aa 1)) t)
+                                 alien ref tasks-dir only (cdr files))
+                (let ((diffs (compare-eval-result (cdr rpr) (cdr apr) 1e-4 1e-5 1e-4 1e-5)))
+                  (run-bench-tasks (check tly label (null diffs) (join-semi diffs 6 t) t)
+                                   alien ref tasks-dir only (cdr files)))))))))))
+
+(def- run-export-one ((tly Tally) (alien str) (ref str) (tasks-dir str) (td str) (only str) (tname str) (ext str))
+  -> Tally (!io !fs-ro !exec)
+  (let* ((stem (strip-ext tname))
+         (label (cat "export/" stem "." ext)))
+    (if (not (match-filter only label))
+      tly
+      (let* ((tp (sh/path-join tasks-dir tname))
+             (out-r (sh/path-join td (cat "ref_" stem "." ext)))
+             (out-a (sh/path-join td (cat "alien_" stem "." ext)))
+             (cmd-r (if (str-eq ext "glb")
+                      (list ref "eval" "--scene" "-o" out-r tp)
+                      (list ref "eval" "-o" out-r tp)))
+             (cmd-a (if (str-eq ext "glb")
+                      (list alien "eval" "--scene" "-o" out-a tp)
+                      (list alien "eval" "-o" out-a tp)))
+             (rr (sh/exec-timeout 120 nil cmd-r ""))
+             (aa (sh/exec-timeout 120 nil cmd-a "")))
+        (if (or (not (fx= (at rr 0) 0)) (not (fx= (at aa 0) 0)))
+          (check tly label nil
+                 (cat "write rc=(" (number-to-string (at rr 0)) "," (number-to-string (at aa 0))
+                      ") aerr=" (bb/str-trim (at aa 2)) " aout=" (bb/str-trim (at aa 1)))
+                 nil)
+          (let* ((ir (sh/exec-timeout 120 nil (list ref "inspect" "--json" out-r) ""))
+                 (ia (sh/exec-timeout 120 nil (list ref "inspect" "--json" out-a) "")))
+            (if (or (not (fx= (at ir 0) 0)) (not (fx= (at ia 0) 0)))
+              (check tly label nil
+                     (cat "inspect rc=(" (number-to-string (at ir 0)) "," (number-to-string (at ia 0))
+                          ") ir=" (bb/str-trim (at ir 1)) " ia=" (bb/str-trim (at ia 1)))
+                     nil)
+              (let ((rpr (json/parse (at ir 1)))
+                    (apr (json/parse (at ia 1))))
+                (if (or (not (car rpr)) (not (car apr)))
+                  (check tly label nil "inspect json parse error" nil)
+                  (let* ((rj (if (str-eq ext "stl") (norm-single-part (cdr rpr)) (cdr rpr)))
+                         (aj (if (str-eq ext "stl") (norm-single-part (cdr apr)) (cdr apr)))
+                         (diffs (compare-eval-result rj aj 1e-4 1e-5 1e-4 1e-5)))
+                    (check tly label (null diffs) (join-semi diffs 6 t) nil)))))))))))
+
+(def- run-exports ((tly Tally) (alien str) (ref str) (tasks-dir str) (td str) (only str) (names (list str)))
+  -> Tally (!io !fs-ro !exec)
+  (if (null names)
+    tly
+    (let* ((tname (car names))
+           (t1 (run-export-one tly alien ref tasks-dir td only tname "glb"))
+           (t2 (run-export-one t1 alien ref tasks-dir td only tname "stl")))
+      (run-exports t2 alien ref tasks-dir td only (cdr names)))))
+
+(def- run-extras ((tly Tally) (alien str) (ref str) (td str) (only str) (cases (list ExtraCase))) -> Tally (!io !fs !fs-ro !exec !try)
+  (if (null cases)
+    tly
+    (let* ((ec (car cases))
+           (name (extracase-name ec))
+           (label (cat "extra/" name)))
+      (if (not (match-filter only label))
+        (run-extras tly alien ref td only (cdr cases))
+        (let* ((p (sh/path-join td (cat name ".pipe")))
+               (_w (write-text-file p (extracase-code ec)))
+               (rr (sh/exec-timeout 120 nil (list ref "eval" "--json" "--full" p) ""))
+               (aa (sh/exec-timeout 120 nil (list alien "eval" "--json" "--full" p) ""))
+               (rrc (at rr 0))
+               (arc (at aa 0))
+               (rout (at rr 1))
+               (aout (at aa 1)))
+          (cond
+            ((bb/str-starts-with name "err_")
+             (let ((rpr (json/parse rout))
+                   (apr (json/parse aout)))
+               (if (or (not (car rpr)) (not (car apr)))
+                 (run-extras (check tly label nil (cat "json parse err got=" aout) nil)
+                             alien ref td only (cdr cases))
+                 (let* ((rj (cdr rpr))
+                        (aj (cdr apr))
+                        (rok-f (and (jv-has rj "ok") (eq (jv-get rj "ok") 'json-false)))
+                        (aok-f (and (jv-has aj "ok") (eq (jv-get aj "ok") 'json-false)))
+                        (aerr (and (jv-has aj "error") (stringp (jv-get aj "error")) (fx> (len (jv-cast (jv-get aj "error"))) 0)))
+                        (ok (and (not (fx= rrc 0)) (not (fx= arc 0)) rok-f aok-f aerr)))
+                   (run-extras (check tly label ok
+                                      (cat "rc=(" (number-to-string rrc) "," (number-to-string arc)
+                                           ") ref=" (bb/str-trim rout) " got=" (bb/str-trim aout))
+                                      nil)
+                               alien ref td only (cdr cases))))))
+            ((or (not (fx= rrc 0)) (not (fx= arc 0)))
+             (run-extras (check tly label nil
+                                (cat "rc=(" (number-to-string rrc) "," (number-to-string arc)
+                                     ") ref_out=" (bb/str-trim rout) " got_out=" (bb/str-trim aout)
+                                     " got_err=" (bb/str-trim (at aa 2)))
+                                nil)
+                         alien ref td only (cdr cases)))
+            (t
+             (let ((rpr (json/parse rout))
+                   (apr (json/parse aout)))
+               (if (or (not (car rpr)) (not (car apr)))
+                 (run-extras (check tly label nil (cat "json parse err got=" aout) nil)
+                             alien ref td only (cdr cases))
+                 (let* ((rel (extracase-rel ec))
+                        (atol (extracase-abs-tol ec))
+                        (bt (extracase-bbox-tol ec))
+                        (b-rel (if (f64< bt 0.0) rel bt))
+                        (b-abs (if (f64< bt 0.0) atol bt))
+                        (diffs (compare-eval-result (cdr rpr) (cdr apr) rel atol b-rel b-abs)))
+                   (run-extras (check tly label (null diffs) (join-semi diffs 6 t) nil)
+                               alien ref td only (cdr cases))))))))))))
+
+(def- run-suite ((alien str) (ref str) (ref-repo str) (only str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((tasks-dir (sh/path-join (sh/path-join ref-repo "bench") "tasks"))
+         (task-files (list-pipe-files tasks-dir))
+         (n-tasks (list-len-str task-files 0)))
+    (if (not (fx= n-tasks 32))
+      (let ((_ (write-stdout (cat "ERROR: expected 32 benchmark tasks in " tasks-dir
+                                  ", found " (number-to-string n-tasks) "\n"))))
+        1)
+      (let* ((t0 (make-tally 0 0 0 0))
+             (t1 (run-bench-tasks t0 alien ref tasks-dir only task-files))
+             (td (sh/mktemp-dir "p2c_diff_p2_")))
+        (if (null td)
+          (let ((_ (write-stderr "diff_phase2: failed to create temp dir\n"))) 1)
+          (let* ((t2 (run-exports t1 alien ref tasks-dir td only (export-subset)))
+                 (t3 (run-extras t2 alien ref td only (extra-phase2-cases)))
+                 (_rm (sh/rm-rf td))
+                 (_s (write-stdout (cat "\nPhase 2 diff summary: "
+                                        (number-to-string (tally-passed t3)) " passed, "
+                                        (number-to-string (tally-failed t3)) " failed (bench/tasks: "
+                                        (number-to-string (tally-bench-passed t3)) "/"
+                                        (number-to-string (tally-bench-total t3)) ")\n"))))
+            (if (fx= (tally-failed t3) 0) 0 1)))))))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((raw (sys-argv))
+         (args (if (null raw) nil (cdr raw)))
+         (pa (parse-args args "" "" "" "")))
+    (if (not (at pa 0))
+      (if (str-eq (at pa 5) "HELP")
+        (let ((_ (write-stdout (usage)))) 0)
+        (let ((_ (write-stderr (cat "diff_phase2: " (at pa 5) "\n" (usage))))) 2))
+      (let ((alien (sh/abs-path (at pa 1)))
+            (ref (sh/abs-path (at pa 2)))
+            (rr (sh/abs-path (at pa 3))))
+        (if (or (null alien) (null ref) (null rr))
+          (let ((_ (write-stderr "diff_phase2: failed to resolve paths\n"))) 1)
+          (run-suite alien ref rr (at pa 4)))))))

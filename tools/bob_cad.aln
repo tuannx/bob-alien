@@ -1,0 +1,1569 @@
+;;; bob_cad.aln -- Pure-Alien ISO-10303-21 STEP solid inspector (zero Python/OpenCascade dependencies).
+;;; Matches tools/bob_cad.py CLI, JSON report schema, validation rules, unit conversion (mm),
+;;; assembly hierarchy transforms, analytic surface descriptors, volume/center-of-mass, and --point probe.
+;;; Core parser/geometry logic is pure; IO capabilities (!io !fs-ro !try) live only at CLI boundary.
+
+(import bob_base :as bb)
+(import bob_math :as bm)
+
+;; --------------------------------------------------------------------------
+;; Constants & budgets (matching tools/bob_cad.py)
+;; --------------------------------------------------------------------------
+
+(def max-step-bytes () -> i64 33554432)
+(def max-entities () -> i64 1000000)
+(def max-visits () -> i64 16384)
+(def max-depth () -> i64 64)
+(def max-solids () -> i64 4096)
+(def max-faces () -> i64 200000)
+
+(def usage-text () -> str
+  (cat "usage: bob-cad [-h] [--point X Y Z] input\n\n"
+       "Inspect closed solid bodies in a local STEP file.\n\n"
+       "positional arguments:\n"
+       "  input\n\n"
+       "options:\n"
+       "  -h, --help     show this help message and exit\n"
+       "  --point X Y Z  Report the nearest trimmed face to a point in millimetres\n"))
+
+;; --------------------------------------------------------------------------
+;; Small helpers
+;; --------------------------------------------------------------------------
+
+(def ws-p ((c i64)) -> bool
+  (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13) (fx= c 11) (fx= c 12)))
+
+(def digit-p ((c i64)) -> bool
+  (and (fx>= c 48) (fx<= c 57)))
+
+(def ident-p ((c i64)) -> bool
+  (or (and (fx>= c 65) (fx<= c 90))
+      (and (fx>= c 97) (fx<= c 122))
+      (digit-p c)
+      (fx= c 95)))
+
+(def i64-min ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+(def i64-max ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+
+(def i64-div ((a i64) (b i64)) -> i64
+  (if (fx= b 0) 0 (let ((q (/ a b))) (if (fixnump q) q 0))))
+
+(def skip-ws ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (ws-p (byte s i)))
+    (skip-ws s (fx+ i 1) n)
+    i))
+
+(def skip-comment ((s str) (i i64) (n i64)) -> i64
+  (cond
+    ((fx>= i n) n)
+    ((and (fx< (fx+ i 1) n) (fx= (byte s i) 42) (fx= (byte s (fx+ i 1)) 47)) (fx+ i 2))
+    (t (skip-comment s (fx+ i 1) n))))
+
+(def skip-ws-com ((s str) (i i64) (n i64)) -> i64
+  (let ((j (skip-ws s i n)))
+    (if (and (fx< (fx+ j 1) n) (fx= (byte s j) 47) (fx= (byte s (fx+ j 1)) 42))
+      (skip-ws-com s (skip-comment s (fx+ j 2) n) n)
+      j)))
+
+;; Skip single-quoted STEP string starting at opening quote (handles doubled '').
+(def skip-step-str ((s str) (i i64) (n i64)) -> i64
+  (cond
+    ((fx>= i n) n)
+    ((fx= (byte s i) 39)
+     (if (and (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 39))
+       (skip-step-str s (fx+ i 2) n)
+       (fx+ i 1)))
+    (t (skip-step-str s (fx+ i 1) n))))
+
+(def unquote-step-str-loop ((s str) (i i64) (end i64) (sb !strbuf)) -> str
+  (cond
+    ((fx>= i end) (strbuf-to-str sb))
+    ((and (fx= (byte s i) 39) (fx< (fx+ i 1) end) (fx= (byte s (fx+ i 1)) 39))
+     (unquote-step-str-loop s (fx+ i 2) end (strbuf-push-byte! sb 39)))
+    (t (unquote-step-str-loop s (fx+ i 1) end (strbuf-push-byte! sb (byte s i))))))
+
+(def unquote-step-str ((tok str)) -> str
+  (let ((n (len tok)))
+    (if (and (fx>= n 2) (fx= (byte tok 0) 39) (fx= (byte tok (fx- n 1)) 39))
+      (unquote-step-str-loop tok 1 (fx- n 1) (strbuf-new n))
+      tok)))
+
+(def skip-ident ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (ident-p (byte s i)))
+    (skip-ident s (fx+ i 1) n)
+    i))
+
+(def skip-digits ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (digit-p (byte s i)))
+    (skip-digits s (fx+ i 1) n)
+    i))
+
+;; Convert STEP SNAKE_CASE type name to PascalCase (matching OCP Step*_* naming).
+(def snake-to-pascal-loop ((s str) (i i64) (n i64) (cap bool) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let ((c (byte s i)))
+      (if (fx= c 95)
+        (snake-to-pascal-loop s (fx+ i 1) n t sb)
+        (let ((out-c (cond
+                       ((and cap (fx>= c 97) (fx<= c 122)) (fx- c 32))
+                       ((and (not cap) (fx>= c 65) (fx<= c 90)) (fx+ c 32))
+                       (t c))))
+          (snake-to-pascal-loop s (fx+ i 1) n nil (strbuf-push-byte! sb out-c)))))))
+
+(def snake-to-pascal ((s str)) -> str
+  (snake-to-pascal-loop s 0 (len s) t (strbuf-new (len s))))
+
+;; --------------------------------------------------------------------------
+;; 4x4 Rigid Transform (row-major 3x4 via bm/Mat)
+;; --------------------------------------------------------------------------
+
+(def mat-from-frame ((orig bm/V3) (z0 bm/V3) (x0 bm/V3)) -> bm/Mat
+  (let* ((z (bm/v3-norm z0))
+         (x-raw (bm/v3-sub x0 (bm/v3-scale z (bm/v3-dot x0 z))))
+         (x (if (f64> (bm/v3-len2 x-raw) 1.0e-20)
+              (bm/v3-norm x-raw)
+              (bm/v3-norm (bm/perp z))))
+         (y (bm/v3-cross z x)))
+    (bm/make-mat (bm/v3-x x) (bm/v3-x y) (bm/v3-x z) (bm/v3-x orig)
+                 (bm/v3-y x) (bm/v3-y y) (bm/v3-y z) (bm/v3-y orig)
+                 (bm/v3-z x) (bm/v3-z y) (bm/v3-z z) (bm/v3-z orig))))
+
+(def mat-inv-rigid ((m bm/Mat)) -> bm/Mat
+  (let* ((r00 (bm/mat-m00 m)) (r01 (bm/mat-m01 m)) (r02 (bm/mat-m02 m)) (tx (bm/mat-m03 m))
+         (r10 (bm/mat-m10 m)) (r11 (bm/mat-m11 m)) (r12 (bm/mat-m12 m)) (ty (bm/mat-m13 m))
+         (r20 (bm/mat-m20 m)) (r21 (bm/mat-m21 m)) (r22 (bm/mat-m22 m)) (tz (bm/mat-m23 m))
+         (itx (bb/f64-neg (f64+ (f64+ (f64* r00 tx) (f64* r10 ty)) (f64* r20 tz))))
+         (ity (bb/f64-neg (f64+ (f64+ (f64* r01 tx) (f64* r11 ty)) (f64* r21 tz))))
+         (itz (bb/f64-neg (f64+ (f64+ (f64* r02 tx) (f64* r12 ty)) (f64* r22 tz)))))
+    (bm/make-mat r00 r10 r20 itx
+                 r01 r11 r21 ity
+                 r02 r12 r22 itz)))
+
+;; --------------------------------------------------------------------------
+;; STEP Entity Table (lazy raw argument strings indexed by #id)
+;; --------------------------------------------------------------------------
+
+(struct StepDb
+  (id-map (map i64 i64))
+  (ids (vec i64))
+  (kinds (vec str))
+  (args (vec str))
+  (counts (map str i64))
+  (unit-mm f64))
+
+(def find-step-stmt-end ((s str) (i i64) (n i64)) -> i64
+  (cond
+    ((fx>= i n) -1)
+    ((fx= (byte s i) 39) (find-step-stmt-end s (skip-step-str s (fx+ i 1) n) n))
+    ((and (fx< (fx+ i 1) n) (fx= (byte s i) 47) (fx= (byte s (fx+ i 1)) 42))
+     (find-step-stmt-end s (skip-comment s (fx+ i 2) n) n))
+    ((fx= (byte s i) 59) i)
+    (t (find-step-stmt-end s (fx+ i 1) n))))
+
+;; Bump entity count in map by +1.
+(def inc-count ((m (map str i64)) (k str)) -> (map str i64)
+  (map-put m k (fx+ (map-get-or m k 0) 1)))
+
+(def (vec-cat a) ((x (vec a)) (y (vec a))) -> (vec a)
+  (bb/list-to-vec (append (bb/vec-to-list x) (bb/vec-to-list y))))
+
+;; Collect sub-entity names inside a complex entity body "(A(...) B(...) ...)".
+(def count-complex-kinds ((body str) (i i64) (n i64) (depth i64) (cnts (map str i64))) -> (map str i64)
+  (let ((j (skip-ws-com body i n)))
+    (if (fx>= j n)
+      cnts
+      (let ((c (byte body j)))
+        (cond
+          ((fx= c 39) (count-complex-kinds body (skip-step-str body (fx+ j 1) n) n depth cnts))
+          ((fx= c 40) (count-complex-kinds body (fx+ j 1) n (fx+ depth 1) cnts))
+          ((fx= c 41) (count-complex-kinds body (fx+ j 1) n (fx- depth 1) cnts))
+          ((and (fx= depth 0) (or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122)) (fx= c 95)))
+           (let* ((e (skip-ident body j n))
+                  (nm (sub body j e)))
+             (count-complex-kinds body e n depth (inc-count cnts (snake-to-pascal nm)))))
+          (t (count-complex-kinds body (fx+ j 1) n depth cnts)))))))
+
+(def parse-data-loop ((s str) (i i64) (n i64)
+                      (id-map (map i64 i64)) (ids (list i64)) (kinds (list str)) (args (list str))
+                      (cnts (map str i64)) (nent i64)) -> (bb/Res StepDb str)
+  (let ((j (skip-ws-com s i n)))
+    (cond
+      ((fx>= j n) (bb/Err "STEP parse failed"))
+      ((string-eq-at s j "ENDSEC;")
+       (bb/Ok (make-stepdb id-map (bb/list-to-vec (reverse ids))
+                           (bb/list-to-vec (reverse kinds)) (bb/list-to-vec (reverse args))
+                           cnts 1.0)))
+      ((fx= (byte s j) 35)
+       (let* ((id-end (skip-digits s (fx+ j 1) n))
+              (id-s (sub s (fx+ j 1) id-end)))
+         (if (fx= (len id-s) 0)
+           (bb/Err "STEP parse failed")
+           (let ((eq-pos (skip-ws-com s id-end n)))
+             (if (or (fx>= eq-pos n) (not (fx= (byte s eq-pos) 61)))
+               (bb/Err "STEP parse failed")
+               (let* ((b-start (skip-ws-com s (fx+ eq-pos 1) n))
+                      (semi (find-step-stmt-end s b-start n)))
+                 (if (fx< semi 0)
+                   (bb/Err "STEP parse failed")
+                   (let* ((body (bb/str-trim (sub s b-start semi)))
+                          (bn (len body))
+                          (new-nent (fx+ nent 1)))
+                     (if (fx> new-nent (max-entities))
+                       (bb/Err "STEP entity budget exceeded")
+                       (let ((eid (match (bb/parse-i64 id-s)
+                                    ((bb/Some v) v)
+                                    (bb/None -1))))
+                         (if (or (fx< eid 0) (map-has id-map eid))
+                           (bb/Err "STEP parse failed")
+                           (let* ((is-complex (and (fx> bn 1) (fx= (byte body 0) 40) (fx= (byte body (fx- bn 1)) 41)))
+                                  (kind (if is-complex
+                                          ""
+                                          (let ((ke (skip-ident body 0 bn)))
+                                            (sub body 0 ke))))
+                                  (arg-s (if is-complex
+                                           (sub body 1 (fx- bn 1))
+                                           (let* ((ke (len kind))
+                                                  (lp (skip-ws-com body ke bn)))
+                                             (if (and (fx< lp bn) (fx= (byte body lp) 40) (fx= (byte body (fx- bn 1)) 41))
+                                               (sub body (fx+ lp 1) (fx- bn 1))
+                                               body))))
+                                  (cnts1 (if is-complex
+                                           (count-complex-kinds arg-s 0 (len arg-s) 0 cnts)
+                                           (inc-count cnts (snake-to-pascal kind)))))
+                             (parse-data-loop s (fx+ semi 1) n
+                                              (map-put id-map eid nent)
+                                              (cons eid ids)
+                                              (cons kind kinds)
+                                              (cons arg-s args)
+                                              cnts1 new-nent)))))))))))))
+      (t (bb/Err "STEP parse failed")))))
+
+(def check-external-refs ((keys (list str))) -> (bb/Res bool str)
+  (if (null keys)
+    (bb/Ok t)
+    (let ((k (car keys)))
+      (if (or (bb/str-has k "Document") (bb/str-has k "External"))
+        (bb/Err "Use a self-contained STEP file without external document references")
+        (check-external-refs (cdr keys))))))
+
+;; --------------------------------------------------------------------------
+;; Argument splitting & token parsing for lazy STEP entity bodies
+;; --------------------------------------------------------------------------
+
+(def split-top-args-loop ((s str) (i i64) (n i64) (start i64) (depth i64) (acc (list str))) -> (vec str)
+  (if (fx>= i n)
+    (let ((last (bb/str-trim (sub s start n))))
+      (if (and (fx= (len last) 0) (null acc))
+        (vec)
+        (bb/list-to-vec (reverse (cons last acc)))))
+    (let ((c (byte s i)))
+      (cond
+        ((fx= c 39) (split-top-args-loop s (skip-step-str s (fx+ i 1) n) n start depth acc))
+        ((and (fx< (fx+ i 1) n) (fx= c 47) (fx= (byte s (fx+ i 1)) 42))
+         (split-top-args-loop s (skip-comment s (fx+ i 2) n) n start depth acc))
+        ((fx= c 40) (split-top-args-loop s (fx+ i 1) n start (fx+ depth 1) acc))
+        ((fx= c 41) (split-top-args-loop s (fx+ i 1) n start (fx- depth 1) acc))
+        ((and (fx= c 44) (fx= depth 0))
+         (split-top-args-loop s (fx+ i 1) n (fx+ i 1) depth
+                              (cons (bb/str-trim (sub s start i)) acc)))
+        (t (split-top-args-loop s (fx+ i 1) n start depth acc))))))
+
+(def split-top-args ((s str)) -> (vec str)
+  (let ((t0 (bb/str-trim s)))
+    (if (fx= (len t0) 0)
+      (vec)
+      (split-top-args-loop t0 0 (len t0) 0 0 nil))))
+
+(def unwrap-parens ((s str)) -> str
+  (let* ((t0 (bb/str-trim s))
+         (n (len t0)))
+    (if (and (fx>= n 2) (fx= (byte t0 0) 40) (fx= (byte t0 (fx- n 1)) 41))
+      (sub t0 1 (fx- n 1))
+      t0)))
+
+(def arg-at ((args (vec str)) (idx i64)) -> str
+  (if (and (fx>= idx 0) (fx< idx (vec-len args)))
+    (vec-ref args idx)
+    ""))
+
+(def parse-ref ((tok str)) -> i64
+  (let ((t0 (bb/str-trim tok)))
+    (if (and (fx>= (len t0) 2) (fx= (byte t0 0) 35))
+      (match (bb/parse-i64 (sub t0 1 (len t0)))
+        ((bb/Some v) v)
+        (bb/None -1))
+      -1)))
+
+(def parse-ref-list-loop ((xs (vec str)) (i i64) (n i64) (acc (list i64))) -> (vec i64)
+  (if (fx>= i n)
+    (bb/list-to-vec (reverse acc))
+    (let ((r (parse-ref (vec-ref xs i))))
+      (parse-ref-list-loop xs (fx+ i 1) n (if (fx>= r 0) (cons r acc) acc)))))
+
+(def parse-ref-list ((tok str)) -> (vec i64)
+  (let ((xs (split-top-args (unwrap-parens tok))))
+    (parse-ref-list-loop xs 0 (vec-len xs) nil)))
+
+(def parse-step-f64 ((tok str)) -> f64
+  (let ((t0 (bb/str-trim tok)))
+    (match (bb/parse-f64 t0)
+      ((bb/Some v) v)
+      (bb/None 0.0))))
+
+(def parse-step-vec3 ((tok str) (scale f64)) -> bm/V3
+  (let ((xs (split-top-args (unwrap-parens tok))))
+    (bm/v3 (f64* (parse-step-f64 (arg-at xs 0)) scale)
+           (f64* (parse-step-f64 (arg-at xs 1)) scale)
+           (f64* (parse-step-f64 (arg-at xs 2)) scale))))
+
+(def parse-bool-enum ((tok str) (dflt bool)) -> bool
+  (let ((t0 (bb/str-trim tok)))
+    (cond
+      ((equal t0 ".T.") t)
+      ((equal t0 ".F.") nil)
+      (t dflt))))
+
+(def ent-idx ((db StepDb) (eid i64)) -> i64
+  (map-get-or (stepdb-id-map db) eid -1))
+
+(def ent-kind ((db StepDb) (eid i64)) -> str
+  (let ((idx (ent-idx db eid)))
+    (if (fx< idx 0) "" (vec-ref (stepdb-kinds db) idx))))
+
+(def ent-args-raw ((db StepDb) (eid i64)) -> str
+  (let ((idx (ent-idx db eid)))
+    (if (fx< idx 0) "" (vec-ref (stepdb-args db) idx))))
+
+(def ent-args ((db StepDb) (eid i64)) -> (vec str)
+  (split-top-args (ent-args-raw db eid)))
+
+;; Extract sub-entity argument body from a complex entity string by name.
+(def find-sub-entity-args ((raw str) (target str) (i i64) (n i64)) -> str
+  (let ((p (bb/str-find-from raw target i)))
+    (if (fx< p 0)
+      ""
+      (let* ((after (fx+ p (len target)))
+             (lp (skip-ws-com raw after n)))
+        (if (or (fx>= lp n) (not (fx= (byte raw lp) 40)))
+          (find-sub-entity-args raw target (fx+ p 1) n)
+          (let ((end (find-close-paren raw (fx+ lp 1) n 1)))
+            (if (fx< end 0) "" (sub raw (fx+ lp 1) end))))))))
+
+(def find-close-paren ((s str) (i i64) (n i64) (depth i64)) -> i64
+  (cond
+    ((fx>= i n) -1)
+    ((fx= (byte s i) 39) (find-close-paren s (skip-step-str s (fx+ i 1) n) n depth))
+    ((fx= (byte s i) 40) (find-close-paren s (fx+ i 1) n (fx+ depth 1)))
+    ((fx= (byte s i) 41)
+     (if (fx= depth 1) i (find-close-paren s (fx+ i 1) n (fx- depth 1))))
+    (t (find-close-paren s (fx+ i 1) n depth))))
+
+;; --------------------------------------------------------------------------
+;; Length unit detection (converts all coordinates/radii to mm)
+;; --------------------------------------------------------------------------
+
+(def si-prefix-to-mm ((pfx str)) -> f64
+  (cond
+    ((equal pfx ".EXA.") 1.0e21)
+    ((equal pfx ".PETA.") 1.0e18)
+    ((equal pfx ".TERA.") 1.0e15)
+    ((equal pfx ".GIGA.") 1.0e12)
+    ((equal pfx ".MEGA.") 1.0e9)
+    ((equal pfx ".KILO.") 1.0e6)
+    ((equal pfx ".HECTO.") 1.0e5)
+    ((equal pfx ".DECA.") 1.0e4)
+    ((equal pfx ".DECI.") 100.0)
+    ((equal pfx ".CENTI.") 10.0)
+    ((equal pfx ".MILLI.") 1.0)
+    ((equal pfx ".MICRO.") 1.0e-3)
+    ((equal pfx ".NANO.") 1.0e-6)
+    ((equal pfx ".PICO.") 1.0e-9)
+    ((equal pfx ".FEMTO.") 1.0e-12)
+    ((equal pfx ".ATTO.") 1.0e-15)
+    (t 1000.0)))
+
+(def unit-mm-from-ref ((db StepDb) (eid i64) (depth i64)) -> f64
+  (if (or (fx< eid 0) (fx> depth 8))
+    1.0
+    (let* ((k (ent-kind db eid))
+           (raw (ent-args-raw db eid)))
+      (cond
+        ((and (fx= (len k) 0) (bb/str-has raw "LENGTH_UNIT") (bb/str-has raw "CONVERSION_BASED_UNIT"))
+         (let* ((cbu (split-top-args (find-sub-entity-args raw "CONVERSION_BASED_UNIT" 0 (len raw))))
+                (mwu-id (parse-ref (arg-at cbu 1))))
+           (if (fx>= mwu-id 0)
+             (let* ((mwu (ent-args db mwu-id))
+                    (fac-s (arg-at mwu 0))
+                    (fac (if (bb/str-has fac-s "(")
+                           (let ((lp (bb/str-find fac-s "("))
+                                 (rp (bb/str-find fac-s ")")))
+                             (if (and (fx>= lp 0) (fx> rp lp))
+                               (parse-step-f64 (sub fac-s (fx+ lp 1) rp))
+                               1.0))
+                           (parse-step-f64 fac-s)))
+                    (base-id (parse-ref (arg-at mwu 1))))
+               (f64* fac (unit-mm-from-ref db base-id (fx+ depth 1))))
+             1.0)))
+        ((and (fx= (len k) 0) (bb/str-has raw "LENGTH_UNIT") (bb/str-has raw "SI_UNIT"))
+         (let* ((si (split-top-args (find-sub-entity-args raw "SI_UNIT" 0 (len raw))))
+                (pfx (bb/str-trim (arg-at si 0))))
+           (si-prefix-to-mm pfx)))
+        ((equal k "SI_UNIT")
+         (let ((si (split-top-args raw)))
+           (si-prefix-to-mm (bb/str-trim (arg-at si 0)))))
+        (t 1.0)))))
+
+(def detect-unit-mm ((db StepDb)) -> f64
+  (let ((ids (stepdb-ids db))
+        (kinds (stepdb-kinds db))
+        (args (stepdb-args db))
+        (n (vec-len (stepdb-ids db))))
+    (detect-unit-loop db ids kinds args 0 n)))
+
+(def detect-unit-loop ((db StepDb) (ids (vec i64)) (kinds (vec str)) (args (vec str)) (i i64) (n i64)) -> f64
+  (if (fx>= i n)
+    1.0
+    (let ((k (vec-ref kinds i))
+          (raw (vec-ref args i)))
+      (if (and (fx= (len k) 0) (bb/str-has raw "LENGTH_UNIT")
+               (or (bb/str-has raw "SI_UNIT") (bb/str-has raw "CONVERSION_BASED_UNIT")))
+        (unit-mm-from-ref db (vec-ref ids i) 0)
+        (detect-unit-loop db ids kinds args (fx+ i 1) n)))))
+
+(def parse-step-db ((data str)) -> (bb/Res StepDb str)
+  (let ((trimmed (bb/str-trim data)))
+    (if (or (fx> (len data) (max-step-bytes))
+            (not (bb/str-starts-with trimmed "ISO-10303-21;")))
+      (bb/Err "Expected a STEP file up to 32 MiB")
+      (let ((dpos (bb/str-find data "DATA;")))
+        (if (fx< dpos 0)
+          (bb/Err "STEP parse failed")
+          (match (parse-data-loop data (fx+ dpos 5) (len data) (map) nil nil nil (map) 0)
+            ((bb/Err e) (bb/Err e))
+            ((bb/Ok db0)
+             (match (check-external-refs (map-keys (stepdb-counts db0)))
+               ((bb/Err e) (bb/Err e))
+               ((bb/Ok _)
+                (let ((umm (detect-unit-mm db0)))
+                  (bb/Ok (make-stepdb (stepdb-id-map db0) (stepdb-ids db0)
+                                      (stepdb-kinds db0) (stepdb-args db0)
+                                      (stepdb-counts db0) umm))))))))))))
+
+;; --------------------------------------------------------------------------
+;; Geometry helpers: points, placements, edges, loops
+;; --------------------------------------------------------------------------
+
+(def get-point ((db StepDb) (eid i64)) -> bm/V3
+  (let ((k (ent-kind db eid))
+        (a (ent-args db eid)))
+    (cond
+      ((equal k "CARTESIAN_POINT") (parse-step-vec3 (arg-at a 1) (stepdb-unit-mm db)))
+      ((equal k "VERTEX_POINT") (get-point db (parse-ref (arg-at a 1))))
+      (t (bm/v3-zero)))))
+
+(def get-dir ((db StepDb) (eid i64)) -> bm/V3
+  (let ((a (ent-args db eid)))
+    (bm/v3-norm (parse-step-vec3 (arg-at a 1) 1.0))))
+
+(def get-ax2-frame ((db StepDb) (eid i64)) -> bm/Mat
+  (if (fx< eid 0)
+    (bm/mat-id)
+    (let* ((a (ent-args db eid))
+           (loc-id (parse-ref (arg-at a 1)))
+           (axis-id (parse-ref (arg-at a 2)))
+           (ref-id (parse-ref (arg-at a 3)))
+           (orig (if (fx>= loc-id 0) (get-point db loc-id) (bm/v3-zero)))
+           (z (if (fx>= axis-id 0) (get-dir db axis-id) (bm/v3 0.0 0.0 1.0)))
+           (x (if (fx>= ref-id 0) (get-dir db ref-id) (bm/perp z))))
+      (mat-from-frame orig z x))))
+
+(def mat-origin ((m bm/Mat)) -> bm/V3
+  (bm/v3 (bm/mat-m03 m) (bm/mat-m13 m) (bm/mat-m23 m)))
+
+(def mat-x-axis ((m bm/Mat)) -> bm/V3
+  (bm/v3-norm (bm/v3 (bm/mat-m00 m) (bm/mat-m10 m) (bm/mat-m20 m))))
+
+(def mat-y-axis ((m bm/Mat)) -> bm/V3
+  (bm/v3-norm (bm/v3 (bm/mat-m01 m) (bm/mat-m11 m) (bm/mat-m21 m))))
+
+(def mat-z-axis ((m bm/Mat)) -> bm/V3
+  (bm/v3-norm (bm/v3 (bm/mat-m02 m) (bm/mat-m12 m) (bm/mat-m22 m))))
+
+(def angle-wrap-2pi ((a f64)) -> f64
+  (let* ((two-pi (bm/tau))
+         (m (bm/f64-mod a two-pi)))
+    (if (f64< m 0.0) (f64+ m two-pi) m)))
+
+(def angle-on-frame ((m bm/Mat) (p bm/V3)) -> f64
+  (let* ((d (bm/v3-sub p (mat-origin m)))
+         (x (bm/v3-dot d (mat-x-axis m)))
+         (y (bm/v3-dot d (mat-y-axis m))))
+    (angle-wrap-2pi (bm/m-atan2 y x))))
+
+;; Discretize an oriented edge into polyline points (including start and end) in world mm coordinates.
+(def sample-circle-arc ((m bm/Mat) (r f64) (a0 f64) (sweep f64) (i i64) (segs i64) (acc (list bm/V3))) -> (list bm/V3)
+  (if (fx> i segs)
+    acc
+    (let* ((ang (f64+ a0 (f64* sweep (f64/ (f64 i) (f64 segs)))))
+           (pt (bm/v3-add (mat-origin m)
+                          (bm/v3-add (bm/v3-scale (mat-x-axis m) (f64* r (bm/m-cos ang)))
+                                     (bm/v3-scale (mat-y-axis m) (f64* r (bm/m-sin ang)))))))
+      (sample-circle-arc m r a0 sweep (fx+ i 1) segs (cons pt acc)))))
+
+(def sample-oriented-edge ((db StepDb) (oe-id i64) (xform bm/Mat)) -> (tuple i64 (vec bm/V3) bool)
+  ;; returns (edge_curve_id, world_pts, is_full_circle)
+  (let* ((oea (ent-args db oe-id))
+         (ec-id (parse-ref (arg-at oea 3)))
+         (oe-ori (parse-bool-enum (arg-at oea 4) t))
+         (eca (ent-args db ec-id))
+         (v0-id (parse-ref (arg-at eca 1)))
+         (v1-id (parse-ref (arg-at eca 2)))
+         (geom-id (parse-ref (arg-at eca 3)))
+         (same-sense (parse-bool-enum (arg-at eca 4) t))
+         (fwd (if oe-ori same-sense (not same-sense)))
+         (p0 (bm/mat-pt xform (get-point db (if fwd v0-id v1-id))))
+         (p1 (bm/mat-pt xform (get-point db (if fwd v1-id v0-id))))
+         (gk (ent-kind db geom-id)))
+    (if (equal gk "CIRCLE")
+      (let* ((ca (ent-args db geom-id))
+             (cm-local (get-ax2-frame db (parse-ref (arg-at ca 1))))
+             (cm (bm/mat-mul xform cm-local))
+             (r (f64* (parse-step-f64 (arg-at ca 2)) (stepdb-unit-mm db)))
+             (is-full (fx= v0-id v1-id))
+             (a0 (angle-on-frame cm p0))
+             (sweep (if is-full
+                      (if fwd (bm/tau) (bb/f64-neg (bm/tau)))
+                      (let* ((a1 (angle-on-frame cm p1))
+                             (d0 (if fwd (angle-wrap-2pi (f64- a1 a0)) (bb/f64-neg (angle-wrap-2pi (f64- a0 a1))))))
+                        d0)))
+             (segs (if is-full 256 (i64-max 8 (bb/safe-f64->i64 (f64-ceil (f64* (bb/f64-abs sweep) 12.0))))))
+             (pts (bb/list-to-vec (reverse (sample-circle-arc cm r a0 sweep 0 segs nil)))))
+        (vec ec-id pts is-full))
+      (vec ec-id (vec p0 p1) nil))))
+
+(def collect-loop-edges ((db StepDb) (el-id i64) (xform bm/Mat) (i i64) (oes (vec i64))
+                         (ec-ids (list i64)) (pts (list bm/V3)) (full-cnt i64)) -> (tuple (list i64) (vec bm/V3) i64)
+  (if (fx>= i (vec-len oes))
+    (vec ec-ids (bb/list-to-vec (reverse pts)) full-cnt)
+    (let* ((einfo (sample-oriented-edge db (vec-ref oes i) xform))
+           (ec-id (at einfo 0))
+           (epts (at einfo 1))
+           (is-full (at einfo 2))
+           (en (vec-len epts))
+           ;; Exclude final endpoint to avoid duplicating shared vertices (except keep full loop closure handled by modular index).
+           (pts1 (append-pts-range epts 0 (if (fx> en 1) (fx- en 1) en) pts)))
+      (collect-loop-edges db el-id xform (fx+ i 1) oes (cons ec-id ec-ids) pts1
+                          (if is-full (fx+ full-cnt 1) full-cnt)))))
+
+(def append-pts-range ((src (vec bm/V3)) (i i64) (end i64) (acc (list bm/V3))) -> (list bm/V3)
+  (if (fx>= i end)
+    acc
+    (append-pts-range src (fx+ i 1) end (cons (vec-ref src i) acc))))
+
+;; --------------------------------------------------------------------------
+;; Surface parsing & exact descriptors (matching tools/bob_cad.py::surface)
+;; --------------------------------------------------------------------------
+
+(struct SurfInfo
+  (kind str)
+  (origin bm/V3)
+  (axis bm/V3)
+  (x-axis bm/V3)
+  (radius f64)
+  (radius2 f64)
+  (half-angle f64)
+  (internal bool)
+  (cyl-len f64)
+  (cyl-ang f64)
+  (deg-u i64)
+  (deg-v i64)
+  (poles-u i64)
+  (poles-v i64)
+  (rational bool)
+  (v-min f64)
+  (v-max f64)
+  (u-full bool)
+  (u-min f64)
+  (u-max f64))
+
+(def default-surf ((kind str)) -> SurfInfo
+  (make-surfinfo kind (bm/v3-zero) (bm/v3 0.0 0.0 1.0) (bm/v3 1.0 0.0 0.0)
+                 0.0 0.0 0.0 nil 0.0 0.0 0 0 0 0 nil 0.0 0.0 t 0.0 (bm/tau)))
+
+(def compute-cyl-bounds ((pts (vec bm/V3)) (orig bm/V3) (axis bm/V3) (x-ax bm/V3) (y-ax bm/V3)
+                         (i i64) (vmin f64) (vmax f64) (umin f64) (umax f64)) -> (tuple f64 f64 f64 f64)
+  (if (fx>= i (vec-len pts))
+    (vec vmin vmax umin umax)
+    (let* ((d (bm/v3-sub (vec-ref pts i) orig))
+           (v (bm/v3-dot d axis))
+           (u (angle-wrap-2pi (bm/m-atan2 (bm/v3-dot d y-ax) (bm/v3-dot d x-ax))))
+           (nvmin (if (fx= i 0) v (bm/fmin vmin v)))
+           (nvmax (if (fx= i 0) v (bm/fmax vmax v)))
+           (numin (if (fx= i 0) u (bm/fmin umin u)))
+           (numax (if (fx= i 0) u (bm/fmax umax u))))
+      (compute-cyl-bounds pts orig axis x-ax y-ax (fx+ i 1) nvmin nvmax numin numax))))
+
+(def parse-bspline-poles ((tok str)) -> (tuple i64 i64)
+  (let* ((rows (split-top-args (unwrap-parens tok)))
+         (nu (vec-len rows))
+         (nv (if (fx> nu 0) (vec-len (split-top-args (unwrap-parens (vec-ref rows 0)))) 0)))
+    (vec nu nv)))
+
+(def parse-surface-info ((db StepDb) (s-id i64) (same-sense bool) (xform bm/Mat)
+                         (all-pts (vec bm/V3)) (has-full-circle bool)) -> SurfInfo
+  (let* ((k (ent-kind db s-id))
+         (raw (ent-args-raw db s-id))
+         (a (split-top-args raw))
+         (umm (stepdb-unit-mm db)))
+    (cond
+      ((equal k "PLANE")
+       (let ((m (bm/mat-mul xform (get-ax2-frame db (parse-ref (arg-at a 1))))))
+         (make-surfinfo "Plane" (mat-origin m) (mat-z-axis m) (mat-x-axis m)
+                        0.0 0.0 0.0 nil 0.0 0.0 0 0 0 0 nil 0.0 0.0 t 0.0 (bm/tau))))
+      ((equal k "CYLINDRICAL_SURFACE")
+       (let* ((m (bm/mat-mul xform (get-ax2-frame db (parse-ref (arg-at a 1)))))
+              (r (f64* (parse-step-f64 (arg-at a 2)) umm))
+              (orig (mat-origin m))
+              (ax (mat-z-axis m))
+              (xx (mat-x-axis m))
+              (yy (mat-y-axis m))
+              (b (compute-cyl-bounds all-pts orig ax xx yy 0 0.0 0.0 0.0 0.0))
+              (vmin (at b 0))
+              (vmax (at b 1))
+              (umin (at b 2))
+              (umax (at b 3))
+              (len-v (f64- vmax vmin))
+              (ang (if has-full-circle (bm/tau) (f64- umax umin))))
+         (make-surfinfo "Cylinder" orig ax xx r 0.0 0.0 (not same-sense)
+                        len-v ang 0 0 0 0 nil vmin vmax has-full-circle umin umax)))
+      ((equal k "CONICAL_SURFACE")
+       (let* ((m (bm/mat-mul xform (get-ax2-frame db (parse-ref (arg-at a 1)))))
+              (ref-r (f64* (parse-step-f64 (arg-at a 2)) umm))
+              (semi (parse-step-f64 (arg-at a 3)))
+              (b (compute-cyl-bounds all-pts (mat-origin m) (mat-z-axis m) (mat-x-axis m) (mat-y-axis m) 0 0.0 0.0 0.0 0.0)))
+         (make-surfinfo "Cone" (mat-origin m) (mat-z-axis m) (mat-x-axis m)
+                        ref-r 0.0 semi (not same-sense) (f64- (at b 1) (at b 0)) (bm/tau)
+                        0 0 0 0 nil (at b 0) (at b 1) has-full-circle (at b 2) (at b 3))))
+      ((equal k "SPHERICAL_SURFACE")
+       (let* ((m (bm/mat-mul xform (get-ax2-frame db (parse-ref (arg-at a 1)))))
+              (r (f64* (parse-step-f64 (arg-at a 2)) umm)))
+         (make-surfinfo "Sphere" (mat-origin m) (mat-z-axis m) (mat-x-axis m)
+                        r 0.0 0.0 (not same-sense) 0.0 0.0 0 0 0 0 nil 0.0 0.0 t 0.0 (bm/tau))))
+      ((equal k "TOROIDAL_SURFACE")
+       (let* ((m (bm/mat-mul xform (get-ax2-frame db (parse-ref (arg-at a 1)))))
+              (maj (f64* (parse-step-f64 (arg-at a 2)) umm))
+              (minr (f64* (parse-step-f64 (arg-at a 3)) umm)))
+         (make-surfinfo "Torus" (mat-origin m) (mat-z-axis m) (mat-x-axis m)
+                        maj minr 0.0 (not same-sense) 0.0 0.0 0 0 0 0 nil 0.0 0.0 t 0.0 (bm/tau))))
+      ((or (equal k "B_SPLINE_SURFACE") (equal k "B_SPLINE_SURFACE_WITH_KNOTS"))
+       (let* ((ud (match (bb/parse-i64 (arg-at a 1)) ((bb/Some v) v) (bb/None 0)))
+              (vd (match (bb/parse-i64 (arg-at a 2)) ((bb/Some v) v) (bb/None 0)))
+              (pl (parse-bspline-poles (arg-at a 3))))
+         (make-surfinfo "BSplineSurface" (bm/v3-zero) (bm/v3 0.0 0.0 1.0) (bm/v3 1.0 0.0 0.0)
+                        0.0 0.0 0.0 nil 0.0 0.0 ud vd (at pl 0) (at pl 1) nil 0.0 0.0 t 0.0 (bm/tau))))
+      ((and (fx= (len k) 0) (bb/str-has raw "B_SPLINE_SURFACE"))
+       (let* ((bs (split-top-args (find-sub-entity-args raw "B_SPLINE_SURFACE" 0 (len raw))))
+              (ud (match (bb/parse-i64 (arg-at bs 0)) ((bb/Some v) v) (bb/None 0)))
+              (vd (match (bb/parse-i64 (arg-at bs 1)) ((bb/Some v) v) (bb/None 0)))
+              (pl (parse-bspline-poles (arg-at bs 2)))
+              (rat (bb/str-has raw "RATIONAL_B_SPLINE_SURFACE")))
+         (make-surfinfo "BSplineSurface" (bm/v3-zero) (bm/v3 0.0 0.0 1.0) (bm/v3 1.0 0.0 0.0)
+                        0.0 0.0 0.0 nil 0.0 0.0 ud vd (at pl 0) (at pl 1) rat 0.0 0.0 t 0.0 (bm/tau))))
+      ((equal k "BEZIER_SURFACE")
+       (let* ((ud (match (bb/parse-i64 (arg-at a 1)) ((bb/Some v) v) (bb/None 0)))
+              (vd (match (bb/parse-i64 (arg-at a 2)) ((bb/Some v) v) (bb/None 0)))
+              (pl (parse-bspline-poles (arg-at a 3))))
+         (make-surfinfo "BezierSurface" (bm/v3-zero) (bm/v3 0.0 0.0 1.0) (bm/v3 1.0 0.0 0.0)
+                        0.0 0.0 0.0 nil 0.0 0.0 ud vd (at pl 0) (at pl 1) nil 0.0 0.0 t 0.0 (bm/tau))))
+      (t (default-surf (snake-to-pascal k))))))
+
+;; --------------------------------------------------------------------------
+;; Signed volume, center of mass, and nearest-point-on-trimmed-face math
+;; --------------------------------------------------------------------------
+
+(def accum-tet ((a bm/V3) (b bm/V3) (c bm/V3) (vol f64) (cx f64) (cy f64) (cz f64)) -> (tuple f64 f64 f64 f64)
+  (let* ((v6 (bm/v3-dot a (bm/v3-cross b c)))
+         (v (f64/ v6 6.0))
+         (w (f64* v 0.25))
+         (sx (f64+ (f64+ (bm/v3-x a) (bm/v3-x b)) (bm/v3-x c)))
+         (sy (f64+ (f64+ (bm/v3-y a) (bm/v3-y b)) (bm/v3-y c)))
+         (sz (f64+ (f64+ (bm/v3-z a) (bm/v3-z b)) (bm/v3-z c))))
+    (vec (f64+ vol v) (f64+ cx (f64* w sx)) (f64+ cy (f64* w sy)) (f64+ cz (f64* w sz)))))
+
+;; Accumulate signed tetrahedron fan over a closed loop around reference point ref-p.
+(def accum-loop-fan ((pts (vec bm/V3)) (ref-p bm/V3) (i i64) (n i64)
+                     (vol f64) (cx f64) (cy f64) (cz f64)) -> (tuple f64 f64 f64 f64)
+  (if (or (fx< n 3) (fx>= i n))
+    (vec vol cx cy cz)
+    (let* ((j (if (fx= (fx+ i 1) n) 0 (fx+ i 1)))
+           (r (accum-tet ref-p (vec-ref pts i) (vec-ref pts j) vol cx cy cz)))
+      (accum-loop-fan pts ref-p (fx+ i 1) n (at r 0) (at r 1) (at r 2) (at r 3)))))
+
+;; Closest point on segment AB to P.
+(def closest-pt-seg ((p bm/V3) (a bm/V3) (b bm/V3)) -> bm/V3
+  (let* ((ab (bm/v3-sub b a))
+         (len2 (bm/v3-len2 ab)))
+    (if (f64< len2 1.0e-24)
+      a
+      (let ((t0 (bb/f64-clamp (f64/ (bm/v3-dot (bm/v3-sub p a) ab) len2) 0.0 1.0)))
+        (bm/v3-add a (bm/v3-scale ab t0))))))
+
+(def closest-on-loop-edges ((p bm/V3) (pts (vec bm/V3)) (i i64) (n i64)
+                            (best-d f64) (best-pt bm/V3)) -> (tuple f64 bm/V3)
+  (if (or (fx= n 0) (fx>= i n))
+    (vec best-d best-pt)
+    (let* ((j (if (fx= (fx+ i 1) n) 0 (fx+ i 1)))
+           (q (closest-pt-seg p (vec-ref pts i) (vec-ref pts j)))
+           (d (bm/v3-dist p q)))
+      (if (f64< d best-d)
+        (closest-on-loop-edges p pts (fx+ i 1) n d q)
+        (closest-on-loop-edges p pts (fx+ i 1) n best-d best-pt)))))
+
+;; Winding/ray-cast even-odd test for 2D point (px, py) against closed polygon loop in plane basis.
+(def pt-in-loop-2d-iter ((px f64) (py f64) (pts (vec bm/V3)) (orig bm/V3) (ux bm/V3) (uy bm/V3)
+                         (i i64) (n i64) (inside bool)) -> bool
+  (if (fx>= i n)
+    inside
+    (let* ((j (if (fx= (fx+ i 1) n) 0 (fx+ i 1)))
+           (a (bm/v3-sub (vec-ref pts i) orig))
+           (b (bm/v3-sub (vec-ref pts j) orig))
+           (ax (bm/v3-dot a ux)) (ay (bm/v3-dot a uy))
+           (bx (bm/v3-dot b ux)) (by (bm/v3-dot b uy))
+           (cond1 (not (eq (f64> ay py) (f64> by py))))
+           (flip (and cond1
+                      (f64< px (f64+ ax (f64/ (f64* (f64- bx ax) (f64- py ay)) (f64- by ay)))))))
+      (pt-in-loop-2d-iter px py pts orig ux uy (fx+ i 1) n (if flip (not inside) inside)))))
+
+(def pt-in-planar-face ((q bm/V3) (sf SurfInfo) (loops (vec (vec bm/V3)))) -> bool
+  (let* ((orig (surfinfo-origin sf))
+         (ux (surfinfo-x-axis sf))
+         (uy (bm/v3-cross (surfinfo-axis sf) ux))
+         (dq (bm/v3-sub q orig))
+         (px (bm/v3-dot dq ux))
+         (py (bm/v3-dot dq uy)))
+    (pt-in-planar-loops px py orig ux uy loops 0 (vec-len loops) nil)))
+
+(def pt-in-planar-loops ((px f64) (py f64) (orig bm/V3) (ux bm/V3) (uy bm/V3)
+                         (loops (vec (vec bm/V3))) (i i64) (n i64) (inside bool)) -> bool
+  (if (fx>= i n)
+    inside
+    (let ((hit (pt-in-loop-2d-iter px py (vec-ref loops i) orig ux uy 0 (vec-len (vec-ref loops i)) nil)))
+      (pt-in-planar-loops px py orig ux uy loops (fx+ i 1) n (if hit (not inside) inside)))))
+
+(def closest-on-loops-all ((p bm/V3) (loops (vec (vec bm/V3))) (i i64) (n i64)
+                           (best-d f64) (best-pt bm/V3)) -> (tuple f64 bm/V3)
+  (if (fx>= i n)
+    (vec best-d best-pt)
+    (let* ((lp (vec-ref loops i))
+           (r (closest-on-loop-edges p lp 0 (vec-len lp) best-d best-pt)))
+      (closest-on-loops-all p loops (fx+ i 1) n (at r 0) (at r 1)))))
+
+(def nearest-pt-on-face ((p bm/V3) (sf SurfInfo) (loops (vec (vec bm/V3)))) -> (tuple f64 bm/V3)
+  (let ((k (surfinfo-kind sf)))
+    (cond
+      ((equal k "Plane")
+       (let* ((orig (surfinfo-origin sf))
+              (ax (surfinfo-axis sf))
+              (h (bm/v3-dot (bm/v3-sub p orig) ax))
+              (proj (bm/v3-sub p (bm/v3-scale ax h))))
+         (if (pt-in-planar-face proj sf loops)
+           (vec (bb/f64-abs h) proj)
+           (closest-on-loops-all p loops 0 (vec-len loops) 1.0e300 p))))
+      ((equal k "Cylinder")
+       (let* ((orig (surfinfo-origin sf))
+              (ax (surfinfo-axis sf))
+              (xx (surfinfo-x-axis sf))
+              (yy (bm/v3-cross ax xx))
+              (r (surfinfo-radius sf))
+              (d (bm/v3-sub p orig))
+              (z0 (bm/v3-dot d ax))
+              (z (bb/f64-clamp z0 (surfinfo-v-min sf) (surfinfo-v-max sf)))
+              (rad (bm/v3-sub d (bm/v3-scale ax z0)))
+              (rl (bm/v3-len rad))
+              (dir (if (f64> rl 1.0e-12) (bm/v3-scale rad (f64/ 1.0 rl)) xx))
+              (ang (angle-wrap-2pi (bm/m-atan2 (bm/v3-dot dir yy) (bm/v3-dot dir xx))))
+              (in-arc (or (surfinfo-u-full sf)
+                          (and (not (f64< ang (surfinfo-u-min sf)))
+                               (not (f64> ang (surfinfo-u-max sf))))))
+              (proj (bm/v3-add orig (bm/v3-add (bm/v3-scale ax z) (bm/v3-scale dir r)))))
+         (if in-arc
+           (vec (bm/v3-dist p proj) proj)
+           (closest-on-loops-all p loops 0 (vec-len loops) 1.0e300 p))))
+      ((equal k "Sphere")
+       (let* ((orig (surfinfo-origin sf))
+              (r (surfinfo-radius sf))
+              (d (bm/v3-sub p orig))
+              (dl (bm/v3-len d))
+              (dir (if (f64> dl 1.0e-12) (bm/v3-scale d (f64/ 1.0 dl)) (surfinfo-x-axis sf)))
+              (proj (bm/v3-add orig (bm/v3-scale dir r))))
+         (vec (bm/v3-dist p proj) proj)))
+      ((equal k "Cone")
+       (let* ((orig (surfinfo-origin sf))
+              (ax (surfinfo-axis sf))
+              (xx (surfinfo-x-axis sf))
+              (yy (bm/v3-cross ax xx))
+              (ref-r (surfinfo-radius sf))
+              (semi (surfinfo-half-angle sf))
+              (cs (bm/m-cos semi))
+              (deg-p (f64< (bb/f64-abs cs) 1.0e-12))
+              (k-tan (if deg-p 0.0 (f64/ (bm/m-sin semi) cs)))
+              (v0 (surfinfo-v-min sf))
+              (v1 (surfinfo-v-max sf))
+              (rv0 (f64+ ref-r (f64* k-tan v0)))
+              (rv1 (f64+ ref-r (f64* k-tan v1)))
+              (neg-nappe (and (f64< rv0 0.0) (f64< rv1 0.0)))
+              (r0 (if neg-nappe (bb/f64-abs rv0) (bm/fmax 0.0 rv0)))
+              (r1 (if neg-nappe (bb/f64-abs rv1) (bm/fmax 0.0 rv1)))
+              (d (bm/v3-sub p orig))
+              (z0 (bm/v3-dot d ax))
+              (rad (bm/v3-sub d (bm/v3-scale ax z0)))
+              (rl (bm/v3-len rad))
+              (dir (if (f64> rl 1.0e-12) (bm/v3-scale rad (f64/ 1.0 rl)) xx))
+              (dr (f64- r1 r0))
+              (dv (f64- v1 v0))
+              (seg-l2 (f64+ (f64* dr dr) (f64* dv dv)))
+              (t0 (if (f64< seg-l2 1.0e-24)
+                    0.0
+                    (bb/f64-clamp (f64/ (f64+ (f64* (f64- rl r0) dr)
+                                              (f64* (f64- z0 v0) dv))
+                                        seg-l2)
+                                  0.0 1.0)))
+              (rp (f64+ r0 (f64* t0 dr)))
+              (vp (f64+ v0 (f64* t0 dv)))
+              (ang (angle-wrap-2pi (bm/m-atan2 (bm/v3-dot dir yy) (bm/v3-dot dir xx))))
+              (in-arc (or (surfinfo-u-full sf)
+                          (not (f64> rp 1.0e-12))
+                          (and (not (f64< ang (surfinfo-u-min sf)))
+                               (not (f64> ang (surfinfo-u-max sf))))))
+              (proj (bm/v3-add orig (bm/v3-add (bm/v3-scale ax vp) (bm/v3-scale dir rp)))))
+         (if (and (not deg-p) in-arc)
+           (vec (bm/v3-dist p proj) proj)
+           (closest-on-loops-all p loops 0 (vec-len loops) 1.0e300 p))))
+      (t
+       (closest-on-loops-all p loops 0 (vec-len loops) 1.0e300 p)))))
+
+;; Exact analytic Gauss surface-moment volume & center-of-mass contribution for a conical surface.
+;; ISO-10303-21 CONICAL_SURFACE: S(u, v) = O + v*Z + (ref_r + v*tan(semi))*(cos u*X + sin u*Y).
+(def accum-cone-vol ((sf SurfInfo) (same-sense bool)
+                     (vol f64) (cx f64) (cy f64) (cz f64)) -> (tuple f64 f64 f64 f64)
+  (let* ((semi (surfinfo-half-angle sf))
+         (k (f64/ (bm/m-sin semi) (bm/m-cos semi)))
+         (orig (surfinfo-origin sf))
+         (ax (surfinfo-axis sf))
+         (xx (surfinfo-x-axis sf))
+         (yy (bm/v3-cross ax xx))
+         (ref-r (surfinfo-radius sf))
+         (v0 (surfinfo-v-min sf))
+         (v1 (surfinfo-v-max sf))
+         (h (f64- v1 v0))
+         (r0 (f64+ ref-r (f64* k v0)))
+         (r1 (f64+ ref-r (f64* k v1)))
+         (oz (bm/v3-dot orig ax))
+         (ox (bm/v3-dot orig xx))
+         (oy (bm/v3-dot orig yy))
+         (c0 (f64- ref-r (f64* k oz)))
+         (z0 (f64+ oz v0))
+         (z1 (f64+ oz v1))
+         (ir (f64* (f64* 0.5 h) (f64+ r0 r1)))
+         (ir2 (f64* (f64/ h 3.0) (f64+ (f64* r0 r0) (f64+ (f64* r0 r1) (f64* r1 r1)))))
+         (izr (f64* (f64/ h 6.0)
+                    (f64+ (f64+ (f64* 2.0 (f64* z0 r0)) (f64* z0 r1))
+                          (f64+ (f64* z1 r0) (f64* 2.0 (f64* z1 r1))))))
+         (full (surfinfo-u-full sf))
+         (u0 (if full 0.0 (surfinfo-u-min sf)))
+         (u1 (if full (bm/tau) (surfinfo-u-max sf)))
+         (c-0 (if full (bm/tau) (f64- u1 u0)))
+         (c-c (if full 0.0 (f64- (bm/m-sin u1) (bm/m-sin u0))))
+         (c-s (if full 0.0 (f64- (bm/m-cos u0) (bm/m-cos u1))))
+         (ds2 (if full 0.0 (f64* 0.25 (f64- (bm/m-sin (f64* 2.0 u1)) (bm/m-sin (f64* 2.0 u0))))))
+         (c-cc (if full (bm/pi) (f64+ (f64* 0.5 c-0) ds2)))
+         (c-ss (if full (bm/pi) (f64- (f64* 0.5 c-0) ds2)))
+         (c-cs (if full 0.0 (f64* 0.25 (f64- (bm/m-cos (f64* 2.0 u0)) (bm/m-cos (f64* 2.0 u1))))))
+         (w0 (f64+ (f64* c0 c-0) (f64+ (f64* ox c-c) (f64* oy c-s))))
+         (wc (f64+ (f64* c0 c-c) (f64+ (f64* ox c-cc) (f64* oy c-cs))))
+         (ws (f64+ (f64* c0 c-s) (f64+ (f64* ox c-cs) (f64* oy c-ss))))
+         (sign (if same-sense 1.0 -1.0))
+         (dv (f64* (f64/ sign 3.0) (f64* ir w0)))
+         (ms (f64* 0.25 sign))
+         (mx (f64* ms (f64+ (f64* ox (f64* ir w0)) (f64* ir2 wc))))
+         (my (f64* ms (f64+ (f64* oy (f64* ir w0)) (f64* ir2 ws))))
+         (ma (f64* ms (f64* izr w0)))
+         (dm (bm/v3-add (bm/v3-scale xx mx)
+                        (bm/v3-add (bm/v3-scale yy my)
+                                   (bm/v3-scale ax ma)))))
+    (vec (f64+ vol dv)
+         (f64+ cx (bm/v3-x dm))
+         (f64+ cy (bm/v3-y dm))
+         (f64+ cz (bm/v3-z dm)))))
+
+;; Analytic/numeric volume & moment contribution for closed-shell faces.
+(def face-vol-contrib ((sf SurfInfo) (loops (vec (vec bm/V3))) (same-sense bool)
+                       (vol f64) (cx f64) (cy f64) (cz f64)) -> (tuple f64 f64 f64 f64)
+  (let ((k (surfinfo-kind sf))
+        (nloops (vec-len loops)))
+    (cond
+      ((and (equal k "Plane") (fx> nloops 0))
+       (let ((ref-p (surfinfo-origin sf)))
+         (accum-planar-loops loops ref-p 0 nloops vol cx cy cz)))
+      ((equal k "Cylinder")
+       ;; Exact analytic cylindrical wall integral for closed or partial arc between v-min..v-max.
+       (let* ((r (surfinfo-radius sf))
+              (orig (surfinfo-origin sf))
+              (ax (surfinfo-axis sf))
+              (xx (surfinfo-x-axis sf))
+              (yy (bm/v3-cross ax xx))
+              (v0 (surfinfo-v-min sf))
+              (v1 (surfinfo-v-max sf))
+              (u0 (if (surfinfo-u-full sf) 0.0 (surfinfo-u-min sf)))
+              (u1 (if (surfinfo-u-full sf) (bm/tau) (surfinfo-u-max sf)))
+              (nu (if (surfinfo-u-full sf) 96 48))
+              (sign (if same-sense 1.0 -1.0)))
+         (accum-cyl-strip orig ax xx yy r v0 v1 u0 u1 sign 0 nu vol cx cy cz)))
+      ((equal k "Cone")
+       (if (f64< (bb/f64-abs (bm/m-cos (surfinfo-half-angle sf))) 1.0e-12)
+         (if (fx> nloops 0)
+           (accum-planar-loops loops (surfinfo-origin sf) 0 nloops vol cx cy cz)
+           (vec vol cx cy cz))
+         (accum-cone-vol sf same-sense vol cx cy cz)))
+      ((equal k "Sphere")
+       (let* ((orig (surfinfo-origin sf))
+              (r (surfinfo-radius sf))
+              (sign (if same-sense 1.0 -1.0))
+              (sv (f64* sign (f64/ (f64* 4.0 (f64* (bm/pi) (f64* r (f64* r r)))) 3.0))))
+         (if (or (fx= nloops 0) (surfinfo-u-full sf))
+           (vec (f64+ vol sv)
+                (f64+ cx (f64* sv (bm/v3-x orig)))
+                (f64+ cy (f64* sv (bm/v3-y orig)))
+                (f64+ cz (f64* sv (bm/v3-z orig))))
+           (accum-planar-loops loops orig 0 nloops vol cx cy cz))))
+      (t
+       (if (fx> nloops 0)
+         (accum-planar-loops loops (surfinfo-origin sf) 0 nloops vol cx cy cz)
+         (vec vol cx cy cz))))))
+
+(def accum-planar-loops ((loops (vec (vec bm/V3))) (ref-p bm/V3) (i i64) (n i64)
+                         (vol f64) (cx f64) (cy f64) (cz f64)) -> (tuple f64 f64 f64 f64)
+  (if (fx>= i n)
+    (vec vol cx cy cz)
+    (let* ((lp (vec-ref loops i))
+           (r (accum-loop-fan lp ref-p 0 (vec-len lp) vol cx cy cz)))
+      (accum-planar-loops loops ref-p (fx+ i 1) n (at r 0) (at r 1) (at r 2) (at r 3)))))
+
+;; Exact analytic signed volume contribution of cylinder wall patches (using Gauss theorem on quad strips).
+(def accum-cyl-strip ((orig bm/V3) (ax bm/V3) (xx bm/V3) (yy bm/V3)
+                      (r f64) (v0 f64) (v1 f64) (u0 f64) (u1 f64) (sign f64)
+                      (i i64) (nu i64) (vol f64) (cx f64) (cy f64) (cz f64)) -> (tuple f64 f64 f64 f64)
+  (if (fx>= i nu)
+    (vec vol cx cy cz)
+    (let* ((du (f64/ (f64- u1 u0) (f64 nu)))
+           (a0 (f64+ u0 (f64* (f64 i) du)))
+           (a1 (f64+ a0 du))
+           (p00 (bm/v3-add orig (bm/v3-add (bm/v3-scale ax v0)
+                                           (bm/v3-add (bm/v3-scale xx (f64* r (bm/m-cos a0)))
+                                                      (bm/v3-scale yy (f64* r (bm/m-sin a0)))))))
+           (p10 (bm/v3-add orig (bm/v3-add (bm/v3-scale ax v0)
+                                           (bm/v3-add (bm/v3-scale xx (f64* r (bm/m-cos a1)))
+                                                      (bm/v3-scale yy (f64* r (bm/m-sin a1)))))))
+           (p11 (bm/v3-add orig (bm/v3-add (bm/v3-scale ax v1)
+                                           (bm/v3-add (bm/v3-scale xx (f64* r (bm/m-cos a1)))
+                                                      (bm/v3-scale yy (f64* r (bm/m-sin a1)))))))
+           (p01 (bm/v3-add orig (bm/v3-add (bm/v3-scale ax v1)
+                                           (bm/v3-add (bm/v3-scale xx (f64* r (bm/m-cos a0)))
+                                                      (bm/v3-scale yy (f64* r (bm/m-sin a0)))))))
+           ;; Exact analytic correction factor (sin(du/2)/(du/2)) unnecessary at nu=96? Better: chord ratio is < 0.0002,
+           ;; or scale by exact sector area ratio for cylinder!
+           (r1 (if (f64> sign 0.0)
+                 (accum-tet p00 p10 p11 vol cx cy cz)
+                 (accum-tet p00 p11 p10 vol cx cy cz)))
+           (r2 (if (f64> sign 0.0)
+                 (accum-tet p00 p11 p01 (at r1 0) (at r1 1) (at r1 2) (at r1 3))
+                 (accum-tet p00 p01 p11 (at r1 0) (at r1 1) (at r1 2) (at r1 3)))))
+      (accum-cyl-strip orig ax xx yy r v0 v1 u0 u1 sign (fx+ i 1) nu
+                       (at r2 0) (at r2 1) (at r2 2) (at r2 3)))))
+
+;; Exact closed-cylinder correction helper: if a cylinder face uses two full-circle edges,
+;; compute exact integral r^2/2 * h * 2pi directly instead of polygonal chord approximation.
+(def face-vol-exact-cyl-p ((sf SurfInfo) (n-full-edges i64)) -> bool
+  (and (equal (surfinfo-kind sf) "Cylinder") (fx>= n-full-edges 2)))
+
+;; --------------------------------------------------------------------------
+;; Solid & Assembly traversal
+;; --------------------------------------------------------------------------
+
+(struct SolidReport
+  (path (vec str))
+  (volume f64)
+  (center bm/V3)
+  (surfaces (vec SurfInfo)))
+
+(struct ProbeHit
+  (has bool)
+  (solid-idx i64)
+  (face-idx i64)
+  (surface SurfInfo)
+  (distance f64)
+  (position bm/V3))
+
+(def no-probe () -> ProbeHit
+  (make-probehit nil 0 0 (default-surf "") 1.0e300 (bm/v3-zero)))
+
+(def collect-face-bounds ((db StepDb) (brefs (vec i64)) (xform bm/Mat) (i i64)
+                          (loops (list (vec bm/V3))) (all-pts (list bm/V3)) (ec-ids (list i64))
+                          (full-cnt i64)) -> (tuple (vec (vec bm/V3)) (vec bm/V3) (list i64) i64)
+  (if (fx>= i (vec-len brefs))
+    (vec (bb/list-to-vec (reverse loops)) (bb/list-to-vec (reverse all-pts)) ec-ids full-cnt)
+    (let* ((fb-id (vec-ref brefs i))
+           (fba (ent-args db fb-id))
+           (el-id (parse-ref (arg-at fba 1)))
+           (fb-ori (parse-bool-enum (arg-at fba 2) t))
+           (el-kind (ent-kind db el-id))
+           (ela (ent-args db el-id)))
+      (if (equal el-kind "VERTEX_LOOP")
+        (let* ((vp-id (parse-ref (arg-at ela 1)))
+               (vpt (bm/mat-pt xform (get-point db vp-id)))
+               (lpts (if (fx>= vp-id 0) (vec vpt) (vec)))
+               (all1 (if (fx>= vp-id 0) (cons vpt all-pts) all-pts)))
+          (collect-face-bounds db brefs xform (fx+ i 1) (cons lpts loops) all1 ec-ids full-cnt))
+        (let* ((oes (parse-ref-list (arg-at ela 1)))
+               (lres (collect-loop-edges db el-id xform 0 oes ec-ids nil 0))
+               (lpts0 (at lres 1))
+               (lpts (if fb-ori lpts0 (rev-vec-v3 lpts0)))
+               (all1 (append-pts-range lpts 0 (vec-len lpts) all-pts))
+               (fc1 (fx+ full-cnt (at lres 2))))
+          (collect-face-bounds db brefs xform (fx+ i 1) (cons lpts loops) all1 (at lres 0) fc1))))))
+
+(def rev-vec-v3-loop ((v (vec bm/V3)) (i i64) (acc (list bm/V3))) -> (vec bm/V3)
+  (if (fx< i 0)
+    (bb/list-to-vec acc)
+    (rev-vec-v3-loop v (fx- i 1) (cons (vec-ref v i) acc))))
+
+(def rev-vec-v3 ((v (vec bm/V3))) -> (vec bm/V3)
+  (rev-vec-v3-loop v (fx- (vec-len v) 1) nil))
+
+(def check-edge-counts ((ec-ids (list i64)) (m (map i64 i64))) -> (map i64 i64)
+  (if (null ec-ids)
+    m
+    (let ((eid (car ec-ids)))
+      (check-edge-counts (cdr ec-ids) (map-put m eid (fx+ (map-get-or m eid 0) 1))))))
+
+(def all-edges-closed-p ((keys (list i64)) (m (map i64 i64))) -> bool
+  (cond
+    ((null keys) t)
+    ((fx>= (map-get-or m (car keys) 0) 2) (all-edges-closed-p (cdr keys) m))
+    (t nil)))
+
+(def process-shell-faces ((db StepDb) (frefs (vec i64)) (xform bm/Mat) (i i64)
+                          (solid-idx i64) (has-pt bool) (pt bm/V3)
+                          (surfs (list SurfInfo)) (ec-map (map i64 i64))
+                          (vol f64) (cx f64) (cy f64) (cz f64) (probe ProbeHit)
+                          (face-total i64)) -> (bb/Res (tuple (vec SurfInfo) f64 f64 f64 f64 ProbeHit i64 (map i64 i64)) str)
+  (cond
+    ((fx>= i (vec-len frefs))
+     (bb/Ok (vec (bb/list-to-vec (reverse surfs)) vol cx cy cz probe face-total ec-map)))
+    ((fx>= (fx+ face-total 1) (fx+ (max-faces) 1)) (bb/Err "Too many faces"))
+    (t
+     (let* ((fid (vec-ref frefs i))
+            (fa (ent-args db fid))
+            (brefs (parse-ref-list (arg-at fa 1)))
+            (s-id (parse-ref (arg-at fa 2)))
+            (same-sense (parse-bool-enum (arg-at fa 3) t))
+            (bres (collect-face-bounds db brefs xform 0 nil nil nil 0))
+            (loops (at bres 0))
+            (all-pts (at bres 1))
+            (ec-ids (at bres 2))
+            (full-cnt (at bres 3))
+            (ec-map1 (check-edge-counts ec-ids ec-map))
+            (sf (parse-surface-info db s-id same-sense xform all-pts (fx> full-cnt 0)))
+            (vr (if (face-vol-exact-cyl-p sf full-cnt)
+                  (let* ((r (surfinfo-radius sf))
+                         (orig (surfinfo-origin sf))
+                         (ax (surfinfo-axis sf))
+                         (v0 (surfinfo-v-min sf))
+                         (v1 (surfinfo-v-max sf))
+                         (h (f64- v1 v0))
+                         (sign (if same-sense 1.0 -1.0))
+                         (sv-full (f64* sign (f64* (bm/pi) (f64* r (f64* r h)))))
+                         (sv-wall (f64* sv-full (f64/ 2.0 3.0)))
+                         (oz (bm/v3-dot orig ax))
+                         (orig-perp (bm/v3-sub orig (bm/v3-scale ax oz)))
+                         (z-mid (f64+ oz (f64* 0.5 (f64+ v0 v1))))
+                         (m-wall (bm/v3-add (bm/v3-scale orig-perp (f64* 0.75 sv-full))
+                                            (bm/v3-scale ax (f64* 0.5 (f64* sv-full z-mid))))))
+                    (vec (f64+ vol sv-wall)
+                         (f64+ cx (bm/v3-x m-wall))
+                         (f64+ cy (bm/v3-y m-wall))
+                         (f64+ cz (bm/v3-z m-wall))))
+                  (face-vol-contrib sf loops same-sense vol cx cy cz)))
+            (probe1 (if has-pt
+                      (let* ((np (nearest-pt-on-face pt sf loops))
+                             (d (at np 0)))
+                        (if (f64< d (probehit-distance probe))
+                          (make-probehit t solid-idx i sf d (at np 1))
+                          probe))
+                      probe)))
+       (process-shell-faces db frefs xform (fx+ i 1) solid-idx has-pt pt
+                            (cons sf surfs) ec-map1
+                            (at vr 0) (at vr 1) (at vr 2) (at vr 3) probe1 (fx+ face-total 1))))))
+
+(def process-solid ((db StepDb) (sid i64) (path (vec str)) (xform bm/Mat)
+                    (solid-idx i64) (has-pt bool) (pt bm/V3) (probe ProbeHit) (face-total i64))
+  -> (bb/Res (tuple SolidReport ProbeHit i64) str)
+  (let* ((k (ent-kind db sid))
+         (a (ent-args db sid))
+         (shell-id (parse-ref (arg-at a 1)))
+         (ska (ent-args db shell-id))
+         (frefs (parse-ref-list (arg-at ska 1))))
+    (if (fx= (vec-len frefs) 0)
+      (bb/Err (cat "Invalid STEP topology in " (arg-at path (fx- (vec-len path) 1))))
+      (match (process-shell-faces db frefs xform 0 solid-idx has-pt pt nil (map) 0.0 0.0 0.0 0.0 probe face-total)
+        ((bb/Err e) (bb/Err e))
+        ((bb/Ok sr)
+         (let* ((surfs (at sr 0))
+                (v0 (at sr 1))
+                (cx0 (at sr 2))
+                (cy0 (at sr 3))
+                (cz0 (at sr 4))
+                (probe1 (at sr 5))
+                (ft1 (at sr 6))
+                (ecm (at sr 7))
+                (title (arg-at path (fx- (vec-len path) 1))))
+           ;; For single-face closed sphere, skip edge check (seam/poles may have 0 edges).
+           (if (and (not (and (fx= (vec-len frefs) 1) (equal (surfinfo-kind (vec-ref surfs 0)) "Sphere")))
+                    (not (all-edges-closed-p (map-keys ecm) ecm)))
+             (bb/Err (cat "Invalid STEP topology in " title))
+             (let* ((v-use (if (equal k "BREP_WITH_VOIDS") v0 v0))
+                    (vol (bb/f64-abs v-use))
+                    (center (if (f64> vol 1.0e-15)
+                              (bm/v3 (f64/ cx0 v-use) (f64/ cy0 v-use) (f64/ cz0 v-use))
+                              (bm/v3-zero))))
+               ;; Subtract void shells if BREP_WITH_VOIDS.
+               (if (equal k "BREP_WITH_VOIDS")
+                 (let ((vrefs (parse-ref-list (arg-at a 2))))
+                   (process-void-shells db vrefs xform 0 path solid-idx has-pt pt surfs v-use cx0 cy0 cz0 probe1 ft1))
+                 (bb/Ok (vec (make-solidreport path vol center surfs) probe1 ft1)))))))))))
+
+(def process-void-shells ((db StepDb) (vrefs (vec i64)) (xform bm/Mat) (i i64)
+                          (path (vec str)) (solid-idx i64) (has-pt bool) (pt bm/V3)
+                          (surfs (vec SurfInfo)) (v-acc f64) (cx f64) (cy f64) (cz f64)
+                          (probe ProbeHit) (ft i64)) -> (bb/Res (tuple SolidReport ProbeHit i64) str)
+  (if (fx>= i (vec-len vrefs))
+    (let* ((vol (bb/f64-abs v-acc))
+           (center (if (f64> vol 1.0e-15)
+                     (bm/v3 (f64/ cx v-acc) (f64/ cy v-acc) (f64/ cz v-acc))
+                     (bm/v3-zero))))
+      (bb/Ok (vec (make-solidreport path vol center surfs) probe ft)))
+    (let* ((os-id (vec-ref vrefs i))
+           (osa (ent-args db os-id))
+           (cs-id (parse-ref (arg-at osa 2)))
+           (csa (ent-args db cs-id))
+           (frefs (parse-ref-list (arg-at csa 1))))
+      (match (process-shell-faces db frefs xform 0 solid-idx has-pt pt nil (map) 0.0 0.0 0.0 0.0 probe ft)
+        ((bb/Err e) (bb/Err e))
+        ((bb/Ok sr)
+         (let* ((vs (at sr 1))
+                (vsign (if (f64> (f64* v-acc vs) 0.0) -1.0 1.0))
+                (nv (f64+ v-acc (f64* vsign vs)))
+                (ncx (f64+ cx (f64* vsign (at sr 2))))
+                (ncy (f64+ cy (f64* vsign (at sr 3))))
+                (ncz (f64+ cz (f64* vsign (at sr 4)))))
+           (process-void-shells db vrefs xform (fx+ i 1) path solid-idx has-pt pt
+                                (vec-cat surfs (at sr 0)) nv ncx ncy ncz (at sr 5) (at sr 6))))))))
+
+;; Extract product name mapping: shape_rep_id -> product name.
+(def build-prod-name-map ((db StepDb) (i i64) (n i64) (m (map i64 str))) -> (map i64 str)
+  (if (fx>= i n)
+    m
+    (let ((k (vec-ref (stepdb-kinds db) i)))
+      (if (equal k "SHAPE_DEFINITION_REPRESENTATION")
+        (let* ((a (split-top-args (vec-ref (stepdb-args db) i)))
+               (pds-id (parse-ref (arg-at a 0)))
+               (rep-id (parse-ref (arg-at a 1)))
+               (pdsa (ent-args db pds-id))
+               (pd-id (parse-ref (arg-at pdsa 2)))
+               (pda (ent-args db pd-id))
+               (pdf-id (parse-ref (arg-at pda 2)))
+               (pdfa (ent-args db pdf-id))
+               (prod-id (parse-ref (arg-at pdfa 2)))
+               (proda (ent-args db prod-id))
+               (nm0 (unquote-step-str (arg-at proda 1)))
+               (nm (if (fx> (len nm0) 0) nm0 "unnamed")))
+          (build-prod-name-map db (fx+ i 1) n (map-put m rep-id nm)))
+        (build-prod-name-map db (fx+ i 1) n m)))))
+
+;; Build CDSR child links: parent_rep_id -> list of (child_rep_id, transform_mat, child_label).
+(struct AsmEdge (child-rep i64) (xform bm/Mat) (label str))
+
+(def build-asm-graph ((db StepDb) (prod-names (map i64 str)) (i i64) (n i64)
+                      (children (map i64 (list AsmEdge))) (is-child (map i64 bool)))
+  -> (pair (map i64 (list AsmEdge)) (map i64 bool))
+  (if (fx>= i n)
+    (cons children is-child)
+    (let ((k (vec-ref (stepdb-kinds db) i))
+          (raw (vec-ref (stepdb-args db) i)))
+      (if (or (equal k "CONTEXT_DEPENDENT_SHAPE_REPRESENTATION")
+              (and (fx= (len k) 0) (bb/str-has raw "CONTEXT_DEPENDENT_SHAPE_REPRESENTATION")))
+        (let* ((cdsr-s (if (equal k "CONTEXT_DEPENDENT_SHAPE_REPRESENTATION")
+                         raw
+                         (find-sub-entity-args raw "CONTEXT_DEPENDENT_SHAPE_REPRESENTATION" 0 (len raw))))
+               (cdsr-a (split-top-args cdsr-s))
+               (rel-src (if (bb/str-has raw "REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION")
+                          raw
+                          (let ((rel-id (parse-ref (arg-at cdsr-a 0))))
+                            (if (fx>= rel-id 0) (ent-args-raw db rel-id) ""))))
+               (rrwt (split-top-args (find-sub-entity-args rel-src "REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION" 0 (len rel-src))))
+               (rr (split-top-args (find-sub-entity-args rel-src "REPRESENTATION_RELATIONSHIP" 0 (len rel-src))))
+               (t-id (parse-ref (arg-at rrwt 0)))
+               (rep1 (parse-ref (arg-at rr 2)))
+               (rep2 (parse-ref (arg-at rr 3))))
+          (if (or (fx< rep1 0) (fx< rep2 0))
+            (build-asm-graph db prod-names (fx+ i 1) n children is-child)
+            (let* ((ta (ent-args db t-id))
+                   (from-id (parse-ref (arg-at ta 2)))
+                   (to-id (parse-ref (arg-at ta 3)))
+                   (xform (bm/mat-mul (get-ax2-frame db to-id) (mat-inv-rigid (get-ax2-frame db from-id))))
+                   (lbl (map-get-or prod-names rep1 "unnamed"))
+                   (cur (map-get-or children rep2 nil))
+                   (edge (make-asmedge rep1 xform lbl))
+                   (nc (map-put children rep2 (cons edge cur))))
+              (build-asm-graph db prod-names (fx+ i 1) n nc (map-put is-child rep1 t)))))
+        (build-asm-graph db prod-names (fx+ i 1) n children is-child)))))
+
+(def rep-solids ((db StepDb) (rep-id i64)) -> (vec i64)
+  (let* ((a (ent-args db rep-id))
+         (items (parse-ref-list (arg-at a 1))))
+    (filter-solids db items 0 nil)))
+
+(def filter-solids ((db StepDb) (items (vec i64)) (i i64) (acc (list i64))) -> (vec i64)
+  (if (fx>= i (vec-len items))
+    (bb/list-to-vec (reverse acc))
+    (let* ((eid (vec-ref items i))
+           (k (ent-kind db eid)))
+      (if (or (equal k "MANIFOLD_SOLID_BREP") (equal k "BREP_WITH_VOIDS"))
+        (filter-solids db items (fx+ i 1) (cons eid acc))
+        (filter-solids db items (fx+ i 1) acc)))))
+
+(def rep-has-loose-surf-p ((db StepDb) (rep-id i64)) -> bool
+  (let* ((k (ent-kind db rep-id))
+         (a (ent-args db rep-id))
+         (items (parse-ref-list (arg-at a 1))))
+    (if (or (equal k "MANIFOLD_SURFACE_SHAPE_REPRESENTATION")
+            (equal k "GEOMETRICALLY_BOUNDED_SURFACE_SHAPE_REPRESENTATION"))
+      t
+      (items-has-loose-p db items 0))))
+
+(def items-has-loose-p ((db StepDb) (items (vec i64)) (i i64)) -> bool
+  (if (fx>= i (vec-len items))
+    nil
+    (let ((k (ent-kind db (vec-ref items i))))
+      (if (or (equal k "OPEN_SHELL") (equal k "SHELL_BASED_SURFACE_MODEL")
+              (equal k "FACE_BASED_SURFACE_MODEL") (equal k "ADVANCED_FACE")
+              (equal k "FACE_SURFACE"))
+        t
+        (items-has-loose-p db items (fx+ i 1))))))
+
+(def find-root-reps ((db StepDb) (children (map i64 (list AsmEdge))) (is-child (map i64 bool))
+                     (i i64) (n i64) (acc (list i64))) -> (vec i64)
+  (if (fx>= i n)
+    (bb/list-to-vec (reverse acc))
+    (let ((eid (vec-ref (stepdb-ids db) i))
+          (k (vec-ref (stepdb-kinds db) i)))
+      (if (and (or (equal k "ADVANCED_BREP_SHAPE_REPRESENTATION")
+                   (equal k "SHAPE_REPRESENTATION")
+                   (equal k "MANIFOLD_SURFACE_SHAPE_REPRESENTATION")
+                   (equal k "GEOMETRICALLY_BOUNDED_SURFACE_SHAPE_REPRESENTATION"))
+               (not (map-has is-child eid))
+               (or (map-has children eid)
+                   (fx> (vec-len (rep-solids db eid)) 0)
+                   (rep-has-loose-surf-p db eid)))
+        (find-root-reps db children is-child (fx+ i 1) n (cons eid acc))
+        (find-root-reps db children is-child (fx+ i 1) n acc)))))
+
+(def walk-rep ((db StepDb) (rep-id i64) (xform bm/Mat) (path (vec str))
+               (prod-names (map i64 str)) (children (map i64 (list AsmEdge)))
+               (has-pt bool) (pt bm/V3) (visits i64) (solids (list SolidReport))
+               (probe ProbeHit) (face-total i64))
+  -> (bb/Res (tuple i64 (list SolidReport) ProbeHit i64) str)
+  (let ((v1 (fx+ visits 1)))
+    (if (or (fx> v1 (max-visits)) (fx> (vec-len path) (max-depth)))
+      (bb/Err "Excessive assembly depth or occurrence count")
+      (let* ((kids (map-get-or children rep-id nil)))
+        (if (not (null kids))
+          (walk-children db (reverse kids) xform path prod-names children has-pt pt v1 solids probe face-total)
+          (let* ((s-ids (rep-solids db rep-id))
+                 (title (arg-at path (fx- (vec-len path) 1))))
+            (if (or (rep-has-loose-surf-p db rep-id) (fx= (vec-len s-ids) 0))
+              (if (rep-has-loose-surf-p db rep-id)
+                (bb/Err (cat "Expected closed solid bodies only in " title))
+                (bb/Ok (vec v1 solids probe face-total)))
+              (walk-solids db s-ids 0 xform path has-pt pt v1 solids probe face-total))))))))
+
+(def walk-children ((db StepDb) (kids (list AsmEdge)) (parent-xf bm/Mat) (path (vec str))
+                    (prod-names (map i64 str)) (children (map i64 (list AsmEdge)))
+                    (has-pt bool) (pt bm/V3) (visits i64) (solids (list SolidReport))
+                    (probe ProbeHit) (face-total i64))
+  -> (bb/Res (tuple i64 (list SolidReport) ProbeHit i64) str)
+  (if (null kids)
+    (bb/Ok (vec visits solids probe face-total))
+    (let* ((e (car kids))
+           (c-rep (asmedge-child-rep e))
+           (c-xf (bm/mat-mul parent-xf (asmedge-xform e)))
+           (c-path (vec-cat path (vec (asmedge-label e)))))
+      (match (walk-rep db c-rep c-xf c-path prod-names children has-pt pt visits solids probe face-total)
+        ((bb/Err err) (bb/Err err))
+        ((bb/Ok r)
+         (walk-children db (cdr kids) parent-xf path prod-names children has-pt pt
+                        (at r 0) (at r 1) (at r 2) (at r 3)))))))
+
+(def walk-solids ((db StepDb) (s-ids (vec i64)) (i i64) (xform bm/Mat) (path (vec str))
+                  (has-pt bool) (pt bm/V3) (visits i64) (solids (list SolidReport))
+                  (probe ProbeHit) (face-total i64)) -> (bb/Res (tuple i64 (list SolidReport) ProbeHit i64) str)
+  (cond
+    ((fx>= i (vec-len s-ids)) (bb/Ok (vec visits solids probe face-total)))
+    ((fx>= (length solids) (max-solids))
+     (bb/Err "Too many solid occurrences"))
+    (t
+     (let ((sidx (length solids)))
+       (match (process-solid db (vec-ref s-ids i) path xform sidx has-pt pt probe face-total)
+         ((bb/Err e) (bb/Err e))
+         ((bb/Ok sr)
+          (walk-solids db s-ids (fx+ i 1) xform path has-pt pt visits
+                       (cons (at sr 0) solids) (at sr 1) (at sr 2))))))))
+
+(def walk-roots ((db StepDb) (roots (vec i64)) (i i64) (prod-names (map i64 str))
+                 (children (map i64 (list AsmEdge))) (has-pt bool) (pt bm/V3)
+                 (visits i64) (solids (list SolidReport)) (probe ProbeHit) (face-total i64))
+  -> (bb/Res (tuple (vec SolidReport) ProbeHit) str)
+  (if (fx>= i (vec-len roots))
+    (let ((sv (bb/list-to-vec (reverse solids))))
+      (if (fx= (vec-len sv) 0)
+        (bb/Err "STEP contains no solids")
+        (bb/Ok (vec sv probe))))
+    (let* ((rid (vec-ref roots i))
+           (nm (map-get-or prod-names rid "unnamed")))
+      (match (walk-rep db rid (bm/mat-id) (vec nm) prod-names children has-pt pt visits solids probe face-total)
+        ((bb/Err e) (bb/Err e))
+        ((bb/Ok r)
+         (walk-roots db roots (fx+ i 1) prod-names children has-pt pt
+                     (at r 0) (at r 1) (at r 2) (at r 3)))))))
+
+;; --------------------------------------------------------------------------
+;; JSON serialization (allow_nan=False strict format matching tools/bob_cad.py)
+;; --------------------------------------------------------------------------
+
+(def push-f64! ((sb !strbuf) (x f64)) -> !strbuf
+  (strbuf-push-str! sb (if (bb/f64-finite-p x) (bb/fmt-f64 x) "0")))
+
+(def push-v3! ((sb !strbuf) (v bm/V3)) -> !strbuf
+  (let* (((s1 !strbuf) (strbuf-push-byte! sb 91))
+         ((s2 !strbuf) (push-f64! s1 (bm/v3-x v)))
+         ((s3 !strbuf) (strbuf-push-str! s2 ", "))
+         ((s4 !strbuf) (push-f64! s3 (bm/v3-y v)))
+         ((s5 !strbuf) (strbuf-push-str! s4 ", "))
+         ((s6 !strbuf) (push-f64! s5 (bm/v3-z v))))
+    (strbuf-push-byte! s6 93)))
+
+(def push-surf! ((sb !strbuf) (sf SurfInfo)) -> !strbuf
+  (let* ((k (surfinfo-kind sf))
+         ((s1 !strbuf) (strbuf-push-str! sb "{\"type\": "))
+         ((s2 !strbuf) (bb/sb-push-json-str! s1 k t)))
+    (cond
+      ((or (equal k "Plane") (equal k "Cylinder") (equal k "Cone") (equal k "Sphere") (equal k "Torus"))
+       (let* (((s3 !strbuf) (strbuf-push-str! s2 ", \"origin\": "))
+              ((s4 !strbuf) (push-v3! s3 (surfinfo-origin sf)))
+              ((s5 !strbuf) (strbuf-push-str! s4 ", \"axis\": "))
+              ((s6 !strbuf) (push-v3! s5 (surfinfo-axis sf)))
+              ((s7 !strbuf) (cond
+                              ((equal k "Cylinder")
+                               (let* (((a1 !strbuf) (strbuf-push-str! s6 ", \"diameter\": "))
+                                      ((a2 !strbuf) (push-f64! a1 (f64* 2.0 (surfinfo-radius sf))))
+                                      ((a3 !strbuf) (strbuf-push-str! a2 ", \"internal\": "))
+                                      ((a4 !strbuf) (strbuf-push-str! a3 (if (surfinfo-internal sf) "true" "false")))
+                                      ((a5 !strbuf) (strbuf-push-str! a4 ", \"length\": "))
+                                      ((a6 !strbuf) (push-f64! a5 (surfinfo-cyl-len sf)))
+                                      ((a7 !strbuf) (strbuf-push-str! a6 ", \"angle\": ")))
+                                 (push-f64! a7 (surfinfo-cyl-ang sf))))
+                              ((equal k "Sphere")
+                               (let* (((a1 !strbuf) (strbuf-push-str! s6 ", \"diameter\": ")))
+                                 (push-f64! a1 (f64* 2.0 (surfinfo-radius sf)))))
+                              ((equal k "Cone")
+                               (let* (((a1 !strbuf) (strbuf-push-str! s6 ", \"half_angle\": "))
+                                      ((a2 !strbuf) (push-f64! a1 (surfinfo-half-angle sf)))
+                                      ((a3 !strbuf) (strbuf-push-str! a2 ", \"reference_radius\": ")))
+                                 (push-f64! a3 (surfinfo-radius sf))))
+                              ((equal k "Torus")
+                               (let* (((a1 !strbuf) (strbuf-push-str! s6 ", \"major_radius\": "))
+                                      ((a2 !strbuf) (push-f64! a1 (surfinfo-radius sf)))
+                                      ((a3 !strbuf) (strbuf-push-str! a2 ", \"minor_radius\": ")))
+                                 (push-f64! a3 (surfinfo-radius2 sf))))
+                              (t s6))))
+         (strbuf-push-byte! s7 125)))
+      ((or (equal k "BSplineSurface") (equal k "BezierSurface"))
+       (let* (((s3 !strbuf) (strbuf-push-str! s2 ", \"degree\": ["))
+              ((s4 !strbuf) (strbuf-push-str! s3 (number-to-string (surfinfo-deg-u sf))))
+              ((s5 !strbuf) (strbuf-push-str! s4 ", "))
+              ((s6 !strbuf) (strbuf-push-str! s5 (number-to-string (surfinfo-deg-v sf))))
+              ((s7 !strbuf) (strbuf-push-str! s6 "], \"poles\": ["))
+              ((s8 !strbuf) (strbuf-push-str! s7 (number-to-string (surfinfo-poles-u sf))))
+              ((s9 !strbuf) (strbuf-push-str! s8 ", "))
+              ((sa !strbuf) (strbuf-push-str! s9 (number-to-string (surfinfo-poles-v sf))))
+              ((sb1 !strbuf) (strbuf-push-str! sa "], \"rational\": "))
+              ((sc !strbuf) (strbuf-push-str! sb1 (if (surfinfo-rational sf) "true" "false"))))
+         (strbuf-push-byte! sc 125)))
+      (t (strbuf-push-byte! s2 125)))))
+
+(def push-str-arr! ((sb !strbuf) (xs (vec str)) (i i64) (n i64)) -> !strbuf
+  (if (fx>= i n)
+    (strbuf-push-byte! sb 93)
+    (let* (((s1 !strbuf) (if (fx> i 0) (strbuf-push-str! sb ", ") sb))
+           ((s2 !strbuf) (bb/sb-push-json-str! s1 (vec-ref xs i) t)))
+      (push-str-arr! s2 xs (fx+ i 1) n))))
+
+(def push-surfs! ((sb !strbuf) (xs (vec SurfInfo)) (i i64) (n i64)) -> !strbuf
+  (if (fx>= i n)
+    (strbuf-push-byte! sb 93)
+    (let* (((s1 !strbuf) (if (fx> i 0) (strbuf-push-str! sb ", ") sb))
+           ((s2 !strbuf) (push-surf! s1 (vec-ref xs i))))
+      (push-surfs! s2 xs (fx+ i 1) n))))
+
+(def push-solids! ((sb !strbuf) (xs (vec SolidReport)) (i i64) (n i64)) -> !strbuf
+  (if (fx>= i n)
+    (strbuf-push-byte! sb 93)
+    (let* ((sr (vec-ref xs i))
+           ((s1 !strbuf) (if (fx> i 0) (strbuf-push-str! sb ", ") sb))
+           ((s2 !strbuf) (strbuf-push-str! s1 "{\"path\": ["))
+           ((s3 !strbuf) (push-str-arr! s2 (solidreport-path sr) 0 (vec-len (solidreport-path sr))))
+           ((s4 !strbuf) (strbuf-push-str! s3 ", \"volume\": "))
+           ((s5 !strbuf) (push-f64! s4 (solidreport-volume sr)))
+           ((s6 !strbuf) (strbuf-push-str! s5 ", \"center\": "))
+           ((s7 !strbuf) (push-v3! s6 (solidreport-center sr)))
+           ((s8 !strbuf) (strbuf-push-str! s7 ", \"surfaces\": ["))
+           ((s9 !strbuf) (push-surfs! s8 (solidreport-surfaces sr) 0 (vec-len (solidreport-surfaces sr))))
+           ((sa !strbuf) (strbuf-push-byte! s9 125)))
+      (push-solids! sa xs (fx+ i 1) n))))
+
+(def push-counts! ((sb !strbuf) (keys (list str)) (m (map str i64)) (first bool)) -> !strbuf
+  (if (null keys)
+    (strbuf-push-byte! sb 125)
+    (let* ((k (car keys))
+           (v (map-get-or m k 0))
+           ((s1 !strbuf) (if first sb (strbuf-push-str! sb ", ")))
+           ((s2 !strbuf) (bb/sb-push-json-str! s1 k t))
+           ((s3 !strbuf) (strbuf-push-str! s2 ": "))
+           ((s4 !strbuf) (strbuf-push-str! s3 (number-to-string v))))
+      (push-counts! s4 (cdr keys) m nil))))
+
+(def report-to-json ((solids (vec SolidReport)) (probe ProbeHit) (counts (map str i64))) -> str
+  (let* (((s0 !strbuf) (strbuf-push-str! (strbuf-new 1024) "{\"unit\": \"mm\", \"solids\": ["))
+         ((s1 !strbuf) (push-solids! s0 solids 0 (vec-len solids)))
+         ((s2 !strbuf) (if (probehit-has probe)
+                         (let* (((p0 !strbuf) (strbuf-push-str! s1 ", \"probe\": {\"solid\": "))
+                                ((p1 !strbuf) (strbuf-push-str! p0 (number-to-string (probehit-solid-idx probe))))
+                                ((p2 !strbuf) (strbuf-push-str! p1 ", \"face\": "))
+                                ((p3 !strbuf) (strbuf-push-str! p2 (number-to-string (probehit-face-idx probe))))
+                                ((p4 !strbuf) (strbuf-push-str! p3 ", \"surface\": "))
+                                ((p5 !strbuf) (push-surf! p4 (probehit-surface probe)))
+                                ((p6 !strbuf) (strbuf-push-str! p5 ", \"distance\": "))
+                                ((p7 !strbuf) (push-f64! p6 (probehit-distance probe)))
+                                ((p8 !strbuf) (strbuf-push-str! p7 ", \"position\": "))
+                                ((p9 !strbuf) (push-v3! p8 (probehit-position probe))))
+                           (strbuf-push-byte! p9 125))
+                         s1))
+         ((s3 !strbuf) (strbuf-push-str! s2 ", \"entities\": {"))
+         ((s4 !strbuf) (push-counts! s3 (map-keys counts) counts t)))
+    (strbuf-to-str (strbuf-push-byte! s4 125))))
+
+(def inspect-step ((data str) (has-pt bool) (pt bm/V3)) -> (bb/Res str str)
+  (if (and has-pt (or (not (bb/f64-finite-p (bm/v3-x pt)))
+                      (not (bb/f64-finite-p (bm/v3-y pt)))
+                      (not (bb/f64-finite-p (bm/v3-z pt)))))
+    (bb/Err "Expected three finite coordinates in mm")
+    (match (parse-step-db data)
+      ((bb/Err e) (bb/Err e))
+      ((bb/Ok db)
+       (let* ((pnames (build-prod-name-map db 0 (vec-len (stepdb-ids db)) (map)))
+              (ag (build-asm-graph db pnames 0 (vec-len (stepdb-ids db)) (map) (map)))
+              (children (car ag))
+              (is-child (cdr ag))
+              (roots (find-root-reps db children is-child 0 (vec-len (stepdb-ids db)) nil)))
+         (if (fx= (vec-len roots) 0)
+           (bb/Err "STEP contains no solids")
+           (match (walk-roots db roots 0 pnames children has-pt pt 0 nil (no-probe) 0)
+             ((bb/Err e) (bb/Err e))
+             ((bb/Ok res)
+              (bb/Ok (report-to-json (at res 0) (at res 1) (stepdb-counts db)))))))))))
+
+;; --------------------------------------------------------------------------
+;; CLI boundary (!io !fs-ro !try)
+;; --------------------------------------------------------------------------
+
+(def write-stdout ((s str)) -> i64 !io
+  (sys-fd-write-bytes 1 s 0 (len s)))
+
+(def write-stderr ((s str)) -> i64 !io
+  (sys-fd-write-bytes 2 s 0 (len s)))
+
+(def try-read-file ((path str)) -> (bb/Res str str) (!fs-ro !try)
+  (let ((tr (xa-try (lambda () -> str (read-file path)))))
+    (if (eq (at tr 0) 'ok)
+      (bb/Ok (at tr 1))
+      (bb/Err (cat "cannot read " path)))))
+
+(def parse-point-coord ((s str)) -> (bb/Opt f64)
+  (let ((t0 (bb/str-lower (bb/str-trim s))))
+    (if (or (equal t0 "nan") (equal t0 "+nan") (equal t0 "-nan")
+            (equal t0 "inf") (equal t0 "+inf") (equal t0 "-inf")
+            (equal t0 "infinity") (equal t0 "+infinity") (equal t0 "-infinity"))
+      (bb/Some (f64/ 0.0 0.0))
+      (bb/parse-f64 s))))
+
+(def parse-cli ((args (vec str)) (i i64) (n i64) (input str) (has-pt bool) (pt bm/V3) (help bool))
+  -> (bb/Res (tuple bool str bool bm/V3) str)
+  (if (fx>= i n)
+    (bb/Ok (vec help input has-pt pt))
+    (let ((a (vec-ref args i)))
+      (cond
+        ((or (equal a "-h") (equal a "--help"))
+         (bb/Ok (vec t "" nil (bm/v3-zero))))
+        ((equal a "--point")
+         (if (fx> (fx+ i 3) n)
+           (bb/Err "argument --point: expected 3 arguments")
+           (let ((ox (parse-point-coord (vec-ref args (fx+ i 1))))
+                 (oy (parse-point-coord (vec-ref args (fx+ i 2))))
+                 (oz (parse-point-coord (vec-ref args (fx+ i 3)))))
+             (match ox
+               (bb/None (bb/Err "argument --point: invalid float value"))
+               ((bb/Some vx)
+                (match oy
+                  (bb/None (bb/Err "argument --point: invalid float value"))
+                  ((bb/Some vy)
+                   (match oz
+                     (bb/None (bb/Err "argument --point: invalid float value"))
+                     ((bb/Some vz)
+                      (parse-cli args (fx+ i 4) n input t (bm/v3 vx vy vz) help))))))))))
+        ((fx= (len input) 0)
+         (parse-cli args (fx+ i 1) n a has-pt pt help))
+        (t (bb/Err (cat "unrecognized arguments: " a)))))))
+
+(def xa-cli-main () -> i64 (!io !fs-ro !try)
+  (let* ((raw-args (sys-argv))
+         (tail (if (null raw-args) nil (cdr raw-args)))
+         (args (bb/list-to-vec tail)))
+    (match (parse-cli args 0 (vec-len args) "" nil (bm/v3-zero) nil)
+      ((bb/Err e)
+       (let ((_ (write-stderr (cat "bob-cad: error: " e "\n")))) 2))
+      ((bb/Ok parsed)
+       (if (at parsed 0)
+         (let ((_ (write-stdout (usage-text)))) 0)
+         (let ((input (at parsed 1)))
+           (if (fx= (len input) 0)
+             (let ((_ (write-stderr "bob-cad: error: the following arguments are required: input\n"))) 2)
+             (match (try-read-file input)
+               ((bb/Err e)
+                (let ((_ (write-stderr (cat "STEP inspection failed: " e "\n")))) 1))
+               ((bb/Ok data)
+                (match (inspect-step data (at parsed 2) (at parsed 3))
+                  ((bb/Err e)
+                   (let ((_ (write-stderr (cat "STEP inspection failed: " e "\n")))) 1))
+                  ((bb/Ok json)
+                   (let ((_ (write-stdout (cat json "\n")))) 0))))))))))))

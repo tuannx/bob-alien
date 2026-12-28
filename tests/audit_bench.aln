@@ -1,0 +1,921 @@
+;;; audit_bench.aln -- Isolated performance & memory audit harness: bob-alien vs bob-v1.3.
+;;; Pure native Alien port of tests/audit_bench.py (zero Python calls).
+
+(import bob_base :as bb)
+(import json :as json)
+(import sh :as sh)
+
+(type JV dyn)
+
+(def- (jv-cast a b) ((x a)) -> b
+  (let ((k__ 1)) (vec-ref (vec 0 x) k__)))
+
+(def- (jv-has a) ((m a) (k str)) -> bool
+  (and (mapp m) (map-has (jv-cast m) k)))
+
+(def- (jv-get a) ((m a) (k str)) -> JV
+  (map-get (jv-cast m) k))
+
+(def- (jv-keys a) ((m a)) -> (list str)
+  (if (mapp m) (map-keys (jv-cast m)) nil))
+
+(def- (jv-to-f64 a) ((v a) (dflt f64)) -> f64
+  (cond
+    ((f64p v) (jv-cast v))
+    ((fixnump v) (f64 (jv-cast v)))
+    (t dflt)))
+
+(def- (jv-to-i64 a) ((v a) (dflt i64)) -> i64
+  (if (fixnump v) (jv-cast v) dflt))
+
+(def- (jv-get-bool-eq a) ((m a) (k str) (want sym)) -> bool
+  (and (jv-has m k) (eq (jv-get m k) want)))
+
+(def- write-stdout ((s str)) -> i64 !io
+  (sys-fd-write-bytes 1 s 0 (len s)))
+
+(def- write-stderr ((s str)) -> i64 !io
+  (sys-fd-write-bytes 2 s 0 (len s)))
+
+(def- str-eq ((a str) (b str)) -> bool
+  (equal a b))
+
+(def- usage () -> str
+  "Usage: audit_bench --bob-alien PATH --bob-ref PATH [--save-baseline FILE] [--compare FILE] [--ref-repo PATH]\n")
+
+(def- parse-args ((args (list str)) (ba str) (br str) (sb str) (cp str)) -> (tuple bool str str str str str)
+  (if (null args)
+    (cond
+      ((fx= (len ba) 0) (vec nil "" "" "" "" "missing required --bob-alien"))
+      ((fx= (len br) 0) (vec nil "" "" "" "" "missing required --bob-ref"))
+      (t (vec t ba br sb cp "")))
+    (let ((arg (car args))
+          (rest (cdr args)))
+      (cond
+        ((or (str-eq arg "-h") (str-eq arg "--help"))
+         (vec nil "" "" "" "" "HELP"))
+        ((str-eq arg "--bob-alien")
+         (if (null rest)
+           (vec nil "" "" "" "" "missing value for --bob-alien")
+           (parse-args (cdr rest) (car rest) br sb cp)))
+        ((str-eq arg "--bob-ref")
+         (if (null rest)
+           (vec nil "" "" "" "" "missing value for --bob-ref")
+           (parse-args (cdr rest) ba (car rest) sb cp)))
+        ((str-eq arg "--save-baseline")
+         (if (null rest)
+           (vec nil "" "" "" "" "missing value for --save-baseline")
+           (parse-args (cdr rest) ba br (car rest) cp)))
+        ((str-eq arg "--compare")
+         (if (null rest)
+           (vec nil "" "" "" "" "missing value for --compare")
+           (parse-args (cdr rest) ba br sb (car rest))))
+        ((str-eq arg "--ref-repo")
+         (if (null rest)
+           (vec nil "" "" "" "" "missing value for --ref-repo")
+           (parse-args (cdr rest) ba br sb cp)))
+        (t (vec nil "" "" "" "" (cat "unknown argument: " arg)))))))
+
+;; --- Formatting & numeric helpers ---
+
+(def- fmt-commas-loop ((s str) (i i64) (n i64) (out !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str out)
+    (let* ((rem (fx- n i))
+           ((o1 !strbuf) (if (and (fx> i 0) (fx= (fxmod rem 3) 0))
+                           (strbuf-push-byte! out 44)
+                           out))
+           ((o2 !strbuf) (strbuf-push-byte! o1 (byte s i))))
+      (fmt-commas-loop s (fx+ i 1) n o2))))
+
+(def- fmt-commas ((v i64)) -> str
+  (if (fx< v 0)
+    (let* ((s (number-to-string (fx- 0 v)))
+           ((sb !strbuf) (strbuf-new (fx+ (len s) 8))))
+      (cat "-" (fmt-commas-loop s 0 (len s) sb)))
+    (let* ((s (number-to-string v))
+           ((sb !strbuf) (strbuf-new (fx+ (len s) 8))))
+      (fmt-commas-loop s 0 (len s) sb))))
+
+(def- fmt-f1 ((x f64)) -> str (bb/fmt-fixed x 1))
+(def- fmt-f2 ((x f64)) -> str (bb/fmt-fixed x 2))
+
+(def- fmt-ratio ((a f64) (b f64)) -> str
+  (if (f64= b 0.0) "inf" (cat (fmt-f2 (f64/ a b)) "x")))
+
+(def- fmt-num-json ((x f64)) -> str
+  (if (or (not (bb/f64-finite-p x))) "0.0" (bb/fmt-f64-json x)))
+
+(def- fmt-py-f64 ((x f64)) -> str
+  (bb/fmt-f64 x))
+
+(def- fmt-sci2 ((x f64)) -> str
+  (if (f64= x 0.0)
+    "0.00e+00"
+    (let* ((ax (bb/f64-abs x))
+           (neg (f64< x 0.0)))
+      (fmt-sci2-norm (if neg (f64- 0.0 ax) ax) ax 0))))
+
+(def- f64-le ((a f64) (b f64)) -> bool
+  (or (f64< a b) (f64= a b)))
+
+(def- f64-ge ((a f64) (b f64)) -> bool
+  (or (f64> a b) (f64= a b)))
+
+(def- fmt-sci2-norm ((signed f64) (ax f64) (exp i64)) -> str
+  (cond
+    ((f64-ge ax 10.0) (fmt-sci2-norm (f64/ signed 10.0) (f64/ ax 10.0) (fx+ exp 1)))
+    ((f64< ax 1.0) (fmt-sci2-norm (f64* signed 10.0) (f64* ax 10.0) (fx- exp 1)))
+    (t
+     (let* ((es
+              (cond
+                ((fx< exp 0)
+                 (let ((e (fx- 0 exp)))
+                   (if (fx< e 10) (cat "e-0" (number-to-string e)) (cat "e-" (number-to-string e)))))
+                ((fx< exp 10) (cat "e+0" (number-to-string exp)))
+                (t (cat "e+" (number-to-string exp))))))
+       (cat (bb/fmt-fixed signed 2) es)))))
+
+(def- pad-right ((s str) (w i64)) -> str
+  (let ((d (fx- w (len s))))
+    (if (fx<= d 0) s (pad-right (cat s " ") w))))
+
+(def- isclose ((a f64) (b f64) (rel f64) (abs-tol f64)) -> bool
+  (let ((d (bb/f64-abs (f64- a b)))
+        (m (bb/f64-max (bb/f64-abs a) (bb/f64-abs b))))
+    (or (f64-le d abs-tol) (f64-le d (f64* rel m)))))
+
+(def- insert-f64 ((xs (list f64)) (v f64)) -> (list f64)
+  (cond
+    ((null xs) (list v))
+    ((or (f64< v (car xs)) (f64= v (car xs))) (cons v xs))
+    (t (cons (car xs) (insert-f64 (cdr xs) v)))))
+
+(def- sort-f64 ((xs (list f64)) (acc (list f64))) -> (list f64)
+  (if (null xs) acc (sort-f64 (cdr xs) (insert-f64 acc (car xs)))))
+
+(def- list-len-f64 ((xs (list f64)) (n i64)) -> i64
+  (if (null xs) n (list-len-f64 (cdr xs) (fx+ n 1))))
+
+(def- nth-f64 ((xs (list f64)) (i i64)) -> f64
+  (cond ((null xs) 0.0) ((fx<= i 0) (car xs)) (t (nth-f64 (cdr xs) (fx- i 1)))))
+
+(def- median-f64 ((xs (list f64))) -> f64
+  (let* ((s (sort-f64 xs nil))
+         (n (list-len-f64 s 0)))
+    (cond
+      ((fx= n 0) 0.0)
+      ((fx= (fxmod n 2) 1) (nth-f64 s (fx/ n 2)))
+      (t (f64/ (f64+ (nth-f64 s (fx- (fx/ n 2) 1)) (nth-f64 s (fx/ n 2))) 2.0)))))
+
+(def- insert-i64 ((xs (list i64)) (v i64)) -> (list i64)
+  (cond
+    ((null xs) (list v))
+    ((fx<= v (car xs)) (cons v xs))
+    (t (cons (car xs) (insert-i64 (cdr xs) v)))))
+
+(def- sort-i64 ((xs (list i64)) (acc (list i64))) -> (list i64)
+  (if (null xs) acc (sort-i64 (cdr xs) (insert-i64 acc (car xs)))))
+
+(def- list-len-i64 ((xs (list i64)) (n i64)) -> i64
+  (if (null xs) n (list-len-i64 (cdr xs) (fx+ n 1))))
+
+(def- nth-i64 ((xs (list i64)) (i i64)) -> i64
+  (cond ((null xs) 0) ((fx<= i 0) (car xs)) (t (nth-i64 (cdr xs) (fx- i 1)))))
+
+(def- median-i64 ((xs (list i64))) -> i64
+  (let* ((s (sort-i64 xs nil))
+         (n (list-len-i64 s 0)))
+    (cond
+      ((fx= n 0) 0)
+      ((fx= (fxmod n 2) 1) (nth-i64 s (fx/ n 2)))
+      (t (fx/ (fx+ (nth-i64 s (fx- (fx/ n 2) 1)) (nth-i64 s (fx/ n 2))) 2)))))
+
+(def- max-i64 ((xs (list i64)) (cur i64)) -> i64
+  (if (null xs) cur (max-i64 (cdr xs) (if (fx> (car xs) cur) (car xs) cur))))
+
+;; --- File & hash helpers ---
+
+(def- write-text-file ((path str) (content str)) -> bool (!fs !try)
+  (let ((tr (xa-try (lambda () -> bool (bytes-write-file content path 420)))))
+    (and (eq (at tr 0) 'ok) (at tr 1))))
+
+(def- read-bytes-opt ((path str)) -> (bb/Opt str) (!fs-ro !try)
+  (let ((tr (xa-try (lambda () -> str (read-file path)))))
+    (if (eq (at tr 0) 'ok) (bb/Some (at tr 1)) (bb/None))))
+
+(def- sha256-hex-loop ((raw str) (i i64) (n i64) (out !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str out)
+    (let* ((b (byte raw i))
+           (hi (fxshr b 4))
+           (lo (fxand b 15))
+           ((o1 !strbuf) (strbuf-push-byte! out (if (fx< hi 10) (fx+ 48 hi) (fx+ 87 hi))))
+           ((o2 !strbuf) (strbuf-push-byte! o1 (if (fx< lo 10) (fx+ 48 lo) (fx+ 87 lo)))))
+      (sha256-hex-loop raw (fx+ i 1) n o2))))
+
+(def- sha256-file ((path str)) -> str (!fs-ro !try)
+  (match (read-bytes-opt path)
+    ((bb/Some raw)
+     (let ((h (sha256 raw)))
+       (if (fx= (len h) 64)
+         h
+         (let (((sb !strbuf) (strbuf-new 64)))
+           (sha256-hex-loop h 0 (len h) sb)))))
+    (bb/None "")))
+
+;; --- Metrics struct ---
+;; #(real-ms user-ms sys-ms peak-rss-kb minflt majflt swaps out-bytes det-mode phys-over-live)
+;; det-mode: -1 absent, 0 false, 1 true
+
+(struct Metrics
+  (real-ms f64)
+  (user-ms f64)
+  (sys-ms f64)
+  (peak-rss-kb i64)
+  (minflt i64)
+  (majflt i64)
+  (swaps i64)
+  (out-bytes i64)
+  (det-mode i64)
+  (phys-over-live f64))
+
+(struct CheckRes
+  (ok bool)
+  (detail str))
+
+(struct CaseEntry
+  (name str)
+  (ref-m Metrics)
+  (aln-m Metrics))
+
+(def- parse-time-stats ((txt str)) -> (tuple bool f64 f64 i64 i64 i64 i64)
+  (let ((toks (bb/vec-to-list (bb/str-split-ws (bb/str-trim txt)))))
+    (if (fx< (list-len-str toks 0) 6)
+      (vec nil 0.0 0.0 0 0 0 0)
+      (let* ((u-opt (bb/parse-f64 (nth-str toks 0)))
+             (s-opt (bb/parse-f64 (nth-str toks 1)))
+             (m-opt (bb/parse-i64 (nth-str toks 2)))
+             (r-opt (bb/parse-i64 (nth-str toks 3)))
+             (f-opt (bb/parse-i64 (nth-str toks 4)))
+             (w-opt (bb/parse-i64 (nth-str toks 5))))
+        (vec t
+             (f64* (bb/opt-unwrap-or u-opt 0.0) 1000.0)
+             (f64* (bb/opt-unwrap-or s-opt 0.0) 1000.0)
+             (bb/opt-unwrap-or m-opt 0)
+             (bb/opt-unwrap-or r-opt 0)
+             (bb/opt-unwrap-or f-opt 0)
+             (bb/opt-unwrap-or w-opt 0))))))
+
+(def- list-len-str ((xs (list str)) (n i64)) -> i64
+  (if (null xs) n (list-len-str (cdr xs) (fx+ n 1))))
+
+(def- nth-str ((xs (list str)) (i i64)) -> str
+  (cond ((null xs) "") ((fx<= i 0) (car xs)) (t (nth-str (cdr xs) (fx- i 1)))))
+
+(def- run-once-isolated ((time-bin (? str)) (argv (list (? str))))
+  -> (tuple bool f64 f64 f64 i64 i64 i64 i64) (!io !fs !fs-ro !exec !try)
+  (if (null time-bin)
+    (let* ((t0 (sys-time-ns))
+           (res (sh/exec-cmd argv ""))
+           (t1 (sys-time-ns))
+           (rc (at res 0))
+           (ms (f64/ (f64 (if (fx> t1 t0) (fx- t1 t0) 0)) 1000000.0)))
+      (vec (fx= rc 0) ms 0.0 0.0 0 0 0 0))
+    (let ((stat-file (sh/mktemp-file nil "p2c_diff_stat")))
+      (if (null stat-file)
+        (vec nil 0.0 0.0 0.0 0 0 0 0)
+        (let* ((cmd (cons time-bin
+                          (cons "-q"
+                                (cons "-f"
+                                      (cons "%U %S %M %R %F %W"
+                                            (cons "-o"
+                                                  (cons stat-file
+                                                        (cons "--" argv))))))))
+               (t0 (sys-time-ns))
+               (res (sh/exec-cmd cmd ""))
+               (t1 (sys-time-ns))
+               (rc (at res 0))
+               (ms (f64/ (f64 (if (fx> t1 t0) (fx- t1 t0) 0)) 1000000.0))
+               (raw-opt (read-bytes-opt stat-file))
+               (_rm (xa-try (lambda () -> bool (sys-unlink stat-file))))
+               (st (match raw-opt
+                     ((bb/Some txt) (parse-time-stats txt))
+                     (bb/None (vec nil 0.0 0.0 0 0 0 0)))))
+          (vec (fx= rc 0) ms (at st 1) (at st 2) (at st 3) (at st 4) (at st 5) (at st 6)))))))
+
+(def- run-iso-loop ((time-bin (? str)) (argv (list (? str))) (rem i64)
+                    (reals (list f64)) (users (list f64)) (syss (list f64))
+                    (rsss (list i64)) (minflts (list i64)) (majflts (list i64)) (swaps (list i64)))
+  -> (pair bool Metrics) (!io !fs !fs-ro !exec !try)
+  (if (fx<= rem 0)
+    (cons t (make-metrics
+              (median-f64 reals)
+              (median-f64 users)
+              (median-f64 syss)
+              (max-i64 rsss 0)
+              (median-i64 minflts)
+              (max-i64 majflts 0)
+              (max-i64 swaps 0)
+              0
+              -1
+              -1.0))
+    (let ((r (run-once-isolated time-bin argv)))
+      (if (not (at r 0))
+        (cons nil (make-metrics 0.0 0.0 0.0 0 0 0 0 0 -1 -1.0))
+        (run-iso-loop time-bin argv (fx- rem 1)
+                      (cons (at r 1) reals)
+                      (cons (at r 2) users)
+                      (cons (at r 3) syss)
+                      (cons (at r 4) rsss)
+                      (cons (at r 5) minflts)
+                      (cons (at r 6) majflts)
+                      (cons (at r 7) swaps))))))
+
+(def- run-isolated ((time-bin (? str)) (argv (list (? str))) (runs i64))
+  -> (pair bool Metrics) (!io !fs !fs-ro !exec !try)
+  (run-iso-loop time-bin argv runs nil nil nil nil nil nil nil))
+
+;; --- Scene generator ---
+
+(def- fmt-coord ((v f64)) -> str
+  (bb/fmt-fixed v 1))
+
+(def- multipart-chunk ((k i64)) -> str
+  (let* ((ks (number-to-string k))
+         (ox (f64* (f64 k) 14.0))
+         (oxs (fmt-coord ox))
+         (oxm3 (fmt-coord (f64- ox 3.0)))
+         (oxp3 (fmt-coord (f64+ ox 3.0)))
+         (oxm2 (fmt-coord (f64- ox 2.0)))
+         (oxp2 (fmt-coord (f64+ ox 2.0)))
+         (oxp35 (fmt-coord (f64+ ox 3.5))))
+    (cat
+      "base_" ks " = box(10, 8, 1) | move(" oxs ", 0, 0) | mat('steel')\n"
+      "p1_" ks " = cyl(0.6, 4, 32) | move(" oxm3 ", -2, 0) | on(base_" ks ") | mat('brass')\n"
+      "p2_" ks " = cyl(0.6, 4, 32) | move(" oxp3 ", -2, 0) | on(base_" ks ") | mat('brass')\n"
+      "p3_" ks " = cyl(0.6, 4, 32) | move(" oxm3 ", 2, 0) | on(base_" ks ") | mat('brass')\n"
+      "p4_" ks " = cyl(0.6, 4, 32) | move(" oxp3 ", 2, 0) | on(base_" ks ") | mat('brass')\n"
+      "top_" ks " = box(10, 8, 0.8) | move(" oxs ", 0, 0) | on(p1_" ks ") | mat('oak')\n"
+      "s1_" ks " = sphere(1.1, 32, rings=16) | move(" oxm2 ", 0, 0) | on(top_" ks ") | mat('glass')\n"
+      "s2_" ks " = icosphere(1.0, 2) | move(" oxp2 ", 0, 0) | on(top_" ks ") | mat('ceramic')\n"
+      "t1_" ks " = torus(1.2, 0.25, 32, rings=16) | move(" oxs ", 0, 0) | on(top_" ks ") | mat('copper')\n"
+      "c1_" ks " = cone(0.9, 0.2, 2.2, 32) | move(" oxs ", -2.5, 0) | on(top_" ks ") | mat('red')\n"
+      "th_" ks " = thread(0.4, 0.5, 0.2, 4.0, 24) | move(" oxs ", 2.5, 0) | on(top_" ks ") | mat('steel')\n"
+      "pi_" ks " = pipe(0.8, 0.55, 1.5, 32) | move(" oxp35 ", 0, 0) | on(top_" ks ") | mat('gold')\n")))
+
+(def- make-multipart-loop ((k i64) (mult i64) (acc str)) -> str
+  (if (fx>= k mult)
+    (cat acc
+         "light('point', at=(8, -8, 10), power=60)\n"
+         "camera(at=(14, -14, 10), target=(0, 0, 3), fov=45)\n")
+    (make-multipart-loop (fx+ k 1) mult (cat acc (multipart-chunk k)))))
+
+(def- make-multipart-scene ((mult i64)) -> str
+  (make-multipart-loop 0 mult ""))
+
+;; --- Inspect JSON comparison ---
+
+(def- compare-vec3 ((k str) (fk str) (rv JV) (gv JV) (max-abs f64) (max-rel f64) (i i64)) -> (tuple bool str f64 f64)
+  (cond
+    ((fx>= i 3) (vec t "" max-abs max-rel))
+    ((not (and (vecp rv) (vecp gv) (fx> (vec-len (jv-cast rv)) i) (fx> (vec-len (jv-cast gv)) i)))
+     (vec nil (cat k "." fk "[" (number-to-string i) "]: missing") max-abs max-rel))
+    (t
+     (let* ((a (jv-to-f64 (vec-ref (jv-cast rv) i) 0.0))
+            (b (jv-to-f64 (vec-ref (jv-cast gv) i) 0.0))
+            (d (bb/f64-abs (f64- a b)))
+            (rel (f64/ d (bb/f64-max (bb/f64-abs a) 1e-12)))
+            (ma (bb/f64-max max-abs d))
+            (mr (bb/f64-max max-rel rel)))
+       (if (not (isclose a b 1e-6 1e-6))
+         (vec nil (cat k "." fk "[" (number-to-string i) "]: ref=" (fmt-py-f64 a) " got=" (fmt-py-f64 b)) ma mr)
+         (compare-vec3 k fk rv gv ma mr (fx+ i 1)))))))
+
+(def- compare-int-fields ((k str) (r JV) (a JV) (fks (list str))) -> (pair bool str)
+  (if (null fks)
+    (cons t "")
+    (let* ((fk (car fks))
+           (rv (if (jv-has r fk) (jv-get r fk) (jv-cast 'json-null)))
+           (gv (if (jv-has a fk) (jv-get a fk) (jv-cast 'json-null))))
+      (if (not (equal rv gv))
+        (cons nil (cat k "." fk ": ref=" (json/stringify rv) " got=" (json/stringify gv)))
+        (compare-int-fields k r a (cdr fks))))))
+
+(def- compare-float-fields ((k str) (r JV) (a JV) (fks (list str)) (max-abs f64) (max-rel f64))
+  -> (tuple bool str f64 f64)
+  (if (null fks)
+    (vec t "" max-abs max-rel)
+    (let* ((fk (car fks))
+           (rv (jv-to-f64 (jv-get r fk) 0.0))
+           (gv (jv-to-f64 (jv-get a fk) 0.0))
+           (d (bb/f64-abs (f64- rv gv)))
+           (rel (f64/ d (bb/f64-max (bb/f64-abs rv) 1e-12)))
+           (ma (bb/f64-max max-abs d))
+           (mr (bb/f64-max max-rel rel)))
+      (if (not (isclose rv gv 1e-6 1e-6))
+        (vec nil (cat k "." fk ": ref=" (fmt-py-f64 rv) " got=" (fmt-py-f64 gv)) ma mr)
+        (compare-float-fields k r a (cdr fks) ma mr)))))
+
+(def- compare-part-keys ((keys (list str)) (rp JV) (ap JV) (max-abs f64) (max-rel f64))
+  -> (tuple bool str f64 f64)
+  (if (null keys)
+    (vec t "" max-abs max-rel)
+    (let* ((k (car keys))
+           (r (jv-get rp k))
+           (a (jv-get ap k))
+           (ic (compare-int-fields k r a (list "watertight" "verts" "tris" "components" "genus"))))
+      (if (not (car ic))
+        (vec nil (cdr ic) max-abs max-rel)
+        (let ((fc (compare-float-fields k r a (list "volume" "surface_area") max-abs max-rel)))
+          (if (not (at fc 0))
+            fc
+            (let ((b0 (compare-vec3 k "bbox_min" (jv-get r "bbox_min") (jv-get a "bbox_min") (at fc 2) (at fc 3) 0)))
+              (if (not (at b0 0))
+                b0
+                (let ((b1 (compare-vec3 k "bbox_max" (jv-get r "bbox_max") (jv-get a "bbox_max") (at b0 2) (at b0 3) 0)))
+                  (if (not (at b1 0))
+                    b1
+                    (compare-part-keys (cdr keys) rp ap (at b1 2) (at b1 3))))))))))))
+
+(def- str-in-list ((s str) (xs (list str))) -> bool
+  (cond ((null xs) nil) ((str-eq s (car xs)) t) (t (str-in-list s (cdr xs)))))
+
+(def- list-str-len ((xs (list str)) (n i64)) -> i64
+  (if (null xs) n (list-str-len (cdr xs) (fx+ n 1))))
+
+(def- str-lt-loop ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool
+  (cond
+    ((fx>= i na) (fx< na nb))
+    ((fx>= i nb) nil)
+    ((fx< (byte a i) (byte b i)) t)
+    ((fx> (byte a i) (byte b i)) nil)
+    (t (str-lt-loop a b (fx+ i 1) na nb))))
+
+(def- str-lt ((a str) (b str)) -> bool
+  (str-lt-loop a b 0 (len a) (len b)))
+
+(def- insert-str ((xs (list str)) (v str)) -> (list str)
+  (cond
+    ((null xs) (list v))
+    ((str-lt v (car xs)) (cons v xs))
+    (t (cons (car xs) (insert-str (cdr xs) v)))))
+
+(def- sort-strs ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs) acc (sort-strs (cdr xs) (insert-str acc (car xs)))))
+
+(def- same-keys-p ((ks1 (list str)) (ks2 (list str))) -> bool
+  (if (not (fx= (list-str-len ks1 0) (list-str-len ks2 0)))
+    nil
+    (every-in-p ks1 ks2)))
+
+(def- every-in-p ((ks (list str)) (target (list str))) -> bool
+  (if (null ks) t (and (str-in-list (car ks) target) (every-in-p (cdr ks) target))))
+
+(def- first-part-val ((parts JV)) -> JV
+  (let ((ks (jv-keys parts)))
+    (if (null ks) (jv-cast (make-map)) (jv-get parts (car ks)))))
+
+(def- compare-inspect ((ref-bin str) (ref-file str) (aln-file str) (is-glb bool)) -> CheckRes !exec
+  (let* ((rr (sh/exec-cmd (list ref-bin "inspect" "--json" ref-file) ""))
+         (aa (sh/exec-cmd (list ref-bin "inspect" "--json" aln-file) "")))
+    (if (or (not (fx= (at rr 0) 0)) (not (fx= (at aa 0) 0)))
+      (make-checkres nil (cat "inspect failed rc=(" (number-to-string (at rr 0)) "," (number-to-string (at aa 0)) ")"))
+      (let ((rpr (json/parse (at rr 1)))
+            (apr (json/parse (at aa 1))))
+        (if (or (not (car rpr)) (not (car apr)))
+          (make-checkres nil "inspect JSON parse failed")
+          (let* ((rj (cdr rpr))
+                 (aj (cdr apr))
+                 (rok (jv-get-bool-eq rj "ok" 'json-true))
+                 (aok (jv-get-bool-eq aj "ok" 'json-true)))
+            (if (or (not rok) (not aok))
+              (make-checkres nil (cat "inspect failed ok=(" (if rok "True" "False") "," (if aok "True" "False") ")"))
+              (let* ((rp0 (jv-get rj "parts"))
+                     (ap0 (jv-get aj "parts"))
+                     (rp (if is-glb rp0 (jv-cast (map-put (make-map) "mesh" (first-part-val rp0)))))
+                     (ap (if is-glb ap0 (jv-cast (map-put (make-map) "mesh" (first-part-val ap0)))))
+                     (rks (sort-strs (jv-keys rp) nil))
+                     (aks (jv-keys ap)))
+                (if (not (same-keys-p rks aks))
+                  (make-checkres nil (cat "part keys mismatch " (number-to-string (list-str-len rks 0))
+                                          " vs " (number-to-string (list-str-len aks 0))))
+                  (let ((cr (compare-part-keys rks rp ap 0.0 0.0)))
+                    (if (at cr 0)
+                      (make-checkres t (cat "max_abs=" (fmt-sci2 (at cr 2)) " max_rel=" (fmt-sci2 (at cr 3))))
+                      (make-checkres nil (at cr 1)))))))))))))
+
+;; --- Benchmark collection ---
+
+(def- mode-ext ((mode str)) -> str
+  (cond
+    ((str-eq mode "eval+stl") "stl")
+    ((str-eq mode "eval+obj") "obj")
+    ((str-eq mode "eval+glb") "glb")
+    (t "")))
+
+(def- measure-one-side ((time-bin (? str)) (exe str) (pipe-p str) (td str)
+                        (label str) (cname str) (mode str) (is-mp bool) (runs i64)) -> (pair bool Metrics) (!io !fs !fs-ro !exec !try)
+  (let* ((ext (mode-ext mode))
+         (out-p (if (fx= (len ext) 0) "" (sh/path-join td (cat label "_" cname "." ext))))
+         (cmd
+           (cond
+             ((fx= (len ext) 0) (list exe "eval" "--json" pipe-p))
+             (is-mp (list exe "eval" "--scene" "-o" out-p "-q" pipe-p))
+             (t (list exe "eval" "-o" out-p "-q" pipe-p))))
+         (mr (run-isolated time-bin cmd runs)))
+    (if (not (car mr))
+      mr
+      (let* ((m0 (cdr mr))
+             (ob (if (fx= (len out-p) 0) 0 (sh/file-size out-p))))
+        (if (or (fx= (len out-p) 0) (not is-mp))
+          (cons t (make-metrics (metrics-real-ms m0) (metrics-user-ms m0) (metrics-sys-ms m0)
+                                (metrics-peak-rss-kb m0) (metrics-minflt m0) (metrics-majflt m0)
+                                (metrics-swaps m0) ob -1 -1.0))
+          (let* ((out-p2 (sh/path-join td (cat "det_" label "_" cname "." ext)))
+                 (cmd2 (list exe "eval" "--scene" "-o" out-p2 "-q" pipe-p))
+                 (r2 (sh/exec-cmd cmd2 "")))
+            (if (not (fx= (at r2 0) 0))
+              (cons nil m0)
+              (let ((det (if (str-eq (sha256-file out-p) (sha256-file out-p2)) 1 0)))
+                (cons t (make-metrics (metrics-real-ms m0) (metrics-user-ms m0) (metrics-sys-ms m0)
+                                      (metrics-peak-rss-kb m0) (metrics-minflt m0) (metrics-majflt m0)
+                                      (metrics-swaps m0) ob det -1.0))))))))))
+
+(def- run-mp-cases ((time-bin (? str)) (alien str) (ref str) (td str)
+                    (modes (list str)) (mults (list i64)) (all-mults (list i64))
+                    (cases-acc (list CaseEntry)) (checks-acc (list (pair str CheckRes))))
+  -> (tuple bool (list CaseEntry) (list (pair str CheckRes))) (!io !fs !fs-ro !exec !try)
+  (cond
+    ((null modes) (vec t (reverse cases-acc) (reverse checks-acc)))
+    ((null mults) (run-mp-cases time-bin alien ref td (cdr modes) all-mults all-mults cases-acc checks-acc))
+    (t
+     (let* ((mode (car modes))
+            (mult (car mults))
+            (cname (cat "mp_" (number-to-string mult) "x_" mode))
+            (pipe-p (sh/path-join td (cat "mp_" (number-to-string mult) "x.pipe")))
+            (runs-a (if (and (fx= mult 8) (str-eq mode "eval+glb")) 3 5))
+            (rm (measure-one-side time-bin ref pipe-p td "bob-v1.3" cname mode t 5))
+            (am (if (car rm)
+                  (measure-one-side time-bin alien pipe-p td "bob-alien" cname mode t runs-a)
+                  rm)))
+       (if (not (and (car rm) (car am)))
+         (vec nil cases-acc checks-acc)
+         (let* ((ce (make-caseentry cname (cdr rm) (cdr am)))
+                (ext (mode-ext mode))
+                (cks (if (fx= (len ext) 0)
+                       checks-acc
+                       (let ((cr (compare-inspect ref
+                                                  (sh/path-join td (cat "bob-v1.3_" cname "." ext))
+                                                  (sh/path-join td (cat "bob-alien_" cname "." ext))
+                                                  (str-eq ext "glb"))))
+                         (cons (cons cname cr) checks-acc)))))
+           (run-mp-cases time-bin alien ref td modes (cdr mults) all-mults
+                         (cons ce cases-acc) cks)))))))
+
+(def- run-sm-cases ((time-bin (? str)) (alien str) (ref str) (td str)
+                    (modes (list str)) (tags (list str)) (all-tags (list str))
+                    (cases-acc (list CaseEntry)) (checks-acc (list (pair str CheckRes))))
+  -> (tuple bool (list CaseEntry) (list (pair str CheckRes))) (!io !fs !fs-ro !exec !try)
+  (cond
+    ((null modes) (vec t (reverse cases-acc) (reverse checks-acc)))
+    ((null tags) (run-sm-cases time-bin alien ref td (cdr modes) all-tags all-tags cases-acc checks-acc))
+    (t
+     (let* ((mode (car modes))
+            (tag (car tags))
+            (cname (cat "sm_" tag "_" mode))
+            (pipe-p (sh/path-join td (cat "sm_" tag ".pipe")))
+            (runs-a (if (and (str-eq tag "8x") (str-eq mode "eval+glb")) 2 3))
+            (rm (measure-one-side time-bin ref pipe-p td "bob-v1.3" cname mode nil 3))
+            (am (if (car rm)
+                  (measure-one-side time-bin alien pipe-p td "bob-alien" cname mode nil runs-a)
+                  rm)))
+       (if (not (and (car rm) (car am)))
+         (vec nil cases-acc checks-acc)
+         (let* ((ce (make-caseentry cname (cdr rm) (cdr am)))
+                (ext (mode-ext mode))
+                (cks (if (fx= (len ext) 0)
+                       checks-acc
+                       (let ((cr (compare-inspect ref
+                                                  (sh/path-join td (cat "bob-v1.3_" cname "." ext))
+                                                  (sh/path-join td (cat "bob-alien_" cname "." ext))
+                                                  (str-eq ext "glb"))))
+                         (cons (cons cname cr) checks-acc)))))
+           (run-sm-cases time-bin alien ref td modes (cdr tags) all-tags
+                         (cons ce cases-acc) cks)))))))
+
+;; --- JSON serialization ---
+
+(def- metrics-json ((m Metrics) (ind str)) -> str
+  (let* ((det-line (if (fx< (metrics-det-mode m) 0)
+                     ""
+                     (cat ",\n" ind "  \"deterministic\": " (if (fx= (metrics-det-mode m) 1) "true" "false"))))
+         (pol-line (if (f64< (metrics-phys-over-live m) 0.0)
+                     ""
+                     (cat ",\n" ind "  \"phys_over_live\": " (fmt-num-json (metrics-phys-over-live m))))))
+    (cat "{\n"
+         ind "  \"real_ms\": " (fmt-num-json (metrics-real-ms m)) ",\n"
+         ind "  \"user_ms\": " (fmt-num-json (metrics-user-ms m)) ",\n"
+         ind "  \"sys_ms\": " (fmt-num-json (metrics-sys-ms m)) ",\n"
+         ind "  \"peak_rss_kb\": " (number-to-string (metrics-peak-rss-kb m)) ",\n"
+         ind "  \"minflt\": " (number-to-string (metrics-minflt m)) ",\n"
+         ind "  \"majflt\": " (number-to-string (metrics-majflt m)) ",\n"
+         ind "  \"swaps\": " (number-to-string (metrics-swaps m)) ",\n"
+         ind "  \"out_bytes\": " (number-to-string (metrics-out-bytes m))
+         det-line
+         pol-line
+         "\n" ind "}")))
+
+(def- cases-json ((xs (list CaseEntry)) (first bool)) -> str
+  (if (null xs)
+    ""
+    (let ((ce (car xs)))
+      (cat (if first "" ",\n")
+           "    " (bb/json-quote (caseentry-name ce) t) ": {\n"
+           "      \"bob-v1.3\": " (metrics-json (caseentry-ref-m ce) "      ") ",\n"
+           "      \"bob-alien\": " (metrics-json (caseentry-aln-m ce) "      ") "\n"
+           "    }"
+           (cases-json (cdr xs) nil)))))
+
+(def- checks-json ((xs (list (pair str CheckRes))) (first bool)) -> str
+  (if (null xs)
+    ""
+    (let ((k (car (car xs)))
+          (cr (cdr (car xs))))
+      (cat (if first "" ",\n")
+           "    " (bb/json-quote k t) ": {\n"
+           "      \"ok\": " (if (checkres-ok cr) "true" "false") ",\n"
+           "      \"detail\": " (bb/json-quote (checkres-detail cr) t) "\n"
+           "    }"
+           (checks-json (cdr xs) nil)))))
+
+(def- result-json ((b-ref i64) (b-aln i64) (cs-ref Metrics) (cs-aln Metrics)
+                   (cases (list CaseEntry)) (checks (list (pair str CheckRes)))) -> str
+  (cat "{\n"
+       "  \"binary_bytes\": {\n"
+       "    \"bob-v1.3\": " (number-to-string b-ref) ",\n"
+       "    \"bob-alien\": " (number-to-string b-aln) "\n"
+       "  },\n"
+       "  \"cold_start\": {\n"
+       "    \"bob-v1.3\": " (metrics-json cs-ref "    ") ",\n"
+       "    \"bob-alien\": " (metrics-json cs-aln "    ") "\n"
+       "  },\n"
+       "  \"cases\": {\n"
+       (cases-json cases t) "\n"
+       "  },\n"
+       "  \"checks\": {\n"
+       (checks-json checks t) "\n"
+       "  }\n"
+       "}\n"))
+
+;; --- Summary printing ---
+
+(def- find-case ((cases (list CaseEntry)) (name str)) -> (bb/Opt CaseEntry)
+  (cond
+    ((null cases) (bb/None))
+    ((str-eq (caseentry-name (car cases)) name) (bb/Some (car cases)))
+    (t (find-case (cdr cases) name))))
+
+(def- print-rows ((cases (list CaseEntry)) (has-base bool) (base-cases JV)) -> i64 !io
+  (if (null cases)
+    0
+    (let* ((ce (car cases))
+           (cname (caseentry-name ce))
+           (rm (caseentry-ref-m ce))
+           (am (caseentry-aln-m ce))
+           (r-ms (metrics-real-ms rm))
+           (a-ms (metrics-real-ms am))
+           (_ (if (and has-base (jv-has base-cases cname))
+                (let* ((bm (jv-get (jv-get base-cases cname) "bob-alien"))
+                       (b-ms (jv-to-f64 (jv-get bm "real_ms") 0.0))
+                       (b-rss (jv-to-i64 (jv-get bm "peak_rss_kb") 0))
+                       (sp (f64/ b-ms (bb/f64-max a-ms 1e-6)))
+                       (ar (f64/ a-ms (bb/f64-max r-ms 1e-6))))
+                  (write-stdout
+                    (cat "| " cname " | " (fmt-f2 r-ms) " | " (fmt-f2 b-ms) " | " (fmt-f2 a-ms)
+                         " | **" (fmt-f2 sp) "x** | " (fmt-f2 ar) "x | "
+                         (fmt-commas b-rss) " | " (fmt-commas (metrics-peak-rss-kb am)) " | "
+                         (fmt-commas (metrics-peak-rss-kb rm)) " | "
+                         (fmt-commas (metrics-out-bytes am)) " | "
+                         (number-to-string (metrics-swaps am)) " | "
+                         (number-to-string (metrics-majflt am)) " |\n")))
+                (let ((ar (f64/ a-ms (bb/f64-max r-ms 1e-6))))
+                  (write-stdout
+                    (cat "| " cname " | " (fmt-f2 r-ms) " | " (fmt-f2 a-ms) " | " (fmt-f2 ar) "x | "
+                         (fmt-commas (metrics-peak-rss-kb am)) " | "
+                         (fmt-commas (metrics-peak-rss-kb rm)) " | "
+                         (fmt-commas (metrics-out-bytes am)) " | "
+                         (number-to-string (metrics-swaps am)) " | "
+                         (number-to-string (metrics-majflt am)) " |\n"))))))
+      (print-rows (cdr cases) has-base base-cases))))
+
+(def- print-scaling-one ((cases (list CaseEntry)) (label str) (k1 str) (k4 str) (k8 str)
+                         (has-base bool) (base-cases JV)) -> i64 !io
+  (match (find-case cases k1)
+    ((bb/Some c1)
+     (match (find-case cases k4)
+       ((bb/Some c4)
+        (match (find-case cases k8)
+          ((bb/Some c8)
+           (let* ((t1 (bb/f64-max (metrics-real-ms (caseentry-aln-m c1)) 1e-6))
+                  (t4 (metrics-real-ms (caseentry-aln-m c4)))
+                  (t8 (metrics-real-ms (caseentry-aln-m c8)))
+                  (line0 (cat "  " (pad-right label 18) ": after=" (fmt-f2 t1)
+                              " -> " (fmt-f2 t4) " (" (fmt-f2 (f64/ t4 t1)) "x)"
+                              " -> " (fmt-f2 t8) " (" (fmt-f2 (f64/ t8 t1)) "x)"))
+                  (line1 (if (and has-base (jv-has base-cases k1) (jv-has base-cases k4) (jv-has base-cases k8))
+                           (let* ((bt1 (bb/f64-max (jv-to-f64 (jv-get (jv-get (jv-get base-cases k1) "bob-alien") "real_ms") 0.0) 1e-6))
+                                  (bt4 (jv-to-f64 (jv-get (jv-get (jv-get base-cases k4) "bob-alien") "real_ms") 0.0))
+                                  (bt8 (jv-to-f64 (jv-get (jv-get (jv-get base-cases k8) "bob-alien") "real_ms") 0.0)))
+                             (cat line0 " | before=" (fmt-f2 bt1)
+                                  " -> " (fmt-f2 bt4) " (" (fmt-f2 (f64/ bt4 bt1)) "x)"
+                                  " -> " (fmt-f2 bt8) " (" (fmt-f2 (f64/ bt8 bt1)) "x)"))
+                           line0)))
+             (write-stdout (cat line1 "\n"))))
+          (bb/None 0)))
+       (bb/None 0)))
+    (bb/None 0)))
+
+(def- count-checks ((cks (list (pair str CheckRes))) (ok-n i64) (tot i64)) -> (pair i64 i64)
+  (if (null cks)
+    (cons ok-n tot)
+    (count-checks (cdr cks) (fx+ ok-n (if (checkres-ok (cdr (car cks))) 1 0)) (fx+ tot 1))))
+
+(def- print-failed-checks ((cks (list (pair str CheckRes)))) -> i64 !io
+  (if (null cks)
+    0
+    (let* ((k (car (car cks)))
+           (cr (cdr (car cks)))
+           (_ (if (not (checkres-ok cr))
+                (write-stdout (cat "  [FAIL] " k ": " (checkres-detail cr) "\n"))
+                0)))
+      (print-failed-checks (cdr cks)))))
+
+(def- collect-det-bad ((cases (list CaseEntry)) (acc (list str))) -> (list str)
+  (if (null cases)
+    (reverse acc)
+    (let ((ce (car cases)))
+      (collect-det-bad (cdr cases)
+                       (if (fx= (metrics-det-mode (caseentry-aln-m ce)) 0)
+                         (cons (caseentry-name ce) acc)
+                         acc)))))
+
+(def- collect-sw-bad ((cases (list CaseEntry)) (acc (list str))) -> (list str)
+  (if (null cases)
+    (reverse acc)
+    (let* ((ce (car cases))
+           (am (caseentry-aln-m ce)))
+      (collect-sw-bad (cdr cases)
+                      (if (or (not (fx= (metrics-swaps am) 0)) (not (fx= (metrics-majflt am) 0)))
+                        (cons (caseentry-name ce) acc)
+                        acc)))))
+
+(def- fmt-str-list ((xs (list str)) (first bool)) -> str
+  (if (null xs)
+    ""
+    (cat (if first "" ", ") "'" (car xs) "'" (fmt-str-list (cdr xs) nil))))
+
+(def- print-summary ((b-ref i64) (b-aln i64) (cs-ref Metrics) (cs-aln Metrics)
+                     (cases (list CaseEntry)) (checks (list (pair str CheckRes)))
+                     (has-base bool) (base-doc JV)) -> bool !io
+  (let* ((_1 (write-stdout (cat "Binary: bob-v1.3=" (fmt-commas b-ref) "B | bob-alien=" (fmt-commas b-aln)
+                                "B (" (fmt-ratio (f64 b-aln) (f64 b-ref)) ")\n")))
+         (_2 (write-stdout (cat "Cold start: bob-v1.3=" (fmt-f2 (metrics-real-ms cs-ref))
+                                "ms | bob-alien=" (fmt-f2 (metrics-real-ms cs-aln))
+                                "ms (" (fmt-ratio (metrics-real-ms cs-aln) (metrics-real-ms cs-ref)) ")\n")))
+         (_3 (if has-base
+               (let* ((b-old (jv-to-i64 (jv-get (jv-get base-doc "binary_bytes") "bob-alien") b-aln))
+                      (pct (f64* (f64/ (f64 (fx- b-aln b-old)) (bb/f64-max (f64 b-old) 1.0)) 100.0)))
+                 (write-stdout (cat "  Binary vs baseline: " (fmt-commas b-old) "B -> " (fmt-commas b-aln)
+                                    "B (" (if (f64-ge pct 0.0) "+" "") (fmt-f1 pct) "%)\n")))
+               0))
+         (base-cases (if (and has-base (jv-has base-doc "cases")) (jv-get base-doc "cases") (jv-cast (make-map))))
+         (_4 (if has-base
+               (let ((_h1 (write-stdout "\n| Case | Ref (ms) | Before (ms) | After (ms) | Speedup | After/Ref | Before RSS | After RSS | Ref RSS | Out B | Swaps | MajFlt |\n")))
+                 (write-stdout "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n"))
+               (let ((_h1 (write-stdout "\n| Case | Ref (ms) | Alien (ms) | Alien/Ref | Alien RSS (KB) | Ref RSS (KB) | Out B | Swaps | MajFlt |\n")))
+                 (write-stdout "|---|---:|---:|---:|---:|---:|---:|---:|---:|\n"))))
+         (_5 (print-rows cases has-base base-cases))
+         (_6 (write-stdout "\nScaling ratios (1x -> 4x -> 8x):\n"))
+         (_s1 (print-scaling-one cases "mp_N_eval-only" "mp_1x_eval-only" "mp_4x_eval-only" "mp_8x_eval-only" has-base base-cases))
+         (_s2 (print-scaling-one cases "mp_N_eval+stl" "mp_1x_eval+stl" "mp_4x_eval+stl" "mp_8x_eval+stl" has-base base-cases))
+         (_s3 (print-scaling-one cases "mp_N_eval+obj" "mp_1x_eval+obj" "mp_4x_eval+obj" "mp_8x_eval+obj" has-base base-cases))
+         (_s4 (print-scaling-one cases "mp_N_eval+glb" "mp_1x_eval+glb" "mp_4x_eval+glb" "mp_8x_eval+glb" has-base base-cases))
+         (_s5 (print-scaling-one cases "sm_N_eval-only" "sm_1x_eval-only" "sm_4x_eval-only" "sm_8x_eval-only" has-base base-cases))
+         (_s6 (print-scaling-one cases "sm_N_eval+stl" "sm_1x_eval+stl" "sm_4x_eval+stl" "sm_8x_eval+stl" has-base base-cases))
+         (_s7 (print-scaling-one cases "sm_N_eval+glb" "sm_1x_eval+glb" "sm_4x_eval+glb" "sm_8x_eval+glb" has-base base-cases))
+         (cnt (count-checks checks 0 0))
+         (ok-n (car cnt))
+         (tot (cdr cnt))
+         (_7 (write-stdout (cat "\nFidelity checks: " (number-to-string ok-n) "/" (number-to-string tot) " passed\n")))
+         (_8 (print-failed-checks checks))
+         (det-bad (collect-det-bad cases nil))
+         (sw-bad (collect-sw-bad cases nil))
+         (_9 (write-stdout (cat "Determinism failures: " (number-to-string (list-str-len det-bad 0))
+                                " [" (fmt-str-list det-bad t) "]\n")))
+         (_10 (write-stdout (cat "Swaps/majflt non-zero: " (number-to-string (list-str-len sw-bad 0))
+                                 " [" (fmt-str-list sw-bad t) "]\n")))
+         (_11 (match (find-case cases "mp_16x_eval+glb")
+                ((bb/Some c16)
+                 (let ((m16 (caseentry-aln-m c16))
+                       (r16 (caseentry-ref-m c16)))
+                   (write-stdout
+                     (cat "Phys/LiveData (16x GLB, live=out_bytes): alien="
+                          (fmt-f2 (metrics-phys-over-live m16)) "x (rss="
+                          (fmt-commas (metrics-peak-rss-kb m16)) "KB, out="
+                          (fmt-commas (metrics-out-bytes m16)) "B) | ref="
+                          (fmt-f2 (metrics-phys-over-live r16)) "x (rss="
+                          (fmt-commas (metrics-peak-rss-kb r16)) "KB, out="
+                          (fmt-commas (metrics-out-bytes r16)) "B)\n"))))
+                (bb/None 0))))
+    (and (fx= ok-n tot) (null det-bad) (null sw-bad))))
+
+(def- run-audit ((alien str) (ref str) (save-path str) (cmp-path str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((b-ref (sh/file-size ref))
+         (b-aln (sh/file-size alien))
+         (time-bin (sh/find-gnu-time))
+         (_note (if (null time-bin)
+                  (write-stderr "note: /usr/bin/time not installed; rusage fields (RSS/user/sys/faults/swaps) reported as 0\n")
+                  0))
+         (cs-ref (run-isolated time-bin (list ref "version") 10))
+         (cs-aln (run-isolated time-bin (list alien "version") 10))
+         (td (sh/mktemp-dir "p2c_diff_ab_")))
+    (cond
+      ((null td) (let ((_ (write-stderr "audit_bench: failed to create temp dir\n"))) 1))
+      ((not (and (car cs-ref) (car cs-aln)))
+       (let ((_rm (sh/rm-rf td)) (_ (write-stderr "audit_bench: cold start failed\n"))) 1))
+      (t
+       (let* ((w1 (write-text-file (sh/path-join td "mp_1x.pipe") (make-multipart-scene 1)))
+              (w2 (write-text-file (sh/path-join td "mp_4x.pipe") (make-multipart-scene 4)))
+              (w3 (write-text-file (sh/path-join td "mp_8x.pipe") (make-multipart-scene 8)))
+              (w4 (write-text-file (sh/path-join td "mp_16x.pipe") (make-multipart-scene 16)))
+              (w5 (write-text-file (sh/path-join td "sm_1x.pipe") "t = torus(2, 0.5, 64, rings=16)\n"))
+              (w6 (write-text-file (sh/path-join td "sm_4x.pipe") "t = torus(2, 0.5, 128, rings=32)\n"))
+              (w7 (write-text-file (sh/path-join td "sm_8x.pipe") "t = torus(2, 0.5, 256, rings=32)\n")))
+         (if (not (and w1 w2 w3 w4 w5 w6 w7))
+           (let ((_rm (sh/rm-rf td)) (_ (write-stderr "audit_bench: failed to write fixtures\n"))) 1)
+           (let* ((mp-modes (list "eval-only" "eval+stl" "eval+obj" "eval+glb"))
+                  (mp-mults (list 1 4 8))
+                  (mp-res (run-mp-cases time-bin alien ref td mp-modes mp-mults mp-mults nil nil))
+                  (sm-modes (list "eval-only" "eval+stl" "eval+glb"))
+                  (sm-tags (list "1x" "4x" "8x"))
+                  (sm-res (if (at mp-res 0)
+                            (run-sm-cases time-bin alien ref td sm-modes sm-tags sm-tags nil nil)
+                            (vec nil nil nil)))
+                  (mp16-p (sh/path-join td "mp_16x.pipe"))
+                  (r16-out (sh/path-join td "bob-v1.3_mp16.glb"))
+                  (a16-out (sh/path-join td "bob-alien_mp16.glb"))
+                  (r16 (if (at sm-res 0)
+                         (run-isolated time-bin (list ref "eval" "--scene" "-o" r16-out "-q" mp16-p) 1)
+                         (cons nil (make-metrics 0.0 0.0 0.0 0 0 0 0 0 -1 -1.0))))
+                  (a16 (if (car r16)
+                         (run-isolated time-bin (list alien "eval" "--scene" "-o" a16-out "-q" mp16-p) 1)
+                         r16))
+                  (r16-b (if (car r16) (sh/file-size r16-out) 0))
+                  (a16-b (if (car a16) (sh/file-size a16-out) 0))
+                  (_rm (sh/rm-rf td)))
+             (if (not (and (at mp-res 0) (at sm-res 0) (car r16) (car a16)))
+               (let ((_ (write-stderr "audit_bench: benchmark subprocess failed\n"))) 1)
+               (let* ((r16m0 (cdr r16))
+                      (a16m0 (cdr a16))
+                      (r16-pol (f64/ (f64 (fx* (metrics-peak-rss-kb r16m0) 1024)) (bb/f64-max (f64 r16-b) 1.0)))
+                      (a16-pol (f64/ (f64 (fx* (metrics-peak-rss-kb a16m0) 1024)) (bb/f64-max (f64 a16-b) 1.0)))
+                      (r16m (make-metrics (metrics-real-ms r16m0) (metrics-user-ms r16m0) (metrics-sys-ms r16m0)
+                                          (metrics-peak-rss-kb r16m0) (metrics-minflt r16m0) (metrics-majflt r16m0)
+                                          (metrics-swaps r16m0) r16-b -1 r16-pol))
+                      (a16m (make-metrics (metrics-real-ms a16m0) (metrics-user-ms a16m0) (metrics-sys-ms a16m0)
+                                          (metrics-peak-rss-kb a16m0) (metrics-minflt a16m0) (metrics-majflt a16m0)
+                                          (metrics-swaps a16m0) a16-b -1 a16-pol))
+                      (all-cases (append (at mp-res 1)
+                                         (append (at sm-res 1)
+                                                 (list (make-caseentry "mp_16x_eval+glb" r16m a16m)))))
+                      (all-checks (append (at mp-res 2) (at sm-res 2)))
+                      (_sv (if (fx> (len save-path) 0)
+                             (if (write-text-file save-path (result-json b-ref b-aln (cdr cs-ref) (cdr cs-aln) all-cases all-checks))
+                               0
+                               (write-stderr (cat "audit_bench: failed to write " save-path "\n")))
+                             0))
+                      (base-pair (if (fx> (len cmp-path) 0)
+                                   (match (read-bytes-opt cmp-path)
+                                     ((bb/Some raw)
+                                      (let ((pr (json/parse raw)))
+                                        (if (car pr) (cons t (cdr pr)) (cons nil (jv-cast (make-map))))))
+                                     (bb/None (cons nil (jv-cast (make-map)))))
+                                   (cons nil (jv-cast (make-map)))))
+                      (ok (print-summary b-ref b-aln (cdr cs-ref) (cdr cs-aln) all-cases all-checks
+                                         (car base-pair) (cdr base-pair))))
+                 (if ok 0 1))))))))))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((raw (sys-argv))
+         (args (if (null raw) nil (cdr raw)))
+         (pa (parse-args args "" "" "" "")))
+    (if (not (at pa 0))
+      (if (str-eq (at pa 5) "HELP")
+        (let ((_ (write-stdout (usage)))) 0)
+        (let ((_ (write-stderr (cat "audit_bench: " (at pa 5) "\n" (usage))))) 2))
+      (let ((alien (sh/abs-path (at pa 1)))
+            (ref (sh/abs-path (at pa 2))))
+        (if (or (null alien) (null ref))
+          (let ((_ (write-stderr "audit_bench: failed to resolve paths\n"))) 1)
+          (run-audit alien ref (at pa 3) (at pa 4)))))))

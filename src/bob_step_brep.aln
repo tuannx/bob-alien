@@ -1,0 +1,1763 @@
+;;; bob_step_brep.aln -- Pure-Alien Analytic B-Rep STEP AP214 Lifter.
+;;; Lifts verified CYLINDRICAL_SURFACE, SPHERICAL_SURFACE, CONICAL_SURFACE, and
+;;; coplanar-merged PLANE faces from watertight triangle meshes with strict
+;;; vertex AND normal residual checks (rel_err < 1e-4); falls back cleanly to
+;;; planar faceted faces whenever residuals exceed tolerance or rims are non-circular.
+;;; Pure --caps none --strict-types module.
+
+(module bob_step_brep
+  (export StepBrepStats make-stepbrepstats stepbrepstats-p
+          stepbrepstats-planes stepbrepstats-cylinders stepbrepstats-spheres
+          stepbrepstats-cones stepbrepstats-faceted-fallback
+          stepbrepstats-lifted-face-ratio stepbrepstats-step-bytes
+          stepbrepstats-to-json
+          export-step-ex export-step-unit-ex export-step-with-stats step-brep-stats)
+
+  (import bob_base :as bb)
+  (import bob_math :as bm)
+  (import bob_codec :as bcd)
+  (import bob_mesh :as bms)
+  (import bob_csg_geom :as cg)
+
+  ;; --------------------------------------------------------------------------
+  ;; Public stats struct & JSON serializer
+  ;; --------------------------------------------------------------------------
+
+  (struct StepBrepStats
+    (planes i64)
+    (cylinders i64)
+    (spheres i64)
+    (cones i64)
+    (faceted-fallback i64)
+    (lifted-face-ratio f64)
+    (step-bytes i64))
+
+  (def- empty-stats () -> StepBrepStats
+    (make-stepbrepstats 0 0 0 0 0 0.0 0))
+
+  (def stepbrepstats-to-json ((st StepBrepStats)) -> str
+    (let* (((s0 !strbuf) (strbuf-push-str! (strbuf-new 192) "{\"planes\":"))
+           ((s1 !strbuf) (strbuf-push-i64! s0 (stepbrepstats-planes st)))
+           ((s2 !strbuf) (strbuf-push-i64! (strbuf-push-str! s1 ",\"cylinders\":") (stepbrepstats-cylinders st)))
+           ((s3 !strbuf) (strbuf-push-i64! (strbuf-push-str! s2 ",\"spheres\":") (stepbrepstats-spheres st)))
+           ((s4 !strbuf) (strbuf-push-i64! (strbuf-push-str! s3 ",\"cones\":") (stepbrepstats-cones st)))
+           ((s5 !strbuf) (strbuf-push-i64! (strbuf-push-str! s4 ",\"faceted_fallback\":") (stepbrepstats-faceted-fallback st)))
+           ((s6 !strbuf) (strbuf-push-str! (strbuf-push-str! s5 ",\"lifted_face_ratio\":") (bb/fmt-f64 (stepbrepstats-lifted-face-ratio st))))
+           ((s7 !strbuf) (strbuf-push-str! (strbuf-push-i64! (strbuf-push-str! s6 ",\"step_bytes\":") (stepbrepstats-step-bytes st)) "}")))
+      (strbuf-to-str s7)))
+
+  ;; --------------------------------------------------------------------------
+  ;; Scalar helpers (module-local unboxed math to avoid cross-module boxing)
+  ;; --------------------------------------------------------------------------
+
+  (def- sbp-fmin ((a f64) (b f64)) -> f64 (if (f64< a b) a b))
+  (def- sbp-fmax ((a f64) (b f64)) -> f64 (if (f64> a b) a b))
+  (def- sbp-abs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+  (def- sbp-neg ((x f64)) -> f64 (f64- 0.0 x))
+  (def- sbp-le ((a f64) (b f64)) -> bool (not (f64> a b)))
+  (def- sbp-ge ((a f64) (b f64)) -> bool (not (f64< a b)))
+  (def- sbp-clamp ((x f64) (lo f64) (hi f64)) -> f64
+    (cond ((f64< x lo) lo) ((f64> x hi) hi) (t x)))
+
+  (def- sbp-fx->i64 ((x int)) -> i64
+    (if (fixnump x) x 0))
+
+  (def- sbp-div3 ((x i64)) -> i64
+    (sbp-fx->i64 (/ x 3)))
+
+  (def- sbp-tri-after ((s i64)) -> i64
+    (if (fx= (fxmod s 3) 2) (fx- s 2) (fx+ s 1)))
+
+  (def- sbp-unit-mm ((unit str)) -> f64
+    (let* ((us (bb/str-lower (bb/str-trim unit)))
+           (n (len us))
+           (c0 (if (fx> n 0) (byte us 0) 0))
+           (c1 (if (fx> n 1) (byte us 1) 0))
+           (c2 (if (fx> n 2) (byte us 2) 0)))
+      (cond
+        ((or (fx= c0 117) (and (fx= c0 109) (fx= c1 105) (fx= c2 99))) 0.001)
+        ((and (fx= c0 109) (or (fx= c1 109) (fx= c1 105))) 1.0)
+        ((fx= c0 99) 10.0)
+        ((fx= c0 105) 25.4)
+        ((fx= c0 102) 304.8)
+        (t 1000.0))))
+
+  (def- sbp-mean-color ((mt bms/Material)) -> bm/V3
+    (if (fx= (len (bms/material-shader mt)) 0)
+      (bms/material-color mt)
+      (bm/v3-scale (bm/v3-add (bms/material-color mt) (bms/material-color2 mt)) 0.5)))
+
+  (def- sbp-srgb4 ((x f64)) -> f64
+    (f64/ (bm/f64-round (f64* (sbp-clamp (bcd/lin-to-srgb x) 0.0 1.0) 1.0e4)) 1.0e4))
+
+  (def- sbp-srgb3 ((c bm/V3)) -> bm/V3
+    (bm/v3 (sbp-srgb4 (bm/v3-x c)) (sbp-srgb4 (bm/v3-y c)) (sbp-srgb4 (bm/v3-z c))))
+
+  (def- sbp-dot ((ax f64) (ay f64) (az f64) (bx f64) (by f64) (bz f64)) -> f64
+    (f64+ (f64+ (f64* ax bx) (f64* ay by)) (f64* az bz)))
+
+  (def- sbp-v3-cross ((ax f64) (ay f64) (az f64) (bx f64) (by f64) (bz f64)) -> bm/V3
+    (bm/v3 (f64- (f64* ay bz) (f64* az by))
+           (f64- (f64* az bx) (f64* ax bz))
+           (f64- (f64* ax by) (f64* ay bx))))
+
+  (def- sbp-v3-norm-safe ((x f64) (y f64) (z f64)) -> bm/V3
+    (let ((l (f64sqrt (sbp-dot x y z x y z))))
+      (if (f64> l 1.0e-30)
+        (let ((inv (f64/ 1.0 l)))
+          (bm/v3 (f64* x inv) (f64* y inv) (f64* z inv)))
+        (bm/v3 0.0 0.0 1.0))))
+
+  (def- sbp-perp-axis ((a bm/V3)) -> bm/V3
+    (let* ((ax (bm/v3-x a)) (ay (bm/v3-y a)) (az (bm/v3-z a))
+           (rx (if (f64< (sbp-abs ax) 0.8) 1.0 0.0))
+           (ry (if (f64< (sbp-abs ax) 0.8) 0.0 1.0))
+           (c (sbp-v3-cross ax ay az rx ry 0.0)))
+      (sbp-v3-norm-safe (bm/v3-x c) (bm/v3-y c) (bm/v3-z c))))
+
+  ;; Solve 3x3 linear system A*x = b by Cramer's rule; returns (tuple ok x y z).
+  (def- sbp-solve3 ((a00 f64) (a01 f64) (a02 f64)
+                    (a10 f64) (a11 f64) (a12 f64)
+                    (a20 f64) (a21 f64) (a22 f64)
+                    (b0 f64) (b1 f64) (b2 f64)) -> (tuple bool f64 f64 f64)
+    (let* ((c00 (f64- (f64* a11 a22) (f64* a12 a21)))
+           (c01 (f64- (f64* a12 a20) (f64* a10 a22)))
+           (c02 (f64- (f64* a10 a21) (f64* a11 a20)))
+           (det (f64+ (f64+ (f64* a00 c00) (f64* a01 c01)) (f64* a02 c02)))
+           (scale (sbp-fmax (sbp-fmax (sbp-abs a00) (sbp-abs a11)) (sbp-abs a22)))
+           (eps (f64* (f64* (f64* scale scale) scale) 1.0e-18)))
+      (if (or (not (bb/f64-finite-p det)) (sbp-le (sbp-abs det) (sbp-fmax eps 1.0e-30)))
+        (vec nil 0.0 0.0 0.0)
+        (let* ((inv (f64/ 1.0 det))
+               (d0 (f64+ (f64+ (f64* b0 c00) (f64* b1 (f64- (f64* a02 a21) (f64* a01 a22))))
+                         (f64* b2 (f64- (f64* a01 a12) (f64* a02 a11)))))
+               (d1 (f64+ (f64+ (f64* b0 c01) (f64* b1 (f64- (f64* a00 a22) (f64* a02 a20))))
+                         (f64* b2 (f64- (f64* a02 a10) (f64* a00 a12)))))
+               (d2 (f64+ (f64+ (f64* b0 c02) (f64* b1 (f64- (f64* a01 a20) (f64* a00 a21))))
+                         (f64* b2 (f64- (f64* a00 a11) (f64* a01 a10)))))
+               (x0 (f64* d0 inv))
+               (x1 (f64* d1 inv))
+               (x2 (f64* d2 inv)))
+          (if (and (bb/f64-finite-p x0) (bb/f64-finite-p x1) (bb/f64-finite-p x2))
+            (vec t x0 x1 x2)
+            (vec nil 0.0 0.0 0.0))))))
+
+  ;; --------------------------------------------------------------------------
+  ;; STEP text formatting helpers
+  ;; --------------------------------------------------------------------------
+
+  (def- sbp-trim-zeros ((s str) (n i64)) -> i64
+    (if (and (fx> n 0) (fx= (byte s (fx- n 1)) 48))
+      (sbp-trim-zeros s (fx- n 1))
+      n))
+
+  (def- sbp-fmt-dot ((x f64) (fine f64)) -> str
+    (let ((axv (f64+ (f64/ (bm/f64-round (f64* x fine)) fine) 0.0)))
+      (cond
+        ((not (bb/f64-finite-p axv)) "0.")
+        ((f64= axv 0.0) "0.")
+        ((f64< (sbp-abs axv) 1.0e14)
+         (let* ((d (if (f64> fine 1.0e10) 12 9))
+                (raw (bb/fmt-fixed axv d))
+                (n1 (sbp-trim-zeros raw (len raw))))
+           (sub raw 0 n1)))
+        (t
+         (let ((s (bb/fmt-f64 axv)))
+           (if (fx< (bb/str-find-from s "." 0) 0) (cat s ".") s))))))
+
+  (def- sbp-push-step-str! ((sb !strbuf) (s str) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n)
+      (strbuf-push-byte! sb 39)
+      (let ((c (byte s i)))
+        (cond
+          ((fx= c 39) (sbp-push-step-str! (strbuf-push-str! sb "''") s (fx+ i 1) n))
+          ((and (fx>= c 32) (fx<= c 126)) (sbp-push-step-str! (strbuf-push-byte! sb c) s (fx+ i 1) n))
+          (t (sbp-push-step-str! (strbuf-push-byte! sb 63) s (fx+ i 1) n))))))
+
+  (def- sbp-step-str! ((sb !strbuf) (s str)) -> !strbuf
+    (sbp-push-step-str! (strbuf-push-byte! sb 39) s 0 (len s)))
+
+  (def- sbp-ent! ((sb !strbuf) (id i64) (body str)) -> !strbuf
+    (strbuf-push-str! (strbuf-push-i64! (strbuf-push-byte! sb 35) id) body))
+
+  (def- sbp-ref! ((sb !strbuf) (id i64) (body str) (ref i64) (tail str)) -> !strbuf
+    (strbuf-push-str! (strbuf-push-i64! (sbp-ent! sb id body) ref) tail))
+
+  (def- sbp-push-v3! ((sb !strbuf) (p bm/V3) (fine f64)) -> !strbuf
+    (let* (((s1 !strbuf) (strbuf-push-str! sb (sbp-fmt-dot (bm/v3-x p) fine)))
+           ((s2 !strbuf) (strbuf-push-str! (strbuf-push-byte! s1 44) (sbp-fmt-dot (bm/v3-y p) fine))))
+      (strbuf-push-str! (strbuf-push-byte! s2 44) (sbp-fmt-dot (bm/v3-z p) fine))))
+
+  (def- sbp-push-ids! ((sb !strbuf) (xs (list i64)) (first bool)) -> !strbuf
+    (if (null xs)
+      sb
+      (sbp-push-ids! (strbuf-push-i64! (strbuf-push-str! sb (if first "#" ",#")) (car xs)) (cdr xs) nil)))
+
+  (def- sbp-push-chunks! ((sb !strbuf) (xs (list str))) -> !strbuf
+    (if (null xs) sb (sbp-push-chunks! (strbuf-push-str! sb (car xs)) (cdr xs))))
+
+  ;; Entity formatters
+  (def- sbp-fmt-vertex ((p bm/V3) (b1 i64) (b2 i64)) -> str
+    (let* (((s0 !strbuf) (sbp-ent! (strbuf-new 96) b1 "=CARTESIAN_POINT('',("))
+           ((s1 !strbuf) (strbuf-push-str! (sbp-push-v3! s0 p 1.0e9) "));\n#"))
+           ((s2 !strbuf) (strbuf-push-str! (strbuf-push-i64! s1 b2) "=VERTEX_POINT('',#")))
+      (strbuf-to-str (strbuf-push-str! (strbuf-push-i64! s2 b1) ");\n"))))
+
+  (def- sbp-fmt-edge-line ((dir bm/V3) (a-pt i64) (va i64) (axv i64) (b1 i64)) -> str
+    (let* ((b2 (fx+ b1 1)) (b3 (fx+ b1 2)) (b4 (fx+ b1 3))
+           ((s0 !strbuf) (sbp-ent! (strbuf-new 192) b1 "=DIRECTION('',("))
+           ((s1 !strbuf) (strbuf-push-str! (sbp-push-v3! s0 dir 1.0e9) "));\n#"))
+           ((s2 !strbuf) (strbuf-push-str! (strbuf-push-i64! (strbuf-push-str! (strbuf-push-i64! s1 b2) "=VECTOR('',#") b1) ",1.);\n#"))
+           ((s3 !strbuf) (strbuf-push-str! (strbuf-push-i64! (strbuf-push-str! (strbuf-push-i64! (strbuf-push-str! (strbuf-push-i64! s2 b3) "=LINE('',#") a-pt) ",#") b2) ");\n#"))
+           ((s4 !strbuf) (strbuf-push-str! (strbuf-push-i64! (strbuf-push-str! (strbuf-push-i64! (strbuf-push-str! (strbuf-push-i64! (strbuf-push-str! (strbuf-push-i64! s3 b4) "=EDGE_CURVE('',#") va) ",#") axv) ",#") b3) ",.T.);\n")))
+      (strbuf-to-str s4)))
+
+  (def- sbp-fmt-axis2 ((b1 i64) (orig bm/V3) (zdir bm/V3) (xdir bm/V3)) -> str
+    (let* ((b2 (fx+ b1 1)) (b3 (fx+ b1 2)) (b4 (fx+ b1 3))
+           ((s0 !strbuf) (sbp-ent! (strbuf-new 224) b1 "=CARTESIAN_POINT('',("))
+           ((s1 !strbuf) (strbuf-push-str! (sbp-push-v3! s0 orig 1.0e9) "));\n#"))
+           ((s2 !strbuf) (strbuf-push-str! (strbuf-push-i64! s1 b2) "=DIRECTION('',("))
+           ((s3 !strbuf) (strbuf-push-str! (sbp-push-v3! s2 zdir 1.0e9) "));\n#"))
+           ((s4 !strbuf) (strbuf-push-str! (strbuf-push-i64! s3 b3) "=DIRECTION('',("))
+           ((s5 !strbuf) (strbuf-push-str! (sbp-push-v3! s4 xdir 1.0e9) "));\n#"))
+           ((s6 !strbuf) (strbuf-push-str! (strbuf-push-i64! (strbuf-push-str! (strbuf-push-i64! (strbuf-push-str! (strbuf-push-i64! (strbuf-push-str! (strbuf-push-i64! s5 b4) "=AXIS2_PLACEMENT_3D('',#") b1) ",#") b2) ",#") b3) ");\n")))
+      (strbuf-to-str s6)))
+
+  ;; Closed CIRCLE edge curve: emits seam vertex (b1=cp, b2=vp), axis2 (b3..b6), CIRCLE (b7), EDGE_CURVE (b8).
+  (def- sbp-fmt-circle-edge ((b1 i64) (seam-p bm/V3) (orig bm/V3) (zdir bm/V3) (r f64)) -> str
+    (let* ((vp (fx+ b1 1))
+           (ax-base (fx+ b1 2))
+           (ax-id (fx+ b1 5))
+           (cir-id (fx+ b1 6))
+           (ec-id (fx+ b1 7))
+           (rx0 (bm/v3-sub seam-p orig))
+           (xdir (let* ((d (sbp-dot (bm/v3-x rx0) (bm/v3-y rx0) (bm/v3-z rx0)
+                              (bm/v3-x zdir) (bm/v3-y zdir) (bm/v3-z zdir)))
+                        (px (f64- (bm/v3-x rx0) (f64* d (bm/v3-x zdir))))
+                        (py (f64- (bm/v3-y rx0) (f64* d (bm/v3-y zdir))))
+                        (pz (f64- (bm/v3-z rx0) (f64* d (bm/v3-z zdir)))))
+                   (sbp-v3-norm-safe px py pz)))
+           ((s0 !strbuf) (strbuf-push-str! (strbuf-new 384) (sbp-fmt-vertex seam-p b1 vp)))
+           ((s1 !strbuf) (strbuf-push-str! s0 (sbp-fmt-axis2 ax-base orig zdir xdir)))
+           ((s2 !strbuf) (strbuf-push-str! (strbuf-push-str! (sbp-ref! s1 cir-id "=CIRCLE('',#" ax-id ",") (sbp-fmt-dot r 1.0e9)) ");\n"))
+           ((s3 !strbuf) (sbp-ent! s2 ec-id "=EDGE_CURVE('',#"))
+           ((s4 !strbuf) (strbuf-push-str! (strbuf-push-i64! (strbuf-push-str! (strbuf-push-i64! (strbuf-push-str! (strbuf-push-i64! s3 vp) ",#") vp) ",#") cir-id) ",.T.);\n")))
+      (strbuf-to-str s4)))
+
+  (def- sbp-fmt-oriented-edge ((b1 i64) (eid i64) (fwd bool)) -> str
+    (let* (((s0 !strbuf) (sbp-ent! (strbuf-new 64) b1 "=ORIENTED_EDGE('',*,*,#")))
+      (strbuf-to-str (strbuf-push-str! (strbuf-push-i64! s0 eid) (if fwd ",.T.);\n" ",.F.);\n")))))
+
+  (def- sbp-fmt-loop-bound ((b1 i64) (sides (list i64)) (outer bool)) -> str
+    (let* ((b2 (fx+ b1 1))
+           ((s0 !strbuf) (sbp-ent! (strbuf-new 128) b1 "=EDGE_LOOP('',("))
+           ((s1 !strbuf) (sbp-push-ids! s0 sides t))
+           ((s2 !strbuf) (strbuf-push-str! (strbuf-push-i64! (strbuf-push-str! s1 "));\n#") b2)
+                           (if outer "=FACE_OUTER_BOUND('',#" "=FACE_BOUND('',#"))))
+      (strbuf-to-str (strbuf-push-str! (strbuf-push-i64! s2 b1) ",.T.);\n"))))
+
+  (def- sbp-fmt-vertex-bound ((b1 i64) (vp-id i64)) -> str
+    (let* ((b2 (fx+ b1 1))
+           ((s0 !strbuf) (sbp-ref! (strbuf-new 96) b1 "=VERTEX_LOOP('',#" vp-id ");\n"))
+           ((s1 !strbuf) (sbp-ref! s0 b2 "=FACE_BOUND('',#" b1 ",.T.);\n")))
+      (strbuf-to-str s1)))
+
+  (def- sbp-fmt-plane-face ((nrm bm/V3) (pt-id i64) (bounds (list i64)) (b1 i64)) -> str
+    (let* ((b2 (fx+ b1 1)) (b3 (fx+ b1 2)) (b4 (fx+ b1 3))
+           ((s0 !strbuf) (sbp-ent! (strbuf-new 192) b1 "=DIRECTION('',("))
+           ((s1 !strbuf) (strbuf-push-str! (sbp-push-v3! s0 nrm 1.0e9) "));\n#"))
+           ((s2 !strbuf) (strbuf-push-str! (strbuf-push-i64! (strbuf-push-str! (strbuf-push-i64! (strbuf-push-str! (strbuf-push-i64! s1 b2) "=AXIS2_PLACEMENT_3D('',#") pt-id) ",#") b1) ",$);\n#"))
+           ((s3 !strbuf) (strbuf-push-str! (strbuf-push-i64! (strbuf-push-str! (strbuf-push-i64! s2 b3) "=PLANE('',#") b2) ");\n#"))
+           ((s4 !strbuf) (strbuf-push-str! (strbuf-push-i64! s3 b4) "=ADVANCED_FACE('',("))
+           ((s5 !strbuf) (sbp-push-ids! s4 bounds t)))
+      (strbuf-to-str (strbuf-push-str! (strbuf-push-i64! (strbuf-push-str! s5 "),#") b3) ",.T.);\n"))))
+
+  (def- sbp-fmt-cyl-face ((b1 i64) (orig bm/V3) (axis bm/V3) (r f64) (bounds (list i64)) (same bool)) -> str
+    (let* ((ax-id (fx+ b1 3)) (surf-id (fx+ b1 4)) (face-id (fx+ b1 5))
+           ((s0 !strbuf) (strbuf-push-str! (strbuf-new 320) (sbp-fmt-axis2 b1 orig axis (sbp-perp-axis axis))))
+           ((s1 !strbuf) (strbuf-push-str! (strbuf-push-str! (sbp-ref! s0 surf-id "=CYLINDRICAL_SURFACE('',#" ax-id ",") (sbp-fmt-dot r 1.0e9)) ");\n"))
+           ((s2 !strbuf) (sbp-ent! s1 face-id "=ADVANCED_FACE('',("))
+           ((s3 !strbuf) (sbp-push-ids! s2 bounds t)))
+      (strbuf-to-str (strbuf-push-str! (strbuf-push-i64! (strbuf-push-str! s3 "),#") surf-id) (if same ",.T.);\n" ",.F.);\n")))))
+
+  (def- sbp-fmt-sphere-face ((b1 i64) (center bm/V3) (r f64) (bounds (list i64)) (same bool)) -> str
+    (let* ((ax-id (fx+ b1 3)) (surf-id (fx+ b1 4)) (face-id (fx+ b1 5))
+           ((s0 !strbuf) (strbuf-push-str! (strbuf-new 320) (sbp-fmt-axis2 b1 center (bm/v3 0.0 0.0 1.0) (bm/v3 1.0 0.0 0.0))))
+           ((s1 !strbuf) (strbuf-push-str! (strbuf-push-str! (sbp-ref! s0 surf-id "=SPHERICAL_SURFACE('',#" ax-id ",") (sbp-fmt-dot r 1.0e9)) ");\n"))
+           ((s2 !strbuf) (sbp-ent! s1 face-id "=ADVANCED_FACE('',("))
+           ((s3 !strbuf) (sbp-push-ids! s2 bounds t)))
+      (strbuf-to-str (strbuf-push-str! (strbuf-push-i64! (strbuf-push-str! s3 "),#") surf-id) (if same ",.T.);\n" ",.F.);\n")))))
+
+  (def- sbp-fmt-cone-face ((b1 i64) (orig bm/V3) (zdir bm/V3) (r-ref f64) (semi-ang f64)
+                           (bounds (list i64)) (same bool)) -> str
+    (let* ((ax-id (fx+ b1 3)) (surf-id (fx+ b1 4)) (face-id (fx+ b1 5))
+           ((s0 !strbuf) (strbuf-push-str! (strbuf-new 320) (sbp-fmt-axis2 b1 orig zdir (sbp-perp-axis zdir))))
+           ((s1 !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (sbp-ref! s0 surf-id "=CONICAL_SURFACE('',#" ax-id ",") (sbp-fmt-dot r-ref 1.0e9)) ",") (sbp-fmt-dot semi-ang 1.0e9)) ");\n"))
+           ((s2 !strbuf) (sbp-ent! s1 face-id "=ADVANCED_FACE('',("))
+           ((s3 !strbuf) (sbp-push-ids! s2 bounds t)))
+      (strbuf-to-str (strbuf-push-str! (strbuf-push-i64! (strbuf-push-str! s3 "),#") surf-id) (if same ",.T.);\n" ",.F.);\n")))))
+
+  (def- sbp-fmt-shell ((b1 i64) (faces (list i64))) -> str
+    (let* (((s0 !strbuf) (sbp-ent! (strbuf-new 128) b1 "=CLOSED_SHELL('',("))
+           ((s1 !strbuf) (sbp-push-ids! s0 faces t)))
+      (strbuf-to-str (strbuf-push-str! s1 "));\n"))))
+
+  (def- sbp-fmt-hollow ((b1 i64) (shell-id i64)) -> str
+    (strbuf-to-str (sbp-ref! (strbuf-new 64) b1 "=ORIENTED_CLOSED_SHELL('',*,#" shell-id ",.T.);\n")))
+
+  (def- sbp-fmt-solid ((b1 i64) (name str) (shell-id i64) (voids (list i64))) -> str
+    (let* (((s0 !strbuf) (sbp-ent! (strbuf-new 128) b1 (if (null voids) "=MANIFOLD_SOLID_BREP(" "=BREP_WITH_VOIDS(")))
+           ((s1 !strbuf) (strbuf-push-i64! (strbuf-push-str! (sbp-step-str! s0 name) ",#") shell-id))
+           ((s2 !strbuf) (if (null voids)
+                           (strbuf-push-str! s1 ");\n")
+                           (strbuf-push-str! (sbp-push-ids! (strbuf-push-str! s1 ",(") voids t) "));\n"))))
+      (strbuf-to-str s2)))
+
+  (def- sbp-fmt-styled ((b1 i64) (style-id i64) (solid-id i64)) -> str
+    (strbuf-to-str (strbuf-push-str! (strbuf-push-i64! (sbp-ref! (strbuf-new 64) b1 "=STYLED_ITEM('',(#" style-id "),#") solid-id) ");\n")))
+
+  (def- sbp-fmt-style ((b i64) (mt bms/Material)) -> str
+    (let* ((c (sbp-srgb3 (sbp-mean-color mt)))
+           ((s0 !strbuf) (sbp-ent! (strbuf-new 320) (fx+ b 1) "=COLOUR_RGB('',"))
+           ((s1 !strbuf) (strbuf-push-str! (sbp-push-v3! s0 c 1.0e9) ");\n"))
+           ((s2 !strbuf) (sbp-ref! s1 (fx+ b 2) "=FILL_AREA_STYLE_COLOUR('',#" (fx+ b 1) ");\n"))
+           ((s3 !strbuf) (sbp-ref! s2 (fx+ b 3) "=FILL_AREA_STYLE('',(#" (fx+ b 2) "));\n"))
+           ((s4 !strbuf) (sbp-ref! s3 (fx+ b 4) "=SURFACE_STYLE_FILL_AREA(#" (fx+ b 3) ");\n"))
+           ((s5 !strbuf) (sbp-ref! s4 (fx+ b 5) "=SURFACE_SIDE_STYLE('',(#" (fx+ b 4) "));\n"))
+           ((s6 !strbuf) (sbp-ref! s5 (fx+ b 6) "=SURFACE_STYLE_USAGE(.BOTH.,#" (fx+ b 5) ");\n"))
+           ((s7 !strbuf) (sbp-ref! s6 (fx+ b 7) "=PRESENTATION_STYLE_ASSIGNMENT((#" (fx+ b 6) "));\n")))
+      (strbuf-to-str s7)))
+
+  (def- sbp-fmt-product ((b i64) (name str) (la str) (lb str) (multi bool) (part-idx i64)) -> str
+    (let* (((s1 !strbuf) (sbp-ent! (strbuf-new 640) (fx+ b 1) "=PRODUCT("))
+           ((s2 !strbuf) (sbp-step-str! (strbuf-push-byte! (sbp-step-str! s1 name) 44) name))
+           ((s3 !strbuf) (sbp-ref! (strbuf-push-str! s2 ",'',(#3));\n") (fx+ b 2) "=PRODUCT_DEFINITION_FORMATION('','',#" (fx+ b 1) ");\n"))
+           ((s4 !strbuf) (sbp-ref! s3 (fx+ b 3) "=PRODUCT_DEFINITION('design','',#" (fx+ b 2) ",#4);\n"))
+           ((s5 !strbuf) (sbp-ref! s4 (fx+ b 4) "=PRODUCT_DEFINITION_SHAPE('','',#" (fx+ b 3) ");\n"))
+           ((s6 !strbuf) (strbuf-push-str! (strbuf-push-str! (sbp-ent! s5 (fx+ b 5) "=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#13") la) "),#9);\n"))
+           ((s7 !strbuf) (strbuf-push-str! (strbuf-push-i64! (strbuf-push-str! (strbuf-push-i64! (sbp-ent! s6 (fx+ b 6) "=SHAPE_DEFINITION_REPRESENTATION(#") (fx+ b 4)) ",#") (fx+ b 5)) ");\n"))
+           ((s8 !strbuf) (sbp-ref! s7 (fx+ b 7) "=PRODUCT_RELATED_PRODUCT_CATEGORY('part','',(#" (fx+ b 1) "));\n"))
+           ((s9 !strbuf) (strbuf-push-str! (strbuf-push-str! (sbp-ent! s8 (fx+ b 8) "=MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION('',(") lb) "),#9);\n")))
+      (if (not multi)
+        (strbuf-to-str s9)
+        (let* (((s10 !strbuf) (strbuf-push-str! (strbuf-push-i64! (sbp-ent! s9 (fx+ b 9) "=NEXT_ASSEMBLY_USAGE_OCCURRENCE('") part-idx) "',"))
+               ((s11 !strbuf) (sbp-step-str! s10 name))
+               ((s12 !strbuf) (strbuf-push-str! (strbuf-push-i64! (strbuf-push-str! s11 ",'',#16,#") (fx+ b 3)) ",$);\n"))
+               ((s13 !strbuf) (sbp-ref! s12 (fx+ b 10) "=PRODUCT_DEFINITION_SHAPE('','',#" (fx+ b 9) ");\n"))
+               ((s14 !strbuf) (sbp-ent! s13 (fx+ b 11) "=ITEM_DEFINED_TRANSFORMATION('','',#13,#13);\n"))
+               ((s15 !strbuf) (sbp-ref! s14 (fx+ b 12) "=(REPRESENTATION_RELATIONSHIP('','',#" (fx+ b 5) ",#18)REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#"))
+               ((s16 !strbuf) (strbuf-push-str! (strbuf-push-i64! s15 (fx+ b 11)) ")SHAPE_REPRESENTATION_RELATIONSHIP());\n"))
+               ((s17 !strbuf) (strbuf-push-str! (strbuf-push-i64! (sbp-ref! s16 (fx+ b 13) "=CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#" (fx+ b 12) ",#") (fx+ b 10)) ");\n")))
+          (strbuf-to-str s17)))))
+
+  ;; --------------------------------------------------------------------------
+  ;; Mesh topology, validation & half-edge twins
+  ;; --------------------------------------------------------------------------
+
+  (def- sbp-shift-verts ((vs (&vec bm/V3)) (o bm/V3) (i i64) (n i64) (out (!vec bm/V3))) -> (!vec bm/V3)
+    (if (fx>= i n) out (sbp-shift-verts vs o (fx+ i 1) n (vec-set out i (bm/v3-sub (vec-ref vs i) o)))))
+
+  (def- sbp-check-solid ((name str) (m bms/Mesh)) -> str
+    (with-arena
+      (let* ((rp (bms/mesh-report m))
+             (tm (bms/tri-mesh m))
+             (vs (bms/trimesh-verts tm))
+             (ts (bms/trimesh-tris tm))
+             (nv (vec-len vs))
+             (o (if (fx> nv 0) (vec-ref vs 0) (bm/v3-zero)))
+             ((sv (!vec bm/V3)) (sbp-shift-verts vs o 0 nv (vec-make nv (bm/v3-zero))))
+             (axv (bms/tri-volume (bms/make-trimesh sv ts)))
+             (leaks (and (not (bms/report-watertight rp)) (fx> (bms/report-tris rp) 0))))
+        (cond
+          (leaks
+           (cat "STEP: part '" name "' is not watertight ("
+                (number-to-string (bms/report-boundary-edges rp)) " open and "
+                (number-to-string (bms/report-nonmanifold-edges rp)) " non-manifold edges)"))
+          ((or (not (bb/f64-finite-p axv)) (sbp-le axv 0.0))
+           (cat "STEP: part '" name "' is empty, flat or inside out"))
+          (t "")))))
+
+  (def- sbp-check-all ((parts (&vec (pair str bms/Mesh))) (i i64) (n i64)) -> str
+    (if (fx>= i n)
+      ""
+      (let* ((e (vec-ref parts i))
+             (why (sbp-check-solid (car e) (cdr e))))
+        (if (fx> (len why) 0) why (sbp-check-all parts (fx+ i 1) n)))))
+
+  (def- sbp-scale-pos ((vs (&vec bm/V3)) (s f64) (i i64) (n i64) (out (!vec bm/V3))) -> (!vec bm/V3)
+    (if (fx>= i n) out (sbp-scale-pos vs s (fx+ i 1) n (vec-set out i (bm/v3-scale (vec-ref vs i) s)))))
+
+  (def- sbp-tri-way ((pos (&vec bm/V3)) (idx &i64-vec) (s i64)) -> bm/V3
+    (bm/v3-sub (vec-ref pos (i64-vec-ref idx (sbp-tri-after s))) (vec-ref pos (i64-vec-ref idx s))))
+
+  (def- sbp-tri-across ((pos (&vec bm/V3)) (idx &i64-vec) (s i64)) -> bm/V3
+    (bm/v3-cross (sbp-tri-way pos idx s) (sbp-tri-way pos idx (sbp-tri-after s))))
+
+  (def- sbp-edge-keys ((idx &i64-vec) (s i64) (m i64) (ks !i64-vec)) -> !i64-vec
+    (if (fx>= s m)
+      ks
+      (let ((a (i64-vec-ref idx s)) (b (i64-vec-ref idx (sbp-tri-after s))))
+        (sbp-edge-keys idx (fx+ s 1) m (i64-vec-set ks s (cg/upkey a b))))))
+
+  (def- sbp-link-twins ((idx &i64-vec) (ks &i64-vec) (ord &i64-vec) (i i64) (m i64) (twin !i64-vec)) -> !i64-vec
+    (if (fx>= i m)
+      twin
+      (let* ((a (i64-vec-ref ord (fx- i 1)))
+             (b (i64-vec-ref ord i))
+             (ka (i64-vec-ref ks a))
+             (kb (i64-vec-ref ks b))
+             (more-after (and (fx< (fx+ i 1) m) (fx= (i64-vec-ref ks (i64-vec-ref ord (fx+ i 1))) ka)))
+             (more-before (and (fx>= i 2) (fx= (i64-vec-ref ks (i64-vec-ref ord (fx- i 2))) ka))))
+        (if (and (fx= kb ka)
+                 (not (fx= (i64-vec-ref idx a) (i64-vec-ref idx b)))
+                 (not more-after)
+                 (not more-before))
+          (let (((t1 !i64-vec) (i64-vec-set twin a b)))
+            (sbp-link-twins idx ks ord (fx+ i 1) m (i64-vec-set t1 b a)))
+          (sbp-link-twins idx ks ord (fx+ i 1) m twin)))))
+
+  (def- sbp-build-fnorms ((pos (&vec bm/V3)) (idx &i64-vec) (t0 i64) (nt i64)
+                          (fn !f64-vec) (fa !f64-vec)) -> (tuple f64-vec f64-vec)
+    (if (fx>= t0 nt)
+      (vec fn fa)
+      (let* ((s (fx* t0 3))
+             (cr (sbp-tri-across pos idx s))
+             (l (bm/v3-len cr))
+             (inv (if (f64> l 1.0e-300) (f64/ 1.0 l) 0.0))
+             ((f1 !f64-vec) (f64-vec-set fn s (f64* (bm/v3-x cr) inv)))
+             ((f2 !f64-vec) (f64-vec-set f1 (fx+ s 1) (f64* (bm/v3-y cr) inv)))
+             ((f3 !f64-vec) (f64-vec-set f2 (fx+ s 2) (f64* (bm/v3-z cr) inv)))
+             ((a1 !f64-vec) (f64-vec-set fa t0 l)))
+        (sbp-build-fnorms pos idx (fx+ t0 1) nt f3 a1))))
+
+  (def- sbp-fn-dot ((fn &f64-vec) (t0 i64) (t1 i64)) -> f64
+    (let ((o0 (fx* t0 3)) (o1 (fx* t1 3)))
+      (sbp-dot (f64-vec-ref fn o0) (f64-vec-ref fn (fx+ o0 1)) (f64-vec-ref fn (fx+ o0 2))
+               (f64-vec-ref fn o1) (f64-vec-ref fn (fx+ o1 1)) (f64-vec-ref fn (fx+ o1 2)))))
+
+  ;; Connected components (pieces) via union-find
+  (def- sbp-uf-root ((p &i64-vec) (x i64)) -> i64
+    (let ((px (i64-vec-ref p x))) (if (fx= px x) x (sbp-uf-root p px))))
+
+  (def- sbp-uf-unite ((p !i64-vec) (a i64) (b i64)) -> !i64-vec
+    (let ((ra (sbp-uf-root p a)) (rb (sbp-uf-root p b)))
+      (if (fx= ra rb) p (i64-vec-set p ra rb))))
+
+  (def- sbp-build-shells ((idx &i64-vec) (i i64) (m i64) (uf !i64-vec)) -> !i64-vec
+    (if (fx>= i m)
+      uf
+      (let* ((a (i64-vec-ref idx i))
+             (b (i64-vec-ref idx (fx+ i 1)))
+             (c (i64-vec-ref idx (fx+ i 2)))
+             ((u1 !i64-vec) (sbp-uf-unite uf a b)))
+        (sbp-build-shells idx (fx+ i 3) m (sbp-uf-unite u1 b c)))))
+
+  (def- sbp-flatten-pieces ((uf &i64-vec) (axv i64) (nv i64) (out !i64-vec)) -> !i64-vec
+    (if (fx>= axv nv) out (sbp-flatten-pieces uf (fx+ axv 1) nv (i64-vec-set out axv (sbp-uf-root uf axv)))))
+
+  ;; --------------------------------------------------------------------------
+  ;; Smooth region segmentation & analytic surface fitting
+  ;; --------------------------------------------------------------------------
+
+  ;; Flood-fill connected triangles across edges with dot(fn_a, fn_b) > 0.55.
+  (def- sbp-smooth-push ((twin &i64-vec) (fn &f64-vec) (reg &i64-vec) (t0 i64) (s i64) (stk (list i64))) -> (list i64)
+    (let ((tw (i64-vec-ref twin s)))
+      (if (fx< tw 0)
+        stk
+        (let ((t1 (sbp-div3 tw)))
+          (if (and (fx= (i64-vec-ref reg t1) -1) (f64> (sbp-fn-dot fn t0 t1) 0.55))
+            (cons t1 stk)
+            stk)))))
+
+  (def- sbp-smooth-flood ((twin &i64-vec) (fn &f64-vec) (rid i64) (seed i64) (nt i64)
+                           (stk (list i64)) (reg !i64-vec)) -> !i64-vec
+    (if (null stk)
+      reg
+      (let ((t0 (car stk)) (rest (cdr stk)))
+        (if (not (fx= (i64-vec-ref reg t0) -1))
+          (sbp-smooth-flood twin fn rid seed nt rest reg)
+          (let* (((r1 !i64-vec) (i64-vec-set reg t0 rid))
+                 ((r2 !i64-vec) (if (f64< (sbp-fn-dot fn seed t0) 0.999999)
+                                  (i64-vec-set r1 nt 1)
+                                  r1))
+                 (s0 (fx* t0 3))
+                 (k0 (sbp-smooth-push twin fn r2 t0 s0 rest))
+                 (k1 (sbp-smooth-push twin fn r2 t0 (fx+ s0 1) k0))
+                 (k2 (sbp-smooth-push twin fn r2 t0 (fx+ s0 2) k1)))
+            (sbp-smooth-flood twin fn rid seed nt k2 r2))))))
+
+  (def- sbp-gather-reg-tris ((reg &i64-vec) (t0 i64) (nt i64) (rid i64) (acc (list i64))) -> (list i64)
+    (if (fx>= t0 nt)
+      acc
+      (sbp-gather-reg-tris reg (fx+ t0 1) nt rid
+        (if (fx= (i64-vec-ref reg t0) rid) (cons t0 acc) acc))))
+
+  (def- sbp-collect-regions ((twin &i64-vec) (fn &f64-vec) (t0 i64) (nt i64) (rid i64)
+                             (reg !i64-vec) (acc (list i64))) -> (tuple i64-vec (list i64))
+    (cond
+      ((fx>= t0 nt) (vec reg (reverse acc)))
+      ((not (fx= (i64-vec-ref reg t0) -1))
+       (sbp-collect-regions twin fn (fx+ t0 1) nt rid reg acc))
+      (t
+       (let* (((r0 !i64-vec) (i64-vec-set reg nt 0))
+              ((r1 !i64-vec) (sbp-smooth-flood twin fn rid t0 nt (list t0) r0))
+              (curved (fx= (i64-vec-ref r1 nt) 1)))
+         (sbp-collect-regions twin fn (fx+ t0 1) nt (fx+ rid 1) r1
+           (if curved (cons rid acc) acc))))))
+
+  ;; Collect unique vertex indices from a region's triangle list via sort + dedupe (zero nv-sized alloc).
+  (def- sbp-fill-tverts ((idx &i64-vec) (tris (list i64)) (k i64) (out !i64-vec)) -> !i64-vec
+    (if (null tris)
+      out
+      (let* ((s (fx* (car tris) 3))
+             ((o1 !i64-vec) (i64-vec-set out k (i64-vec-ref idx s)))
+             ((o2 !i64-vec) (i64-vec-set o1 (fx+ k 1) (i64-vec-ref idx (fx+ s 1))))
+             ((o3 !i64-vec) (i64-vec-set o2 (fx+ k 2) (i64-vec-ref idx (fx+ s 2)))))
+        (sbp-fill-tverts idx (cdr tris) (fx+ k 3) o3))))
+
+  (def- sbp-dedupe-sorted ((raw &i64-vec) (ord &i64-vec) (i i64) (n i64) (prev i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i n)
+      acc
+      (let ((axv (i64-vec-ref raw (i64-vec-ref ord i))))
+        (if (fx= axv prev)
+          (sbp-dedupe-sorted raw ord (fx+ i 1) n prev acc)
+          (sbp-dedupe-sorted raw ord (fx+ i 1) n axv (cons axv acc))))))
+
+  (def- sbp-region-uverts ((idx &i64-vec) (tris (list i64))) -> (list i64)
+    (let* ((nt3 (fx* (length tris) 3))
+           (raw (sbp-fill-tverts idx tris 0 (i64-vec-make nt3 0)))
+           (ord (cg/sort-order-i64 raw)))
+      (sbp-dedupe-sorted raw ord 0 nt3 -1 nil)))
+
+  ;; Boundary half-edges of a region (sides s whose twin is outside the region).
+  (def- sbp-reg-bside ((reg &i64-vec) (twin &i64-vec) (rid i64) (s i64) (acc (list i64))) -> (list i64)
+    (let ((tw (i64-vec-ref twin s)))
+      (if (or (fx< tw 0) (not (fx= (i64-vec-ref reg (sbp-div3 tw)) rid)))
+        (cons s acc)
+        acc)))
+
+  (def- sbp-collect-bsides ((reg &i64-vec) (twin &i64-vec) (rid i64) (tris (list i64)) (acc (list i64))) -> (list i64)
+    (if (null tris)
+      acc
+      (let* ((s (fx* (car tris) 3))
+             (a0 (sbp-reg-bside reg twin rid s acc))
+             (a1 (sbp-reg-bside reg twin rid (fx+ s 1) a0))
+             (a2 (sbp-reg-bside reg twin rid (fx+ s 2) a1)))
+        (sbp-collect-bsides reg twin rid (cdr tris) a2))))
+
+  ;; Chain boundary sides into closed vertex loops using head[v] = side (-1 if none, -2 if multi).
+  (def- sbp-bmap-fill ((idx &i64-vec) (bsides (list i64)) (bnext !i64-vec)) -> (tuple bool i64-vec)
+    (if (null bsides)
+      (vec t bnext)
+      (let* ((s (car bsides))
+             (axv (i64-vec-ref idx s))
+             (prev (i64-vec-ref bnext axv)))
+        (if (not (fx= prev -1))
+          (vec nil bnext)
+          (sbp-bmap-fill idx (cdr bsides) (i64-vec-set bnext axv s))))))
+
+  (def- sbp-trace-bloop ((idx &i64-vec) (bnext &i64-vec) (start-v i64) (cur-v i64)
+                         (steps i64) (limit i64) (sides (list i64))) -> (tuple bool (list i64))
+    (if (fx> steps limit)
+      (vec nil nil)
+      (let ((s (i64-vec-ref bnext cur-v)))
+        (if (fx< s 0)
+          (vec nil nil)
+          (let ((nv (i64-vec-ref idx (sbp-tri-after s))))
+            (if (fx= nv start-v)
+              (vec t (reverse (cons s sides)))
+              (sbp-trace-bloop idx bnext start-v nv (fx+ steps 1) limit (cons s sides))))))))
+
+  (def- sbp-mark-bseen ((idx &i64-vec) (lsides (list i64)) (seen !u8-vec)) -> !u8-vec
+    (if (null lsides)
+      seen
+      (sbp-mark-bseen idx (cdr lsides) (u8-vec-set seen (i64-vec-ref idx (car lsides)) 1))))
+
+  (def- sbp-chain-bloops-go ((idx &i64-vec) (bnext &i64-vec) (bsides (list i64)) (limit i64)
+                             (seen !u8-vec) (acc (list (list i64)))) -> (tuple bool (list (list i64)))
+    (if (null bsides)
+      (vec t (reverse acc))
+      (let* ((s (car bsides))
+             (axv (i64-vec-ref idx s)))
+        (if (fx= (u8-vec-ref seen axv) 1)
+          (sbp-chain-bloops-go idx bnext (cdr bsides) limit seen acc)
+          (let ((tr (sbp-trace-bloop idx bnext axv axv 0 limit nil)))
+            (if (not (at tr 0))
+              (vec nil nil)
+              (let ((ls (at tr 1)))
+                (sbp-chain-bloops-go idx bnext (cdr bsides) limit (sbp-mark-bseen idx ls seen) (cons ls acc)))))))))
+
+  (def- sbp-chain-bloops ((idx &i64-vec) (nv i64) (bsides (list i64))) -> (tuple bool (list (list i64)))
+    (if (null bsides)
+      (vec t nil)
+      (let* ((bm0 (sbp-bmap-fill idx bsides (i64-vec-make nv -1))))
+        (if (not (at bm0 0))
+          (vec nil nil)
+          (sbp-chain-bloops-go idx (at bm0 1) bsides (length bsides) (u8-vec-make nv 0) nil)))))
+
+  ;; Verify a closed boundary loop is an exact circle around (center, axis) with radius r.
+  ;; Returns (tuple ok w-rim is-ccw seam-v seam-p radius).
+  (def- sbp-check-circle-loop ((pos (&vec bm/V3)) (idx &i64-vec) (lsides (list i64))
+                               (orig bm/V3) (axis bm/V3) (axu bm/V3) (axv bm/V3)
+                               (r-exp f64) (check-r bool) (scale f64))
+    -> (tuple bool f64 bool i64 bm/V3 f64)
+    (let ((cnt (length lsides)))
+      (cond
+        ((fx< cnt -1) (sbp-check-circle-loop pos idx lsides orig axis axu axv r-exp check-r scale))
+        ((fx< cnt 3) (vec nil 0.0 nil 0 (bm/v3-zero) 0.0))
+        (t
+         (let* ((s0 (car lsides))
+               (sv0 (i64-vec-ref idx s0))
+               (sp0 (vec-ref pos sv0))
+               (d0 (bm/v3-sub sp0 orig))
+               (w0 (sbp-dot (bm/v3-x d0) (bm/v3-y d0) (bm/v3-z d0)
+                            (bm/v3-x axis) (bm/v3-y axis) (bm/v3-z axis)))
+               (pu0 (sbp-dot (bm/v3-x d0) (bm/v3-y d0) (bm/v3-z d0)
+                             (bm/v3-x axu) (bm/v3-y axu) (bm/v3-z axu)))
+               (pv0 (sbp-dot (bm/v3-x d0) (bm/v3-y d0) (bm/v3-z d0)
+                             (bm/v3-x axv) (bm/v3-y axv) (bm/v3-z axv)))
+               (r0 (if check-r r-exp (f64sqrt (f64+ (f64* pu0 pu0) (f64* pv0 pv0)))))
+               (rden (sbp-fmax r0 scale)))
+          (if (sbp-le r0 (f64* scale 1.0e-9))
+            (vec nil 0.0 nil 0 (bm/v3-zero) 0.0)
+            (let ((cr (sbp-circle-loop-scan pos idx lsides orig axis axu axv w0 r0 rden scale 0.0)))
+              (if (and (at cr 0)
+                       (f64< (sbp-abs (f64- (sbp-abs (at cr 1)) (bm/tau))) 1.0e-3))
+                (vec t w0 (f64> (at cr 1) 0.0) sv0 sp0 r0)
+                (vec nil 0.0 nil 0 (bm/v3-zero) 0.0)))))))))
+
+  (def- sbp-circle-loop-scan ((pos (&vec bm/V3)) (idx &i64-vec) (lsides (list i64))
+                               (orig bm/V3) (axis bm/V3) (axu bm/V3) (axv bm/V3)
+                               (w0 f64) (r0 f64) (rden f64) (scale f64) (ang-sum f64))
+    -> (tuple bool f64)
+    (if (null lsides)
+      (vec t ang-sum)
+      (let* ((s (car lsides))
+             (pa (bm/v3-sub (vec-ref pos (i64-vec-ref idx s)) orig))
+             (pb (bm/v3-sub (vec-ref pos (i64-vec-ref idx (sbp-tri-after s))) orig))
+             (wa (sbp-dot (bm/v3-x pa) (bm/v3-y pa) (bm/v3-z pa)
+                          (bm/v3-x axis) (bm/v3-y axis) (bm/v3-z axis)))
+             (ua (sbp-dot (bm/v3-x pa) (bm/v3-y pa) (bm/v3-z pa)
+                          (bm/v3-x axu) (bm/v3-y axu) (bm/v3-z axu)))
+             (va (sbp-dot (bm/v3-x pa) (bm/v3-y pa) (bm/v3-z pa)
+                          (bm/v3-x axv) (bm/v3-y axv) (bm/v3-z axv)))
+             (ub2 (sbp-dot (bm/v3-x pb) (bm/v3-y pb) (bm/v3-z pb)
+                           (bm/v3-x axu) (bm/v3-y axu) (bm/v3-z axu)))
+             (vb2 (sbp-dot (bm/v3-x pb) (bm/v3-y pb) (bm/v3-z pb)
+                           (bm/v3-x axv) (bm/v3-y axv) (bm/v3-z axv)))
+             (rho (f64sqrt (f64+ (f64* ua ua) (f64* va va))))
+             (w-err (f64/ (sbp-abs (f64- wa w0)) scale))
+             (r-err (f64/ (sbp-abs (f64- rho r0)) rden)))
+        (if (or (sbp-ge w-err 1.0e-4) (sbp-ge r-err 1.0e-4))
+          (vec nil 0.0)
+          (let* ((dot2 (f64+ (f64* ua ub2) (f64* va vb2)))
+                 (crs2 (f64- (f64* ua vb2) (f64* va ub2)))
+                 (da (bm/m-atan2 crs2 dot2)))
+            (sbp-circle-loop-scan pos idx (cdr lsides) orig axis axu axv w0 r0 rden scale (f64+ ang-sum da)))))))
+
+  ;; Angle-weighted smooth vertex normals over a region's triangles only.
+  (def- sbp-accum-vn-one ((vn !f64-vec) (vi i64) (nx f64) (ny f64) (nz f64) (ang f64)) -> !f64-vec
+    (let* ((o (fx* vi 3))
+           ((v1 !f64-vec) (f64-vec-set vn o (f64+ (f64-vec-ref vn o) (f64* nx ang))))
+           ((v2 !f64-vec) (f64-vec-set v1 (fx+ o 1) (f64+ (f64-vec-ref v1 (fx+ o 1)) (f64* ny ang)))))
+      (f64-vec-set v2 (fx+ o 2) (f64+ (f64-vec-ref v2 (fx+ o 2)) (f64* nz ang)))))
+
+  (def- sbp-corner-ang ((pa bm/V3) (pb bm/V3) (pc bm/V3)) -> f64
+    (let* ((e1 (sbp-v3-norm-safe (f64- (bm/v3-x pb) (bm/v3-x pa))
+                                 (f64- (bm/v3-y pb) (bm/v3-y pa))
+                                 (f64- (bm/v3-z pb) (bm/v3-z pa))))
+           (e2 (sbp-v3-norm-safe (f64- (bm/v3-x pc) (bm/v3-x pa))
+                                 (f64- (bm/v3-y pc) (bm/v3-y pa))
+                                 (f64- (bm/v3-z pc) (bm/v3-z pa))))
+           (d (sbp-clamp (sbp-dot (bm/v3-x e1) (bm/v3-y e1) (bm/v3-z e1)
+                                  (bm/v3-x e2) (bm/v3-y e2) (bm/v3-z e2)) -1.0 1.0)))
+      (bm/m-acos d)))
+
+  (def- sbp-accum-vn-tris ((pos (&vec bm/V3)) (idx &i64-vec) (fn &f64-vec) (tris (list i64)) (vn !f64-vec)) -> !f64-vec
+    (if (null tris)
+      vn
+      (let* ((t0 (car tris))
+             (o (fx* t0 3))
+             (ia (i64-vec-ref idx o))
+             (ib (i64-vec-ref idx (fx+ o 1)))
+             (ic (i64-vec-ref idx (fx+ o 2)))
+             (pa (vec-ref pos ia)) (pb (vec-ref pos ib)) (pc (vec-ref pos ic))
+             (nx (f64-vec-ref fn o)) (ny (f64-vec-ref fn (fx+ o 1))) (nz (f64-vec-ref fn (fx+ o 2)))
+             (aa (sbp-corner-ang pa pb pc))
+             (ab (sbp-corner-ang pb pc pa))
+             (ac (sbp-corner-ang pc pa pb))
+             ((v1 !f64-vec) (sbp-accum-vn-one vn ia nx ny nz aa))
+             ((v2 !f64-vec) (sbp-accum-vn-one v1 ib nx ny nz ab))
+             ((v3 !f64-vec) (sbp-accum-vn-one v2 ic nx ny nz ac)))
+        (sbp-accum-vn-tris pos idx fn (cdr tris) v3))))
+
+  (def- sbp-clear-vn-uverts ((uverts (list i64)) (vn !f64-vec)) -> !f64-vec
+    (if (null uverts)
+      vn
+      (let* ((o (fx* (car uverts) 3))
+             ((v1 !f64-vec) (f64-vec-set vn o 0.0))
+             ((v2 !f64-vec) (f64-vec-set v1 (fx+ o 1) 0.0)))
+        (sbp-clear-vn-uverts (cdr uverts) (f64-vec-set v2 (fx+ o 2) 0.0)))))
+
+  ;; Mean vertex position over unique vertices.
+  (def- sbp-mean-pos ((pos (&vec bm/V3)) (uverts (list i64)) (sx f64) (sy f64) (sz f64) (cnt i64)) -> bm/V3
+    (if (null uverts)
+      (if (fx= cnt 0) (bm/v3-zero) (bm/v3-scale (bm/v3 sx sy sz) (f64/ 1.0 (f64 cnt))))
+      (let ((p (vec-ref pos (car uverts))))
+        (sbp-mean-pos pos (cdr uverts) (f64+ sx (bm/v3-x p)) (f64+ sy (bm/v3-y p)) (f64+ sz (bm/v3-z p)) (fx+ cnt 1)))))
+
+  ;; --- A. Sphere Fitter ---
+  ;; Accumulate 3x3 normal equations for sphere fit: 2*(q - qmean)·dc = |q|^2 - mean(|q|^2).
+  (def- sbp-sph-mean-q2 ((pos (&vec bm/V3)) (uverts (list i64)) (m0 bm/V3) (sum f64) (cnt i64)) -> f64
+    (if (null uverts)
+      (if (fx= cnt 0) 0.0 (f64/ sum (f64 cnt)))
+      (let* ((q (bm/v3-sub (vec-ref pos (car uverts)) m0))
+             (q2 (sbp-dot (bm/v3-x q) (bm/v3-y q) (bm/v3-z q) (bm/v3-x q) (bm/v3-y q) (bm/v3-z q))))
+        (sbp-sph-mean-q2 pos (cdr uverts) m0 (f64+ sum q2) (fx+ cnt 1)))))
+
+  (def- sbp-sph-acc ((pos (&vec bm/V3)) (uverts (list i64)) (m0 bm/V3) (mq2 f64) (mat !f64-vec)) -> !f64-vec
+    (if (null uverts)
+      mat
+      (let* ((q (bm/v3-sub (vec-ref pos (car uverts)) m0))
+             (qx (bm/v3-x q)) (qy (bm/v3-y q)) (qz (bm/v3-z q))
+             (rhs (f64* 0.5 (f64- (sbp-dot qx qy qz qx qy qz) mq2)))
+             ((m1 !f64-vec) (f64-vec-set mat 0 (f64+ (f64-vec-ref mat 0) (f64* qx qx))))
+             ((m2 !f64-vec) (f64-vec-set m1 1 (f64+ (f64-vec-ref m1 1) (f64* qx qy))))
+             ((m3 !f64-vec) (f64-vec-set m2 2 (f64+ (f64-vec-ref m2 2) (f64* qx qz))))
+             ((m4 !f64-vec) (f64-vec-set m3 3 (f64+ (f64-vec-ref m3 3) (f64* qy qy))))
+             ((m5 !f64-vec) (f64-vec-set m4 4 (f64+ (f64-vec-ref m4 4) (f64* qy qz))))
+             ((m6 !f64-vec) (f64-vec-set m5 5 (f64+ (f64-vec-ref m5 5) (f64* qz qz))))
+             ((m7 !f64-vec) (f64-vec-set m6 6 (f64+ (f64-vec-ref m6 6) (f64* qx rhs))))
+             ((m8 !f64-vec) (f64-vec-set m7 7 (f64+ (f64-vec-ref m7 7) (f64* qy rhs))))
+             ((m9 !f64-vec) (f64-vec-set m8 8 (f64+ (f64-vec-ref m8 8) (f64* qz rhs)))))
+        (sbp-sph-acc pos (cdr uverts) m0 mq2 m9))))
+
+  (def- sbp-sph-mean-r ((pos (&vec bm/V3)) (uverts (list i64)) (c bm/V3) (sum f64) (cnt i64)) -> f64
+    (if (null uverts)
+      (if (fx= cnt 0) 0.0 (f64/ sum (f64 cnt)))
+      (let ((d (bm/v3-len (bm/v3-sub (vec-ref pos (car uverts)) c))))
+        (sbp-sph-mean-r pos (cdr uverts) c (f64+ sum d) (fx+ cnt 1)))))
+
+  (def- sbp-sph-check-verts ((pos (&vec bm/V3)) (vn &f64-vec) (uverts (list i64))
+                             (c bm/V3) (r f64) (rden f64) (same-sign f64)) -> bool
+    (if (null uverts)
+      t
+      (let* ((vi (car uverts))
+             (d (bm/v3-sub (vec-ref pos vi) c))
+             (dl (bm/v3-len d))
+             (verr (f64/ (sbp-abs (f64- dl r)) rden)))
+        (if (sbp-ge verr 1.0e-4)
+          nil
+          (let* ((rad (sbp-v3-norm-safe (bm/v3-x d) (bm/v3-y d) (bm/v3-z d)))
+                 (o (fx* vi 3))
+                 (vnn (sbp-v3-norm-safe (f64-vec-ref vn o) (f64-vec-ref vn (fx+ o 1)) (f64-vec-ref vn (fx+ o 2))))
+                 (nd (f64* same-sign (sbp-dot (bm/v3-x vnn) (bm/v3-y vnn) (bm/v3-z vnn)
+                                              (bm/v3-x rad) (bm/v3-y rad) (bm/v3-z rad)))))
+            (if (sbp-ge (f64- 1.0 nd) 1.0e-4)
+              nil
+              (sbp-sph-check-verts pos vn (cdr uverts) c r rden same-sign)))))))
+
+  (def- sbp-sph-check-tris ((pos (&vec bm/V3)) (idx &i64-vec) (fn &f64-vec) (tris (list i64))
+                            (c bm/V3) (sign-acc i64)) -> (tuple bool i64)
+    (if (null tris)
+      (vec (not (fx= sign-acc 0)) sign-acc)
+      (let* ((t0 (car tris))
+             (o (fx* t0 3))
+             (pa (vec-ref pos (i64-vec-ref idx o)))
+             (pb (vec-ref pos (i64-vec-ref idx (fx+ o 1))))
+             (pc (vec-ref pos (i64-vec-ref idx (fx+ o 2))))
+             (mx (f64- (f64* (f64+ (f64+ (bm/v3-x pa) (bm/v3-x pb)) (bm/v3-x pc)) 0.3333333333333333) (bm/v3-x c)))
+             (my (f64- (f64* (f64+ (f64+ (bm/v3-y pa) (bm/v3-y pb)) (bm/v3-y pc)) 0.3333333333333333) (bm/v3-y c)))
+             (mz (f64- (f64* (f64+ (f64+ (bm/v3-z pa) (bm/v3-z pb)) (bm/v3-z pc)) 0.3333333333333333) (bm/v3-z c)))
+             (d (sbp-dot (f64-vec-ref fn o) (f64-vec-ref fn (fx+ o 1)) (f64-vec-ref fn (fx+ o 2)) mx my mz))
+             (sg (cond ((f64> d 0.0) 1) ((f64< d 0.0) -1) (t 0))))
+        (cond
+          ((fx= sg 0) (vec nil 0))
+          ((and (not (fx= sign-acc 0)) (not (fx= sg sign-acc))) (vec nil 0))
+          (t (sbp-sph-check-tris pos idx fn (cdr tris) c sg))))))
+
+  ;; FitResult: (tuple kind center axis r semi-ang same loop0-ok loop1-ok)
+  ;;   kind: 0=none, 1=cyl, 2=sphere, 3=cone-frustum, 4=cone-full
+  (def- sbp-try-sphere ((pos (&vec bm/V3)) (idx &i64-vec) (fn &f64-vec) (vn &f64-vec)
+                        (tris (list i64)) (uverts (list i64)) (bloops (list (list i64))) (scale f64))
+    -> (tuple i64 bm/V3 bm/V3 f64 f64 bool f64)
+    (let ((nb (length bloops)))
+      (if (or (fx< (length uverts) 8) (fx> nb 0))
+        (vec 0 (bm/v3-zero) (bm/v3-zero) 0.0 0.0 t 0.0)
+        (let* ((m0 (sbp-mean-pos pos uverts 0.0 0.0 0.0 0))
+               (mq2 (sbp-sph-mean-q2 pos uverts m0 0.0 0))
+               (mat (sbp-sph-acc pos uverts m0 mq2 (f64-vec-make 9 0.0)))
+               (sol (sbp-solve3 (f64-vec-ref mat 0) (f64-vec-ref mat 1) (f64-vec-ref mat 2)
+                                (f64-vec-ref mat 1) (f64-vec-ref mat 3) (f64-vec-ref mat 4)
+                                (f64-vec-ref mat 2) (f64-vec-ref mat 4) (f64-vec-ref mat 5)
+                                (f64-vec-ref mat 6) (f64-vec-ref mat 7) (f64-vec-ref mat 8))))
+          (if (not (at sol 0))
+            (vec 0 (bm/v3-zero) (bm/v3-zero) 0.0 0.0 t 0.0)
+            (let* ((c (bm/v3-add m0 (bm/v3 (at sol 1) (at sol 2) (at sol 3))))
+                   (r (sbp-sph-mean-r pos uverts c 0.0 0))
+                   (rden (sbp-fmax r scale))
+                   (tc (sbp-sph-check-tris pos idx fn tris c 0)))
+              (if (and (f64> r (f64* scale 1.0e-9))
+                       (at tc 0)
+                       (sbp-sph-check-verts pos vn uverts c r rden (f64 (at tc 1))))
+                (vec 2 c (bm/v3 0.0 0.0 1.0) r 0.0 (fx> (at tc 1) 0) 0.0)
+                (vec 0 (bm/v3-zero) (bm/v3-zero) 0.0 0.0 t 0.0))))))))
+
+  ;; --- B. Cylinder Fitter ---
+  (def- sbp-find-orth-tri ((fn &f64-vec) (t-seed i64) (tris (list i64)) (best-t i64) (best-d f64)) -> i64
+    (if (null tris)
+      best-t
+      (let* ((t0 (car tris))
+             (d (sbp-abs (sbp-fn-dot fn t-seed t0))))
+        (if (f64< d best-d)
+          (sbp-find-orth-tri fn t-seed (cdr tris) t0 d)
+          (sbp-find-orth-tri fn t-seed (cdr tris) best-t best-d)))))
+
+  (def- sbp-cyl-check-fn-axis ((fn &f64-vec) (tris (list i64)) (axis bm/V3)) -> bool
+    (if (null tris)
+      t
+      (let* ((o (fx* (car tris) 3))
+             (d (sbp-abs (sbp-dot (f64-vec-ref fn o) (f64-vec-ref fn (fx+ o 1)) (f64-vec-ref fn (fx+ o 2))
+                                  (bm/v3-x axis) (bm/v3-y axis) (bm/v3-z axis)))))
+        (if (sbp-ge d 1.0e-4)
+          nil
+          (sbp-cyl-check-fn-axis fn (cdr tris) axis)))))
+
+  ;; Circumferential edge midpoint (edge of triangle whose |dot(e, axis)| is smallest).
+  (def- sbp-circ-edge-mid ((pos (&vec bm/V3)) (idx &i64-vec) (t0 i64) (axis bm/V3)) -> bm/V3
+    (let* ((o (fx* t0 3))
+           (pa (vec-ref pos (i64-vec-ref idx o)))
+           (pb (vec-ref pos (i64-vec-ref idx (fx+ o 1))))
+           (pc (vec-ref pos (i64-vec-ref idx (fx+ o 2))))
+           (eab (bm/v3-sub pb pa)) (ebc (bm/v3-sub pc pb)) (eca (bm/v3-sub pa pc))
+           (lab (sbp-fmax (bm/v3-len eab) 1.0e-30))
+           (lbc (sbp-fmax (bm/v3-len ebc) 1.0e-30))
+           (lca (sbp-fmax (bm/v3-len eca) 1.0e-30))
+           (dab (f64/ (sbp-abs (sbp-dot (bm/v3-x eab) (bm/v3-y eab) (bm/v3-z eab) (bm/v3-x axis) (bm/v3-y axis) (bm/v3-z axis))) lab))
+           (dbc (f64/ (sbp-abs (sbp-dot (bm/v3-x ebc) (bm/v3-y ebc) (bm/v3-z ebc) (bm/v3-x axis) (bm/v3-y axis) (bm/v3-z axis))) lbc))
+           (dca (f64/ (sbp-abs (sbp-dot (bm/v3-x eca) (bm/v3-y eca) (bm/v3-z eca) (bm/v3-x axis) (bm/v3-y axis) (bm/v3-z axis))) lca)))
+      (cond
+        ((and (sbp-le dab dbc) (sbp-le dab dca)) (bm/v3-scale (bm/v3-add pa pb) 0.5))
+        ((sbp-le dbc dca) (bm/v3-scale (bm/v3-add pb pc) 0.5))
+        (t (bm/v3-scale (bm/v3-add pc pa) 0.5)))))
+
+  (def- sbp-cyl-check-tris ((pos (&vec bm/V3)) (idx &i64-vec) (fn &f64-vec) (tris (list i64))
+                            (c bm/V3) (axis bm/V3) (sign-acc i64)) -> (tuple bool i64)
+    (if (null tris)
+      (vec (not (fx= sign-acc 0)) sign-acc)
+      (let* ((t0 (car tris))
+             (o (fx* t0 3))
+             (mid (bm/v3-sub (sbp-circ-edge-mid pos idx t0 axis) c))
+             (dax (sbp-dot (bm/v3-x mid) (bm/v3-y mid) (bm/v3-z mid) (bm/v3-x axis) (bm/v3-y axis) (bm/v3-z axis)))
+             (rad (sbp-v3-norm-safe (f64- (bm/v3-x mid) (f64* dax (bm/v3-x axis)))
+                                    (f64- (bm/v3-y mid) (f64* dax (bm/v3-y axis)))
+                                    (f64- (bm/v3-z mid) (f64* dax (bm/v3-z axis)))))
+             (nd (sbp-dot (f64-vec-ref fn o) (f64-vec-ref fn (fx+ o 1)) (f64-vec-ref fn (fx+ o 2))
+                          (bm/v3-x rad) (bm/v3-y rad) (bm/v3-z rad)))
+             (sg (cond ((f64> nd 0.0) 1) ((f64< nd 0.0) -1) (t 0))))
+        (cond
+          ((or (fx= sg 0) (sbp-ge (f64- 1.0 (sbp-abs nd)) 1.0e-4)) (vec nil 0))
+          ((and (not (fx= sign-acc 0)) (not (fx= sg sign-acc))) (vec nil 0))
+          (t (sbp-cyl-check-tris pos idx fn (cdr tris) c axis sg))))))
+
+  (def- sbp-cyl-check-verts ((pos (&vec bm/V3)) (uverts (list i64)) (c bm/V3) (axis bm/V3)
+                             (axu bm/V3) (axv bm/V3) (r f64) (rden f64)) -> bool
+    (if (null uverts)
+      t
+      (let* ((d (bm/v3-sub (vec-ref pos (car uverts)) c))
+             (pu (sbp-dot (bm/v3-x d) (bm/v3-y d) (bm/v3-z d) (bm/v3-x axu) (bm/v3-y axu) (bm/v3-z axu)))
+             (pv (sbp-dot (bm/v3-x d) (bm/v3-y d) (bm/v3-z d) (bm/v3-x axv) (bm/v3-y axv) (bm/v3-z axv)))
+             (rho (f64sqrt (f64+ (f64* pu pu) (f64* pv pv)))))
+        (if (sbp-ge (f64/ (sbp-abs (f64- rho r)) rden) 1.0e-4)
+          nil
+          (sbp-cyl-check-verts pos (cdr uverts) c axis axu axv r rden)))))
+
+  ;; Kasa 2D circle fit on projected (pu, pv) relative to mean0.
+  (def- sbp-kasa-mean-q2 ((pos (&vec bm/V3)) (uverts (list i64)) (m0 bm/V3) (axu bm/V3) (axv bm/V3) (sum f64) (cnt i64)) -> f64
+    (if (null uverts)
+      (if (fx= cnt 0) 0.0 (f64/ sum (f64 cnt)))
+      (let* ((d (bm/v3-sub (vec-ref pos (car uverts)) m0))
+             (pu (sbp-dot (bm/v3-x d) (bm/v3-y d) (bm/v3-z d) (bm/v3-x axu) (bm/v3-y axu) (bm/v3-z axu)))
+             (pv (sbp-dot (bm/v3-x d) (bm/v3-y d) (bm/v3-z d) (bm/v3-x axv) (bm/v3-y axv) (bm/v3-z axv))))
+        (sbp-kasa-mean-q2 pos (cdr uverts) m0 axu axv (f64+ sum (f64+ (f64* pu pu) (f64* pv pv))) (fx+ cnt 1)))))
+
+  (def- sbp-kasa-acc ((pos (&vec bm/V3)) (uverts (list i64)) (m0 bm/V3) (axu bm/V3) (axv bm/V3) (mq2 f64)
+                       (suu f64) (suv f64) (svv f64) (su f64) (sv f64)) -> (tuple f64 f64 f64 f64 f64)
+    (if (null uverts)
+      (vec suu suv svv su sv)
+      (let* ((d (bm/v3-sub (vec-ref pos (car uverts)) m0))
+             (pu (sbp-dot (bm/v3-x d) (bm/v3-y d) (bm/v3-z d) (bm/v3-x axu) (bm/v3-y axu) (bm/v3-z axu)))
+             (pv (sbp-dot (bm/v3-x d) (bm/v3-y d) (bm/v3-z d) (bm/v3-x axv) (bm/v3-y axv) (bm/v3-z axv)))
+             (rhs (f64* 0.5 (f64- (f64+ (f64* pu pu) (f64* pv pv)) mq2))))
+        (sbp-kasa-acc pos (cdr uverts) m0 axu axv mq2
+          (f64+ suu (f64* pu pu)) (f64+ suv (f64* pu pv)) (f64+ svv (f64* pv pv))
+          (f64+ su (f64* pu rhs)) (f64+ sv (f64* pv rhs))))))
+
+  (def- sbp-try-cyl ((pos (&vec bm/V3)) (idx &i64-vec) (fn &f64-vec)
+                     (tris (list i64)) (uverts (list i64)) (bloops (list (list i64))) (scale f64))
+    -> (tuple i64 bm/V3 bm/V3 f64 f64 bool f64)
+    (if (or (not (fx= (length bloops) 2)) (fx< (length tris) 6))
+      (vec 0 (bm/v3-zero) (bm/v3-zero) 0.0 0.0 t 0.0)
+      (let* ((t-seed (car tris))
+             (t-orth (sbp-find-orth-tri fn t-seed (cdr tris) t-seed 2.0))
+             (o0 (fx* t-seed 3)) (o1 (fx* t-orth 3))
+             (cr (sbp-v3-cross (f64-vec-ref fn o0) (f64-vec-ref fn (fx+ o0 1)) (f64-vec-ref fn (fx+ o0 2))
+                               (f64-vec-ref fn o1) (f64-vec-ref fn (fx+ o1 1)) (f64-vec-ref fn (fx+ o1 2)))))
+        (if (sbp-le (bm/v3-len cr) 0.1)
+          (vec 0 (bm/v3-zero) (bm/v3-zero) 0.0 0.0 t 0.0)
+          (let ((axis (sbp-v3-norm-safe (bm/v3-x cr) (bm/v3-y cr) (bm/v3-z cr))))
+            (if (not (sbp-cyl-check-fn-axis fn tris axis))
+              (vec 0 (bm/v3-zero) (bm/v3-zero) 0.0 0.0 t 0.0)
+              (let* ((axu (sbp-perp-axis axis))
+                     (axv (sbp-v3-cross (bm/v3-x axis) (bm/v3-y axis) (bm/v3-z axis)
+                                      (bm/v3-x axu) (bm/v3-y axu) (bm/v3-z axu)))
+                     (m0 (sbp-mean-pos pos uverts 0.0 0.0 0.0 0))
+                     (mq2 (sbp-kasa-mean-q2 pos uverts m0 axu axv 0.0 0))
+                     (ka (sbp-kasa-acc pos uverts m0 axu axv mq2 0.0 0.0 0.0 0.0 0.0))
+                     (suu (at ka 0)) (suv (at ka 1)) (svv (at ka 2)) (su (at ka 3)) (sv (at ka 4))
+                     (det (f64- (f64* suu svv) (f64* suv suv))))
+                (if (sbp-le (sbp-abs det) 1.0e-30)
+                  (vec 0 (bm/v3-zero) (bm/v3-zero) 0.0 0.0 t 0.0)
+                  (let* ((cu (f64/ (f64- (f64* su svv) (f64* sv suv)) det))
+                         (cv (f64/ (f64- (f64* suu sv) (f64* suv su)) det))
+                         (c (bm/v3-add m0 (bm/v3-add (bm/v3-scale axu cu) (bm/v3-scale axv cv))))
+                         (r (f64sqrt (sbp-fmax 0.0 (f64+ mq2 (f64+ (f64* cu cu) (f64* cv cv))))))
+                         (rden (sbp-fmax r scale)))
+                    (if (or (sbp-le r (f64* scale 1.0e-9))
+                            (not (sbp-cyl-check-verts pos uverts c axis axu axv r rden)))
+                      (vec 0 (bm/v3-zero) (bm/v3-zero) 0.0 0.0 t 0.0)
+                      (let ((tc (sbp-cyl-check-tris pos idx fn tris c axis 0)))
+                        (if (not (at tc 0))
+                          (vec 0 (bm/v3-zero) (bm/v3-zero) 0.0 0.0 t 0.0)
+                          (let ((c0 (sbp-check-circle-loop pos idx (car bloops) c axis axu axv r t scale))
+                                (c1 (sbp-check-circle-loop pos idx (car (cdr bloops)) c axis axu axv r t scale)))
+                            (if (and (at c0 0) (at c1 0) (f64> (sbp-abs (f64- (at c0 1) (at c1 1))) (f64* scale 1.0e-4)))
+                              (vec 1 c axis r 0.0 (fx> (at tc 1) 0) 0.0)
+                              (vec 0 (bm/v3-zero) (bm/v3-zero) 0.0 0.0 t 0.0)))))))))))))))
+
+  ;; --- C. Cone / Frustum Fitter ---
+  (def- sbp-fn-v3 ((fn &f64-vec) (t0 i64)) -> bm/V3
+    (let ((o (fx* t0 3)))
+      (bm/v3 (f64-vec-ref fn o) (f64-vec-ref fn (fx+ o 1)) (f64-vec-ref fn (fx+ o 2)))))
+
+  (def- sbp-find-far-tri ((fn &f64-vec) (n0 bm/V3) (tris (list i64)) (best-t i64) (best-d2 f64)) -> i64
+    (if (null tris)
+      best-t
+      (let* ((d (bm/v3-sub (sbp-fn-v3 fn (car tris)) n0))
+             (d2 (bm/v3-len2 d)))
+        (if (f64> d2 best-d2)
+          (sbp-find-far-tri fn n0 (cdr tris) (car tris) d2)
+          (sbp-find-far-tri fn n0 (cdr tris) best-t best-d2)))))
+
+  (def- sbp-find-spread-tri ((fn &f64-vec) (n0 bm/V3) (d1 bm/V3) (tris (list i64)) (best-t i64) (best-c2 f64)) -> i64
+    (if (null tris)
+      best-t
+      (let* ((d2 (bm/v3-sub (sbp-fn-v3 fn (car tris)) n0))
+             (cr (sbp-v3-cross (bm/v3-x d1) (bm/v3-y d1) (bm/v3-z d1) (bm/v3-x d2) (bm/v3-y d2) (bm/v3-z d2)))
+             (c2 (bm/v3-len2 cr)))
+        (if (f64> c2 best-c2)
+          (sbp-find-spread-tri fn n0 d1 (cdr tris) (car tris) c2)
+          (sbp-find-spread-tri fn n0 d1 (cdr tris) best-t best-c2)))))
+
+  (def- sbp-cone-sum-sin ((fn &f64-vec) (tris (list i64)) (axis bm/V3) (sum f64) (cnt i64)) -> f64
+    (if (null tris)
+      (if (fx= cnt 0) 0.0 (f64/ sum (f64 cnt)))
+      (let* ((o (fx* (car tris) 3))
+             (d (sbp-dot (f64-vec-ref fn o) (f64-vec-ref fn (fx+ o 1)) (f64-vec-ref fn (fx+ o 2))
+                         (bm/v3-x axis) (bm/v3-y axis) (bm/v3-z axis))))
+        (sbp-cone-sum-sin fn (cdr tris) axis (f64+ sum d) (fx+ cnt 1)))))
+
+  (def- sbp-cone-check-fn ((fn &f64-vec) (tris (list i64)) (axis bm/V3) (sin-a f64)) -> bool
+    (if (null tris)
+      t
+      (let* ((o (fx* (car tris) 3))
+             (d (sbp-dot (f64-vec-ref fn o) (f64-vec-ref fn (fx+ o 1)) (f64-vec-ref fn (fx+ o 2))
+                         (bm/v3-x axis) (bm/v3-y axis) (bm/v3-z axis))))
+        (if (sbp-ge (sbp-abs (f64- d sin-a)) 1.0e-4)
+          nil
+          (sbp-cone-check-fn fn (cdr tris) axis sin-a)))))
+
+  ;; Solve sum(n_i * n_i^T) * (apex - m0) = sum(n_i * (n_i · (p_i - m0))).
+  (def- sbp-cone-apex-acc ((pos (&vec bm/V3)) (idx &i64-vec) (fn &f64-vec) (tris (list i64))
+                            (m0 bm/V3) (mat !f64-vec)) -> !f64-vec
+    (if (null tris)
+      mat
+      (let* ((t0 (car tris))
+             (o (fx* t0 3))
+             (nx (f64-vec-ref fn o)) (ny (f64-vec-ref fn (fx+ o 1))) (nz (f64-vec-ref fn (fx+ o 2)))
+             (p (bm/v3-sub (vec-ref pos (i64-vec-ref idx o)) m0))
+             (rhs (sbp-dot nx ny nz (bm/v3-x p) (bm/v3-y p) (bm/v3-z p)))
+             ((m1 !f64-vec) (f64-vec-set mat 0 (f64+ (f64-vec-ref mat 0) (f64* nx nx))))
+             ((m2 !f64-vec) (f64-vec-set m1 1 (f64+ (f64-vec-ref m1 1) (f64* nx ny))))
+             ((m3 !f64-vec) (f64-vec-set m2 2 (f64+ (f64-vec-ref m2 2) (f64* nx nz))))
+             ((m4 !f64-vec) (f64-vec-set m3 3 (f64+ (f64-vec-ref m3 3) (f64* ny ny))))
+             ((m5 !f64-vec) (f64-vec-set m4 4 (f64+ (f64-vec-ref m4 4) (f64* ny nz))))
+             ((m6 !f64-vec) (f64-vec-set m5 5 (f64+ (f64-vec-ref m5 5) (f64* nz nz))))
+             ((m7 !f64-vec) (f64-vec-set m6 6 (f64+ (f64-vec-ref m6 6) (f64* nx rhs))))
+             ((m8 !f64-vec) (f64-vec-set m7 7 (f64+ (f64-vec-ref m7 7) (f64* ny rhs))))
+             ((m9 !f64-vec) (f64-vec-set m8 8 (f64+ (f64-vec-ref m8 8) (f64* nz rhs)))))
+        (sbp-cone-apex-acc pos idx fn (cdr tris) m0 m9))))
+
+  (def- sbp-cone-check-verts ((pos (&vec bm/V3)) (uverts (list i64)) (apex bm/V3) (axis bm/V3)
+                              (sin-a f64) (cos-a f64) (scale f64) (apex-cnt i64) (apex-vi i64))
+    -> (tuple bool i64 i64)
+    (if (null uverts)
+      (vec t apex-cnt apex-vi)
+      (let* ((vi (car uverts))
+             (d (bm/v3-sub (vec-ref pos vi) apex))
+             (dl (bm/v3-len d))
+             (is-ap (f64< dl (f64* scale 1.0e-4)))
+             (h (sbp-neg (sbp-dot (bm/v3-x d) (bm/v3-y d) (bm/v3-z d) (bm/v3-x axis) (bm/v3-y axis) (bm/v3-z axis))))
+             (rho (f64sqrt (sbp-fmax 0.0 (f64- (f64* dl dl) (f64* h h)))))
+             (err (f64/ (sbp-abs (f64- (f64* h sin-a) (f64* rho cos-a))) scale)))
+        (if (or (sbp-ge err 1.0e-4) (and (not is-ap) (sbp-le h (f64* scale -1.0e-4))))
+          (vec nil 0 -1)
+          (sbp-cone-check-verts pos (cdr uverts) apex axis sin-a cos-a scale
+            (if is-ap (fx+ apex-cnt 1) apex-cnt) (if is-ap vi apex-vi))))))
+
+  (def- sbp-cone-check-tris ((pos (&vec bm/V3)) (idx &i64-vec) (fn &f64-vec) (tris (list i64))
+                             (apex bm/V3) (axis bm/V3) (sin-a f64) (cos-a f64) (same-sign f64)) -> bool
+    (if (null tris)
+      t
+      (let* ((t0 (car tris))
+             (o (fx* t0 3))
+             (mid (bm/v3-sub (sbp-circ-edge-mid pos idx t0 axis) apex))
+             (dax (sbp-dot (bm/v3-x mid) (bm/v3-y mid) (bm/v3-z mid) (bm/v3-x axis) (bm/v3-y axis) (bm/v3-z axis)))
+             (rad (sbp-v3-norm-safe (f64- (bm/v3-x mid) (f64* dax (bm/v3-x axis)))
+                                    (f64- (bm/v3-y mid) (f64* dax (bm/v3-y axis)))
+                                    (f64- (bm/v3-z mid) (f64* dax (bm/v3-z axis)))))
+             (ex (f64* same-sign (f64+ (f64* cos-a (bm/v3-x rad)) (f64* sin-a (bm/v3-x axis)))))
+             (ey (f64* same-sign (f64+ (f64* cos-a (bm/v3-y rad)) (f64* sin-a (bm/v3-y axis)))))
+             (ez (f64* same-sign (f64+ (f64* cos-a (bm/v3-z rad)) (f64* sin-a (bm/v3-z axis)))))
+             (nd (sbp-dot (f64-vec-ref fn o) (f64-vec-ref fn (fx+ o 1)) (f64-vec-ref fn (fx+ o 2)) ex ey ez)))
+        (if (sbp-ge (f64- 1.0 nd) 1.0e-4)
+          nil
+          (sbp-cone-check-tris pos idx fn (cdr tris) apex axis sin-a cos-a same-sign)))))
+
+  (def- sbp-cone-hrho-fit ((pos (&vec bm/V3)) (uverts (list i64)) (apex0 bm/V3) (axis bm/V3)
+                           (sh f64) (sr f64) (shh f64) (shr f64) (cnt i64)) -> (tuple bool f64 f64)
+    (if (null uverts)
+      (if (fx< cnt 4)
+        (vec nil 0.0 0.0)
+        (let* ((nf (f64 cnt))
+               (mh (f64/ sh nf))
+               (mr (f64/ sr nf))
+               (var-h (f64- shh (f64* nf (f64* mh mh))))
+               (cov (f64- shr (f64* nf (f64* mh mr)))))
+          (if (sbp-le var-h 1.0e-18)
+            (vec nil 0.0 0.0)
+            (let* ((slope (f64/ cov var-h))
+                   (tan-a slope))
+              (if (or (sbp-le tan-a 1.0e-4) (sbp-ge tan-a 100.0))
+                (vec nil 0.0 0.0)
+                (let* ((intercept (f64- mr (f64* slope mh)))
+                       (dh (f64/ intercept tan-a)))
+                  (vec t dh (bm/m-atan tan-a))))))))
+      (let* ((d (bm/v3-sub (vec-ref pos (car uverts)) apex0))
+             (dl (bm/v3-len d))
+             (h (sbp-neg (sbp-dot (bm/v3-x d) (bm/v3-y d) (bm/v3-z d) (bm/v3-x axis) (bm/v3-y axis) (bm/v3-z axis))))
+             (rho (f64sqrt (sbp-fmax 0.0 (f64- (f64* dl dl) (f64* h h))))))
+        (sbp-cone-hrho-fit pos (cdr uverts) apex0 axis
+          (f64+ sh h) (f64+ sr rho) (f64+ shh (f64* h h)) (f64+ shr (f64* h rho)) (fx+ cnt 1)))))
+
+  (def- sbp-try-cone ((pos (&vec bm/V3)) (idx &i64-vec) (fn &f64-vec)
+                      (tris (list i64)) (uverts (list i64)) (bloops (list (list i64))) (scale f64))
+    -> (tuple i64 bm/V3 bm/V3 f64 f64 bool f64)
+    (let ((nb (length bloops)))
+      (if (or (and (not (fx= nb 1)) (not (fx= nb 2))) (fx< (length tris) 6))
+        (vec 0 (bm/v3-zero) (bm/v3-zero) 0.0 0.0 t 0.0)
+        (let* ((t0 (car tris))
+               (n0 (sbp-fn-v3 fn t0))
+               (t1 (sbp-find-far-tri fn n0 (cdr tris) t0 0.0))
+               (d1 (bm/v3-sub (sbp-fn-v3 fn t1) n0))
+               (t2 (sbp-find-spread-tri fn n0 d1 (cdr tris) t0 0.0))
+               (d2 (bm/v3-sub (sbp-fn-v3 fn t2) n0))
+               (cr (sbp-v3-cross (bm/v3-x d1) (bm/v3-y d1) (bm/v3-z d1) (bm/v3-x d2) (bm/v3-y d2) (bm/v3-z d2))))
+          (if (sbp-le (bm/v3-len cr) 1.0e-6)
+            (vec 0 (bm/v3-zero) (bm/v3-zero) 0.0 0.0 t 0.0)
+            (let* ((a0 (sbp-v3-norm-safe (bm/v3-x cr) (bm/v3-y cr) (bm/v3-z cr)))
+                   (sraw (sbp-cone-sum-sin fn tris a0 0.0 0))
+                   (sin-f (sbp-abs sraw)))
+              (if (or (sbp-le sin-f 0.001) (sbp-ge sin-f 0.9999)
+                      (not (sbp-cone-check-fn fn tris a0 sraw)))
+                (vec 0 (bm/v3-zero) (bm/v3-zero) 0.0 0.0 t 0.0)
+                (let* ((m0 (sbp-mean-pos pos uverts 0.0 0.0 0.0 0))
+                       (mat (sbp-cone-apex-acc pos idx fn tris m0 (f64-vec-make 9 0.0)))
+                       (sol (sbp-solve3 (f64-vec-ref mat 0) (f64-vec-ref mat 1) (f64-vec-ref mat 2)
+                                        (f64-vec-ref mat 1) (f64-vec-ref mat 3) (f64-vec-ref mat 4)
+                                        (f64-vec-ref mat 2) (f64-vec-ref mat 4) (f64-vec-ref mat 5)
+                                        (f64-vec-ref mat 6) (f64-vec-ref mat 7) (f64-vec-ref mat 8))))
+                  (if (not (at sol 0))
+                    (vec 0 (bm/v3-zero) (bm/v3-zero) 0.0 0.0 t 0.0)
+                    (let* ((apex0 (bm/v3-add m0 (bm/v3 (at sol 1) (at sol 2) (at sol 3))))
+                           (dm (bm/v3-sub m0 apex0))
+                           (flip (f64> (sbp-dot (bm/v3-x dm) (bm/v3-y dm) (bm/v3-z dm) (bm/v3-x a0) (bm/v3-y a0) (bm/v3-z a0)) 0.0))
+                           (axis (if flip (bm/v3-neg a0) a0))
+                           (same (if flip (f64< sraw 0.0) (f64> sraw 0.0)))
+                           (hr (sbp-cone-hrho-fit pos uverts apex0 axis 0.0 0.0 0.0 0.0 0)))
+                      (if (not (at hr 0))
+                        (vec 0 (bm/v3-zero) (bm/v3-zero) 0.0 0.0 t 0.0)
+                        (let* ((apex (bm/v3-add apex0 (bm/v3-scale axis (at hr 1))))
+                               (semi (at hr 2))
+                               (sin-a (bm/m-sin semi))
+                               (cos-a (bm/m-cos semi))
+                               (vc (sbp-cone-check-verts pos uverts apex axis sin-a cos-a scale 0 -1)))
+                          (if (or (not (at vc 0))
+                                  (not (sbp-cone-check-tris pos idx fn tris apex axis sin-a cos-a (if same 1.0 -1.0))))
+                            (vec 0 (bm/v3-zero) (bm/v3-zero) 0.0 0.0 t 0.0)
+                            (let* ((axu (sbp-perp-axis axis))
+                                   (axv (sbp-v3-cross (bm/v3-x axis) (bm/v3-y axis) (bm/v3-z axis)
+                                                      (bm/v3-x axu) (bm/v3-y axu) (bm/v3-z axu))))
+                              (if (fx= nb 1)
+                                (let ((c0 (sbp-check-circle-loop pos idx (car bloops) apex axis axu axv 0.0 nil scale)))
+                                  (if (and (at c0 0) (fx= (at vc 1) 1) (f64< (at c0 1) (f64* scale -1.0e-4)))
+                                    (vec 4 apex axis (at c0 5) semi same (f64 (at vc 2)))
+                                    (vec 0 (bm/v3-zero) (bm/v3-zero) 0.0 0.0 t 0.0)))
+                                (let ((c0 (sbp-check-circle-loop pos idx (car bloops) apex axis axu axv 0.0 nil scale))
+                                      (c1 (sbp-check-circle-loop pos idx (car (cdr bloops)) apex axis axu axv 0.0 nil scale)))
+                                  (if (and (at c0 0) (at c1 0)
+                                           (f64< (at c0 1) (f64* scale -1.0e-4))
+                                           (f64< (at c1 1) (f64* scale -1.0e-4))
+                                           (f64> (sbp-abs (f64- (at c0 1) (at c1 1))) (f64* scale 1.0e-4)))
+                                    (vec 3 apex axis (sbp-fmax (at c0 5) (at c1 5)) semi same (sbp-fmin (at c0 1) (at c1 1)))
+                                    (vec 0 (bm/v3-zero) (bm/v3-zero) 0.0 0.0 t 0.0))))))))))))))))))
+
+  ;; --------------------------------------------------------------------------
+  ;; Analytic patch emission (marks claimed tris & twin rim circle maps)
+  ;; --------------------------------------------------------------------------
+
+  ;; Packed analytic state buffer `st !i64-vec` layout:
+  ;;   [0..mi):       rim-ec (circle EDGE_CURVE id on twin side bordering analytic rim, else -1)
+  ;;   [mi..2*mi):    rim-fwd (1 if .T., 0 if .F.)
+  ;;   [2*mi..3*mi):  rim-loop (loop uid, else -1)
+  ;;   [3*mi..3*mi+nt): claimed (1 if triangle lifted to analytic surface, else 0)
+  ;;   [3*mi+nt..):   tabs (vertex vp id, leave count, edge id, first rim side)
+
+  (def- sbp-mark-claimed-st ((tris (list i64)) (clm-off i64) (st !i64-vec)) -> !i64-vec
+    (if (null tris) st (sbp-mark-claimed-st (cdr tris) clm-off (i64-vec-set st (fx+ clm-off (car tris)) 1))))
+
+  (def- sbp-mark-rim-twins-st ((twin &i64-vec) (lsides (list i64)) (ec-id i64) (fwd-cap i64) (loop-uid i64)
+                               (mi i64) (st !i64-vec)) -> !i64-vec
+    (if (null lsides)
+      st
+      (let ((tw (i64-vec-ref twin (car lsides))))
+        (if (fx< tw 0)
+          (sbp-mark-rim-twins-st twin (cdr lsides) ec-id fwd-cap loop-uid mi st)
+          (let* (((s1 !i64-vec) (i64-vec-set st tw ec-id))
+                 ((s2 !i64-vec) (i64-vec-set s1 (fx+ mi tw) fwd-cap))
+                 ((s3 !i64-vec) (i64-vec-set s2 (fx+ (fxshl mi 1) tw) loop-uid)))
+            (sbp-mark-rim-twins-st twin (cdr lsides) ec-id fwd-cap loop-uid mi s3))))))
+
+  (def- sbp-fill-init-st ((st !i64-vec) (i i64) (n i64) (val i64)) -> !i64-vec
+    (if (fx>= i n) st (sbp-fill-init-st (i64-vec-set st i val) (fx+ i 1) n val)))
+
+  ;; Pure circle rim emitter (always consumes exactly 11 IDs: base+1..base+11; returns text).
+  (def- sbp-circle-rim-str ((seam-p bm/V3) (c-rim bm/V3) (axis bm/V3) (r0 f64)
+                             (is-ccw bool) (outer bool) (base i64)) -> str
+    (let* ((b1 (fx+ base 1))
+           (ec-id (fx+ base 8))
+           (oe-id (fx+ base 9))
+           (el-id (fx+ base 10))
+           ((s0 !strbuf) (strbuf-push-str! (strbuf-new 512) (sbp-fmt-circle-edge b1 seam-p c-rim axis r0)))
+           ((s1 !strbuf) (strbuf-push-str! s0 (sbp-fmt-oriented-edge oe-id ec-id is-ccw)))
+           ((s2 !strbuf) (strbuf-push-str! s1 (sbp-fmt-loop-bound el-id (list oe-id) outer))))
+      (strbuf-to-str s2)))
+
+  (def- sbp-circle-rim-apply ((twin &i64-vec) (lsides (list i64)) (seam-v i64) (base i64)
+                               (is-ccw bool) (loop-uid i64) (mi i64) (tabs-off i64) (st !i64-vec)) -> !i64-vec
+    (let* ((vp-id (fx+ base 2))
+           (ec-id (fx+ base 8))
+           ((s1 !i64-vec) (sbp-mark-rim-twins-st twin lsides ec-id (if is-ccw 0 1) loop-uid mi st))
+           (vslot (fx+ tabs-off seam-v)))
+      (if (fx= (i64-vec-ref s1 vslot) 0) (i64-vec-set s1 vslot vp-id) s1)))
+
+  ;; Run analytic lift over all curved regions of one part (zero ! tuples inside recursion).
+  (def- sbp-lift-regions ((pos (&vec bm/V3)) (idx &i64-vec) (twin &i64-vec) (fn &f64-vec) (piece &i64-vec)
+                         (reg &i64-vec) (nv i64) (nt i64) (mi i64) (tabs-off i64) (scale f64)
+                         (rids (list i64))
+                         (base i64) (chunks (list str)) (pfaces (!vec (list i64)))
+                         (st !i64-vec) (vn !f64-vec) (loop-uid i64)
+                         (ncyl i64) (nsph i64) (ncon i64) (nfb i64))
+    -> (tuple i64 (list str) (vec (list i64)) i64-vec i64 i64 i64 i64)
+    (if (null rids)
+      (vec base chunks pfaces st ncyl nsph ncon nfb)
+      (let* ((rid (car rids))
+             (tris (sbp-gather-reg-tris reg 0 nt rid nil))
+             (uverts (sbp-region-uverts idx tris))
+             (bsides (sbp-collect-bsides reg twin rid tris nil))
+             (br (sbp-chain-bloops idx nv bsides))
+             (clm-off (fx* mi 3)))
+        (if (not (at br 0))
+          (sbp-lift-regions pos idx twin fn piece reg nv nt mi tabs-off scale (cdr rids)
+            base chunks pfaces st vn loop-uid ncyl nsph ncon (fx+ nfb 1))
+          (let* ((bloops (at br 1))
+                 ((vn1 !f64-vec) (sbp-accum-vn-tris pos idx fn tris (sbp-clear-vn-uverts uverts vn)))
+                 (fs (sbp-try-sphere pos idx fn vn1 tris uverts bloops scale))
+                 (fc (if (fx= (at fs 0) 0) (sbp-try-cyl pos idx fn tris uverts bloops scale) fs))
+                 (fk (if (fx= (at fc 0) 0) (sbp-try-cone pos idx fn tris uverts bloops scale) fc))
+                 (kind (at fk 0)))
+            (cond
+              ((fx= kind 0)
+               (sbp-lift-regions pos idx twin fn piece reg nv nt mi tabs-off scale (cdr rids)
+                 base chunks pfaces st vn1 loop-uid ncyl nsph ncon (fx+ nfb 1)))
+              ((fx= kind 2)
+               ;; Closed SPHERICAL_SURFACE
+               (let* ((face-id (fx+ base 6))
+                      (c1 (cons (sbp-fmt-sphere-face (fx+ base 1) (at fk 1) (at fk 3) nil (at fk 5)) chunks))
+                      (pr (i64-vec-ref piece (i64-vec-ref idx (fx* (car tris) 3))))
+                      ((pf1 (!vec (list i64))) (vec-set pfaces pr (cons face-id (vec-ref pfaces pr))))
+                      ((st1 !i64-vec) (sbp-mark-claimed-st tris clm-off st)))
+                 (sbp-lift-regions pos idx twin fn piece reg nv nt mi tabs-off scale (cdr rids)
+                   face-id c1 pf1 st1 vn1 loop-uid ncyl (fx+ nsph 1) ncon nfb)))
+              ((fx= kind 1)
+               ;; CYLINDRICAL_SURFACE with 2 CIRCLE rims
+               (let* ((c0 (at fk 1)) (ax (at fk 2)) (rad (at fk 3)) (same (at fk 5))
+                      (axu (sbp-perp-axis ax))
+                      (axv (sbp-v3-cross (bm/v3-x ax) (bm/v3-y ax) (bm/v3-z ax) (bm/v3-x axu) (bm/v3-y axu) (bm/v3-z axu)))
+                      (ls0 (car bloops)) (ls1 (car (cdr bloops)))
+                      (r0 (sbp-check-circle-loop pos idx ls0 c0 ax axu axv rad t scale))
+                      (r1 (sbp-check-circle-loop pos idx ls1 c0 ax axu axv rad t scale))
+                      (fb0 (fx+ base 11))
+                      (fb1 (fx+ fb0 11))
+                      (c1 (cons (sbp-circle-rim-str (at r0 4) (bm/v3-add c0 (bm/v3-scale ax (at r0 1))) ax (at r0 5) (at r0 2) t base) chunks))
+                      (c2 (cons (sbp-circle-rim-str (at r1 4) (bm/v3-add c0 (bm/v3-scale ax (at r1 1))) ax (at r1 5) (at r1 2) nil fb0) c1))
+                      ((st1 !i64-vec) (sbp-circle-rim-apply twin ls0 (at r0 3) base (at r0 2) loop-uid mi tabs-off st))
+                      ((st2 !i64-vec) (sbp-circle-rim-apply twin ls1 (at r1 3) fb0 (at r1 2) (fx+ loop-uid 1) mi tabs-off st1))
+                      ((st3 !i64-vec) (sbp-mark-claimed-st tris clm-off st2))
+                      (face-id (fx+ fb1 6))
+                      (c3 (cons (sbp-fmt-cyl-face (fx+ fb1 1) c0 ax rad (list fb0 fb1) same) c2))
+                      (pr (i64-vec-ref piece (i64-vec-ref idx (fx* (car tris) 3))))
+                      ((pf1 (!vec (list i64))) (vec-set pfaces pr (cons face-id (vec-ref pfaces pr)))))
+                 (sbp-lift-regions pos idx twin fn piece reg nv nt mi tabs-off scale (cdr rids)
+                   face-id c3 pf1 st3 vn1 (fx+ loop-uid 2) (fx+ ncyl 1) nsph ncon nfb)))
+              ((fx= kind 3)
+               ;; CONICAL_SURFACE frustum with 2 CIRCLE rims
+               (let* ((apex (at fk 1)) (ax (at fk 2)) (r-big (at fk 3)) (semi (at fk 4)) (same (at fk 5))
+                      (w-big (at fk 6))
+                      (zdir (bm/v3-neg ax))
+                      (c-big (bm/v3-add apex (bm/v3-scale ax w-big)))
+                      (axu (sbp-perp-axis ax))
+                      (axv (sbp-v3-cross (bm/v3-x ax) (bm/v3-y ax) (bm/v3-z ax) (bm/v3-x axu) (bm/v3-y axu) (bm/v3-z axu)))
+                      (ls0 (car bloops)) (ls1 (car (cdr bloops)))
+                      (r0 (sbp-check-circle-loop pos idx ls0 apex ax axu axv 0.0 nil scale))
+                      (r1 (sbp-check-circle-loop pos idx ls1 apex ax axu axv 0.0 nil scale))
+                      (fb0 (fx+ base 11))
+                      (fb1 (fx+ fb0 11))
+                      (c1 (cons (sbp-circle-rim-str (at r0 4) (bm/v3-add apex (bm/v3-scale ax (at r0 1))) ax (at r0 5) (at r0 2) t base) chunks))
+                      (c2 (cons (sbp-circle-rim-str (at r1 4) (bm/v3-add apex (bm/v3-scale ax (at r1 1))) ax (at r1 5) (at r1 2) nil fb0) c1))
+                      ((st1 !i64-vec) (sbp-circle-rim-apply twin ls0 (at r0 3) base (at r0 2) loop-uid mi tabs-off st))
+                      ((st2 !i64-vec) (sbp-circle-rim-apply twin ls1 (at r1 3) fb0 (at r1 2) (fx+ loop-uid 1) mi tabs-off st1))
+                      ((st3 !i64-vec) (sbp-mark-claimed-st tris clm-off st2))
+                      (face-id (fx+ fb1 6))
+                      (c3 (cons (sbp-fmt-cone-face (fx+ fb1 1) c-big zdir r-big semi (list fb0 fb1) same) c2))
+                      (pr (i64-vec-ref piece (i64-vec-ref idx (fx* (car tris) 3))))
+                      ((pf1 (!vec (list i64))) (vec-set pfaces pr (cons face-id (vec-ref pfaces pr)))))
+                 (sbp-lift-regions pos idx twin fn piece reg nv nt mi tabs-off scale (cdr rids)
+                   face-id c3 pf1 st3 vn1 (fx+ loop-uid 2) ncyl nsph (fx+ ncon 1) nfb)))
+              (t
+               ;; Full CONICAL_SURFACE with 1 CIRCLE rim + VERTEX_LOOP apex
+               (let* ((apex (at fk 1)) (ax (at fk 2)) (r-base (at fk 3)) (semi (at fk 4)) (same (at fk 5))
+                      (apex-vi (bb/safe-f64->i64 (at fk 6)))
+                      (zdir (bm/v3-neg ax))
+                      (axu (sbp-perp-axis ax))
+                      (axv (sbp-v3-cross (bm/v3-x ax) (bm/v3-y ax) (bm/v3-z ax) (bm/v3-x axu) (bm/v3-y axu) (bm/v3-z axu)))
+                      (ls0 (car bloops))
+                      (r0 (sbp-check-circle-loop pos idx ls0 apex ax axu axv 0.0 nil scale))
+                      (c-base (bm/v3-add apex (bm/v3-scale ax (at r0 1))))
+                      (fb0 (fx+ base 11))
+                      (c1 (cons (sbp-circle-rim-str (at r0 4) c-base ax (at r0 5) (at r0 2) t base) chunks))
+                      ((st1 !i64-vec) (sbp-circle-rim-apply twin ls0 (at r0 3) base (at r0 2) loop-uid mi tabs-off st))
+                      (ap-slot (fx+ tabs-off apex-vi))
+                      (ap-vp0 (i64-vec-ref st1 ap-slot))
+                      (ap-vp (if (fx> ap-vp0 0) ap-vp0 (fx+ fb0 2)))
+                      (c2 (if (fx> ap-vp0 0) c1 (cons (sbp-fmt-vertex apex (fx+ fb0 1) ap-vp) c1)))
+                      (b-ap (if (fx> ap-vp0 0) fb0 ap-vp))
+                      ((st2 !i64-vec) (if (fx> ap-vp0 0) st1 (i64-vec-set st1 ap-slot ap-vp)))
+                      ((st3 !i64-vec) (sbp-mark-claimed-st tris clm-off st2))
+                      (vb-id (fx+ b-ap 2))
+                      (c3 (cons (sbp-fmt-vertex-bound (fx+ b-ap 1) ap-vp) c2))
+                      (face-id (fx+ vb-id 6))
+                      (c4 (cons (sbp-fmt-cone-face (fx+ vb-id 1) c-base zdir r-base semi (list fb0 vb-id) same) c3))
+                      (pr (i64-vec-ref piece (i64-vec-ref idx (fx* (car tris) 3))))
+                      ((pf1 (!vec (list i64))) (vec-set pfaces pr (cons face-id (vec-ref pfaces pr)))))
+                 (sbp-lift-regions pos idx twin fn piece reg nv nt mi tabs-off scale (cdr rids)
+                   face-id c4 pf1 st3 vn1 (fx+ loop-uid 1) ncyl nsph (fx+ ncon 1) nfb)))))))))
+
+  ;; --------------------------------------------------------------------------
+  ;; Coplanar PLANE merging on unclaimed triangles (honoring CIRCLE rims)
+  ;; --------------------------------------------------------------------------
+
+  (struct PFlats
+    (twin i64-vec)
+    (flat i64-vec)
+    (nrms (vec bm/V3)))
+
+  (def- sbp-area-keys ((pos (&vec bm/V3)) (idx &i64-vec) (t0 i64) (nt i64) (ks !f64-vec)) -> !f64-vec
+    (if (fx>= t0 nt)
+      ks
+      (let ((l2 (bm/v3-len2 (sbp-tri-across pos idx (fx* t0 3)))))
+        (sbp-area-keys pos idx (fx+ t0 1) nt (f64-vec-set ks t0 (sbp-neg l2))))))
+
+  (def- sbp-level-p ((pos (&vec bm/V3)) (idx &i64-vec) (claimed &i64-vec) (flat &i64-vec)
+                      (s i64) (at-pt bm/V3) (along bm/V3) (tol f64)) -> bool
+    (cond
+      ((not (fx= (i64-vec-ref claimed (sbp-div3 s)) 0)) nil)
+      ((not (fx= (i64-vec-ref flat s) -1)) nil)
+      (t
+       (let* ((a (sbp-tri-across pos idx s))
+              (wide (f64> (bm/v3-len a) (f64* tol (bm/v3-len (sbp-tri-way pos idx s)))))
+              (c2 (vec-ref pos (i64-vec-ref idx (sbp-tri-after (sbp-tri-after s)))))
+              (dist (sbp-abs (bm/v3-dot (bm/v3-sub c2 at-pt) along))))
+         (and (sbp-le dist tol) (not (and wide (sbp-le (bm/v3-dot a along) 0.0))))))))
+
+  (def- sbp-pflood ((pos (&vec bm/V3)) (idx &i64-vec) (twin &i64-vec) (claimed &i64-vec)
+                     (at-pt bm/V3) (along bm/V3) (tol f64) (g i64)
+                     (stk (list i64)) (flat !i64-vec) (used-slot i64)) -> !i64-vec
+    (if (null stk)
+      flat
+      (let ((s (car stk)) (rest (cdr stk)))
+        (if (not (sbp-level-p pos idx claimed flat s at-pt along tol))
+          (sbp-pflood pos idx twin claimed at-pt along tol g rest flat used-slot)
+          (let* ((s1 (sbp-tri-after s))
+                 (s2 (sbp-tri-after s1))
+                 ((f1 !i64-vec) (i64-vec-set flat s g))
+                 ((f2 !i64-vec) (i64-vec-set f1 s1 g))
+                 ((f3 !i64-vec) (i64-vec-set f2 s2 g))
+                 ((f4 !i64-vec) (i64-vec-set f3 used-slot 1))
+                 (b0 (i64-vec-ref twin s))
+                 (b1 (i64-vec-ref twin s1))
+                 (b2 (i64-vec-ref twin s2))
+                 (k0 (if (fx>= b0 0) (cons b0 rest) rest))
+                 (k1 (if (fx>= b1 0) (cons b1 k0) k0))
+                 (k2 (if (fx>= b2 0) (cons b2 k1) k1)))
+            (sbp-pflood pos idx twin claimed at-pt along tol g k2 f4 used-slot))))))
+
+  (def- sbp-pgroup-loop ((pos (&vec bm/V3)) (idx &i64-vec) (twin i64-vec) (claimed &i64-vec) (tord &i64-vec)
+                         (i i64) (nt i64) (tol f64) (g i64) (used-slot i64)
+                         (flat !i64-vec) (nrms (list bm/V3))) -> PFlats
+    (if (fx>= i nt)
+      (make-pflats twin flat (bb/list-to-vec (reverse nrms)))
+      (let* ((ti (i64-vec-ref tord i))
+             (s (fx* ti 3)))
+        (if (or (not (fx= (i64-vec-ref claimed ti) 0)) (not (fx= (i64-vec-ref flat s) -1)))
+          (sbp-pgroup-loop pos idx twin claimed tord (fx+ i 1) nt tol g used-slot flat nrms)
+          (let* ((along (bm/v3-norm (sbp-tri-across pos idx s)))
+                 (at-pt (vec-ref pos (i64-vec-ref idx s)))
+                 ((f0 !i64-vec) (i64-vec-set flat used-slot 0))
+                 ((f1 !i64-vec) (sbp-pflood pos idx twin claimed at-pt along tol g (list s) f0 used-slot))
+                 (used (fx= (i64-vec-ref f1 used-slot) 1)))
+            (sbp-pgroup-loop pos idx twin claimed tord (fx+ i 1) nt tol
+              (if used (fx+ g 1) g) used-slot f1 (if used (cons along nrms) nrms)))))))
+
+  (def- sbp-flat-rim-p ((fl PFlats) (s i64)) -> bool
+    (let ((tw (i64-vec-ref (pflats-twin fl) s)))
+      (if (fx< tw 0)
+        t
+        (not (fx= (i64-vec-ref (pflats-flat fl) tw) (i64-vec-ref (pflats-flat fl) s))))))
+
+  (def- sbp-step-on-loop ((fl PFlats) (s i64)) -> i64
+    (if (sbp-flat-rim-p fl s) s (sbp-step-on-loop fl (sbp-tri-after (i64-vec-ref (pflats-twin fl) s)))))
+
+  (def- sbp-step-on ((fl PFlats) (s i64)) -> i64
+    (sbp-step-on-loop fl (sbp-tri-after s)))
+
+  (def- sbp-bends-p ((pos (&vec bm/V3)) (idx &i64-vec) (rim-loop &i64-vec) (tabs &i64-vec) (leave-off i64)
+                      (s i64) (t0 i64)) -> bool
+    (let* ((ls (i64-vec-ref rim-loop s))
+           (lt (i64-vec-ref rim-loop t0)))
+      (if (or (fx>= ls 0) (fx>= lt 0))
+        (not (fx= ls lt))
+        (let* ((a (sbp-tri-way pos idx s))
+               (b (sbp-tri-way pos idx t0))
+               (axv (i64-vec-ref idx t0)))
+          (or (not (fx= (i64-vec-ref tabs (fx+ leave-off axv)) 2))
+              (sbp-le (bm/v3-dot a b) 0.0)
+              (f64> (bm/v3-len (bm/v3-cross a b)) (f64* (f64* 1.0e-6 (bm/v3-len a)) (bm/v3-len b))))))))
+
+  (def- sbp-count-leave ((fl PFlats) (idx &i64-vec) (claimed &i64-vec) (s i64) (m i64)
+                          (leave-off i64) (tabs !i64-vec)) -> !i64-vec
+    (cond
+      ((fx>= s m) tabs)
+      ((and (fx= (i64-vec-ref claimed (sbp-div3 s)) 0) (sbp-flat-rim-p fl s))
+       (let* ((axv (i64-vec-ref idx s))
+              (slot (fx+ leave-off axv)))
+         (sbp-count-leave fl idx claimed (fx+ s 1) m leave-off (i64-vec-set tabs slot (fx+ (i64-vec-ref tabs slot) 1)))))
+      (t (sbp-count-leave fl idx claimed (fx+ s 1) m leave-off tabs))))
+
+  (def- sbp-walk-seg ((fl PFlats) (pos (&vec bm/V3)) (idx &i64-vec) (rim-loop &i64-vec)
+                       (tabs &i64-vec) (leave-off i64) (s i64) (sum bm/V3)) -> (tuple i64 i64 bm/V3)
+    (let* ((c (vec-ref pos (i64-vec-ref idx s)))
+           (w (sbp-tri-way pos idx s))
+           (nsum (bm/v3-add sum (bm/v3-cross c w)))
+           (nxt (sbp-step-on fl s)))
+      (if (sbp-bends-p pos idx rim-loop tabs leave-off s nxt)
+        (vec nxt s nsum)
+        (sbp-walk-seg fl pos idx rim-loop tabs leave-off nxt nsum))))
+
+  ;; Walk an entire closed CIRCLE rim loop on a PLANE face, returning area sum or marking visited.
+  (def- sbp-circle-rim-area ((fl PFlats) (pos (&vec bm/V3)) (idx &i64-vec)
+                             (from i64) (s i64) (sum bm/V3)) -> bm/V3
+    (let* ((c (vec-ref pos (i64-vec-ref idx s)))
+           (w (sbp-tri-way pos idx s))
+           (nsum (bm/v3-add sum (bm/v3-cross c w)))
+           (nxt (sbp-step-on fl s)))
+      (if (fx= nxt from) nsum (sbp-circle-rim-area fl pos idx from nxt nsum))))
+
+  (def- sbp-walk-circle-rim ((fl PFlats) (edges-off i64) (from i64) (s i64) (tabs !i64-vec)) -> !i64-vec
+    (let (((t1 !i64-vec) (i64-vec-set tabs (fx+ edges-off s) -1))
+          (nxt (sbp-step-on fl s)))
+      (if (fx= nxt from) t1 (sbp-walk-circle-rim fl edges-off from nxt t1))))
+
+  (def- sbp-mark-seg ((fl PFlats) (edges-off i64) (s i64) (last i64) (tabs !i64-vec)) -> !i64-vec
+    (let (((t1 !i64-vec) (i64-vec-set tabs (fx+ edges-off s) -1)))
+      (if (fx= s last) t1 (sbp-mark-seg fl edges-off (sbp-step-on fl s) last t1))))
+
+  (def- sbp-outline-loop ((fl PFlats) (pos (&vec bm/V3)) (idx &i64-vec) (claimed &i64-vec)
+                           (rim-ec &i64-vec) (rim-fwd &i64-vec) (rim-loop &i64-vec)
+                           (leave-off i64) (edges-off i64) (first-off i64)
+                           (from i64) (s i64) (g i64) (sum bm/V3) (sides-rev (list i64))
+                           (base i64) (chunks (list str)) (tabs !i64-vec) (lots (!vec (list i64)))
+                           (outer-s i64) (m i64)) -> (tuple i64 (list str) (vec (list i64)) i64-vec)
+    (let* ((e0 (i64-vec-ref tabs (fx+ edges-off s)))
+           (wr (sbp-walk-seg fl pos idx rim-loop tabs leave-off s sum))
+           (nxt (at wr 0))
+           (last (at wr 1))
+           (nsum (at wr 2))
+           ((t1 !i64-vec) (sbp-mark-seg fl edges-off s last tabs)))
+      (if (fx= e0 0)
+        (let* ((va-idx (i64-vec-ref idx s))
+               (vb-idx (i64-vec-ref idx nxt))
+               (va0 (i64-vec-ref t1 va-idx))
+               (va (if (fx> va0 0) va0 (fx+ base 2)))
+               (c1 (if (fx> va0 0) chunks (cons (sbp-fmt-vertex (vec-ref pos va-idx) (fx+ base 1) va) chunks)))
+               (b1 (if (fx> va0 0) base va))
+               ((t2 !i64-vec) (if (fx> va0 0) t1 (i64-vec-set t1 va-idx va)))
+               (vb0 (i64-vec-ref t2 vb-idx))
+               (axv (if (fx> vb0 0) vb0 (fx+ b1 2)))
+               (c2 (if (fx> vb0 0) c1 (cons (sbp-fmt-vertex (vec-ref pos vb-idx) (fx+ b1 1) axv) c1)))
+               (b2 (if (fx> vb0 0) b1 axv))
+               ((t3 !i64-vec) (if (fx> vb0 0) t2 (i64-vec-set t2 vb-idx axv)))
+               (dir (bm/v3-norm (bm/v3-sub (vec-ref pos vb-idx) (vec-ref pos va-idx))))
+               (eid (fx+ b2 4))
+               (c3 (cons (sbp-fmt-edge-line dir (fx- va 1) va axv (fx+ b2 1)) c2))
+               (tw-last (i64-vec-ref (pflats-twin fl) last))
+               ((t4 !i64-vec) (if (fx>= tw-last 0) (i64-vec-set t3 (fx+ edges-off tw-last) eid) t3))
+               (oe-id (fx+ eid 1))
+               (c4 (cons (sbp-fmt-oriented-edge oe-id eid t) c3))
+               (nsides (cons oe-id sides-rev)))
+          (if (fx= nxt from)
+            (let* (((t5 !i64-vec) (i64-vec-set t4 (fx+ first-off g) from))
+                   (outer (f64> (bm/v3-dot nsum (vec-ref (pflats-nrms fl) g)) 0.0))
+                   (bound-id (fx+ oe-id 2))
+                   (c5 (cons (sbp-fmt-loop-bound (fx+ oe-id 1) (reverse nsides) outer) c4))
+                   ((l1 (!vec (list i64))) (vec-set lots g (cons bound-id (vec-ref lots g)))))
+              (sbp-outlines-scan fl pos idx claimed rim-ec rim-fwd rim-loop leave-off edges-off first-off (fx+ outer-s 1) m bound-id c5 t5 l1))
+            (sbp-outline-loop fl pos idx claimed rim-ec rim-fwd rim-loop leave-off edges-off first-off from nxt g nsum nsides oe-id c4 t4 lots outer-s m)))
+        (let* ((oe-id (fx+ base 1))
+               (c1 (cons (sbp-fmt-oriented-edge oe-id e0 nil) chunks))
+               (nsides (cons oe-id sides-rev)))
+          (if (fx= nxt from)
+            (let* (((t2 !i64-vec) (i64-vec-set t1 (fx+ first-off g) from))
+                   (outer (f64> (bm/v3-dot nsum (vec-ref (pflats-nrms fl) g)) 0.0))
+                   (bound-id (fx+ oe-id 2))
+                   (c2 (cons (sbp-fmt-loop-bound (fx+ oe-id 1) (reverse nsides) outer) c1))
+                   ((l1 (!vec (list i64))) (vec-set lots g (cons bound-id (vec-ref lots g)))))
+              (sbp-outlines-scan fl pos idx claimed rim-ec rim-fwd rim-loop leave-off edges-off first-off (fx+ outer-s 1) m bound-id c2 t2 l1))
+            (sbp-outline-loop fl pos idx claimed rim-ec rim-fwd rim-loop leave-off edges-off first-off from nxt g nsum nsides oe-id c1 t1 lots outer-s m))))))
+
+  (def- sbp-outlines-scan ((fl PFlats) (pos (&vec bm/V3)) (idx &i64-vec) (claimed &i64-vec)
+                           (rim-ec &i64-vec) (rim-fwd &i64-vec) (rim-loop &i64-vec)
+                           (leave-off i64) (edges-off i64) (first-off i64)
+                           (s i64) (m i64) (base i64) (chunks (list str))
+                           (tabs !i64-vec) (lots (!vec (list i64))))
+    -> (tuple i64 (list str) (vec (list i64)) i64-vec)
+    (cond
+      ((fx>= s m) (vec base chunks lots tabs))
+      ((and (fx= (i64-vec-ref claimed (sbp-div3 s)) 0) (sbp-flat-rim-p fl s))
+       (let* ((t0 (sbp-step-on fl s))
+              (vis (i64-vec-ref tabs (fx+ edges-off t0))))
+         (cond
+           ((fx= vis -1)
+            (sbp-outlines-scan fl pos idx claimed rim-ec rim-fwd rim-loop leave-off edges-off first-off (fx+ s 1) m base chunks tabs lots))
+           ((fx>= (i64-vec-ref rim-loop t0) 0)
+            ;; Shared closed CIRCLE rim loop bordered by an analytic surface!
+            (let* ((g (i64-vec-ref (pflats-flat fl) t0))
+                   (nsum (sbp-circle-rim-area fl pos idx t0 t0 (bm/v3-zero)))
+                   ((t1 !i64-vec) (sbp-walk-circle-rim fl edges-off t0 t0 tabs))
+                   ((t2 !i64-vec) (i64-vec-set t1 (fx+ first-off g) t0))
+                   (ec-id (i64-vec-ref rim-ec t0))
+                   (fwd (fx= (i64-vec-ref rim-fwd t0) 1))
+                   (oe-id (fx+ base 1))
+                   (bound-id (fx+ base 3))
+                   (outer (f64> (bm/v3-dot nsum (vec-ref (pflats-nrms fl) g)) 0.0))
+                   (c1 (cons (sbp-fmt-oriented-edge oe-id ec-id fwd) chunks))
+                   (c2 (cons (sbp-fmt-loop-bound (fx+ base 2) (list oe-id) outer) c1))
+                   ((l1 (!vec (list i64))) (vec-set lots g (cons bound-id (vec-ref lots g)))))
+              (sbp-outlines-scan fl pos idx claimed rim-ec rim-fwd rim-loop leave-off edges-off first-off (fx+ s 1) m bound-id c2 t2 l1)))
+           ((sbp-bends-p pos idx rim-loop tabs leave-off s t0)
+            (sbp-outline-loop fl pos idx claimed rim-ec rim-fwd rim-loop leave-off edges-off first-off t0 t0
+              (i64-vec-ref (pflats-flat fl) t0) (bm/v3-zero) nil base chunks tabs lots s m))
+           (t
+            (sbp-outlines-scan fl pos idx claimed rim-ec rim-fwd rim-loop leave-off edges-off first-off (fx+ s 1) m base chunks tabs lots)))))
+      (t
+       (sbp-outlines-scan fl pos idx claimed rim-ec rim-fwd rim-loop leave-off edges-off first-off (fx+ s 1) m base chunks tabs lots))))
+
+  (def- sbp-emit-plane-faces ((fl PFlats) (pos (&vec bm/V3)) (idx &i64-vec) (piece &i64-vec)
+                              (tabs &i64-vec) (first-off i64) (lots (&vec (list i64)))
+                              (i i64) (ng i64) (base i64) (chunks (list str))
+                              (pfaces (!vec (list i64)))) -> (tuple i64 (list str) (vec (list i64)))
+    (if (fx>= i ng)
+      (vec base chunks pfaces)
+      (let* ((s (i64-vec-ref tabs (fx+ first-off i)))
+             (axv (i64-vec-ref idx s))
+             (vp0 (i64-vec-ref tabs axv))
+             (pt-id (if (fx> vp0 0) (fx- vp0 1) (fx+ base 1)))
+             (c0 (if (fx> vp0 0) chunks (cons (sbp-fmt-vertex (vec-ref pos axv) pt-id (fx+ base 2)) chunks)))
+             (b0 (if (fx> vp0 0) base (fx+ base 2)))
+             (bounds (reverse (vec-ref lots i)))
+             (face-id (fx+ b0 4))
+             (c1 (cons (sbp-fmt-plane-face (vec-ref (pflats-nrms fl) i) pt-id bounds (fx+ b0 1)) c0))
+             (r (i64-vec-ref piece axv))
+             ((pf1 (!vec (list i64))) (vec-set pfaces r (cons face-id (vec-ref pfaces r)))))
+        (sbp-emit-plane-faces fl pos idx piece tabs first-off lots (fx+ i 1) ng face-id c1 pf1))))
+
+  ;; --------------------------------------------------------------------------
+  ;; Per-piece bounding boxes, volumes, shells, voids & solids
+  ;; --------------------------------------------------------------------------
+
+  (def- sbp-init-pboxes ((bx !f64-vec) (i i64) (nv i64)) -> !f64-vec
+    (if (fx>= i nv)
+      bx
+      (let* ((o (fx* i 6))
+             ((b1 !f64-vec) (f64-vec-set bx o 1.0e300))
+             ((b2 !f64-vec) (f64-vec-set b1 (fx+ o 1) 1.0e300))
+             ((b3 !f64-vec) (f64-vec-set b2 (fx+ o 2) 1.0e300))
+             ((b4 !f64-vec) (f64-vec-set b3 (fx+ o 3) -1.0e300))
+             ((b5 !f64-vec) (f64-vec-set b4 (fx+ o 4) -1.0e300))
+             ((b6 !f64-vec) (f64-vec-set b5 (fx+ o 5) -1.0e300)))
+        (sbp-init-pboxes b6 (fx+ i 1) nv))))
+
+  (def- sbp-accum-pboxes ((pos (&vec bm/V3)) (idx &i64-vec) (piece &i64-vec) (s i64) (m i64) (bx !f64-vec)) -> f64-vec
+    (if (fx>= s m)
+      bx
+      (let* ((axv (i64-vec-ref idx s))
+             (r (i64-vec-ref piece axv))
+             (p (vec-ref pos axv))
+             (o (fx* r 6))
+             ((b1 !f64-vec) (f64-vec-set bx o (sbp-fmin (f64-vec-ref bx o) (bm/v3-x p))))
+             ((b2 !f64-vec) (f64-vec-set b1 (fx+ o 1) (sbp-fmin (f64-vec-ref b1 (fx+ o 1)) (bm/v3-y p))))
+             ((b3 !f64-vec) (f64-vec-set b2 (fx+ o 2) (sbp-fmin (f64-vec-ref b2 (fx+ o 2)) (bm/v3-z p))))
+             ((b4 !f64-vec) (f64-vec-set b3 (fx+ o 3) (sbp-fmax (f64-vec-ref b3 (fx+ o 3)) (bm/v3-x p))))
+             ((b5 !f64-vec) (f64-vec-set b4 (fx+ o 4) (sbp-fmax (f64-vec-ref b4 (fx+ o 4)) (bm/v3-y p))))
+             ((b6 !f64-vec) (f64-vec-set b5 (fx+ o 5) (sbp-fmax (f64-vec-ref b5 (fx+ o 5)) (bm/v3-z p)))))
+        (sbp-accum-pboxes pos idx piece (fx+ s 1) m b6))))
+
+  (def- sbp-accum-vol ((pos (&vec bm/V3)) (idx &i64-vec) (piece &i64-vec) (s i64) (m i64) (vol !f64-vec)) -> !f64-vec
+    (if (fx>= s m)
+      vol
+      (let* ((axv (i64-vec-ref idx s))
+             (r (i64-vec-ref piece axv))
+             (p (vec-ref pos axv))
+             ((v1 !f64-vec) (f64-vec-set vol r (f64+ (f64-vec-ref vol r) (bm/v3-dot p (sbp-tri-across pos idx s))))))
+        (sbp-accum-vol pos idx piece (fx+ s 3) m v1))))
+
+  (def- sbp-box-holds ((bx &f64-vec) (o i64) (r i64)) -> bool
+    (let ((oo (fx* o 6)) (ro (fx* r 6)))
+      (and (sbp-le (f64-vec-ref bx oo) (f64-vec-ref bx ro))
+           (sbp-le (f64-vec-ref bx (fx+ oo 1)) (f64-vec-ref bx (fx+ ro 1)))
+           (sbp-le (f64-vec-ref bx (fx+ oo 2)) (f64-vec-ref bx (fx+ ro 2)))
+           (sbp-ge (f64-vec-ref bx (fx+ oo 3)) (f64-vec-ref bx (fx+ ro 3)))
+           (sbp-ge (f64-vec-ref bx (fx+ oo 4)) (f64-vec-ref bx (fx+ ro 4)))
+           (sbp-ge (f64-vec-ref bx (fx+ oo 5)) (f64-vec-ref bx (fx+ ro 5))))))
+
+  (def- sbp-emit-shells ((pfaces (&vec (list i64))) (r i64) (nv i64) (base i64) (chunks (list str))
+                          (shell-ids !i64-vec) (roots (list i64))) -> (tuple i64 (list str) i64-vec (vec i64))
+    (if (fx>= r nv)
+      (vec base chunks shell-ids (bb/list-to-vec (reverse roots)))
+      (let ((fs (vec-ref pfaces r)))
+        (if (null fs)
+          (sbp-emit-shells pfaces (fx+ r 1) nv base chunks shell-ids roots)
+          (let ((sid (fx+ base 1)))
+            (sbp-emit-shells pfaces (fx+ r 1) nv sid
+              (cons (sbp-fmt-shell sid (reverse fs)) chunks)
+              (i64-vec-set shell-ids r sid) (cons r roots)))))))
+
+  (def- sbp-find-outer-shell ((roots (&vec i64)) (bx &f64-vec) (vol &f64-vec) (r i64)
+                              (j i64) (nr i64) (best i64) (best-v f64)) -> i64
+    (if (fx>= j nr)
+      best
+      (let* ((o (vec-ref roots j)) (axv (f64-vec-ref vol o)))
+        (if (and (f64> axv 0.0) (or (fx< best 0) (f64< axv best-v)) (sbp-box-holds bx o r))
+          (sbp-find-outer-shell roots bx vol r (fx+ j 1) nr o axv)
+          (sbp-find-outer-shell roots bx vol r (fx+ j 1) nr best best-v)))))
+
+  (def- sbp-assign-voids ((roots (&vec i64)) (bx &f64-vec) (shell-ids &i64-vec) (i i64) (nr i64)
+                           (base i64) (chunks (list str)) (vol !f64-vec) (voids (!vec (list i64))))
+    -> (tuple i64 (list str) f64-vec (vec (list i64)))
+    (if (fx>= i nr)
+      (vec base chunks vol voids)
+      (let ((r (vec-ref roots i)))
+        (if (f64> (f64-vec-ref vol r) 0.0)
+          (sbp-assign-voids roots bx shell-ids (fx+ i 1) nr base chunks vol voids)
+          (let ((to (sbp-find-outer-shell roots bx vol r 0 nr -1 1.0e300)))
+            (if (fx< to 0)
+              (sbp-assign-voids roots bx shell-ids (fx+ i 1) nr base chunks vol voids)
+              (let* ((hid (fx+ base 1))
+                     (c1 (cons (sbp-fmt-hollow hid (i64-vec-ref shell-ids r)) chunks))
+                     ((v1 !f64-vec) (f64-vec-set vol r 0.0))
+                     ((vd1 (!vec (list i64))) (vec-set voids to (cons hid (vec-ref voids to)))))
+                (sbp-assign-voids roots bx shell-ids (fx+ i 1) nr hid c1 v1 vd1))))))))
+
+  (def- sbp-emit-solids ((roots (&vec i64)) (vol &f64-vec) (shell-ids &i64-vec) (voids (&vec (list i64)))
+                          (name str) (style-id i64) (i i64) (nr i64) (base i64) (chunks (list str))
+                          (la !strbuf) (lb !strbuf)) -> (tuple i64 (list str) str str)
+    (if (fx>= i nr)
+      (vec base chunks (strbuf-to-str la) (strbuf-to-str lb))
+      (let ((r (vec-ref roots i)))
+        (if (f64= (f64-vec-ref vol r) 0.0)
+          (sbp-emit-solids roots vol shell-ids voids name style-id (fx+ i 1) nr base chunks la lb)
+          (let* ((solid-id (fx+ base 1))
+                 (styled-id (fx+ base 2))
+                 (c1 (cons (sbp-fmt-solid solid-id name (i64-vec-ref shell-ids r) (reverse (vec-ref voids r))) chunks))
+                 (c2 (cons (sbp-fmt-styled styled-id style-id solid-id) c1))
+                 ((la1 !strbuf) (strbuf-push-i64! (strbuf-push-str! la ",#") solid-id))
+                 ((lb1 !strbuf) (strbuf-push-i64! (strbuf-push-str! lb (if (fx= (strbuf-len lb) 0) "#" ",#")) styled-id)))
+            (sbp-emit-solids roots vol shell-ids voids name style-id (fx+ i 1) nr styled-id c2 la1 lb1))))))
+
+  ;; --------------------------------------------------------------------------
+  ;; Part & document export entrypoints
+  ;; --------------------------------------------------------------------------
+
+  (def- sbp-copy-list-vec ((src (&vec (list i64))) (i i64) (n i64) (dst (!vec (list i64)))) -> (!vec (list i64))
+    (if (fx>= i n) dst (sbp-copy-list-vec src (fx+ i 1) n (vec-set dst i (vec-ref src i)))))
+
+  (def- sbp-slice-i64 ((src &i64-vec) (off i64) (i i64) (n i64) (dst !i64-vec)) -> !i64-vec
+    (if (fx>= i n) dst (sbp-slice-i64 src off (fx+ i 1) n (i64-vec-set dst i (i64-vec-ref src (fx+ off i))))))
+
+  (def- sbp-parts-loop ((parts (&vec (pair str bms/Mesh))) (mm f64) (multi bool) (do-analytic bool)
+                         (i i64) (np i64) (base i64) (sb !strbuf)
+                         (tot-tris i64) (npl i64) (ncyl i64) (nsph i64) (ncon i64) (nfb i64))
+    -> (tuple str i64 i64 i64 i64 i64 i64)
+    (if (fx>= i np)
+      (vec (strbuf-to-str (strbuf-push-str! sb "ENDSEC;\nEND-ISO-10303-21;\n")) tot-tris npl ncyl nsph ncon nfb)
+      (let* ((entry (vec-ref parts i))
+             (name (car entry))
+             (m (cdr entry))
+             (tm (bms/tri-mesh m))
+             (raw-vs (bms/trimesh-verts tm))
+             (idx (bms/trimesh-tris tm))
+             (nv (vec-len raw-vs))
+             (mi (i64-vec-len idx))
+             (nt (sbp-div3 mi))
+             (pos (sbp-scale-pos raw-vs mm 0 nv (vec-make nv (bm/v3-zero))))
+             ((sb1 !strbuf) (strbuf-push-str! sb (sbp-fmt-style base (bms/mesh-mat m))))
+             (b-style (fx+ base 7))
+             (ks (sbp-edge-keys idx 0 mi (i64-vec-make mi 0)))
+             (ord (cg/sort-order-i64 ks))
+             (twin (sbp-link-twins idx ks ord 1 mi (i64-vec-make mi -1)))
+             (fna (sbp-build-fnorms pos idx 0 nt (f64-vec-make mi 0.0) (f64-vec-make nt 0.0)))
+             (fn (at fna 0))
+             (ext (bms/mesh-extent pos))
+             (diag (bm/v3-len (bm/aabb-size ext)))
+             (scale (sbp-fmax diag 1.0))
+             (uf (sbp-build-shells idx 0 mi (bms/iota-i64 nv)))
+             (piece (sbp-flatten-pieces uf 0 nv (i64-vec-make nv 0)))
+             (wide0 (if (fx> mi nv) mi nv))
+             (wide-est (if (fx> wide0 nt) wide0 nt))
+             (leave-off wide-est)
+             (edges-off (fx* wide-est 2))
+             (first-off (fx* wide-est 3))
+             (tabs-len (fx* wide-est 4))
+             (clm-off (fx* mi 3))
+             (tabs-off (fx+ clm-off nt))
+             (st-len (fx+ tabs-off tabs-len))
+             ;; Step 1: Analytic lifting (when mode is "analytic" or "auto")
+             (lr (if (and do-analytic (fx>= nt 6))
+                   (let* ((cr0 (sbp-collect-regions twin fn 0 nt 0 (i64-vec-make (fx+ nt 1) -1) nil))
+                          (reg1 (at cr0 0))
+                          (rids (at cr0 1))
+                          ((st-a !i64-vec) (sbp-fill-init-st (i64-vec-make st-len 0) 0 mi -1))
+                          ((st-b !i64-vec) (sbp-fill-init-st st-a (fxshl mi 1) clm-off -1)))
+                     (sbp-lift-regions pos idx twin fn piece reg1 nv nt mi tabs-off scale rids
+                       b-style nil (vec-make nv nil) st-b (f64-vec-make mi 0.0) 0 0 0 0 0))
+                   (let* (((st-a !i64-vec) (sbp-fill-init-st (i64-vec-make st-len 0) 0 mi -1))
+                          ((st-b !i64-vec) (sbp-fill-init-st st-a (fxshl mi 1) clm-off -1)))
+                     (vec b-style nil (vec-make nv nil) st-b 0 0 0 0))))
+             (st-ro (at lr 3))
+             (rim-ec (sbp-slice-i64 st-ro 0 0 mi (i64-vec-make mi -1)))
+             (rim-fwd (sbp-slice-i64 st-ro mi 0 mi (i64-vec-make mi 0)))
+             (rim-loop (sbp-slice-i64 st-ro (fxshl mi 1) 0 mi (i64-vec-make mi -1)))
+             (claimed (sbp-slice-i64 st-ro clm-off 0 nt (i64-vec-make nt 0)))
+             ((tabs-copy !i64-vec) (sbp-slice-i64 st-ro tabs-off 0 tabs-len (i64-vec-make tabs-len 0)))
+             ;; Step 2: Coplanar PLANE merging on unclaimed triangles
+             (aks (sbp-area-keys pos idx 0 nt (f64-vec-make nt 0.0)))
+             (tord (cg/sort-order-f64 aks))
+             (ptol (f64* diag 2.0e-8))
+             (fl (sbp-pgroup-loop pos idx twin claimed tord 0 nt ptol 0 mi (i64-vec-make (fx+ mi 1) -1) nil))
+             (ng (vec-len (pflats-nrms fl)))
+             ((tabs0 !i64-vec) (sbp-count-leave fl idx claimed 0 mi leave-off tabs-copy))
+             (ol (sbp-outlines-scan fl pos idx claimed rim-ec rim-fwd rim-loop leave-off edges-off first-off 0 mi (at lr 0) (at lr 1) tabs0 (vec-make ng nil)))
+             ((pfaces0 (!vec (list i64))) (sbp-copy-list-vec (at lr 2) 0 nv (vec-make nv nil)))
+             (ef (sbp-emit-plane-faces fl pos idx piece (at ol 3) first-off (at ol 2) 0 ng (at ol 0) (at ol 1) pfaces0))
+             ;; Step 3: Shells, voids, solids (volume computed on full original triangles)
+             (pbx (sbp-accum-pboxes pos idx piece 0 mi (sbp-init-pboxes (f64-vec-make (fx* nv 6) 0.0) 0 nv)))
+             ((vol0 !f64-vec) (sbp-accum-vol pos idx piece 0 mi (f64-vec-make nv 0.0)))
+             (sh (sbp-emit-shells (at ef 2) 0 nv (at ef 0) (at ef 1) (i64-vec-make nv 0) nil))
+             (vd (sbp-assign-voids (at sh 3) pbx (at sh 2) 0 (vec-len (at sh 3)) (at sh 0) (at sh 1) vol0 (vec-make nv nil)))
+             (so (sbp-emit-solids (at sh 3) (at vd 2) (at sh 2) (at vd 3) name b-style 0 (vec-len (at sh 3)) (at vd 0) (at vd 1) (strbuf-new 64) (strbuf-new 64)))
+             (b-end (at so 0))
+             ((sb2 !strbuf) (sbp-push-chunks! sb1 (reverse (at so 1))))
+             ((sb3 !strbuf) (strbuf-push-str! sb2 (sbp-fmt-product b-end name (at so 2) (at so 3) multi i))))
+        (sbp-parts-loop parts mm multi do-analytic (fx+ i 1) np (fx+ b-end 13) sb3
+          (fx+ tot-tris nt) (fx+ npl ng) (fx+ ncyl (at lr 4)) (fx+ nsph (at lr 5)) (fx+ ncon (at lr 6)) (fx+ nfb (at lr 7))))))
+
+  (def- sbp-parse-mode ((mode str)) -> (bb/Res bool str)
+    (let ((m (bb/str-lower (bb/str-trim mode))))
+      (cond
+        ((or (equal m "faceted") (equal m "")) (bb/Ok nil))
+        ((or (equal m "analytic") (equal m "auto")) (bb/Ok t))
+        (t (bb/Err (cat "STEP: --step-mode expects one of auto, analytic, faceted, not '" mode "'"))))))
+
+  (def export-step-with-stats ((parts (vec (pair str bms/Mesh))) (unit str) (mode str))
+    -> (bb/Res (tuple str StepBrepStats) str)
+    (match (sbp-parse-mode mode)
+      ((bb/Err e) (bb/Err e))
+      ((bb/Ok do-analytic)
+       (let ((why (sbp-check-all parts 0 (vec-len parts))))
+         (if (fx> (len why) 0)
+           (bb/Err why)
+           (with-arena
+             (let* ((np (vec-len parts))
+                    (multi (fx>= np 2))
+                    (mm (sbp-unit-mm unit))
+                    (hdr "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION((''),'2;1');\nFILE_NAME('','1980-01-01T00:00:00',(''),(''),'bob','bob','');\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));\nENDSEC;\nDATA;\n#1=APPLICATION_CONTEXT('');\n#2=APPLICATION_PROTOCOL_DEFINITION('international standard','automotive_design',2000,#1);\n#3=PRODUCT_CONTEXT('',#1,'mechanical');\n#4=PRODUCT_DEFINITION_CONTEXT('part definition',#1,'design');\n#5=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));\n#6=(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.));\n#7=(NAMED_UNIT(*)SI_UNIT($,.STERADIAN.)SOLID_ANGLE_UNIT());\n#8=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-5),#5,'','');\n#9=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#8))GLOBAL_UNIT_ASSIGNED_CONTEXT((#5,#6,#7))REPRESENTATION_CONTEXT('',''));\n#10=CARTESIAN_POINT('',(0.,0.,0.));\n#11=DIRECTION('',(0.,0.,1.));\n#12=DIRECTION('',(1.,0.,0.));\n#13=AXIS2_PLACEMENT_3D('',#10,#11,#12);\n")
+                    (asm "#14=PRODUCT('assembly','assembly','',(#3));\n#15=PRODUCT_DEFINITION_FORMATION('','',#14);\n#16=PRODUCT_DEFINITION('design','',#15,#4);\n#17=PRODUCT_DEFINITION_SHAPE('','',#16);\n#18=SHAPE_REPRESENTATION('',(#13),#9);\n#19=SHAPE_DEFINITION_REPRESENTATION(#17,#18);\n#20=PRODUCT_RELATED_PRODUCT_CATEGORY('part','',(#14));\n")
+                    ((sb0 !strbuf) (strbuf-push-str! (strbuf-new 4096) hdr))
+                    ((sb1 !strbuf) (if multi (strbuf-push-str! sb0 asm) sb0))
+                    (res (sbp-parts-loop parts mm multi do-analytic 0 np 20 sb1 0 0 0 0 0 0))
+                    (out-s (at res 0))
+                    (tot-tris (at res 1))
+                    (npl (at res 2))
+                    (ncyl (at res 3))
+                    (nsph (at res 4))
+                    (ncon (at res 5))
+                    (nfb (at res 6))
+                    (tot-faces (fx+ (fx+ npl ncyl) (fx+ nsph ncon)))
+                    (ratio (if (fx> tot-tris 0)
+                             (f64/ (f64 (fx- tot-tris tot-faces)) (f64 tot-tris))
+                             0.0))
+                    (st (make-stepbrepstats npl ncyl nsph ncon nfb ratio (len out-s))))
+               (bb/Ok (vec out-s st)))))))))
+
+  (def export-step-unit-ex ((parts (vec (pair str bms/Mesh))) (unit str) (mode str)) -> (bb/Res str str)
+    (match (export-step-with-stats parts unit mode)
+      ((bb/Err e) (bb/Err e))
+      ((bb/Ok pair-res) (bb/Ok (at pair-res 0)))))
+
+  (def export-step-ex ((parts (vec (pair str bms/Mesh))) (mode str)) -> (bb/Res str str)
+    (export-step-unit-ex parts "mm" mode))
+
+  (def step-brep-stats ((parts (vec (pair str bms/Mesh))) (unit str) (mode str)) -> StepBrepStats
+    (match (export-step-with-stats parts unit mode)
+      ((bb/Err _) (empty-stats))
+      ((bb/Ok pair-res) (at pair-res 1)))))

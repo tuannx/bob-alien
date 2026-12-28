@@ -1,0 +1,1558 @@
+;;; test_v8_agentic_step.aln -- Pure native Alien port of tests/test_v8_agentic_step.py.
+;;; Comprehensive 20/20 verification suite for bob-alien v8 Agentic DX & Analytic STEP AP214.
+;;; Uses pure-Alien build/bob-cad (ISO-10303-21 STEP inspector) for solid volume cross-checks.
+;;; Zero Python dependencies.
+
+(import json :as json)
+(import sh :as sh)
+
+(type JV dyn)
+
+(def- (jv-cast a b) ((x a)) -> b
+  (let ((k__ 1)) (vec-ref (vec 0 x) k__)))
+
+(def- pi-f64 () -> f64 3.141592653589793)
+
+(def- f64-neg ((x f64)) -> f64 (f64- 0.0 x))
+(def- f64-abs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+(def- f64-finite-p ((x f64)) -> bool (and (f64= x x) (f64= (f64- x x) 0.0)))
+(def- f64<= ((a f64) (b f64)) -> bool (or (f64< a b) (f64= a b)))
+(def- fmt-f64 ((x f64)) -> str (json/stringify x))
+
+(def- atan-unit ((x f64) (term f64) (k i64) (acc f64)) -> f64
+  (if (fx>= k 20)
+    acc
+    (let* ((denom (f64 (fx+ (fx* 2 k) 1)))
+           (signed (if (fx= (fxand k 1) 0) term (f64-neg term)))
+           (nacc (f64+ acc (f64/ signed denom)))
+           (nterm (f64* term (f64* x x))))
+      (atan-unit x nterm (fx+ k 1) nacc))))
+
+(def- open-box-obj () -> str
+  (cat "v 0 0 0\n"
+       "v 10 0 0\n"
+       "v 10 10 0\n"
+       "v 0 10 0\n"
+       "v 0 0 10\n"
+       "v 10 0 10\n"
+       "v 10 10 10\n"
+       "v 0 10 10\n"
+       "f 1 3 2\n"
+       "f 1 4 3\n"
+       "f 1 2 6\n"
+       "f 1 6 5\n"
+       "f 2 3 7\n"
+       "f 2 7 6\n"
+       "f 3 4 8\n"
+       "f 3 8 7\n"
+       "f 4 1 5\n"
+       "f 4 5 8\n"))
+
+;; --------------------------------------------------------------------------
+;; Basic helpers (strings, floats, files, CLI)
+;; --------------------------------------------------------------------------
+
+(def- ws-byte-p ((c i64)) -> bool
+  (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13) (fx= c 11) (fx= c 12)))
+
+(def- digit-byte-p ((c i64)) -> bool
+  (and (fx>= c 48) (fx<= c 57)))
+
+(def- upper-or-digit-us-p ((c i64)) -> bool
+  (or (and (fx>= c 65) (fx<= c 90))
+      (digit-byte-p c)
+      (fx= c 95)))
+
+(def- trim-start-idx ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (ws-byte-p (byte s i)))
+    (trim-start-idx s (fx+ i 1) n)
+    i))
+
+(def- trim-end-idx ((s str) (i i64)) -> i64
+  (if (and (fx> i 0) (ws-byte-p (byte s (fx- i 1))))
+    (trim-end-idx s (fx- i 1))
+    i))
+
+(def- trim-s ((s str)) -> str
+  (let* ((n (len s))
+         (a (trim-start-idx s 0 n))
+         (b (trim-end-idx s n)))
+    (if (fx<= b a) "" (sub s a b))))
+
+(def- ltrim-s ((s str)) -> str
+  (let* ((n (len s))
+         (a (trim-start-idx s 0 n)))
+    (if (fx>= a n) "" (sub s a n))))
+
+(def- str-starts-p ((s str) (pfx str)) -> bool
+  (let ((n (len s)) (m (len pfx)))
+    (and (fx>= n m) (equal (sub s 0 m) pfx))))
+
+(def- str-ends-p ((s str) (sfx str)) -> bool
+  (let ((n (len s)) (m (len sfx)))
+    (and (fx>= n m) (equal (sub s (fx- n m) n) sfx))))
+
+(def- str-find-from ((hay str) (needle str) (pos i64)) -> i64
+  (let ((hn (len hay)) (nn (len needle)))
+    (cond
+      ((fx= nn 0) pos)
+      ((fx> (fx+ pos nn) hn) -1)
+      ((equal (sub hay pos (fx+ pos nn)) needle) pos)
+      (t (str-find-from hay needle (fx+ pos 1))))))
+
+(def- str-contains-p ((hay str) (needle str)) -> bool
+  (fx>= (str-find-from hay needle 0) 0))
+
+(def- split-lines-loop ((s str) (i i64) (start i64) (n i64) (acc (list str))) -> (list str)
+  (cond
+    ((fx>= i n)
+     (reverse (if (fx< start n) (cons (sub s start n) acc) acc)))
+    ((fx= (byte s i) 10)
+     (let ((end (if (and (fx> i start) (fx= (byte s (fx- i 1)) 13)) (fx- i 1) i)))
+       (split-lines-loop s (fx+ i 1) (fx+ i 1) n (cons (sub s start end) acc))))
+    (t (split-lines-loop s (fx+ i 1) start n acc))))
+
+(def- split-lines ((s str)) -> (list str)
+  (if (fx= (len s) 0) nil (split-lines-loop s 0 0 (len s) nil)))
+
+(def- count-nonempty-lines ((ls (list str)) (acc i64)) -> i64
+  (if (null ls)
+    acc
+    (count-nonempty-lines (cdr ls) (fx+ acc 1))))
+
+(def- strip-hash-prefix ((s str)) -> str
+  (let ((t0 (trim-s s)))
+    (if (and (fx> (len t0) 0) (fx= (byte t0 0) 35))
+      (strip-hash-prefix (sub t0 1 (len t0)))
+      t0)))
+
+(def- parse-uint-loop ((s str) (i i64) (n i64) (acc i64) (saw bool)) -> (pair bool i64)
+  (if (fx>= i n)
+    (cons saw acc)
+    (let ((c (byte s i)))
+      (if (digit-byte-p c)
+        (if (fx> acc 900000000000000000)
+          (cons nil 0)
+          (parse-uint-loop s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)) t))
+        (cons nil 0)))))
+
+(def- parse-uint-opt ((s str)) -> (pair bool i64)
+  (let ((t0 (trim-s s)))
+    (if (fx= (len t0) 0) (cons nil 0) (parse-uint-loop t0 0 (len t0) 0 nil))))
+
+(def- pow10-f64 ((e i64) (acc f64)) -> f64
+  (cond
+    ((fx= e 0) acc)
+    ((fx> e 0) (pow10-f64 (fx- e 1) (f64* acc 10.0)))
+    (t (pow10-f64 (fx+ e 1) (f64/ acc 10.0)))))
+
+(def- parse-f64-exp-loop ((s str) (i i64) (n i64) (acc i64) (saw bool)) -> (pair bool i64)
+  (if (fx>= i n)
+    (cons saw acc)
+    (let ((c (byte s i)))
+      (if (digit-byte-p c)
+        (parse-f64-exp-loop s (fx+ i 1) n (if (fx< acc 10000) (fx+ (fx* acc 10) (fx- c 48)) acc) t)
+        (cons nil 0)))))
+
+(def- parse-f64-frac-loop ((s str) (i i64) (n i64) (val f64) (scale f64) (saw bool)) -> (tuple bool f64 i64)
+  (if (fx>= i n)
+    (vec saw val i)
+    (let ((c (byte s i)))
+      (cond
+        ((digit-byte-p c)
+         (let ((ns (f64* scale 0.1)))
+           (parse-f64-frac-loop s (fx+ i 1) n (f64+ val (f64* (f64 (fx- c 48)) ns)) ns t)))
+        ((or (fx= c 69) (fx= c 101)) (vec saw val i))
+        (t (vec nil 0.0 i))))))
+
+(def- parse-f64-int-loop ((s str) (i i64) (n i64) (val f64) (saw bool)) -> (tuple bool f64 i64)
+  (if (fx>= i n)
+    (vec saw val i)
+    (let ((c (byte s i)))
+      (cond
+        ((digit-byte-p c)
+         (parse-f64-int-loop s (fx+ i 1) n (f64+ (f64* val 10.0) (f64 (fx- c 48))) t))
+        ((or (fx= c 46) (fx= c 69) (fx= c 101)) (vec saw val i))
+        (t (vec nil 0.0 i))))))
+
+(def- parse-f64-opt ((s str)) -> (pair bool f64)
+  (let* ((t0 (trim-s s))
+         (n (len t0)))
+    (if (fx= n 0)
+      (cons nil 0.0)
+      (let* ((c0 (byte t0 0))
+             (neg (fx= c0 45))
+             (i0 (if (or neg (fx= c0 43)) 1 0))
+             (ri (parse-f64-int-loop t0 i0 n 0.0 nil))
+             (saw-i (at ri 0))
+             (vi (at ri 1))
+             (i1 (at ri 2)))
+        (if (and (fx< i1 n) (not (or (fx= (byte t0 i1) 46) (fx= (byte t0 i1) 69) (fx= (byte t0 i1) 101))))
+          (cons nil 0.0)
+          (let* ((rf (if (and (fx< i1 n) (fx= (byte t0 i1) 46))
+                       (parse-f64-frac-loop t0 (fx+ i1 1) n vi 1.0 saw-i)
+                       (vec saw-i vi i1)))
+                 (saw-m (at rf 0))
+                 (vm (at rf 1))
+                 (i2 (at rf 2)))
+            (cond
+              ((not saw-m) (cons nil 0.0))
+              ((fx>= i2 n)
+               (let ((v (if neg (f64-neg vm) vm)))
+                 (if (f64-finite-p v) (cons t v) (cons nil 0.0))))
+              (t
+               (let ((ec (byte t0 i2)))
+                 (if (not (or (fx= ec 69) (fx= ec 101)))
+                   (cons nil 0.0)
+                   (let* ((i3 (fx+ i2 1))
+                          (eneg (and (fx< i3 n) (fx= (byte t0 i3) 45)))
+                          (i4 (if (and (fx< i3 n) (or eneg (fx= (byte t0 i3) 43))) (fx+ i3 1) i3))
+                          (re (parse-f64-exp-loop t0 i4 n 0 nil)))
+                     (if (not (car re))
+                       (cons nil 0.0)
+                       (let* ((ev (if eneg (fx- 0 (cdr re)) (cdr re)))
+                              (v0 (if (or (fx> ev 308) (fx< ev -324))
+                                    (if (fx> ev 0) (f64/ 1.0 0.0) 0.0)
+                                    (f64* vm (pow10-f64 ev 1.0))))
+                              (v (if neg (f64-neg v0) v0)))
+                         (if (f64-finite-p v) (cons t v) (cons nil 0.0)))))))))))))))
+
+(def- first-err ((errs (list str))) -> str
+  (cond
+    ((null errs) "")
+    ((fx> (len (car errs)) 0) (car errs))
+    (t (first-err (cdr errs)))))
+
+(def- near-f ((a f64) (b f64) (delta f64)) -> bool
+  (and (f64-finite-p a) (f64-finite-p b) (f64<= (f64-abs (f64- a b)) delta)))
+
+(def- sort3-f64 ((a f64) (b f64) (c f64)) -> (tuple f64 f64 f64)
+  (let* ((x0 (if (f64<= a b) a b)) (y0 (if (f64<= a b) b a))
+         (y1 (if (f64<= y0 c) y0 c)) (z1 (if (f64<= y0 c) c y0))
+         (x2 (if (f64<= x0 y1) x0 y1)) (y2 (if (f64<= x0 y1) y1 x0)))
+    (vec x2 y2 z1)))
+
+(def- write-out ((s str)) -> i64 !io
+  (sys-fd-write-bytes 1 s 0 (len s)))
+
+(def- read-bytes-opt ((path str)) -> (pair bool str) (!fs-ro !try)
+  (let ((tr (xa-try (lambda () -> str (read-file path)))))
+    (if (eq (at tr 0) 'ok)
+      (cons t (at tr 1))
+      (cons nil ""))))
+
+(def- write-bytes-ok ((path str) (data str)) -> bool (!fs !try)
+  (let ((tr (xa-try (lambda () -> bool (bytes-write-file data path 420)))))
+    (and (eq (at tr 0) 'ok) (at tr 1))))
+
+(def- file-len-opt ((path str)) -> i64 (!fs-ro !try)
+  (let ((r (read-bytes-opt path)))
+    (if (car r) (len (cdr r)) -1)))
+
+;; --------------------------------------------------------------------------
+;; JSON dynamic helpers + structural equality
+;; --------------------------------------------------------------------------
+
+(def- (jv-has a) ((m a) (k str)) -> bool
+  (and (mapp m) (map-has (jv-cast m) k)))
+
+(def- (jv-get a) ((m a) (k str)) -> JV
+  (map-get (jv-cast m) k))
+
+(def- jv-empty () -> JV
+  (jv-cast (make-map)))
+
+(def- (jv-str a) ((m a) (k str) (dflt str)) -> str
+  (if (jv-has m k)
+    (let ((v (jv-get m k)))
+      (if (stringp v) (jv-cast v) dflt))
+    dflt))
+
+(def- (jv-vec a) ((m a) (k str)) -> (vec JV)
+  (if (and (jv-has m k) (vecp (jv-get m k)))
+    (jv-cast (jv-get m k))
+    (vec)))
+
+(def- (jv-map a) ((m a) (k str)) -> JV
+  (if (and (jv-has m k) (mapp (jv-get m k)))
+    (jv-get m k)
+    (jv-empty)))
+
+(def- (jv-is-true a) ((v a)) -> bool
+  (json/json-true-p v))
+
+(def- (jv-is-false a) ((v a)) -> bool
+  (json/json-false-p v))
+
+(def- (jv-to-f64 a) ((v a) (dflt f64)) -> f64
+  (cond
+    ((f64p v) (jv-cast v))
+    ((fixnump v) (f64 (jv-cast v)))
+    (t dflt)))
+
+(def- (jv-get-f64 a) ((m a) (k str) (dflt f64)) -> f64
+  (if (jv-has m k) (jv-to-f64 (jv-get m k) dflt) dflt))
+
+(def- (jv-get-i64 a) ((m a) (k str) (dflt i64)) -> i64
+  (if (jv-has m k)
+    (let ((v (jv-get m k)))
+      (if (fixnump v) (jv-cast v) dflt))
+    dflt))
+
+(def- jv-vec-eq ((a (&vec JV)) (b (&vec JV)) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (jv-eq (vec-ref a i) (vec-ref b i))) nil)
+    (t (jv-vec-eq a b (fx+ i 1) n))))
+
+(def- jv-map-eq-keys ((ks (list str)) (a JV) (b JV)) -> bool
+  (if (null ks)
+    t
+    (let ((k (car ks)))
+      (if (and (jv-has b k) (jv-eq (jv-get a k) (jv-get b k)))
+        (jv-map-eq-keys (cdr ks) a b)
+        nil))))
+
+(def- (jv-eq a b) ((x a) (y b)) -> bool
+  (cond
+    ((json/json-null-p x) (json/json-null-p y))
+    ((json/json-true-p x) (json/json-true-p y))
+    ((json/json-false-p x) (json/json-false-p y))
+    ((stringp x) (and (stringp y) (equal (jv-cast x) (jv-cast y))))
+    ((fixnump x)
+     (cond
+       ((fixnump y) (fx= (jv-cast x) (jv-cast y)))
+       ((f64p y) (f64= (f64 (jv-cast x)) (jv-cast y)))
+       (t nil)))
+    ((f64p x)
+     (cond
+       ((f64p y) (f64= (jv-cast x) (jv-cast y)))
+       ((fixnump y) (f64= (jv-cast x) (f64 (jv-cast y))))
+       (t nil)))
+    ((vecp x)
+     (if (not (vecp y))
+       nil
+       (let ((vx (jv-cast x)) (vy (jv-cast y)))
+         (and (fx= (vec-len vx) (vec-len vy))
+              (jv-vec-eq vx vy 0 (vec-len vx))))))
+    ((mapp x)
+     (if (not (mapp y))
+       nil
+       (let ((kx (map-keys (jv-cast x))) (ky (map-keys (jv-cast y))))
+         (and (fx= (length kx) (length ky))
+              (jv-map-eq-keys kx (jv-cast x) (jv-cast y))))))
+    (t (equal x y))))
+
+(def- extract-json-lines ((ls (list str))) -> (pair bool JV)
+  (if (null ls)
+    (cons nil (jv-empty))
+    (let ((line (trim-s (car ls))))
+      (if (and (str-starts-p line "{") (str-ends-p line "}"))
+        (let ((pr (json/parse line)))
+          (if (car pr) (cons t (cdr pr)) (extract-json-lines (cdr ls))))
+        (extract-json-lines (cdr ls))))))
+
+(def- extract-json-opt ((text str)) -> (pair bool JV)
+  (let ((s (trim-s text)))
+    (if (fx= (len s) 0)
+      (cons nil (jv-empty))
+      (let ((pr (json/parse s)))
+        (if (car pr)
+          (cons t (cdr pr))
+          (extract-json-lines (reverse (split-lines s))))))))
+
+(def- jv-vec-has-str ((v (&vec JV)) (i i64) (n i64) (want str)) -> bool
+  (cond
+    ((fx>= i n) nil)
+    ((and (stringp (vec-ref v i)) (equal (jv-cast (vec-ref v i)) want)) t)
+    (t (jv-vec-has-str v (fx+ i 1) n want))))
+
+(def- jv-vec-has-code ((v (&vec JV)) (i i64) (n i64) (want str)) -> bool
+  (cond
+    ((fx>= i n) nil)
+    ((and (mapp (vec-ref v i)) (equal (jv-str (vec-ref v i) "code" "") want)) t)
+    (t (jv-vec-has-code v (fx+ i 1) n want))))
+
+(def- jv-has-keys-list ((m JV) (keys (list str))) -> bool
+  (cond
+    ((null keys) t)
+    ((jv-has m (car keys)) (jv-has-keys-list m (cdr keys)))
+    (t nil)))
+
+(def- jv-has-list-cats ((cats JV) (keys (list str))) -> bool
+  (if (null keys)
+    t
+    (let ((k (car keys)))
+      (if (and (jv-has cats k) (vecp (jv-get cats k)))
+        (jv-has-list-cats cats (cdr keys))
+        nil))))
+
+;; --------------------------------------------------------------------------
+;; Test state + runner helpers
+;; --------------------------------------------------------------------------
+
+(struct Env (bob str) (bob-cad str) (tmp str))
+(struct Stats (passed i64) (failed i64))
+
+(def- add-pass ((st Stats) (name str)) -> Stats !io
+  (let ((_ (write-out (cat "[PASS] " name "\n"))))
+    (make-stats (fx+ (stats-passed st) 1) (stats-failed st))))
+
+(def- add-fail ((st Stats) (name str) (msg str)) -> Stats !io
+  (let ((_ (write-out (cat "[FAIL] " name ": " msg "\n"))))
+    (make-stats (stats-passed st) (fx+ (stats-failed st) 1))))
+
+(def- opt-argv ((xs (list str))) -> (list (? str))
+  (if (null xs) nil (cons (car xs) (opt-argv (cdr xs)))))
+
+(def- run-bob ((env Env) (args (list str)) (stdin (? str))) -> (tuple i64 str str) (!io !fs-ro !exec)
+  (let ((r (sh/exec-timeout 60 nil (cons (env-bob env) (opt-argv args)) stdin)))
+    r))
+
+(def- run-bob-cad ((env Env) (step-path str)) -> (pair bool f64) (!io !fs-ro !exec)
+  (let ((r (sh/exec-timeout 60 nil (list (env-bob-cad env) step-path) nil)))
+    (if (not (fx= (at r 0) 0))
+      (cons nil 0.0)
+      (let ((pr (extract-json-opt (at r 1))))
+        (if (not (car pr))
+          (cons nil 0.0)
+          (let ((solids (jv-vec (cdr pr) "solids")))
+            (if (fx= (vec-len solids) 0)
+              (cons nil 0.0)
+              (cons t (sum-solid-vols solids 0 (vec-len solids) 0.0)))))))))
+
+(def- sum-solid-vols ((solids (&vec JV)) (i i64) (n i64) (acc f64)) -> f64
+  (if (fx>= i n)
+    acc
+    (sum-solid-vols solids (fx+ i 1) n (f64+ acc (jv-get-f64 (vec-ref solids i) "volume" 0.0)))))
+
+(def- pick-out-or-err ((r (tuple i64 str str))) -> str
+  (let ((o (at r 1)))
+    (if (fx> (len (trim-s o)) 0) o (at r 2))))
+
+(def- check-bool ((err str) (ok bool) (msg str)) -> str
+  (cond
+    ((fx> (len err) 0) err)
+    (ok "")
+    (t msg)))
+
+(def- check-all-tokens ((err str) (s str) (toks (list str))) -> str
+  (cond
+    ((fx> (len err) 0) err)
+    ((null toks) "")
+    ((str-contains-p s (car toks)) (check-all-tokens "" s (cdr toks)))
+    (t (cat "missing token: " (car toks)))))
+
+(def- check-all-str-in-vec ((err str) (v (&vec JV)) (wants (list str))) -> str
+  (cond
+    ((fx> (len err) 0) err)
+    ((null wants) "")
+    ((jv-vec-has-str v 0 (vec-len v) (car wants)) (check-all-str-in-vec "" v (cdr wants)))
+    (t (cat "missing item: " (car wants)))))
+
+(def- finish-case ((st Stats) (name str) (err str)) -> Stats !io
+  (if (fx= (len err) 0) (add-pass st name) (add-fail st name err)))
+
+;; --------------------------------------------------------------------------
+;; Strict ISO-10303-21 STEP AP214 parser & structural validator (StepDoc)
+;; --------------------------------------------------------------------------
+
+(struct StepEnt (etype str) (args str))
+(struct StepDoc
+  (text str)
+  (ents (map i64 StepEnt))
+  (order (list i64))
+  (dup-count i64)
+  (dangling-count i64)
+  (has-header bool)
+  (has-endsec-hdr bool)
+  (has-data bool)
+  (has-end bool))
+
+(def- empty-step-doc ((text str)) -> StepDoc
+  (make-stepdoc text (make-map) nil 0 0 nil nil nil nil))
+
+(def- split-top-loop ((s str) (i i64) (n i64) (depth i64) (in-str bool)
+                       (cur !strbuf) (acc (list str))) -> (list str)
+  (if (fx>= i n)
+    (let ((tail (trim-s (strbuf-to-str cur))))
+      (reverse (if (fx> (len tail) 0) (cons tail acc) acc)))
+    (let ((c (byte s i)))
+      (cond
+        ((fx= c 39)
+         (if (and in-str (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 39))
+           (split-top-loop s (fx+ i 2) n depth t
+                           (strbuf-push-byte! (strbuf-push-byte! cur 39) 39) acc)
+           (split-top-loop s (fx+ i 1) n depth (not in-str)
+                           (strbuf-push-byte! cur 39) acc)))
+        ((and (not in-str) (fx= c 40))
+         (split-top-loop s (fx+ i 1) n (fx+ depth 1) nil
+                         (strbuf-push-byte! cur 40) acc))
+        ((and (not in-str) (fx= c 41))
+         (split-top-loop s (fx+ i 1) n (fx- depth 1) nil
+                         (strbuf-push-byte! cur 41) acc))
+        ((and (not in-str) (fx= c 44) (fx= depth 0))
+         (split-top-loop s (fx+ i 1) n 0 nil (strbuf-new 32)
+                         (cons (trim-s (strbuf-to-str cur)) acc)))
+        (t
+         (split-top-loop s (fx+ i 1) n depth in-str
+                         (strbuf-push-byte! cur c) acc))))))
+
+(def- split-top-level ((s str)) -> (list str)
+  (split-top-loop s 0 (len s) 0 nil (strbuf-new 64) nil))
+
+(def- scan-digits-end ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (digit-byte-p (byte s i)))
+    (scan-digits-end s (fx+ i 1) n)
+    i))
+
+(def- scan-ident-end ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (upper-or-digit-us-p (byte s i)))
+    (scan-ident-end s (fx+ i 1) n)
+    i))
+
+(def- strip-quoted-loop ((s str) (i i64) (n i64) (in-str bool) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let ((c (byte s i)))
+      (cond
+        ((fx= c 39)
+         (if (and in-str (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 39))
+           (strip-quoted-loop s (fx+ i 2) n t sb)
+           (strip-quoted-loop s (fx+ i 1) n (not in-str) sb)))
+        (in-str (strip-quoted-loop s (fx+ i 1) n t sb))
+        (t (strip-quoted-loop s (fx+ i 1) n nil (strbuf-push-byte! sb c)))))))
+
+(def- count-dangling-in-args ((s str) (i i64) (n i64) (ents (map i64 StepEnt)) (acc i64)) -> i64
+  (cond
+    ((fx>= i n) acc)
+    ((and (fx= (byte s i) 35) (fx< (fx+ i 1) n) (digit-byte-p (byte s (fx+ i 1))))
+     (let* ((j (scan-digits-end s (fx+ i 1) n))
+            (pr (parse-uint-opt (sub s (fx+ i 1) j)))
+            (bad (if (and (car pr) (map-has ents (cdr pr))) 0 1)))
+       (count-dangling-in-args s j n ents (fx+ acc bad))))
+    (t (count-dangling-in-args s (fx+ i 1) n ents acc))))
+
+(def- count-dangling-all ((ids (list i64)) (ents (map i64 StepEnt)) (acc i64)) -> i64
+  (if (null ids)
+    acc
+    (let* ((e (map-get ents (car ids)))
+           (stripped (strip-quoted-loop (stepent-args e) 0 (len (stepent-args e)) nil (strbuf-new 64)))
+           (d (count-dangling-in-args stripped 0 (len stripped) ents 0)))
+      (count-dangling-all (cdr ids) ents (fx+ acc d)))))
+
+(def- parse-step-entity ((stmt str)) -> (tuple bool i64 str str)
+  (let* ((s (trim-s stmt))
+         (n (len s)))
+    (if (or (fx< n 5) (not (fx= (byte s 0) 35)) (not (fx= (byte s (fx- n 1)) 59)))
+      (vec nil 0 "" "")
+      (let* ((id-end (scan-digits-end s 1 n))
+             (id-pr (if (fx> id-end 1) (parse-uint-opt (sub s 1 id-end)) (cons nil 0))))
+        (if (not (car id-pr))
+          (vec nil 0 "" "")
+          (let ((p1 (trim-start-idx s id-end n)))
+            (if (or (fx>= p1 n) (not (fx= (byte s p1) 61)))
+              (vec nil 0 "" "")
+              (let ((p2 (trim-start-idx s (fx+ p1 1) n)))
+                (cond
+                  ((fx>= p2 n) (vec nil 0 "" ""))
+                  ((fx= (byte s p2) 40)
+                   (let ((pend (trim-end-idx s (fx- n 1))))
+                     (if (and (fx> pend (fx+ p2 1)) (fx= (byte s (fx- pend 1)) 41))
+                       (vec t (cdr id-pr) "COMPLEX_ENTITY" (sub s (fx+ p2 1) (fx- pend 1)))
+                       (vec nil 0 "" ""))))
+                  (t
+                   (let* ((t-end (scan-ident-end s p2 n))
+                          (etype (sub s p2 t-end))
+                          (p3 (trim-start-idx s t-end n))
+                          (pend (trim-end-idx s (fx- n 1))))
+                     (if (and (fx> (len etype) 0)
+                              (fx< p3 pend)
+                              (fx= (byte s p3) 40)
+                              (fx= (byte s (fx- pend 1)) 41))
+                       (vec t (cdr id-pr) etype (sub s (fx+ p3 1) (fx- pend 1)))
+                       (vec nil 0 "" "")))))))))))))
+
+(def- parse-step-lines ((ls (list str)) (sec i64) (buf str) (ents (map i64 StepEnt))
+                        (order (list i64)) (dups i64) (hh bool) (heh bool) (hd bool))
+  -> (pair bool StepDoc)
+  (if (null ls)
+    (if (fx> (len buf) 0)
+      (cons nil (empty-step-doc ""))
+      (let* ((ids (reverse order))
+             (dang (count-dangling-all ids ents 0)))
+        (cons t (make-stepdoc "" ents ids dups dang hh heh hd t))))
+    (let ((line (trim-s (car ls))))
+      (cond
+        ((fx= (len line) 0)
+         (parse-step-lines (cdr ls) sec buf ents order dups hh heh hd))
+        ((equal line "HEADER;")
+         (parse-step-lines (cdr ls) 1 buf ents order dups t heh hd))
+        ((equal line "DATA;")
+         (parse-step-lines (cdr ls) 2 buf ents order dups hh heh t))
+        ((equal line "ENDSEC;")
+         (parse-step-lines (cdr ls) 0 buf ents order dups hh (if (fx= sec 1) t heh) hd))
+        ((not (fx= sec 2))
+         (parse-step-lines (cdr ls) sec buf ents order dups hh heh hd))
+        (t
+         (let ((nb (cat buf line)))
+           (if (not (str-ends-p nb ";"))
+             (parse-step-lines (cdr ls) sec nb ents order dups hh heh hd)
+             (let ((pe (parse-step-entity nb)))
+               (if (not (at pe 0))
+                 (cons nil (empty-step-doc ""))
+                 (let* ((eid (at pe 1))
+                        (et (at pe 2))
+                        (ea (at pe 3))
+                        (is-dup (map-has ents eid))
+                        (nd (if is-dup (fx+ dups 1) dups))
+                        (ne (map-put ents eid (make-stepent et ea)))
+                        (no (if is-dup order (cons eid order))))
+                   (parse-step-lines (cdr ls) sec "" ne no nd hh heh hd)))))))))))
+
+(def- drop-last-str ((ls (list str)) (acc (list str))) -> (list str)
+  (cond
+    ((null ls) nil)
+    ((null (cdr ls)) (reverse acc))
+    (t (drop-last-str (cdr ls) (cons (car ls) acc)))))
+
+(def- last-str ((ls (list str))) -> str
+  (cond
+    ((null ls) "")
+    ((null (cdr ls)) (car ls))
+    (t (last-str (cdr ls)))))
+
+(def- parse-step-doc ((text str)) -> (pair bool StepDoc)
+  (let ((ls (split-lines text)))
+    (cond
+      ((or (null ls) (null (cdr ls))) (cons nil (empty-step-doc text)))
+      ((or (not (equal (trim-s (car ls)) "ISO-10303-21;"))
+           (not (equal (trim-s (last-str ls)) "END-ISO-10303-21;")))
+       (cons nil (empty-step-doc text)))
+      (t
+       (let ((pr (parse-step-lines (drop-last-str (cdr ls) nil) 0 "" (make-map) nil 0 nil nil nil)))
+         (if (not (car pr))
+           pr
+           (let ((d (cdr pr)))
+             (cons t (make-stepdoc text (stepdoc-ents d) (stepdoc-order d)
+                                   (stepdoc-dup-count d) (stepdoc-dangling-count d)
+                                   (stepdoc-has-header d) (stepdoc-has-endsec-hdr d)
+                                   (stepdoc-has-data d) t)))))))))
+
+(def- step-of-loop ((ids (list i64)) (ents (map i64 StepEnt)) (etype str) (acc (list (pair i64 str))))
+  -> (list (pair i64 str))
+  (if (null ids)
+    (reverse acc)
+    (let* ((eid (car ids))
+           (e (map-get ents eid)))
+      (if (equal (stepent-etype e) etype)
+        (step-of-loop (cdr ids) ents etype (cons (cons eid (stepent-args e)) acc))
+        (step-of-loop (cdr ids) ents etype acc)))))
+
+(def- step-of ((doc StepDoc) (etype str)) -> (list (pair i64 str))
+  (step-of-loop (stepdoc-order doc) (stepdoc-ents doc) etype nil))
+
+(def- step-args-of ((doc StepDoc) (eid i64)) -> (list str)
+  (split-top-level (stepent-args (map-get (stepdoc-ents doc) eid))))
+
+(def- list-nth-str ((ls (list str)) (k i64)) -> str
+  (cond
+    ((null ls) "")
+    ((fx= k 0) (car ls))
+    (t (list-nth-str (cdr ls) (fx- k 1)))))
+
+(def- parse-ref-id ((tok str)) -> (pair bool i64)
+  (parse-uint-opt (strip-hash-prefix tok)))
+
+(def- find-paren-slice ((raw str)) -> str
+  (let* ((p0 (str-find-from raw "(" 0))
+         (p1 (find-last-byte raw 41 (fx- (len raw) 1))))
+    (if (and (fx>= p0 0) (fx> p1 p0)) (sub raw (fx+ p0 1) p1) "")))
+
+(def- find-last-byte ((s str) (b i64) (i i64)) -> i64
+  (cond
+    ((fx< i 0) -1)
+    ((fx= (byte s i) b) i)
+    (t (find-last-byte s b (fx- i 1)))))
+
+(def- parse-point-triple ((raw str)) -> (tuple bool f64 f64 f64)
+  (let ((ps (split-top-level (find-paren-slice raw))))
+    (if (fx< (length ps) 3)
+      (vec nil 0.0 0.0 0.0)
+      (let* ((p0 (parse-f64-opt (list-nth-str ps 0)))
+             (p1 (parse-f64-opt (list-nth-str ps 1)))
+             (p2 (parse-f64-opt (list-nth-str ps 2))))
+        (if (and (car p0) (car p1) (car p2))
+          (vec t (cdr p0) (cdr p1) (cdr p2))
+          (vec nil 0.0 0.0 0.0))))))
+
+(def- step-point-of ((doc StepDoc) (eid i64)) -> (tuple bool f64 f64 f64)
+  (if (not (map-has (stepdoc-ents doc) eid))
+    (vec nil 0.0 0.0 0.0)
+    (let* ((e (map-get (stepdoc-ents doc) eid))
+           (et (stepent-etype e))
+           (raw (stepent-args e)))
+      (cond
+        ((or (equal et "CARTESIAN_POINT") (equal et "DIRECTION"))
+         (parse-point-triple raw))
+        ((equal et "VERTEX_POINT")
+         (let* ((ps (split-top-level raw))
+                (rp (parse-ref-id (list-nth-str ps 1))))
+           (if (car rp) (step-point-of doc (cdr rp)) (vec nil 0.0 0.0 0.0))))
+        (t (vec nil 0.0 0.0 0.0))))))
+
+(def- step-placement-of ((doc StepDoc) (eid i64)) -> (tuple bool f64 f64 f64 f64 f64 f64)
+  (if (not (map-has (stepdoc-ents doc) eid))
+    (vec nil 0.0 0.0 0.0 0.0 0.0 1.0)
+    (let ((e (map-get (stepdoc-ents doc) eid)))
+      (if (not (equal (stepent-etype e) "AXIS2_PLACEMENT_3D"))
+        (vec nil 0.0 0.0 0.0 0.0 0.0 1.0)
+        (let* ((ps (split-top-level (stepent-args e)))
+               (op (parse-ref-id (list-nth-str ps 1)))
+               (org (if (car op) (step-point-of doc (cdr op)) (vec nil 0.0 0.0 0.0)))
+               (ax-tok (if (fx> (length ps) 2) (trim-s (list-nth-str ps 2)) ""))
+               (ax (if (and (fx> (len ax-tok) 0) (fx= (byte ax-tok 0) 35))
+                     (let ((ap (parse-ref-id ax-tok)))
+                       (if (car ap) (step-point-of doc (cdr ap)) (vec nil 0.0 0.0 1.0)))
+                     (vec t 0.0 0.0 1.0))))
+          (if (and (at org 0) (at ax 0))
+            (vec t (at org 1) (at org 2) (at org 3) (at ax 1) (at ax 2) (at ax 3))
+            (vec nil 0.0 0.0 0.0 0.0 0.0 1.0)))))))
+
+(def- bbox-add-pt ((bb (tuple bool f64 f64 f64 f64 f64 f64)) (x f64) (y f64) (z f64))
+  -> (tuple bool f64 f64 f64 f64 f64 f64)
+  (if (not (at bb 0))
+    (vec t x y z x y z)
+    (vec t
+           (if (f64< x (at bb 1)) x (at bb 1))
+           (if (f64< y (at bb 2)) y (at bb 2))
+           (if (f64< z (at bb 3)) z (at bb 3))
+           (if (f64> x (at bb 4)) x (at bb 4))
+           (if (f64> y (at bb 5)) y (at bb 5))
+           (if (f64> z (at bb 6)) z (at bb 6)))))
+
+(def- bbox-add-cps ((doc StepDoc) (cps (list (pair i64 str))) (bb (tuple bool f64 f64 f64 f64 f64 f64)))
+  -> (tuple bool f64 f64 f64 f64 f64 f64)
+  (if (null cps)
+    bb
+    (let ((p (step-point-of doc (car (car cps)))))
+      (bbox-add-cps doc (cdr cps)
+                    (if (at p 0) (bbox-add-pt bb (at p 1) (at p 2) (at p 3)) bb)))))
+
+(def- bbox-add-spheres ((doc StepDoc) (ss (list (pair i64 str))) (bb (tuple bool f64 f64 f64 f64 f64 f64)))
+  -> (tuple bool f64 f64 f64 f64 f64 f64)
+  (if (null ss)
+    bb
+    (let* ((ps (split-top-level (cdr (car ss))))
+           (pl-id (parse-ref-id (list-nth-str ps 1)))
+           (r-pr (parse-f64-opt (list-nth-str ps 2)))
+           (pl (if (car pl-id) (step-placement-of doc (cdr pl-id)) (vec nil 0.0 0.0 0.0 0.0 0.0 1.0))))
+      (if (and (at pl 0) (car r-pr))
+        (let* ((ox (at pl 1)) (oy (at pl 2)) (oz (at pl 3)) (r (cdr r-pr))
+               (b1 (bbox-add-pt bb (f64- ox r) (f64- oy r) (f64- oz r)))
+               (b2 (bbox-add-pt b1 (f64+ ox r) (f64+ oy r) (f64+ oz r))))
+          (bbox-add-spheres doc (cdr ss) b2))
+        (bbox-add-spheres doc (cdr ss) bb)))))
+
+(def- bbox-add-circles ((doc StepDoc) (cs (list (pair i64 str))) (bb (tuple bool f64 f64 f64 f64 f64 f64)))
+  -> (tuple bool f64 f64 f64 f64 f64 f64)
+  (if (null cs)
+    bb
+    (let* ((ps (split-top-level (cdr (car cs))))
+           (pl-id (parse-ref-id (list-nth-str ps 1)))
+           (r-pr (parse-f64-opt (list-nth-str ps 2)))
+           (pl (if (car pl-id) (step-placement-of doc (cdr pl-id)) (vec nil 0.0 0.0 0.0 0.0 0.0 1.0))))
+      (if (and (at pl 0) (car r-pr))
+        (let* ((ox (at pl 1)) (oy (at pl 2)) (oz (at pl 3))
+               (ax (at pl 4)) (ay (at pl 5)) (az (at pl 6))
+               (n0 (f64sqrt (f64+ (f64* ax ax) (f64+ (f64* ay ay) (f64* az az)))))
+               (nm (if (f64> n0 0.0) n0 1.0))
+               (ux (f64/ ax nm)) (uy (f64/ ay nm)) (uz (f64/ az nm))
+               (r (cdr r-pr))
+               (ex (f64* r (f64sqrt (let ((d (f64- 1.0 (f64* ux ux)))) (if (f64> d 0.0) d 0.0)))))
+               (ey (f64* r (f64sqrt (let ((d (f64- 1.0 (f64* uy uy)))) (if (f64> d 0.0) d 0.0)))))
+               (ez (f64* r (f64sqrt (let ((d (f64- 1.0 (f64* uz uz)))) (if (f64> d 0.0) d 0.0)))))
+               (b1 (bbox-add-pt bb (f64- ox ex) (f64- oy ey) (f64- oz ez)))
+               (b2 (bbox-add-pt b1 (f64+ ox ex) (f64+ oy ey) (f64+ oz ez))))
+          (bbox-add-circles doc (cdr cs) b2))
+        (bbox-add-circles doc (cdr cs) bb)))))
+
+(def- step-bbox-dims ((doc StepDoc)) -> (tuple bool f64 f64 f64)
+  (let* ((b0 (vec nil 0.0 0.0 0.0 0.0 0.0 0.0))
+         (b1 (bbox-add-cps doc (step-of doc "CARTESIAN_POINT") b0))
+         (b2 (bbox-add-spheres doc (step-of doc "SPHERICAL_SURFACE") b1))
+         (b3 (bbox-add-circles doc (step-of doc "CIRCLE") b2)))
+    (if (not (at b3 0))
+      (vec nil 0.0 0.0 0.0)
+      (vec t (f64- (at b3 4) (at b3 1)) (f64- (at b3 5) (at b3 2)) (f64- (at b3 6) (at b3 3))))))
+
+(def- parse-ref-list-tokens ((toks (list str)) (acc (list i64))) -> (list i64)
+  (if (null toks)
+    (reverse acc)
+    (let ((t0 (trim-s (car toks))))
+      (if (and (fx> (len t0) 0) (fx= (byte t0 0) 35))
+        (let ((pr (parse-ref-id t0)))
+          (parse-ref-list-tokens (cdr toks) (if (car pr) (cons (cdr pr) acc) acc)))
+        (parse-ref-list-tokens (cdr toks) acc)))))
+
+(def- parse-ref-list ((s str)) -> (list i64)
+  (parse-ref-list-tokens (split-top-level (find-paren-slice s)) nil))
+
+(def- loop-pts ((doc StepDoc) (oe-ids (list i64)) (acc (list (tuple f64 f64 f64)))) -> (list (tuple f64 f64 f64))
+  (if (null oe-ids)
+    (reverse acc)
+    (let* ((oargs (step-args-of doc (car oe-ids)))
+           (eid (cdr (parse-ref-id (list-nth-str oargs 3))))
+           (way (equal (trim-s (list-nth-str oargs 4)) ".T."))
+           (eargs (step-args-of doc eid))
+           (pid (cdr (parse-ref-id (list-nth-str eargs (if way 1 2)))))
+           (pt (step-point-of doc pid)))
+      (loop-pts doc (cdr oe-ids) (cons (vec (at pt 1) (at pt 2) (at pt 3)) acc)))))
+
+(def- sum-poly-area ((pts (&vec (tuple f64 f64 f64))) (i i64) (n i64) (ax f64) (ay f64) (az f64))
+  -> (tuple f64 f64 f64)
+  (if (fx>= i n)
+    (vec ax ay az)
+    (let* ((p (vec-ref pts i))
+           (q (vec-ref pts (if (fx= (fx+ i 1) n) 0 (fx+ i 1))))
+           (cx (f64- (f64* (at p 1) (at q 2)) (f64* (at p 2) (at q 1))))
+           (cy (f64- (f64* (at p 2) (at q 0)) (f64* (at p 0) (at q 2))))
+           (cz (f64- (f64* (at p 0) (at q 1)) (f64* (at p 1) (at q 0)))))
+      (sum-poly-area pts (fx+ i 1) n (f64+ ax cx) (f64+ ay cy) (f64+ az cz)))))
+
+(def- list-pts-to-vec ((ls (list (tuple f64 f64 f64))) (i i64) (dst (!vec (tuple f64 f64 f64))))
+  -> (vec (tuple f64 f64 f64))
+  (if (null ls) dst (list-pts-to-vec (cdr ls) (fx+ i 1) (vec-set dst i (car ls)))))
+
+(def- planar-bounds-vol ((doc StepDoc) (bids (list i64)) (nx f64) (ny f64) (nz f64) (six f64)) -> (pair bool f64)
+  (if (null bids)
+    (cons t six)
+    (let* ((bid (car bids))
+           (b-ent (map-get (stepdoc-ents doc) bid))
+           (is-outer (equal (stepent-etype b-ent) "FACE_OUTER_BOUND"))
+           (loop-id (cdr (parse-ref-id (list-nth-str (split-top-level (stepent-args b-ent)) 1))))
+           (lraw (stepent-args (map-get (stepdoc-ents doc) loop-id)))
+           (oe-ids (parse-ref-list lraw))
+           (pls (loop-pts doc oe-ids nil))
+           (pn (length pls)))
+      (if (fx< pn 3)
+        (cons nil 0.0)
+        (let* ((pv (list-pts-to-vec pls 0 (vec-make pn (vec 0.0 0.0 0.0))))
+               (ar (sum-poly-area pv 0 pn 0.0 0.0 0.0))
+               (d (f64+ (f64* (at ar 0) nx) (f64+ (f64* (at ar 1) ny) (f64* (at ar 2) nz))))
+               (sign-ok (eq (f64> d 0.0) is-outer)))
+          (if (not sign-ok)
+            (cons nil 0.0)
+            (let* ((p0 (vec-ref pv 0))
+                   (contrib (f64+ (f64* (at p0 0) (at ar 0))
+                                  (f64+ (f64* (at p0 1) (at ar 1))
+                                        (f64* (at p0 2) (at ar 2))))))
+              (planar-bounds-vol doc (cdr bids) nx ny nz (f64+ six contrib)))))))))
+
+(def- planar-faces-vol ((doc StepDoc) (fids (list i64)) (six f64)) -> (pair bool f64)
+  (if (null fids)
+    (cons t (f64/ six 6.0))
+    (let* ((fargs (step-args-of doc (car fids)))
+           (surf-id (cdr (parse-ref-id (list-nth-str fargs 2))))
+           (s-ent (map-get (stepdoc-ents doc) surf-id)))
+      (if (not (equal (stepent-etype s-ent) "PLANE"))
+        (cons nil 0.0)
+        (let* ((same (equal (trim-s (list-nth-str fargs 3)) ".T."))
+               (pl-id (cdr (parse-ref-id (list-nth-str (split-top-level (stepent-args s-ent)) 1))))
+               (pl (step-placement-of doc pl-id))
+               (nx (if same (at pl 4) (f64-neg (at pl 4))))
+               (ny (if same (at pl 5) (f64-neg (at pl 5))))
+               (nz (if same (at pl 6) (f64-neg (at pl 6))))
+               (bids (parse-ref-list (list-nth-str fargs 1)))
+               (br (planar-bounds-vol doc bids nx ny nz six)))
+          (if (not (car br)) br (planar-faces-vol doc (cdr fids) (cdr br))))))))
+
+(def- step-planar-volume ((doc StepDoc)) -> (pair bool f64)
+  (step-planar-shells-vol doc (step-of doc "CLOSED_SHELL") 0.0))
+
+(def- step-planar-shells-vol ((doc StepDoc) (shells (list (pair i64 str))) (acc f64)) -> (pair bool f64)
+  (if (null shells)
+    (cons t acc)
+    (let* ((fids (parse-ref-list (cdr (car shells))))
+           (vr (planar-faces-vol doc fids 0.0)))
+      (if (not (car vr)) vr (step-planar-shells-vol doc (cdr shells) (f64+ acc (cdr vr)))))))
+
+(def- assert-step-valid ((doc StepDoc)) -> str
+  (cond
+    ((not (and (stepdoc-has-header doc) (stepdoc-has-endsec-hdr doc))) "Missing HEADER/ENDSEC")
+    ((not (and (stepdoc-has-data doc) (stepdoc-has-end doc))) "Missing DATA/END-ISO-10303-21")
+    ((not (str-contains-p (stepdoc-text doc) "AUTOMOTIVE_DESIGN")) "Missing AUTOMOTIVE_DESIGN")
+    ((fx> (stepdoc-dup-count doc) 0) (cat "Duplicate entity IDs: " (number-to-string (stepdoc-dup-count doc))))
+    ((fx> (stepdoc-dangling-count doc) 0) (cat "Dangling #id refs: " (number-to-string (stepdoc-dangling-count doc))))
+    ((fx< (length (step-of doc "MANIFOLD_SOLID_BREP")) 1) "No MANIFOLD_SOLID_BREP")
+    ((fx< (length (step-of doc "CLOSED_SHELL")) 1) "No CLOSED_SHELL")
+    ((fx< (length (step-of doc "ADVANCED_FACE")) 1) "No ADVANCED_FACE")
+    (t "")))
+
+(def- assert-step-dims ((doc StepDoc) (w0 f64) (w1 f64) (w2 f64) (tol f64)) -> str
+  (let ((bd (step-bbox-dims doc)))
+    (if (not (at bd 0))
+      "No geometric entities in STEP"
+      (let ((got (sort3-f64 (at bd 1) (at bd 2) (at bd 3)))
+            (exp (sort3-f64 w0 w1 w2)))
+        (if (and (near-f (at got 0) (at exp 0) tol)
+                 (near-f (at got 1) (at exp 1) tol)
+                 (near-f (at got 2) (at exp 2) tol))
+          ""
+          (cat "dims mismatch got=(" (fmt-f64 (at got 0)) "," (fmt-f64 (at got 1)) "," (fmt-f64 (at got 2))
+               ") want=(" (fmt-f64 (at exp 0)) "," (fmt-f64 (at exp 1)) "," (fmt-f64 (at exp 2)) ")"))))))
+
+(def- step-export-run ((env Env) (td str) (name str) (script str) (mode str) (want-json bool))
+  -> (tuple str str str str) (!io !fs-ro !exec !try)
+  (let* ((out (sh/path-join td name))
+         (args (if want-json
+                 (list "eval" "--scene" "--step-mode" mode "--out" out "--json" "-")
+                 (list "eval" "--scene" "--step-mode" mode "--out" out "-")))
+         (r (run-bob env args script)))
+    (if (not (fx= (at r 0) 0))
+      (vec (cat "rc=" (number-to-string (at r 0)) " " (at r 1) (at r 2)) "" "" out)
+      (let ((rd (read-bytes-opt out)))
+        (if (not (car rd))
+          (vec "failed to read exported STEP" "" "" out)
+          (vec "" (cdr rd) (at r 1) out))))))
+
+(def- check-cyl-radii ((ls (list (pair i64 str))) (want f64) (tol f64)) -> str
+  (if (null ls)
+    ""
+    (let* ((ps (split-top-level (cdr (car ls))))
+           (rp (parse-f64-opt (list-nth-str ps 2))))
+      (if (and (car rp) (near-f (cdr rp) want tol))
+        (check-cyl-radii (cdr ls) want tol)
+        (cat "radius mismatch: " (list-nth-str ps 2))))))
+
+(def- any-cyl-radius-near ((ls (list (pair i64 str))) (want f64) (tol f64)) -> bool
+  (if (null ls)
+    nil
+    (let* ((ps (split-top-level (cdr (car ls))))
+           (rp (parse-f64-opt (list-nth-str ps 2))))
+      (if (and (car rp) (near-f (cdr rp) want tol))
+        t
+        (any-cyl-radius-near (cdr ls) want tol)))))
+
+(def- check-cone-angles ((ls (list (pair i64 str))) (want f64) (tol f64)) -> str
+  (if (null ls)
+    ""
+    (let* ((ps (split-top-level (cdr (car ls))))
+           (ap (parse-f64-opt (list-nth-str ps 3))))
+      (if (and (car ap) (near-f (f64-abs (cdr ap)) want tol))
+        (check-cone-angles (cdr ls) want tol)
+        (cat "semi_angle mismatch: " (list-nth-str ps 3))))))
+
+(def- check-bob-cad-vol ((env Env) (step-path str) (want f64) (tol f64)) -> str (!io !fs-ro !exec)
+  (let ((cv (run-bob-cad env step-path)))
+    (cond
+      ((not (car cv)) "bob-cad failed or returned no solids")
+      ((not (near-f (cdr cv) want tol))
+       (cat "bob-cad volume=" (fmt-f64 (cdr cv)) " want=" (fmt-f64 want) " tol=" (fmt-f64 tol)))
+      (t ""))))
+
+;; --------------------------------------------------------------------------
+;; Suite 1: TestV8GrammarAndSpec (3 tests)
+;; --------------------------------------------------------------------------
+
+(def- run-grammar-and-spec ((env Env) (st0 Stats)) -> Stats (!io !fs-ro !exec)
+  (let* ((r1 (run-bob env (list "grammar") nil))
+         (r2 (run-bob env (list "grammar") nil))
+         (rs (run-bob env (list "spec" "--gbnf") nil))
+         (g (at r1 1))
+         (e1 (first-err
+               (list
+                 (check-bool "" (fx= (at r1 0) 0) "grammar r1 failed")
+                 (check-bool "" (fx= (at r2 0) 0) "grammar r2 failed")
+                 (check-bool "" (equal g (at r2 1)) "grammar not deterministic")
+                 (check-bool "" (fx= (at rs 0) 0) "spec --gbnf failed")
+                 (check-bool "" (equal (at rs 1) g) "spec --gbnf != grammar")
+                 (check-all-tokens "" g
+                                   (list "root ::=" "::=" "box" "cyl" "sphere" "cone"
+                                         "cut" "bevel" "mat" "fur" "def" "for" "if" "assert" "|" "mm")))))
+         (st1 (finish-case st0 "TestV8GrammarAndSpec/test_grammar_and_spec_gbnf_match_and_deterministic" e1))
+         (rj (run-bob env (list "spec" "--json") nil))
+         (pj (extract-json-opt (at rj 1)))
+         (dj (cdr pj))
+         (rc (run-bob env (list "spec" "--json" "core") nil))
+         (pc (extract-json-opt (at rc 1)))
+         (dc (cdr pc))
+         (rm (run-bob env (list "spec" "--json" "materials") nil))
+         (pm (extract-json-opt (at rm 1)))
+         (dm (cdr pm))
+         (rb (run-bob env (list "spec" "--json" "no_such_topic_v8") nil))
+         (pb (extract-json-opt (pick-out-or-err rb)))
+         (db (cdr pb))
+         (e2 (first-err
+               (list
+                 (check-bool "" (fx= (at rj 0) 0) "spec --json failed")
+                 (check-bool "" (fx= (count-nonempty-lines (split-lines (trim-s (at rj 1))) 0) 1) "spec --json not single line")
+                 (check-bool "" (car pj) "spec --json invalid JSON")
+                 (check-bool "" (jv-is-true (jv-get dj "ok")) "spec --json ok!=true")
+                 (check-bool "" (equal (jv-str dj "version" "") "1.3.1") "spec --json version!=1.3.1")
+                 (check-bool "" (equal (jv-str dj "topic" "") "core") "spec --json topic!=core")
+                 (check-all-str-in-vec "" (jv-vec dj "topics")
+                                       (list "core" "materials" "scene" "anim" "rig" "sculta" "cli"))
+                 (check-bool "" (jv-has-list-cats (jv-map dj "categories")
+                                                  (list "primitives" "sketches2d" "csg" "modifiers" "materials"
+                                                        "scene" "weather" "rig_anim" "queries" "math"))
+                             "spec --json missing category list")
+                 (check-bool "" (fx> (len (jv-str dj "text" "")) 0) "spec --json empty text")
+                 (check-bool "" (and (fx= (at rc 0) 0) (car pc) (jv-is-true (jv-get dc "ok"))
+                                     (equal (jv-str dc "topic" "") "core") (jv-eq dc dj)
+                                     (fx> (len (jv-str dc "text" "")) 0))
+                             "spec --json core mismatch")
+                 (check-bool "" (and (fx= (at rm 0) 0) (car pm) (jv-is-true (jv-get dm "ok"))
+                                     (equal (jv-str dm "topic" "") "materials")
+                                     (not (jv-has dm "categories"))
+                                     (fx> (len (jv-str dm "text" "")) 0))
+                             "spec --json materials mismatch")
+                 (check-bool "" (and (fx= (at rb 0) 1) (car pb) (jv-is-false (jv-get db "ok"))
+                                     (str-contains-p (jv-str db "error" "") "no spec topic"))
+                             "spec --json bad topic mismatch"))))
+         (st2 (finish-case st1 "TestV8GrammarAndSpec/test_spec_json_all_topic_and_error" e2))
+         (rp (run-bob env (list "spec") nil))
+         (e3 (first-err
+               (list
+                 (check-bool "" (fx= (at rp 0) 0) "plain spec failed")
+                 (check-bool "" (not (str-starts-p (ltrim-s (at rp 1)) "{")) "plain spec emitted JSON")
+                 (check-bool "" (not (str-contains-p (at rp 1) "root ::=")) "plain spec emitted GBNF")))))
+    (finish-case st2 "TestV8GrammarAndSpec/test_plain_spec_unchanged" e3)))
+
+;; --------------------------------------------------------------------------
+;; Suite 2: TestV8CheckAndLint (5 tests)
+;; --------------------------------------------------------------------------
+
+(def- check-json-call ((env Env) (script str) (extra (list str))) -> (tuple str i64 JV) (!io !fs-ro !exec)
+  (let* ((r (run-bob env (cons "check" (cons "--json" (append extra (list "-")))) script))
+         (pr (extract-json-opt (at r 1)))
+         (d (cdr pr)))
+    (if (not (car pr))
+      (vec (cat "invalid JSON: " (at r 1) " " (at r 2)) (at r 0) (jv-empty))
+      (let* ((sc (jv-map d "scene"))
+             (err (first-err
+                    (list
+                      (check-bool "" (jv-has-keys-list d (list "ok" "verdict" "exit_code" "errors" "warnings" "scene"))
+                                  "missing top-level check keys")
+                      (check-bool "" (jv-has-keys-list sc (list "parts" "faces" "verts" "watertight" "bbox" "volume" "near_misses" "empty"))
+                                  "missing scene keys")
+                      (check-bool "" (fx= (at r 0) (jv-get-i64 d "exit_code" -999)) "rc != exit_code")))))
+        (vec err (at r 0) d)))))
+
+(def- run-check-and-lint ((env Env) (st0 Stats) (td str)) -> Stats (!io !fs !exec !try)
+  ;; 1. verified_watertight_and_lint_alias
+  (let* ((c1 (check-json-call env "a = box(10, 10, 10)\n" nil))
+         (d1 (at c1 2))
+         (sc1 (jv-map d1 "scene"))
+         (bb1 (jv-vec sc1 "bbox"))
+         (lo1 (if (fx>= (vec-len bb1) 2) (jv-cast (vec-ref bb1 0)) (vec)))
+         (hi1 (if (fx>= (vec-len bb1) 2) (jv-cast (vec-ref bb1 1)) (vec)))
+         (rl (run-bob env (list "lint" "--json" "-") "a = box(10, 10, 10)\n"))
+         (pl (extract-json-opt (at rl 1)))
+         (dl (cdr pl))
+         (e1 (first-err
+               (list
+                 (at c1 0)
+                 (check-bool "" (and (fx= (at c1 1) 0) (jv-is-true (jv-get d1 "ok"))
+                                     (equal (jv-str d1 "verdict" "") "VERIFIED_WATERTIGHT")
+                                     (fx= (vec-len (jv-vec d1 "errors")) 0))
+                             "expected VERIFIED_WATERTIGHT")
+                 (check-bool "" (and (fx= (jv-get-i64 sc1 "parts" -1) 1)
+                                     (jv-is-true (jv-get sc1 "watertight"))
+                                     (jv-is-false (jv-get sc1 "empty"))
+                                     (near-f (jv-get-f64 sc1 "volume" 0.0) 1000.0 0.5))
+                             "bad scene metrics for box")
+                 (check-bool "" (and (fx= (vec-len lo1) 3) (fx= (vec-len hi1) 3)
+                                     (near-f (f64- (jv-to-f64 (vec-ref hi1 0) 0.0) (jv-to-f64 (vec-ref lo1 0) 0.0)) 10.0 1.0e-3)
+                                     (near-f (f64- (jv-to-f64 (vec-ref hi1 1) 0.0) (jv-to-f64 (vec-ref lo1 1) 0.0)) 10.0 1.0e-3)
+                                     (near-f (f64- (jv-to-f64 (vec-ref hi1 2) 0.0) (jv-to-f64 (vec-ref lo1 2) 0.0)) 10.0 1.0e-3))
+                             "bad bbox dims")
+                 (check-bool "" (and (fx= (at rl 0) 0) (car pl)
+                                     (equal (jv-str dl "verdict" "") (jv-str d1 "verdict" ""))
+                                     (jv-eq (jv-get dl "scene") (jv-get d1 "scene")))
+                             "lint alias mismatch"))))
+         (st1 (finish-case st0 "TestV8CheckAndLint/test_verified_watertight_and_lint_alias" e1))
+         ;; 2. empty_syntax_and_runtime_errors
+         (ce (check-json-call env "# nothing here\n" nil))
+         (de (at ce 2))
+         (cs (check-json-call env "a = box(10,\n" nil))
+         (ds (at cs 2))
+         (es-vec (jv-vec ds "errors"))
+         (cr (check-json-call env "a = boxx(10, 10, 10)\n" nil))
+         (dr (at cr 2))
+         (er-vec (jv-vec dr "errors"))
+         (err0 (if (fx>= (vec-len er-vec) 1) (vec-ref er-vec 0) (jv-empty)))
+         (e2 (first-err
+               (list
+                 (at ce 0)
+                 (check-bool "" (and (fx= (at ce 1) 1) (jv-is-false (jv-get de "ok"))
+                                     (equal (jv-str de "verdict" "") "EMPTY_SCENE")
+                                     (jv-is-true (jv-get (jv-map de "scene") "empty")))
+                             "EMPTY_SCENE mismatch")
+                 (at cs 0)
+                 (check-bool "" (and (fx= (at cs 1) 1) (jv-is-false (jv-get ds "ok"))
+                                     (equal (jv-str ds "verdict" "") "SYNTAX_ERROR")
+                                     (fx>= (vec-len es-vec) 1)
+                                     (jv-has-keys-list (vec-ref es-vec 0)
+                                                       (list "line" "col" "code" "message" "did_you_mean" "fix_hint")))
+                             "SYNTAX_ERROR mismatch")
+                 (at cr 0)
+                 (check-bool "" (and (fx= (at cr 1) 1) (jv-is-false (jv-get dr "ok"))
+                                     (equal (jv-str dr "verdict" "") "RUNTIME_ERROR")
+                                     (fx>= (vec-len er-vec) 1)
+                                     (str-contains-p (cat (jv-str err0 "did_you_mean" "") " " (jv-str err0 "message" "")) "box"))
+                             "RUNTIME_ERROR mismatch"))))
+         (st2 (finish-case st1 "TestV8CheckAndLint/test_empty_syntax_and_runtime_errors" e2))
+         ;; 3. non_manifold_and_assert_watertight
+         (open-p (sh/path-join td "open_nm.obj"))
+         (_wo (write-bytes-ok open-p (open-box-obj)))
+         (nm-script (cat "p = load(\"" open-p "\")\n"))
+         (cnm (check-json-call env nm-script nil))
+         (dnm (at cnm 2))
+         (caw (check-json-call env nm-script (list "--assert-watertight")))
+         (daw (at caw 2))
+         (e3 (first-err
+               (list
+                 (at cnm 0)
+                 (check-bool "" (and (equal (jv-str dnm "verdict" "") "NON_MANIFOLD")
+                                     (jv-is-false (jv-get (jv-map dnm "scene") "watertight"))
+                                     (fx= (at cnm 1) 0))
+                             "NON_MANIFOLD mismatch")
+                 (at caw 0)
+                 (check-bool "" (and (fx= (at caw 1) 1) (jv-is-false (jv-get daw "ok"))
+                                     (equal (jv-str daw "verdict" "") "NON_MANIFOLD"))
+                             "--assert-watertight mismatch"))))
+         (st3 (finish-case st2 "TestV8CheckAndLint/test_non_manifold_and_assert_watertight" e3))
+         ;; 4. interference_and_min_clearance
+         (overlap "units(\"mm\");\na = box(10, 10, 10)\nb = box(10, 10, 10, at=(5, 0, 0))\n")
+         (co (check-json-call env overlap nil))
+         (coc (check-json-call env overlap (list "--min-clearance" "1.0")))
+         (near-s "units(\"mm\");\na = box(10, 10, 10)\nb = box(10, 10, 10, at=(10.5, 0, 0))\n")
+         (cn (check-json-call env near-s nil))
+         (cnf (check-json-call env near-s (list "--min-clearance" "1.0")))
+         (cnp (check-json-call env near-s (list "--min-clearance" "0.2")))
+         (e4 (first-err
+               (list
+                 (at co 0)
+                 (check-bool "" (and (equal (jv-str (at co 2) "verdict" "") "INTERFERENCE") (fx= (at co 1) 0))
+                             "INTERFERENCE mismatch")
+                 (at coc 0)
+                 (check-bool "" (and (fx= (at coc 1) 1) (jv-is-false (jv-get (at coc 2) "ok")))
+                             "overlap --min-clearance 1.0 mismatch")
+                 (at cn 0)
+                 (check-bool "" (and (fx= (at cn 1) 0)
+                                     (equal (jv-str (at cn 2) "verdict" "") "FRAGILE_TOLERANCE")
+                                     (fx>= (jv-get-i64 (jv-map (at cn 2) "scene") "near_misses" 0) 1))
+                             "FRAGILE_TOLERANCE mismatch")
+                 (at cnf 0)
+                 (check-bool "" (and (fx= (at cnf 1) 1) (jv-is-false (jv-get (at cnf 2) "ok")))
+                             "near --min-clearance 1.0 mismatch")
+                 (at cnp 0)
+                 (check-bool "" (and (fx= (at cnp 1) 0) (jv-is-true (jv-get (at cnp 2) "ok")))
+                             "near --min-clearance 0.2 mismatch"))))
+         (st4 (finish-case st3 "TestV8CheckAndLint/test_interference_and_min_clearance" e4))
+         ;; 5. perturb_eps_deterministic_and_fragile_detection
+         (p1 (check-json-call env "a = box(10, 10, 10)\n" (list "--perturb-eps" "0.001")))
+         (p2 (check-json-call env "a = box(10, 10, 10)\n" (list "--perturb-eps" "0.001")))
+         (grazing "a = box(10, 10, 10)\nc = a | cut(box(10, 10, 10, at=(10.0, 0, 0)))\n")
+         (g1 (check-json-call env grazing (list "--perturb-eps" "0.005")))
+         (g2 (check-json-call env grazing (list "--perturb-eps" "0.005")))
+         (gw (jv-vec (at g1 2) "warnings"))
+         (e5 (first-err
+               (list
+                 (at p1 0)
+                 (at p2 0)
+                 (check-bool "" (and (fx= (at p1 1) 0) (jv-eq (at p1 2) (at p2 2))
+                                     (equal (jv-str (at p1 2) "verdict" "") "VERIFIED_WATERTIGHT"))
+                             "perturb-eps stable mismatch")
+                 (at g1 0)
+                 (at g2 0)
+                 (check-bool "" (and (fx= (at g1 1) 0) (jv-eq (at g1 2) (at g2 2))
+                                     (equal (jv-str (at g1 2) "verdict" "") "FRAGILE_TOLERANCE")
+                                     (jv-vec-has-code gw 0 (vec-len gw) "PERTURB_FLIP"))
+                             "perturb-eps grazing PERTURB_FLIP mismatch")))))
+    (finish-case st4 "TestV8CheckAndLint/test_perturb_eps_deterministic_and_fragile_detection" e5)))
+
+;; --------------------------------------------------------------------------
+;; Suite 3: TestV8Diff (3 tests)
+;; --------------------------------------------------------------------------
+
+(def- run-diff-call ((env Env) (td str) (tag str) (a-text str) (b-text str) (use-stdin bool))
+  -> (tuple i64 bool JV) (!io !fs !exec !try)
+  (let* ((pa (sh/path-join td (cat tag "_a.bob")))
+         (_wa (write-bytes-ok pa a-text))
+         (r (if use-stdin
+              (run-bob env (list "diff" "--json" pa "-") b-text)
+              (let* ((pb (sh/path-join td (cat tag "_b.bob")))
+                     (_wb (write-bytes-ok pb b-text)))
+                (run-bob env (list "diff" "--json" pa pb) nil))))
+         (pr (extract-json-opt (pick-out-or-err r))))
+    (vec (at r 0) (car pr) (cdr pr))))
+
+(def- run-diff-suite ((env Env) (st0 Stats) (td str)) -> Stats (!io !fs !exec !try)
+  ;; 1. identical_diff
+  (let* ((r1 (run-diff-call env td "id" "a = box(10, 10, 10)\n" "a = box(10, 10, 10)\n" nil))
+         (d1 (at r1 2))
+         (tot1 (jv-map d1 "totals"))
+         (e1 (check-bool "" (and (fx= (at r1 0) 0) (at r1 1)
+                                 (jv-is-true (jv-get d1 "ok"))
+                                 (jv-is-false (jv-get d1 "changed"))
+                                 (fx= (vec-len (jv-vec d1 "parts_added")) 0)
+                                 (fx= (vec-len (jv-vec d1 "parts_removed")) 0)
+                                 (fx= (vec-len (jv-vec d1 "parts_changed")) 0)
+                                 (fx= (vec-len (jv-vec d1 "regressions")) 0)
+                                 (fx= (jv-get-i64 tot1 "face_delta" -1) 0)
+                                 (fx= (jv-get-i64 tot1 "vert_delta" -1) 0)
+                                 (near-f (jv-get-f64 tot1 "volume_delta" 99.0) 0.0 1.0e-6))
+                         "identical diff mismatch"))
+         (st1 (finish-case st0 "TestV8Diff/test_identical_diff" e1))
+         ;; 2. add_remove_change_color_and_stdin
+         (a2 "base = box(10, 10, 10) | color(1, 0, 0)\nold = box(2, 2, 2, at=(20, 0, 0))\n")
+         (b2 "base = box(12, 10, 10, at=(1, 0, 0)) | color(0, 1, 0)\npost = cyl(r=3, h=10, segs=16, at=(-20, 0, 0))\n")
+         (r2 (run-diff-call env td "chg" a2 b2 t))
+         (d2 (at r2 2))
+         (pa2 (jv-vec d2 "parts_added"))
+         (pr2 (jv-vec d2 "parts_removed"))
+         (pc2 (jv-vec d2 "parts_changed"))
+         (ch (if (fx= (vec-len pc2) 1) (vec-ref pc2 0) (jv-empty)))
+         (rg2 (jv-vec d2 "regressions"))
+         (e2 (check-bool "" (and (fx= (at r2 0) 0) (at r2 1)
+                                 (jv-is-true (jv-get d2 "ok"))
+                                 (jv-is-true (jv-get d2 "changed"))
+                                 (fx= (vec-len pa2) 1) (equal (jv-cast (vec-ref pa2 0)) "post")
+                                 (fx= (vec-len pr2) 1) (equal (jv-cast (vec-ref pr2 0)) "old")
+                                 (fx= (vec-len pc2) 1)
+                                 (equal (jv-str ch "name" "") "base")
+                                 (jv-is-true (jv-get ch "watertight_before"))
+                                 (jv-is-true (jv-get ch "watertight_after"))
+                                 (jv-is-true (jv-get ch "color_changed"))
+                                 (near-f (jv-get-f64 ch "volume_delta" 0.0) 200.0 0.5)
+                                 (f64> (jv-get-f64 ch "bbox_shift_max" 0.0) 0.5)
+                                 (jv-vec-has-code rg2 0 (vec-len rg2) "PART_REMOVED"))
+                         "add/remove/change diff mismatch"))
+         (st2 (finish-case st1 "TestV8Diff/test_add_remove_change_color_and_stdin" e2))
+         ;; 3. empty_after_watertight_regression_and_missing_file
+         (r3e (run-diff-call env td "emp" "a = box(10)\n" "# empty\n" nil))
+         (rg3e (jv-vec (at r3e 2) "regressions"))
+         (open-p (sh/path-join td "diff_open.obj"))
+         (_wo (write-bytes-ok open-p (open-box-obj)))
+         (r3w (run-diff-call env td "wt" "p = box(10)\n" (cat "p = load(\"" open-p "\")\n") nil))
+         (rg3w (jv-vec (at r3w 2) "regressions"))
+         (rm (run-bob env (list "diff" "--json" (sh/path-join td "nope_a.bob") open-p) nil))
+         (pm (extract-json-opt (pick-out-or-err rm)))
+         (e3 (first-err
+               (list
+                 (check-bool "" (jv-vec-has-code rg3e 0 (vec-len rg3e) "EMPTY_AFTER") "missing EMPTY_AFTER")
+                 (check-bool "" (jv-vec-has-code rg3w 0 (vec-len rg3w) "WATERTIGHT_REGRESSION") "missing WATERTIGHT_REGRESSION")
+                 (check-bool "" (and (fx= (at rm 0) 1) (car pm) (jv-is-false (jv-get (cdr pm) "ok")) (jv-has (cdr pm) "error"))
+                             "missing-file diff mismatch")))))
+    (finish-case st2 "TestV8Diff/test_empty_after_watertight_regression_and_missing_file" e3)))
+
+;; --------------------------------------------------------------------------
+;; Suite 4: TestV8StrictRollback (2 tests)
+;; --------------------------------------------------------------------------
+
+(def- check-rolled-back ((r (tuple i64 str str)) (expect-ok-false bool)) -> str
+  (if (not (fx= (at r 0) 1))
+    (cat "expected exit 1, got " (number-to-string (at r 0)) ": " (at r 1) " " (at r 2))
+    (let ((pr (extract-json-opt (pick-out-or-err r))))
+      (if (not (car pr))
+        (cat "invalid rollback JSON: " (pick-out-or-err r))
+        (let ((d (cdr pr)))
+          (cond
+            ((not (equal (jv-str d "status" "") "ROLLED_BACK")) "status != ROLLED_BACK")
+            ((not (jv-has-keys-list d (list "reason" "failing_part" "code" "hint"))) "missing rollback keys")
+            ((and expect-ok-false (not (jv-is-false (jv-get d "ok")))) "expected ok=false")
+            (t "")))))))
+
+(def- run-strict-rollback ((env Env) (st0 Stats) (td str)) -> Stats (!io !fs !exec !try)
+  (let* ((sentinel "SENTINEL-EXISTING-OUTPUT-DO-NOT-TOUCH\n")
+         (existing (sh/path-join td "existing.stl"))
+         (missing (sh/path-join td "should_not_exist.stl"))
+         (existing-png (sh/path-join td "existing.png"))
+         (open-p (sh/path-join td "rb_open.obj"))
+         (_w1 (write-bytes-ok existing sentinel))
+         (_w2 (write-bytes-ok existing-png sentinel))
+         (_w3 (write-bytes-ok open-p (open-box-obj)))
+         (r1 (run-bob env (list "eval" "--strict-rollback" "-o" existing "-") "a = box(10,\n"))
+         (r2 (run-bob env (list "eval" "--strict-rollback" "--json" "-o" existing "-") "a = boxx(10)\n"))
+         (r3 (run-bob env (list "eval" "--strict-rollback" "--assert-watertight" "-o" existing "-")
+                      (cat "p = load(\"" open-p "\")\n")))
+         (r4 (run-bob env (list "eval" "--strict-rollback" "--min-clearance" "2.0" "-o" existing "-")
+                      "units(\"mm\");\na = box(10)\nb = box(10, at=(10.5, 0, 0))\n"))
+         (rn (run-bob env (list "eval" "--strict-rollback" "-o" missing "-") "a = boxx(10)\n"))
+         (missing-after-fail (sh/exists-p missing))
+         (rr (run-bob env (list "eval" "--strict-rollback" "--render" existing-png "-")
+                      "a = boxx(10)\nrender(size=(16,16), spp=1)\n"))
+         (rok (run-bob env (list "eval" "--strict-rollback" "-o" missing "-") "a = box(10, 10, 10)\n"))
+         (e1 (first-err
+               (list
+                 (check-rolled-back r1 nil)
+                 (check-rolled-back r2 t)
+                 (check-rolled-back r3 nil)
+                 (check-rolled-back r4 nil)
+                 (check-bool "" (equal (cdr (read-bytes-opt existing)) sentinel) "existing.stl modified")
+                 (check-rolled-back rn nil)
+                 (check-bool "" (not missing-after-fail) "missing.stl created on failure")
+                 (check-rolled-back rr nil)
+                 (check-bool "" (equal (cdr (read-bytes-opt existing-png)) sentinel) "existing.png modified")
+                 (check-bool "" (and (fx= (at rok 0) 0) (fx> (file-len-opt missing) 80)) "valid rollback run failed to write"))))
+         (st1 (finish-case st0 "TestV8StrictRollback/test_preserves_existing_output_and_skips_new_output" e1))
+         (out-k (sh/path-join td "keep.stl"))
+         (_wk (write-bytes-ok out-k "KEEP"))
+         (rc (run-bob env (list "check" "--strict-rollback" "--json" "-o" out-k "-")
+                      (cat "p = load(\"" open-p "\")\n")))
+         (e2 (first-err
+               (list
+                 (check-rolled-back rc t)
+                 (check-bool "" (equal (cdr (read-bytes-opt out-k)) "KEEP") "keep.stl modified")))))
+    (finish-case st1 "TestV8StrictRollback/test_check_strict_rollback" e2)))
+
+;; --------------------------------------------------------------------------
+;; Suite 5: TestV8AnalyticStep (7 tests, cross-checked via build/bob-cad)
+;; --------------------------------------------------------------------------
+
+(def- check-step-brep-box ((stdout-s str) (step-len i64)) -> str
+  (if (not (str-starts-p (ltrim-s stdout-s) "{"))
+    ""
+    (let ((pj (extract-json-opt stdout-s)))
+      (if (and (car pj) (jv-has (cdr pj) "step_brep"))
+        (let ((sb (jv-map (cdr pj) "step_brep")))
+          (check-bool "" (and (jv-has-keys-list sb (list "planes" "cylinders" "spheres" "cones"
+                                                         "faceted_fallback" "lifted_face_ratio" "step_bytes"))
+                              (fx= (jv-get-i64 sb "planes" -1) 6)
+                              (fx= (jv-get-i64 sb "step_bytes" -1) step-len))
+                      "box step_brep JSON mismatch"))
+        ""))))
+
+(def- check-step-brep-fallback ((stdout-s str)) -> str
+  (if (not (str-starts-p (ltrim-s stdout-s) "{"))
+    ""
+    (let ((pj (extract-json-opt stdout-s)))
+      (if (and (car pj) (jv-has (cdr pj) "step_brep"))
+        (check-bool "" (fx= (jv-get-i64 (jv-map (cdr pj) "step_brep") "faceted_fallback" -1) 1)
+                    "sphere_lo faceted_fallback != 1")
+        ""))))
+
+(def- run-analytic-step ((env Env) (st0 Stats) (td str)) -> Stats (!io !fs !exec !try)
+  ;; 1. box_analytic_merged_planes_and_volume
+  (let* ((xb (step-export-run env td "box.step" "units(\"mm\"); b = box(20, 10, 5)\n" "analytic" t))
+         (db (parse-step-doc (at xb 1)))
+         (docb (cdr db))
+         (vb (if (car db) (step-planar-volume docb) (cons nil 0.0)))
+         (e1 (first-err
+               (list
+                 (at xb 0)
+                 (check-bool "" (car db) "box STEP parse failed")
+                 (if (car db) (assert-step-valid docb) "")
+                 (check-bool "" (fx= (length (step-of docb "PLANE")) 6) "box PLANE != 6")
+                 (check-bool "" (fx= (length (step-of docb "ADVANCED_FACE")) 6) "box ADVANCED_FACE != 6")
+                 (check-bool "" (fx= (length (step-of docb "CYLINDRICAL_SURFACE")) 0) "box has cyl")
+                 (check-bool "" (fx= (length (step-of docb "SPHERICAL_SURFACE")) 0) "box has sph")
+                 (check-bool "" (fx= (length (step-of docb "CONICAL_SURFACE")) 0) "box has cone")
+                 (if (car db) (assert-step-dims docb 20.0 10.0 5.0 1.0e-3) "")
+                 (check-bool "" (and (car vb) (near-f (cdr vb) 1000.0 1.0e-2)) "box planar volume mismatch")
+                 (if (fx= (len (at xb 0)) 0) (check-bob-cad-vol env (at xb 3) 1000.0 1.0e-2) "")
+                 (check-step-brep-box (at xb 2) (len (at xb 1))))))
+         (st1 (finish-case st0 "TestV8AnalyticStep/test_box_analytic_merged_planes_and_volume" e1))
+         ;; 2. cylinder_analytic
+         (xc (step-export-run env td "cyl.step" "units(\"mm\"); c = cyl(r=10, h=30, segs=32)\n" "analytic" nil))
+         (dc (parse-step-doc (at xc 1)))
+         (docc (cdr dc))
+         (cyls (if (car dc) (step-of docc "CYLINDRICAL_SURFACE") nil))
+         (e2 (first-err
+               (list
+                 (at xc 0)
+                 (check-bool "" (car dc) "cyl STEP parse failed")
+                 (if (car dc) (assert-step-valid docc) "")
+                 (check-bool "" (fx>= (length cyls) 1) "cyl missing CYLINDRICAL_SURFACE")
+                 (check-cyl-radii cyls 10.0 0.05)
+                 (if (car dc) (check-cyl-radii (step-of docc "CIRCLE") 10.0 0.05) "")
+                 (check-bool "" (fx>= (length (step-of docc "PLANE")) 2) "cyl missing planar end caps")
+                 (if (car dc) (assert-step-dims docc 20.0 20.0 30.0 0.2) "")
+                 (if (fx= (len (at xc 0)) 0) (check-bob-cad-vol env (at xc 3) (f64* (pi-f64) 3000.0) 50.0) ""))))
+         (st2 (finish-case st1 "TestV8AnalyticStep/test_cylinder_analytic" e2))
+         ;; 3. sphere_analytic
+         (xs (step-export-run env td "sph.step" "units(\"mm\"); s = sphere(r=10, segs=32)\n" "analytic" nil))
+         (ds (parse-step-doc (at xs 1)))
+         (docs (cdr ds))
+         (sphs (if (car ds) (step-of docs "SPHERICAL_SURFACE") nil))
+         (e3 (first-err
+               (list
+                 (at xs 0)
+                 (check-bool "" (car ds) "sphere STEP parse failed")
+                 (if (car ds) (assert-step-valid docs) "")
+                 (check-bool "" (fx>= (length sphs) 1) "sphere missing SPHERICAL_SURFACE")
+                 (check-cyl-radii sphs 10.0 0.05)
+                 (if (car ds) (assert-step-dims docs 20.0 20.0 20.0 0.2) "")
+                 (if (fx= (len (at xs 0)) 0)
+                   (check-bob-cad-vol env (at xs 3) (f64* (f64/ 4.0 3.0) (f64* (pi-f64) 1000.0)) 100.0)
+                   ""))))
+         (st3 (finish-case st2 "TestV8AnalyticStep/test_sphere_analytic" e3))
+         ;; 4. cone_analytic
+         (xk (step-export-run env td "cone.step" "units(\"mm\"); k = cone(10, 4, 20, segs=32)\n" "analytic" nil))
+         (dk (parse-step-doc (at xk 1)))
+         (dock (cdr dk))
+         (cones (if (car dk) (step-of dock "CONICAL_SURFACE") nil))
+         (want-ang (atan-unit (f64/ 6.0 20.0) 0.3 0 0.0))
+         (want-kv (f64/ (f64* (pi-f64) (f64* 20.0 156.0)) 3.0))
+         (e4 (first-err
+               (list
+                 (at xk 0)
+                 (check-bool "" (car dk) "cone STEP parse failed")
+                 (if (car dk) (assert-step-valid dock) "")
+                 (check-bool "" (fx>= (length cones) 1) "cone missing CONICAL_SURFACE")
+                 (check-cone-angles cones want-ang 0.02)
+                 (check-bool "" (fx>= (length (step-of dock "PLANE")) 2) "cone missing end caps")
+                 (if (car dk) (assert-step-dims dock 20.0 20.0 20.0 0.2) "")
+                 (if (fx= (len (at xk 0)) 0) (check-bob-cad-vol env (at xk 3) want-kv 60.0) ""))))
+         (st4 (finish-case st3 "TestV8AnalyticStep/test_cone_analytic" e4))
+         ;; 5. box_with_hole_analytic_determinism_and_units
+         (hole-sc "units(\"mm\"); p = box(40, 40, 10) | cut(cyl(r=8, h=20, segs=32))\n")
+         (xh1 (step-export-run env td "hole1.step" hole-sc "analytic" nil))
+         (xh2 (step-export-run env td "hole2.step" hole-sc "analytic" nil))
+         (dh (parse-step-doc (at xh1 1)))
+         (doch (cdr dh))
+         (hcyls (if (car dh) (step-of doch "CYLINDRICAL_SURFACE") nil))
+         (xcm (step-export-run env td "cm.step" "units(\"cm\"); b = box(2, 1, 0.5)\n" "analytic" nil))
+         (dcm (parse-step-doc (at xcm 1)))
+         (e5 (first-err
+               (list
+                 (at xh1 0)
+                 (at xh2 0)
+                 (check-bool "" (equal (at xh1 1) (at xh2 1)) "analytic STEP not deterministic")
+                 (check-bool "" (car dh) "hole STEP parse failed")
+                 (if (car dh) (assert-step-valid doch) "")
+                 (check-bool "" (fx>= (length hcyls) 1) "hole missing CYLINDRICAL_SURFACE")
+                 (check-bool "" (any-cyl-radius-near hcyls 8.0 0.05) "expected bore radius 8.0")
+                 (check-bool "" (fx>= (length (step-of doch "PLANE")) 6) "hole PLANE < 6")
+                 (if (car dh) (assert-step-dims doch 40.0 40.0 10.0 0.2) "")
+                 (if (fx= (len (at xh1 0)) 0)
+                   (check-bob-cad-vol env (at xh1 3) (f64- 16000.0 (f64* (pi-f64) 640.0)) 80.0)
+                   "")
+                 (at xcm 0)
+                 (check-bool "" (car dcm) "cm STEP parse failed")
+                 (if (car dcm) (assert-step-valid (cdr dcm)) "")
+                 (if (car dcm) (assert-step-dims (cdr dcm) 20.0 10.0 5.0 1.0e-2) ""))))
+         (st5 (finish-case st4 "TestV8AnalyticStep/test_box_with_hole_analytic_determinism_and_units" e5))
+         ;; 6. faceted_auto_and_invalid_mode
+         (xf (step-export-run env td "fac.step" "units(\"mm\"); c = cyl(r=10, h=30, segs=24)\n" "faceted" nil))
+         (df (parse-step-doc (at xf 1)))
+         (docf (cdr df))
+         (xt (step-export-run env td "torus.step" "units(\"mm\"); t = torus(10, 3, segs=20, rings=12)\n" "auto" nil))
+         (dt (parse-step-doc (at xt 1)))
+         (bad-out (sh/path-join td "bad.step"))
+         (rbad (run-bob env (list "eval" "--step-mode" "not_a_mode" "--out" bad-out "-") "b = box(10)\n"))
+         (e6 (first-err
+               (list
+                 (at xf 0)
+                 (check-bool "" (car df) "faceted STEP parse failed")
+                 (if (car df) (assert-step-valid docf) "")
+                 (check-bool "" (and (fx= (length (step-of docf "CYLINDRICAL_SURFACE")) 0)
+                                     (fx= (length (step-of docf "SPHERICAL_SURFACE")) 0)
+                                     (fx= (length (step-of docf "CONICAL_SURFACE")) 0)
+                                     (fx>= (length (step-of docf "PLANE")) 26))
+                             "faceted mode emitted analytic surface or <26 planes")
+                 (at xt 0)
+                 (check-bool "" (car dt) "torus STEP parse failed")
+                 (if (car dt) (assert-step-valid (cdr dt)) "")
+                 (if (car dt) (assert-step-dims (cdr dt) 26.0 26.0 6.0 0.5) "")
+                 (check-bool "" (and (not (fx= (at rbad 0) 0)) (not (sh/exists-p bad-out)))
+                             "invalid mode accepted or wrote file"))))
+         (st6 (finish-case st5 "TestV8AnalyticStep/test_faceted_auto_and_invalid_mode" e6))
+         ;; 7. full_cone_double_hole_and_lowres_fallback
+         (xfc (step-export-run env td "fullcone.step" "units(\"mm\"); k = cone(10, 0, 20, segs=32)\n" "analytic" nil))
+         (dfc (parse-step-doc (at xfc 1)))
+         (docfc (cdr dfc))
+         (x2h (step-export-run env td "dhole.step"
+                               "units(\"mm\"); p = box(40, 20, 8) | cut(cyl(r=4, h=16, segs=32), at=[(-10,0,0),(10,0,0)])\n"
+                               "analytic" nil))
+         (d2h (parse-step-doc (at x2h 1)))
+         (doc2h (cdr d2h))
+         (xlo (step-export-run env td "sphlo.step" "units(\"mm\"); s = sphere(4, segs=16, rings=8)\n" "auto" t))
+         (dlo (parse-step-doc (at xlo 1)))
+         (doclo (cdr dlo))
+         (e7 (first-err
+               (list
+                 (at xfc 0)
+                 (check-bool "" (car dfc) "full cone STEP parse failed")
+                 (if (car dfc) (assert-step-valid docfc) "")
+                 (check-bool "" (and (fx= (length (step-of docfc "CONICAL_SURFACE")) 1)
+                                     (fx= (length (step-of docfc "VERTEX_LOOP")) 1))
+                             "full cone topology mismatch")
+                 (if (car dfc) (assert-step-dims docfc 20.0 20.0 20.0 0.2) "")
+                 (at x2h 0)
+                 (check-bool "" (car d2h) "double hole STEP parse failed")
+                 (if (car d2h) (assert-step-valid doc2h) "")
+                 (check-bool "" (and (fx= (length (step-of doc2h "PLANE")) 6)
+                                     (fx= (length (step-of doc2h "CYLINDRICAL_SURFACE")) 2)
+                                     (fx= (length (step-of doc2h "CIRCLE")) 4))
+                             "double hole topology mismatch")
+                 (if (car d2h) (assert-step-dims doc2h 40.0 20.0 8.0 0.2) "")
+                 (at xlo 0)
+                 (check-bool "" (car dlo) "sphere_lo STEP parse failed")
+                 (if (car dlo) (assert-step-valid doclo) "")
+                 (check-bool "" (and (fx= (length (step-of doclo "SPHERICAL_SURFACE")) 0)
+                                     (fx= (length (step-of doclo "PLANE")) 128))
+                             "sphere_lo fallback mismatch")
+                 (check-step-brep-fallback (at xlo 2))))))
+    (finish-case st6 "TestV8AnalyticStep/test_full_cone_double_hole_and_lowres_fallback" e7)))
+
+;; --------------------------------------------------------------------------
+;; CLI parser & main entrypoint
+;; --------------------------------------------------------------------------
+
+(def- usage-text () -> str
+  (cat "usage: test_v8_agentic_step [--bob PATH] [--bob-cad PATH]\n"
+       "Pure native Alien verification suite (20 tests) for bob-alien v8 Agentic DX & Analytic STEP AP214.\n"))
+
+(def- parse-args ((args (list str)) (bob str) (cad str)) -> (tuple i64 str str str)
+  (if (null args)
+    (vec 0 bob cad "")
+    (let ((a (car args)) (rest (cdr args)))
+      (cond
+        ((or (equal a "-h") (equal a "--help")) (vec 1 bob cad ""))
+        ((equal a "--bob")
+         (if (null rest) (vec 2 bob cad "missing value for --bob")
+           (parse-args (cdr rest) (car rest) cad)))
+        ((str-starts-p a "--bob=")
+         (parse-args rest (sub a 6 (len a)) cad))
+        ((equal a "--bob-cad")
+         (if (null rest) (vec 2 bob cad "missing value for --bob-cad")
+           (parse-args (cdr rest) bob (car rest))))
+        ((str-starts-p a "--bob-cad=")
+         (parse-args rest bob (sub a 10 (len a))))
+        (t (vec 2 bob cad (cat "unknown argument: " a)))))))
+
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((raw (sys-argv))
+         (tail (if (null raw) nil (cdr raw)))
+         (dflt-bob (sh/getenv-or "BOB" "build/bob-alien"))
+         (dflt-cad (sh/getenv-or "BOB_CAD" "build/bob-cad"))
+         (pa (parse-args tail dflt-bob dflt-cad))
+         (code (at pa 0)))
+    (cond
+      ((fx= code 1) (let ((_ (write-out (usage-text)))) 0))
+      ((fx= code 2) (let ((_ (write-out (cat "error: " (at pa 3) "\n")))) 2))
+      (t
+       (let* ((env (make-env (sh/abs-path (at pa 1)) (sh/abs-path (at pa 2)) ""))
+              (t0 (sys-time-ns))
+              (td-opt (sh/mktemp-dir "p2c_rt_v8"))
+              (td (if (stringp td-opt) (jv-cast td-opt) "/tmp/p2c_rt_v8"))
+              (st0 (make-stats 0 0))
+              (st1 (run-grammar-and-spec env st0))
+              (st2 (run-check-and-lint env st1 td))
+              (st3 (run-diff-suite env st2 td))
+              (st4 (run-strict-rollback env st3 td))
+              (st5 (run-analytic-step env st4 td))
+              (_u (sh/rm-rf td))
+              (t1 (sys-time-ns))
+              (ms (if (> t1 t0) (/ (- t1 t0) 1000000) 0))
+              (passed (stats-passed st5))
+              (failed (stats-failed st5))
+              (total (fx+ passed failed))
+              (_s (write-out (cat "\n----------------------------------------------------------------------\n"
+                                  "Ran " (number-to-string total) " tests in " (number-to-string ms) "ms: "
+                                  (number-to-string passed) " passed, " (number-to-string failed) " failed\n"
+                                  (if (fx= failed 0) "OK\n" "FAILED\n")))))
+         (if (fx= failed 0) 0 1))))))

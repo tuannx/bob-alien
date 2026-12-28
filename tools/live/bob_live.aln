@@ -1,0 +1,2414 @@
+;;; tools/live/bob_live.aln -- Native live 3D preview server and standalone HTML exporter for bob-alien.
+;;; Compiled with: alien --acr -O2 --strict-types --lib-dir <alien-lib> --file tools/live/bob_live.aln --out-elf build/bob-live
+;;; Zero Python dependency; ports tools/live/bob-live.py faithfully with CSP-locked HTTP/1.1 + SSE and v8 verdict badge.
+
+(import acr_net :as net)
+(import acr_http :as http)
+(import acr_observer_http :as obs)
+(import base64 :as b64)
+(import crypto_hash :as ch)
+(import deflate :as defl)
+(import json)
+(import sh)
+
+;; ============================================================================
+;; 0. Strict-typed ADTs and Actor Message Protocols (zero `any`)
+;; ============================================================================
+
+(data HintVal
+  (HvBool (v bool))
+  (HvNum (v f64))
+  (HvStr (v str))
+  (HvList (v (list f64))))
+
+(data RunRes
+  (RunDone (st sym) (rc i64) (out str) (err str)))
+
+(data RunMsg
+  (RunBobDone (ref i64) (rc i64))
+  (RunCancel))
+
+(data SyncReply
+  (SyncRes (res RunRes)))
+
+(data RenderAsk
+  (RenderAskOk (w i64) (h i64) (fine bool) (what str) (extra str))
+  (RenderAskErr (msg str)))
+
+(data SseMsg
+  (SseState (v i64) (js str))
+  (SseClose))
+
+(data MgrReply
+  (StateAns (js str))
+  (BytesAns (data str))
+  (StatusAns (st str))
+  (RenderAnsOk)
+  (RenderAnsErr (msg str))
+  (ShutdownAck))
+
+(data WatchMsg
+  (StopWatch))
+
+(data StopMsg
+  (ShutdownReq))
+
+(data PageMsg
+  (PageShutdown)
+  (PageErr (msg str))
+  (PageBuildRes (res RunRes))
+  (PageRenderRes (res RunRes)))
+
+(data MgrMsg
+  (GetState (reply (pid MgrReply)))
+  (GetModel (reply (pid MgrReply)))
+  (GetPicture (reply (pid MgrReply)))
+  (GetStatus (reply (pid MgrReply)))
+  (SseSub (wp (pid SseMsg)))
+  (SseUnsub (wp (pid SseMsg)))
+  (StartBuild (src str))
+  (SetError (msg str) (ex str))
+  (BuildOk (jid i64) (src str) (model str) (parts str) (warns str) (verdict str) (ms i64) (hints str))
+  (BuildErr (jid i64) (msg str) (ex str))
+  (ReqRender (reply (pid MgrReply)) (w i64) (h i64) (fine bool) (what str) (extra str))
+  (RenderOk (sid i64) (pic str) (rev i64) (what str) (ms i64))
+  (RenderErr (sid i64) (msg str))
+  (Shutdown (reply (pid MgrReply))))
+
+(data RelayMsg
+  (RelayReg (wp (pid RunMsg)))
+  (RelayReset)
+  (RelayCancel))
+
+(data PortMsg
+  (PortSet (p i64))
+  (PortGet (reply (pid PortAns))))
+
+(data PortAns
+  (PortVal (p i64)))
+
+(data CliCfg
+  (CliCfgVal (script str) (lan bool) (fast bool) (has-port bool) (port i64)
+             (cwd str) (no-open bool) (tab bool) (json-out bool) (page-out str)
+             (no-picture bool) (use-stdin bool) (help bool) (err str)))
+
+;; ============================================================================
+;; 1. Constants, I/O helpers, and POSIX path utilities
+;; ============================================================================
+
+(def default-port () -> i64 8420)
+(def key-alphabet () -> str "abcdefghijkmnpqrstuvwxyz23456789")
+
+;; Write all bytes of s to POSIX fd (1 = stdout, 2 = stderr), looping on short writes.
+(def write-fd-loop ((fd i64) (s str) (off i64) (n i64)) -> bool (!io !fs-rw)
+  (if (fx>= off n)
+    t
+    (let ((w (sys-fd-write-bytes fd s off (fx- n off))))
+      (if (fx<= w 0)
+        nil
+        (write-fd-loop fd s (fx+ off w) n)))))
+
+(def write-stdout ((s str)) -> bool (!io !fs-rw)
+  (write-fd-loop 1 s 0 (len s)))
+
+(def write-stderr ((s str)) -> bool (!io !fs-rw)
+  (write-fd-loop 2 s 0 (len s)))
+
+(def eprint ((s str)) -> bool (!io !fs-rw)
+  (write-stderr (cat s "\n")))
+
+(def print-out ((s str)) -> bool (!io !fs-rw)
+  (write-stdout (cat s "\n")))
+
+(def ascii-lower-byte ((b i64)) -> i64
+  (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))
+
+(def str-lower-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (str-lower-loop s (fx+ i 1) n (strbuf-push-byte! sb (ascii-lower-byte (byte s i))))))
+
+(def str-lower ((s str)) -> str
+  (let* ((n (len s))
+         ((sb !strbuf) (strbuf-new n)))
+    (str-lower-loop s 0 n sb)))
+
+(def starts-with-p ((s str) (pfx str)) -> bool
+  (let ((ns (len s)) (np (len pfx)))
+    (and (fx>= ns np) (equal (sub s 0 np) pfx))))
+
+(def ends-with-p ((s str) (sfx str)) -> bool
+  (let ((ns (len s)) (np (len sfx)))
+    (and (fx>= ns np) (equal (sub s (fx- ns np) ns) sfx))))
+
+(def ends-with-ci-p ((s str) (sfx str)) -> bool
+  (ends-with-p (str-lower s) (str-lower sfx)))
+
+(def contains-p ((s str) (needle str)) -> bool
+  (fx>= (string-find s needle 0) 0))
+
+(def is-ws-byte ((b i64)) -> bool
+  (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))
+
+(def is-ident-byte ((b i64)) -> bool
+  (or (and (fx>= b 48) (fx<= b 57))
+      (and (fx>= b 65) (fx<= b 90))
+      (and (fx>= b 97) (fx<= b 122))
+      (fx= b 95)))
+
+(def is-digit-byte ((b i64)) -> bool
+  (and (fx>= b 48) (fx<= b 57)))
+
+(def hex-val ((b i64)) -> i64
+  (cond
+    ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+    ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
+    ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+    (t -1)))
+
+(def trim-left-idx ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (is-ws-byte (byte s i)))
+    (trim-left-idx s (fx+ i 1) n)
+    i))
+
+(def trim-right-idx ((s str) (lo i64) (hi i64)) -> i64
+  (if (and (fx> hi lo) (is-ws-byte (byte s (fx- hi 1))))
+    (trim-right-idx s lo (fx- hi 1))
+    hi))
+
+(def trim-ws ((s str)) -> str
+  (let* ((n (len s))
+         (lo (trim-left-idx s 0 n))
+         (hi (trim-right-idx s lo n)))
+    (if (and (fx= lo 0) (fx= hi n)) s (sub s lo hi))))
+
+(def blank-str-p ((s str)) -> bool
+  (fx= (len (trim-ws s)) 0))
+
+(def replace-first ((s str) (old str) (rep str)) -> str
+  (let ((idx (string-find s old 0)))
+    (if (fx< idx 0)
+      s
+      (cat (sub s 0 idx) rep (sub s (fx+ idx (len old)) (len s))))))
+
+(def replace-all-loop ((s str) (old str) (rep str) (pos i64) (acc (list str))) -> str
+  (let ((idx (string-find s old pos)))
+    (if (fx< idx 0)
+      (bytes-concat (reverse (cons (sub s pos (len s)) acc)))
+      (replace-all-loop s old rep (fx+ idx (len old))
+        (cons rep (cons (sub s pos idx) acc))))))
+
+(def replace-all ((s str) (old str) (rep str)) -> str
+  (if (fx= (len old) 0) s (replace-all-loop s old rep 0 nil)))
+
+(def str-join-loop ((xs (list str)) (sep str) (acc (list str))) -> str
+  (if (null xs)
+    (bytes-concat (reverse acc))
+    (str-join-loop (cdr xs) sep (cons (car xs) (cons sep acc)))))
+
+(def str-join ((xs (list str)) (sep str)) -> str
+  (if (null xs) "" (str-join-loop (cdr xs) sep (list (car xs)))))
+
+(def strip-prefix ((s str) (pfx str)) -> str
+  (if (starts-with-p s pfx) (sub s (len pfx) (len s)) s))
+
+(def split-char-loop ((s str) (sep i64) (pos i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx> pos n)
+    (reverse acc)
+    (let ((idx (bytes-find-byte s pos sep)))
+      (if (fx< idx 0)
+        (reverse (cons (sub s pos n) acc))
+        (split-char-loop s sep (fx+ idx 1) n (cons (sub s pos idx) acc))))))
+
+(def split-char ((s str) (sep i64)) -> (list str)
+  (split-char-loop s sep 0 (len s) nil))
+
+(def split-lines-loop ((s str) (pos i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= pos n)
+    (if (fx= n 0) nil (reverse acc))
+    (let ((lf (bytes-find-byte s pos 10)))
+      (if (fx< lf 0)
+        (let ((end (if (and (fx> n pos) (fx= (byte s (fx- n 1)) 13)) (fx- n 1) n)))
+          (reverse (cons (sub s pos end) acc)))
+        (let ((end (if (and (fx> lf pos) (fx= (byte s (fx- lf 1)) 13)) (fx- lf 1) lf)))
+          (split-lines-loop s (fx+ lf 1) n (cons (sub s pos end) acc)))))))
+
+(def split-lines ((s str)) -> (list str)
+  (split-lines-loop s 0 (len s) nil))
+
+;; POSIX path utilities (zero subprocess forks).
+(def path-last-slash ((p str) (i i64)) -> i64
+  (cond
+    ((fx< i 0) -1)
+    ((fx= (byte p i) 47) i)
+    (t (path-last-slash p (fx- i 1)))))
+
+(def path-strip-trail ((p str)) -> str
+  (let ((n (len p)))
+    (if (and (fx> n 1) (fx= (byte p (fx- n 1)) 47))
+      (path-strip-trail (sub p 0 (fx- n 1)))
+      p)))
+
+(def path-dirname ((p0 str)) -> str
+  (let* ((p (path-strip-trail p0))
+         (idx (path-last-slash p (fx- (len p) 1))))
+    (cond
+      ((fx< idx 0) ".")
+      ((fx= idx 0) "/")
+      (t (let ((d (path-strip-trail (sub p 0 idx))))
+           (if (fx= (len d) 0) "/" d))))))
+
+(def path-basename ((p0 str)) -> str
+  (let* ((p (path-strip-trail p0))
+         (idx (path-last-slash p (fx- (len p) 1))))
+    (if (fx< idx 0) p (sub p (fx+ idx 1) (len p)))))
+
+(def path-strip-ext-loop ((name str) (i i64)) -> str
+  (cond
+    ((fx<= i 0) name)
+    ((fx= (byte name i) 46) (sub name 0 i))
+    ((fx= (byte name i) 47) name)
+    (t (path-strip-ext-loop name (fx- i 1)))))
+
+(def path-strip-ext ((name str)) -> str
+  (path-strip-ext-loop name (fx- (len name) 1)))
+
+(def p-join ((a str) (b str)) -> str
+  (cond
+    ((fx= (len b) 0) a)
+    ((fx= (byte b 0) 47) b)
+    ((fx= (len a) 0) b)
+    ((fx= (byte a (fx- (len a) 1)) 47) (cat a b))
+    (t (cat a "/" b))))
+
+(def norm-parts-loop ((parts (list str)) (acc (list str))) -> (list str)
+  (if (null parts)
+    (reverse acc)
+    (let ((seg (car parts)))
+      (cond
+        ((or (fx= (len seg) 0) (equal seg "."))
+         (norm-parts-loop (cdr parts) acc))
+        ((equal seg "..")
+         (if (and (not (null acc)) (not (equal (car acc) "..")))
+           (norm-parts-loop (cdr parts) (cdr acc))
+           (norm-parts-loop (cdr parts) acc)))
+        (t
+         (norm-parts-loop (cdr parts) (cons seg acc)))))))
+
+(def path-norm ((p str)) -> str
+  (if (fx= (len p) 0)
+    "."
+    (let* ((abs-p (fx= (byte p 0) 47))
+           (segs (norm-parts-loop (split-char p 47) nil))
+           (joined (str-join segs "/")))
+      (cond
+        (abs-p (cat "/" joined))
+        ((fx= (len joined) 0) ".")
+        (t joined)))))
+
+(def path-abs ((p str) (cwd str)) -> str
+  (path-norm (if (and (fx> (len p) 0) (fx= (byte p 0) 47)) p (p-join cwd p))))
+
+(def expand-user ((p str) (home str)) -> str
+  (cond
+    ((equal p "~") (if (fx> (len home) 0) home p))
+    ((starts-with-p p "~/") (if (fx> (len home) 0) (cat home (sub p 1 (len p))) p))
+    (t p)))
+
+(def bob-rel-path ((full str) (cwd str)) -> str
+  (let* ((nf (path-norm full))
+         (nc (path-strip-trail (path-norm cwd)))
+         (nc-pfx (if (equal nc "/") "/" (cat nc "/"))))
+    (cond
+      ((equal nf nc) ".")
+      ((starts-with-p nf nc-pfx) (sub nf (len nc-pfx) (len nf)))
+      (t nf))))
+
+(def str-lt-loop ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool
+  (cond
+    ((fx>= i na) (fx< i nb))
+    ((fx>= i nb) nil)
+    ((fx= (byte a i) (byte b i)) (str-lt-loop a b (fx+ i 1) na nb))
+    (t (fx< (byte a i) (byte b i)))))
+
+(def str-lt-p ((a str) (b str)) -> bool
+  (str-lt-loop a b 0 (len a) (len b)))
+
+(def dedup-sort-insert ((x str) (xs (list str))) -> (list str)
+  (cond
+    ((null xs) (list x))
+    ((equal x (car xs)) xs)
+    ((str-lt-p x (car xs)) (cons x xs))
+    (t (cons (car xs) (dedup-sort-insert x (cdr xs))))))
+
+(def dedup-sort ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs) acc (dedup-sort (cdr xs) (dedup-sort-insert (car xs) acc))))
+
+(def list-str-eq-p ((a (list str)) (b (list str))) -> bool
+  (cond
+    ((and (null a) (null b)) t)
+    ((or (null a) (null b)) nil)
+    ((not (equal (car a) (car b))) nil)
+    (t (list-str-eq-p (cdr a) (cdr b)))))
+
+(def parse-int-opt ((s str)) -> (? i64)
+  (let ((t0 (trim-ws s)))
+    (cond
+      ((fx= (len t0) 0) nil)
+      ((fx= (byte t0 0) 45)
+       (let ((v (obs/parse-nonneg-i64 (sub t0 1 (len t0)))))
+         (if (fx< v 0) nil (fx- 0 v))))
+      (t
+       (let ((v (obs/parse-nonneg-i64 t0)))
+         (if (fx< v 0) nil v))))))
+
+(def script-id ((src str)) -> str
+  (sub (obs/bytes-to-hex (ch/digest src)) 0 16))
+
+(def sha256-b64 ((s str)) -> str
+  (b64/base64-encode (ch/digest s)))
+
+;; ============================================================================
+;; 2. IEEE-754 f64 math, sRGB->linear, JSON encoding, and script hints parser
+;; ============================================================================
+
+(def f64-finite-p ((x f64)) -> bool
+  (let ((d (f64- x x))) (f64= d d)))
+
+(def f64-le ((a f64) (b f64)) -> bool
+  (or (f64< a b) (f64= a b)))
+
+(def f64-ge ((a f64) (b f64)) -> bool
+  (or (f64> a b) (f64= a b)))
+
+(def f64-abs ((x f64)) -> f64
+  (if (f64< x 0.0) (f64- 0.0 x) x))
+
+(def f64-clamp ((x f64) (lo f64) (hi f64)) -> f64
+  (cond ((f64< x lo) lo) ((f64> x hi) hi) (t x)))
+
+(def f64-ldexp-pos ((v f64) (k i64)) -> f64
+  (if (fx<= k 0) v (f64-ldexp-pos (f64* v 2.0) (fx- k 1))))
+
+(def f64-ldexp-neg ((v f64) (k i64)) -> f64
+  (if (fx<= k 0) v (f64-ldexp-neg (f64* v 0.5) (fx- k 1))))
+
+(def f64-bisect-i64 ((x f64) (lo i64) (hi i64)) -> i64
+  (if (fx<= (fx- hi lo) 1)
+    lo
+    (let ((mid (fx+ lo (fxshr (fx- hi lo) 1))))
+      (if (f64-ge x (f64 mid))
+        (f64-bisect-i64 x mid hi)
+        (f64-bisect-i64 x lo mid)))))
+
+(def f64-bracket-pos ((x f64) (lo i64) (step i64)) -> i64
+  (let ((hi (fx+ lo step)))
+    (if (f64< x (f64 hi))
+      (f64-bisect-i64 x lo hi)
+      (f64-bracket-pos x hi (fxshl step 1)))))
+
+(def f64-bracket-neg ((x f64) (hi i64) (step i64)) -> i64
+  (let ((lo (fx- hi step)))
+    (if (f64-ge x (f64 lo))
+      (f64-bisect-i64 x lo hi)
+      (f64-bracket-neg x lo (fxshl step 1)))))
+
+(def f64-round-i64 ((x f64)) -> i64
+  (let ((y (f64+ x 0.5)))
+    (cond
+      ((not (f64-finite-p y)) 0)
+      ((f64> y 1.0e15) 1000000000000000)
+      ((f64< y -1.0e15) -1000000000000000)
+      ((f64-ge y 0.0) (f64-bracket-pos y 0 1))
+      (t (f64-bracket-neg y 0 1)))))
+
+(def f64-exp-taylor ((r f64) (term f64) (sum f64) (n i64)) -> f64
+  (if (fx> n 24)
+    sum
+    (let ((nt (f64/ (f64* term r) (f64 n))))
+      (f64-exp-taylor r nt (f64+ sum nt) (fx+ n 1)))))
+
+(def f64-exp ((x f64)) -> f64
+  (cond
+    ((f64> x 700.0) 1.0e304)
+    ((f64< x -700.0) 0.0)
+    (t
+     (let* ((k (f64-round-i64 (f64* x 1.4426950408889634)))
+            (r (f64- x (f64* (f64 k) 0.6931471805599453)))
+            (er (f64-exp-taylor r 1.0 1.0 1)))
+       (if (fx>= k 0) (f64-ldexp-pos er k) (f64-ldexp-neg er (fx- 0 k)))))))
+
+(def f64-ln-scale-up ((x f64) (k i64)) -> (pair f64 i64)
+  (if (f64< x 0.7071067811865476)
+    (f64-ln-scale-up (f64* x 2.0) (fx- k 1))
+    (cons x k)))
+
+(def f64-ln-scale-dn ((x f64) (k i64)) -> (pair f64 i64)
+  (if (f64> x 1.4142135623730951)
+    (f64-ln-scale-dn (f64* x 0.5) (fx+ k 1))
+    (cons x k)))
+
+(def f64-ln-series ((u2 f64) (pw f64) (sum f64) (d i64)) -> f64
+  (if (fx> d 27)
+    sum
+    (f64-ln-series u2 (f64* pw u2) (f64+ sum (f64/ pw (f64 d))) (fx+ d 2))))
+
+(def f64-ln ((x f64)) -> f64
+  (if (f64-le x 0.0)
+    -1.0e300
+    (let* ((sc (if (f64< x 0.7071067811865476) (f64-ln-scale-up x 0) (f64-ln-scale-dn x 0)))
+           (m (car sc))
+           (k (cdr sc))
+           (u (f64/ (f64- m 1.0) (f64+ m 1.0)))
+           (lm (f64* 2.0 (f64-ln-series (f64* u u) u 0.0 1))))
+      (f64+ lm (f64* (f64 k) 0.6931471805599453)))))
+
+(def srgb-chan-linear ((x f64)) -> f64
+  (if (f64-le x 0.04045)
+    (f64/ x 12.92)
+    (f64-exp (f64* 2.4 (f64-ln (f64/ (f64+ x 0.055) 1.055))))))
+
+(def srgb-vec-linear ((rgb (list f64))) -> (list f64)
+  (if (null rgb) nil (cons (srgb-chan-linear (car rgb)) (srgb-vec-linear (cdr rgb)))))
+
+(def parse-finite-f64 ((s str)) -> (? f64)
+  (let ((t0 (trim-ws s)))
+    (if (fx= (len t0) 0)
+      nil
+      (let* ((norm (if (fx= (byte t0 0) 43) (sub t0 1 (len t0)) t0))
+             (res (json/parse norm)))
+        (if (not (car res))
+          nil
+          (let ((v (cdr res)))
+            (cond
+              ((fixnump v) (f64 v))
+              ((f64p v) (if (f64-finite-p v) v nil))
+              (t nil))))))))
+
+(def f64-json ((x f64)) -> str
+  (if (f64-finite-p x) (str x) "null"))
+
+(def f64-fixed-digits ((n i64) (digits i64) (acc (list str))) -> str
+  (if (fx<= digits 0)
+    (bytes-concat acc)
+    (f64-fixed-digits (fx/ n 10) (fx- digits 1) (cons (str (mod n 10)) acc))))
+
+(def fmt-f9 ((x f64)) -> str
+  (let* ((neg (f64< x 0.0))
+         (ax (f64-abs x))
+         (ip0 (if (f64-ge ax 1.0) (f64-bracket-pos ax 0 1) 0))
+         (frac (f64- ax (f64 ip0)))
+         (fp0 (f64-round-i64 (f64* frac 1.0e9)))
+         (carry (fx>= fp0 1000000000))
+         (ipart (if carry (fx+ ip0 1) ip0))
+         (fpart (if carry (fx- fp0 1000000000) fp0)))
+    (cat (if neg "-" "") (str ipart) "." (f64-fixed-digits fpart 9 nil))))
+
+(def f64-list-strs ((xs (list f64))) -> (list str)
+  (if (null xs) nil (cons (f64-json (car xs)) (f64-list-strs (cdr xs)))))
+
+(def f64-list-json ((xs (list f64))) -> str
+  (cat "[" (str-join (f64-list-strs xs) ",") "]"))
+
+(def fmt-f1 ((x f64)) -> str
+  (let* ((ax (f64-abs x))
+         (scaled (f64-round-i64 (f64* ax 10.0)))
+         (ipart (fx/ scaled 10))
+         (fpart (mod scaled 10)))
+    (cat (if (f64< x 0.0) "-" "") (str ipart) "." (str fpart))))
+
+(def escape-lt ((s str)) -> str
+  (replace-all s "<" "\\u003c"))
+
+(def quote-str-list ((xs (list str))) -> (list str)
+  (if (null xs) nil (cons (json/quote-str (car xs)) (quote-str-list (cdr xs)))))
+
+(def json-str-list ((xs (list str))) -> str
+  (cat "[" (str-join (quote-str-list xs) ",") "]"))
+
+;; Strip #... comments while leaving single- and double-quoted strings intact.
+(def strip-comments-str ((s str) (i i64) (n i64) (q i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let ((b (byte s i)))
+      (cond
+        ((or (fx= b q) (fx= b 10))
+         (strip-comments-loop s (fx+ i 1) n (strbuf-push-byte! sb b)))
+        (t
+         (strip-comments-str s (fx+ i 1) n q (strbuf-push-byte! sb b)))))))
+
+(def strip-comments-skip ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  (cond
+    ((fx>= i n) (strbuf-to-str sb))
+    ((fx= (byte s i) 10) (strip-comments-loop s (fx+ i 1) n (strbuf-push-byte! sb 10)))
+    (t (strip-comments-skip s (fx+ i 1) n sb))))
+
+(def strip-comments-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let ((b (byte s i)))
+      (cond
+        ((or (fx= b 34) (fx= b 39)) (strip-comments-str s (fx+ i 1) n b (strbuf-push-byte! sb b)))
+        ((fx= b 35) (strip-comments-skip s (fx+ i 1) n sb))
+        (t (strip-comments-loop s (fx+ i 1) n (strbuf-push-byte! sb b)))))))
+
+(def strip-comments ((src str)) -> str
+  (let (((sb !strbuf) (strbuf-new (len src))))
+    (strip-comments-loop src 0 (len src) sb)))
+
+(def parse-hex-byte ((s str) (i i64)) -> i64
+  (let ((hi (hex-val (byte s i))) (lo (hex-val (byte s (fx+ i 1)))))
+    (if (or (fx< hi 0) (fx< lo 0)) -1 (fx+ (fxshl hi 4) lo))))
+
+(def parse-hex-rgb ((s str)) -> (? (list f64))
+  (if (not (and (fx= (len s) 9) (fx= (byte s 1) 35)
+                (or (fx= (byte s 0) 34) (fx= (byte s 0) 39))
+                (fx= (byte s 8) (byte s 0))))
+    nil
+    (let ((r (parse-hex-byte s 2))
+          (g (parse-hex-byte s 4))
+          (b (parse-hex-byte s 6)))
+      (if (or (fx< r 0) (fx< g 0) (fx< b 0))
+        nil
+        (list (f64/ (f64 r) 255.0) (f64/ (f64 g) 255.0) (f64/ (f64 b) 255.0))))))
+
+(def parse-f64-items ((items (list str)) (acc (list f64))) -> (? (list f64))
+  (if (null items)
+    (reverse acc)
+    (let ((t0 (trim-ws (car items))))
+      (if (fx= (len t0) 0)
+        (parse-f64-items (cdr items) acc)
+        (if-some (fv (parse-finite-f64 t0))
+          (parse-f64-items (cdr items) (cons fv acc))
+          nil)))))
+
+(def parse-hint-val ((raw str)) -> (? HintVal)
+  (let ((s (trim-ws raw)))
+    (cond
+      ((or (equal s "true") (equal s "True")) (HvBool t))
+      ((or (equal s "false") (equal s "False")) (HvBool nil))
+      ((and (fx>= (len s) 2) (or (fx= (byte s 0) 34) (fx= (byte s 0) 39)))
+       (if-some (rgb (parse-hex-rgb s))
+         (HvList rgb)
+         (HvStr (sub s 1 (fx- (len s) 1)))))
+      ((and (fx>= (len s) 2) (fx= (byte s 0) 40) (fx= (byte s (fx- (len s) 1)) 41))
+       (if-some (vs (parse-f64-items (split-char (sub s 1 (fx- (len s) 1)) 44) nil))
+         (HvList vs)
+         nil))
+      (t
+       (if-some (fv (parse-finite-f64 s))
+         (HvNum fv)
+         nil)))))
+
+(def find-match-paren ((s str) (i i64) (n i64) (depth i64)) -> i64
+  (cond
+    ((fx= depth 0) i)
+    ((fx>= i n) -1)
+    (t
+     (let ((b (byte s i)))
+       (cond
+         ((fx= b 40) (find-match-paren s (fx+ i 1) n (fx+ depth 1)))
+         ((fx= b 41) (find-match-paren s (fx+ i 1) n (fx- depth 1)))
+         (t (find-match-paren s (fx+ i 1) n depth)))))))
+
+(def skip-ident ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (is-ident-byte (byte s i)))
+    (skip-ident s (fx+ i 1) n)
+    i))
+
+(def skip-hspace ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (or (fx= (byte s i) 32) (fx= (byte s i) 9)))
+    (skip-hspace s (fx+ i 1) n)
+    i))
+
+(def scan-quote-end ((s str) (i i64) (n i64) (q i64)) -> i64
+  (cond
+    ((fx>= i n) n)
+    ((fx= (byte s i) q) (fx+ i 1))
+    ((fx= (byte s i) 10) i)
+    (t (scan-quote-end s (fx+ i 1) n q))))
+
+(def scan-bare-end ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n)
+           (let ((b (byte s i)))
+             (and (not (fx= b 44)) (not (fx= b 40)) (not (fx= b 41)) (not (is-ws-byte b)))))
+    (scan-bare-end s (fx+ i 1) n)
+    i))
+
+(def scan-val-end ((s str) (i i64) (n i64)) -> i64
+  (cond
+    ((fx>= i n) n)
+    ((fx= (byte s i) 40)
+     (let ((c (bytes-find-byte s (fx+ i 1) 41)))
+       (if (fx< c 0) n (fx+ c 1))))
+    ((or (fx= (byte s i) 34) (fx= (byte s i) 39))
+     (scan-quote-end s (fx+ i 1) n (byte s i)))
+    (t (scan-bare-end s i n))))
+
+(def parse-kwargs-loop ((body str) (i i64) (n i64) (acc (list (pair str HintVal)))) -> (list (pair str HintVal))
+  (let ((i0 (trim-left-idx body i n)))
+    (if (fx>= i0 n)
+      (reverse acc)
+      (let ((k-end (skip-ident body i0 n)))
+        (if (fx= k-end i0)
+          (parse-kwargs-loop body (fx+ i0 1) n acc)
+          (let ((eq-i (trim-left-idx body k-end n)))
+            (if (or (fx>= eq-i n) (not (fx= (byte body eq-i) 61)))
+              (parse-kwargs-loop body k-end n acc)
+              (let* ((v-start (trim-left-idx body (fx+ eq-i 1) n))
+                     (v-end (scan-val-end body v-start n))
+                     (k (sub body i0 k-end))
+                     (vraw (sub body v-start v-end))
+                     (acc1
+                       (if-some (val (parse-hint-val vraw))
+                         (cons (cons k val) acc)
+                         acc)))
+                (parse-kwargs-loop body v-end n acc1)))))))))
+
+(def kv-put ((xs (list (pair str str))) (k str) (v str)) -> (list (pair str str))
+  (cond
+    ((null xs) (list (cons k v)))
+    ((equal (car (car xs)) k) (cons (cons k v) (cdr xs)))
+    (t (cons (car xs) (kv-put (cdr xs) k v)))))
+
+(def kv-entries-json ((xs (list (pair str str)))) -> (list str)
+  (if (null xs)
+    nil
+    (cons (cat (json/quote-str (car (car xs))) ":" (cdr (car xs)))
+          (kv-entries-json (cdr xs)))))
+
+(def kv-list-json ((xs (list (pair str str)))) -> str
+  (cat "{" (str-join (kv-entries-json xs) ",") "}"))
+
+(def units-arg-ok-p ((body str)) -> (? str)
+  (let* ((t0 (trim-ws body))
+         (n (len t0)))
+    (if (and (fx>= n 3) (fx<= n 6)
+             (or (fx= (byte t0 0) 34) (fx= (byte t0 0) 39))
+             (fx= (byte t0 (fx- n 1)) (byte t0 0))
+             (fx= (skip-ident t0 1 (fx- n 1)) (fx- n 1)))
+      (sub t0 1 (fx- n 1))
+      nil)))
+
+(def apply-world-args ((args (list (pair str HintVal))) (w (list (pair str str)))) -> (list (pair str str))
+  (if (null args)
+    w
+    (let ((k (car (car args))) (v (cdr (car args))))
+      (cond
+        ((or (equal k "top") (equal k "horizon") (equal k "bottom") (equal k "color"))
+         (match v
+           ((HvList xs)
+            (if (fx= (len xs) 3)
+              (apply-world-args (cdr args) (kv-put w k (f64-list-json (srgb-vec-linear xs))))
+              (apply-world-args (cdr args) w)))
+           (_ (apply-world-args (cdr args) w))))
+        ((or (equal k "strength") (equal k "physical") (equal k "sun_strength"))
+         (match v
+           ((HvNum x) (apply-world-args (cdr args) (kv-put w k (f64-json x))))
+           (_ (apply-world-args (cdr args) w))))
+        (t (apply-world-args (cdr args) w))))))
+
+(def apply-render-args ((args (list (pair str HintVal))) (out (list (pair str str)))) -> (list (pair str str))
+  (if (null args)
+    out
+    (let ((k (car (car args))) (v (cdr (car args))))
+      (cond
+        ((equal k "exposure")
+         (match v
+           ((HvNum x) (apply-render-args (cdr args) (kv-put out "exposure" (f64-json (f64-clamp x -10.0 10.0)))))
+           (_ (apply-render-args (cdr args) out))))
+        ((equal k "tonemap")
+         (match v
+           ((HvStr tone)
+            (let ((idx (cond
+                         ((equal tone "aces") 0)
+                         ((equal tone "agx") 1)
+                         ((equal tone "filmic") 2)
+                         ((or (equal tone "none") (equal tone "linear") (equal tone "standard")) 3)
+                         (t -1))))
+              (if (fx>= idx 0)
+                (apply-render-args (cdr args) (kv-put out "tone" (str idx)))
+                (apply-render-args (cdr args) out))))
+           (_ (apply-render-args (cdr args) out))))
+        ((equal k "ground")
+         (match v
+           ((HvBool b) (if b (apply-render-args (cdr args) out) (apply-render-args (cdr args) (kv-put out "floor" "false"))))
+           (_ (apply-render-args (cdr args) out))))
+        ((equal k "transparent")
+         (match v
+           ((HvBool b) (if b (apply-render-args (cdr args) (kv-put out "floor" "false")) (apply-render-args (cdr args) out)))
+           (_ (apply-render-args (cdr args) out))))
+        ((equal k "studio")
+         (match v
+           ((HvBool b) (if b (apply-render-args (cdr args) (kv-put out "studio" "true")) (apply-render-args (cdr args) out)))
+           (_ (apply-render-args (cdr args) out))))
+        (t (apply-render-args (cdr args) out))))))
+
+(def apply-ground-args ((args (list (pair str HintVal))) (out (list (pair str str)))) -> (list (pair str str))
+  (if (null args)
+    out
+    (let ((k (car (car args))) (v (cdr (car args))))
+      (if (equal k "color")
+        (match v
+          ((HvList xs)
+           (if (fx= (len xs) 3)
+             (apply-ground-args (cdr args) (kv-put out "ground" (f64-list-json (srgb-vec-linear xs))))
+             (apply-ground-args (cdr args) out)))
+          (_ (apply-ground-args (cdr args) out)))
+        (apply-ground-args (cdr args) out)))))
+
+(def hint-call-name-p ((name str)) -> bool
+  (or (equal name "world") (equal name "sky") (equal name "render")
+      (equal name "ground") (equal name "units")))
+
+(def hints-scan-loop ((src str) (i i64) (n i64) (at-bol bool)
+                      (w (list (pair str str))) (out (list (pair str str)))) -> str
+  (cond
+    ((fx>= i n)
+     (kv-list-json (if (null w) out (kv-put out "world" (kv-list-json w)))))
+    ((not at-bol)
+     (let ((lf (bytes-find-byte src i 10)))
+       (if (fx< lf 0)
+         (kv-list-json (if (null w) out (kv-put out "world" (kv-list-json w))))
+         (hints-scan-loop src (fx+ lf 1) n t w out))))
+    (t
+     (let* ((i0 (skip-hspace src i n))
+            (nm-end (skip-ident src i0 n))
+            (nm (sub src i0 nm-end))
+            (p-i (skip-hspace src nm-end n)))
+       (if (and (fx> nm-end i0) (hint-call-name-p nm)
+                (fx< p-i n) (fx= (byte src p-i) 40))
+         (let ((end-i (find-match-paren src (fx+ p-i 1) n 1)))
+           (if (fx< end-i 0)
+             (hints-scan-loop src (fx+ p-i 1) n nil w out)
+             (let* ((body (sub src (fx+ p-i 1) (fx- end-i 1)))
+                    (args (parse-kwargs-loop body 0 (len body) nil)))
+               (cond
+                 ((or (equal nm "world") (equal nm "sky"))
+                  (hints-scan-loop src end-i n nil (apply-world-args args w) out))
+                 ((equal nm "render")
+                  (hints-scan-loop src end-i n nil w (apply-render-args args out)))
+                 ((equal nm "ground")
+                  (hints-scan-loop src end-i n nil w (apply-ground-args args out)))
+                 (t
+                  (if-some (u (units-arg-ok-p body))
+                    (hints-scan-loop src end-i n nil w (kv-put out "unit" (json/quote-str u)))
+                    (hints-scan-loop src end-i n nil w out)))))))
+         (hints-scan-loop src (fx+ i 1) n (fx= (byte src i) 10) w out))))))
+
+(def extract-hints-json ((src str)) -> str
+  (let ((clean (strip-comments src)))
+    (hints-scan-loop clean 0 (len clean) t nil nil)))
+
+(def watched-ext-p ((s str)) -> bool
+  (let ((low (str-lower s)))
+    (or (ends-with-p low ".obj") (ends-with-p low ".stl")
+        (ends-with-p low ".hdr") (ends-with-p low ".pipe"))))
+
+(def named-files-loop ((src str) (i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n)
+    (dedup-sort acc nil)
+    (let ((b (byte src i)))
+      (if (or (fx= b 34) (fx= b 39))
+        (let* ((end (scan-quote-end src (fx+ i 1) n b))
+               (closed (and (fx< i end) (fx<= end n) (fx= (byte src (fx- end 1)) b)))
+               (slen (if closed (fx- end (fx+ i 2)) 0)))
+          (if (and closed (fx>= slen 1) (fx<= slen 400))
+            (let ((lit (sub src (fx+ i 1) (fx- end 1))))
+              (named-files-loop src end n (if (watched-ext-p lit) (cons lit acc) acc)))
+            (named-files-loop src (if closed end (fx+ i 1)) n acc)))
+        (named-files-loop src (fx+ i 1) n acc)))))
+
+(def named-files ((src str)) -> (list str)
+  (named-files-loop src 0 (len src) nil))
+
+(def parse-dec-prefix ((s str) (i i64) (n i64) (acc i64) (nd i64)) -> (pair i64 i64)
+  (if (and (fx< i n) (is-digit-byte (byte s i)))
+    (parse-dec-prefix s (fx+ i 1) n (fx+ (fx* acc 10) (fx- (byte s i) 48)) (fx+ nd 1))
+    (cons (if (fx> nd 0) acc -1) i)))
+
+(def list-nth-opt ((xs (list str)) (idx i64)) -> (? str)
+  (cond
+    ((or (null xs) (fx< idx 0)) nil)
+    ((fx= idx 0) (car xs))
+    (t (list-nth-opt (cdr xs) (fx- idx 1)))))
+
+(def spaces-loop ((n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (spaces-loop (fx- n 1) (strbuf-push-byte! sb 32))))
+
+(def spaces-str ((n i64)) -> str
+  (if (fx<= n 0)
+    ""
+    (let (((sb !strbuf) (strbuf-new n)))
+      (spaces-loop n sb))))
+
+(def error-excerpt ((src str) (message str)) -> str
+  (let ((idx (string-find message "line " 0)))
+    (if (fx< idx 0)
+      ""
+      (let* ((nm (parse-dec-prefix message (fx+ idx 5) (len message) 0 0))
+             (lnum (car nm))
+             (after-ln (cdr nm))
+             (col (if (starts-with-p (sub message after-ln (len message)) " col ")
+                    (car (parse-dec-prefix message (fx+ after-ln 5) (len message) 0 0))
+                    0))
+             (lines (split-lines src)))
+        (if (fx<= lnum 0)
+          ""
+          (if-some (line (list-nth-opt lines (fx- lnum 1)))
+            (let* ((a (if (fx> col 60) (fx- col 60) 0))
+                   (hi (if (fx< (fx+ a 120) (len line)) (fx+ a 120) (len line)))
+                   (slice (replace-all (if (fx< a (len line)) (sub line a hi) "") "\t" " "))
+                   (head (cat (str lnum) "  "))
+                   (shown (cat head slice)))
+              (if (and (fx> col 0) (fx<= col (fx+ (len line) 1)))
+                (cat shown "\n" (spaces-str (fx- (fx+ (len head) col) (fx+ a 1))) "^")
+                shown))
+            ""))))))
+
+;; ============================================================================
+;; 3. Standalone HTML, CSP hashes, GLB camera aspect, and QR code generator
+;; ============================================================================
+
+(def extract-tag-inner ((page str) (open-tag str) (close-tag str)) -> (? str)
+  (let ((a (string-find page open-tag 0)))
+    (if (fx< a 0)
+      nil
+      (let* ((start (fx+ a (len open-tag)))
+             (b (string-find page close-tag start)))
+        (if (fx< b 0) nil (sub page start b))))))
+
+(def inline-hashes ((page str)) -> (? (pair str str))
+  (if-some (sc (extract-tag-inner page "<script>" "</script>"))
+    (if-some (st (extract-tag-inner page "<style>" "</style>"))
+      (cons (cat "'sha256-" (sha256-b64 sc) "'")
+            (cat "'sha256-" (sha256-b64 st) "'"))
+      nil)
+    nil))
+
+(def live-csp ((page str)) -> str
+  (if-some (h (inline-hashes page))
+    (cat "default-src 'none'; script-src " (car h) "; style-src " (cdr h)
+         "; connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'self' vscode-webview:")
+    "default-src 'none'; base-uri 'none'; form-action 'none'"))
+
+(def standalone-csp ((page str)) -> str
+  (if-some (h (inline-hashes page))
+    (cat "default-src 'none'; script-src " (car h) "; style-src " (cdr h)
+         "; img-src data:; base-uri 'none'; form-action 'none'")
+    "default-src 'none'; img-src data:; base-uri 'none'; form-action 'none'"))
+
+(def read-u32-le ((s str) (off i64)) -> i64
+  (fxor (byte s off)
+    (fxor (fxshl (byte s (fx+ off 1)) 8)
+      (fxor (fxshl (byte s (fx+ off 2)) 16)
+            (fxshl (byte s (fx+ off 3)) 24)))))
+
+(def camera-aspect ((glb str)) -> f64
+  (if (fx< (len glb) 20)
+    1.5
+    (let ((n (read-u32-le glb 12)))
+      (if (or (fx<= n 0) (fx> (fx+ 20 n) (len glb)))
+        1.5
+        (let ((pr (json/parse (sub glb 20 (fx+ 20 n)))))
+          (if (not (car pr))
+            1.5
+            (let ((doc (cdr pr)))
+              (if (not (mapp doc))
+                1.5
+                (let ((cams (get doc "cameras")))
+                  (if (or (not (vecp cams)) (fx<= (len cams) 0))
+                    1.5
+                    (let ((c0 (at cams 0)))
+                      (if (not (mapp c0))
+                        1.5
+                        (let ((persp (get c0 "perspective")))
+                          (if (not (mapp persp))
+                            1.5
+                            (let ((ar (get persp "aspectRatio")))
+                              (cond
+                                ((fixnump ar) (let ((fv (f64 ar))) (if (f64-le (f64-abs fv) 1.0e9) fv 1.5)))
+                                ((f64p ar) (if (and (f64-finite-p ar) (f64-le (f64-abs ar) 1.0e9)) ar 1.5))
+                                (t 1.5)))))))))))))))))
+
+(def build-standalone-html ((page str) (name str) (parts-json str) (hints-json str)
+                            (render-json str) (model str) (picture str)) -> str
+  (let* ((st-items (list (cons "name" (json/quote-str name))
+                         (cons "status" "\"ok\"")
+                         (cons "error" "null")))
+         (st1 (if (fx> (len parts-json) 0) (kv-put st-items "parts" parts-json) st-items))
+         (st2 (if (fx> (len hints-json) 0) (kv-put st1 "hints" hints-json) st1))
+         (st3 (if (fx> (len render-json) 0) (kv-put st2 "render" render-json) st2))
+         (gz-b64 (b64/base64-encode (defl/gzip-compress-level model 9)))
+         (pic-json (if (fx> (len picture) 0)
+                     (json/quote-str (cat "data:image/png;base64," (b64/base64-encode picture)))
+                     "null"))
+         (data-json (escape-lt (cat "{\"state\":" (kv-list-json st3)
+                                    ",\"model\":" (json/quote-str gz-b64)
+                                    ",\"picture\":" pic-json "}")))
+         (csp (standalone-csp page))
+         (head (cat "<meta charset=\"utf-8\">\n<meta http-equiv=\"Content-Security-Policy\" content=\"" csp "\">"))
+         (body (cat "<script type=\"application/json\" id=\"saved\">" data-json "</script>\n<script>"))
+         (p1 (replace-first page "<meta charset=\"utf-8\">" head)))
+    (replace-first p1 "<script>" body)))
+
+;; Version 3, Level L, Mask 0 QR code (matches bob-live.py::qr / qr_text for --lan links <= 53 bytes).
+(def qr-gf-exp-fill ((v !i64-vec) (i i64) (x i64)) -> !i64-vec
+  (if (fx>= i 255)
+    v
+    (let ((nx (fxxor (fxshl x 1) (if (fx= (fxand x 128) 0) 0 285))))
+      (qr-gf-exp-fill (i64-vec-set v i x) (fx+ i 1) nx))))
+
+(def qr-gf-exp-vec () -> !i64-vec
+  (qr-gf-exp-fill (i64-vec-make 255 0) 0 1))
+
+(def qr-gf-log-fill ((expv &i64-vec) (lv !i64-vec) (i i64)) -> !i64-vec
+  (if (fx>= i 255)
+    lv
+    (qr-gf-log-fill expv (i64-vec-set lv (i64-vec-ref expv i) i) (fx+ i 1))))
+
+(def qr-gf-log-vec ((expv &i64-vec)) -> !i64-vec
+  (qr-gf-log-fill expv (i64-vec-make 256 0) 0))
+
+(def qr-gf-mul ((expv &i64-vec) (logv &i64-vec) (a i64) (b i64)) -> i64
+  (if (or (fx= a 0) (fx= b 0))
+    0
+    (i64-vec-ref expv (mod (fx+ (i64-vec-ref logv a) (i64-vec-ref logv b)) 255))))
+
+(def qr-rs-gen-zip ((expv &i64-vec) (logv &i64-vec) (a (list i64)) (b (list i64)) (f i64)) -> (list i64)
+  (if (or (null a) (null b))
+    nil
+    (cons (fxxor (car a) (qr-gf-mul expv logv (car b) f))
+          (qr-rs-gen-zip expv logv (cdr a) (cdr b) f))))
+
+(def qr-rs-gen ((expv &i64-vec) (logv &i64-vec) (i i64) (gen (list i64))) -> (list i64)
+  (if (fx>= i 15)
+    gen
+    (qr-rs-gen expv logv (fx+ i 1)
+      (qr-rs-gen-zip expv logv (append gen (list 0)) (cons 0 gen) (i64-vec-ref expv i)))))
+
+(def qr-push-bits ((buf !i64-vec) (pos i64) (val i64) (nbits i64)) -> !i64-vec
+  (if (fx<= nbits 0)
+    buf
+    (let* ((sh (fx- nbits 1))
+           (bit (fxand (fxshr val sh) 1)))
+      (qr-push-bits (i64-vec-set buf pos bit) (fx+ pos 1) val sh))))
+
+(def qr-push-data-bytes ((buf !i64-vec) (pos i64) (s str) (i i64) (n i64)) -> !i64-vec
+  (if (fx>= i n)
+    buf
+    (qr-push-data-bytes (qr-push-bits buf pos (byte s i) 8) (fx+ pos 8) s (fx+ i 1) n)))
+
+(def qr-pad-words ((words !i64-vec) (i i64) (toggle i64)) -> !i64-vec
+  (if (fx>= i 55)
+    words
+    (qr-pad-words (i64-vec-set words i (if (fx= toggle 0) 236 17)) (fx+ i 1) (fx- 1 toggle))))
+
+(def qr-pack-byte ((bits &i64-vec) (base i64) (k i64) (acc i64)) -> i64
+  (if (fx>= k 8)
+    acc
+    (qr-pack-byte bits base (fx+ k 1) (fxor (fxshl acc 1) (i64-vec-ref bits (fx+ base k))))))
+
+(def qr-bits-to-words ((bits &i64-vec) (words !i64-vec) (wi i64) (nwords i64)) -> !i64-vec
+  (if (fx>= wi nwords)
+    words
+    (qr-bits-to-words bits (i64-vec-set words wi (qr-pack-byte bits (fx* wi 8) 0 0)) (fx+ wi 1) nwords)))
+
+(def qr-rs-xor ((expv &i64-vec) (logv &i64-vec) (rem !i64-vec) (i i64) (lead i64) (gen (list i64)) (j i64)) -> !i64-vec
+  (if (null gen)
+    rem
+    (let ((idx (fx+ i j)))
+      (qr-rs-xor expv logv (i64-vec-set rem idx (fxxor (i64-vec-ref rem idx) (qr-gf-mul expv logv (car gen) lead)))
+        i lead (cdr gen) (fx+ j 1)))))
+
+(def qr-rs-div ((expv &i64-vec) (logv &i64-vec) (rem !i64-vec) (gen (list i64)) (i i64)) -> !i64-vec
+  (if (fx>= i 55)
+    rem
+    (let ((lead (i64-vec-ref rem i)))
+      (qr-rs-div expv logv (qr-rs-xor expv logv rem i lead gen 0) gen (fx+ i 1)))))
+
+(def qr-set-cell ((g !i64-vec) (y i64) (x i64) (val i64)) -> !i64-vec
+  (if (and (fx>= y 0) (fx< y 29) (fx>= x 0) (fx< x 29))
+    (i64-vec-set g (fx+ (fx* y 29) x) val)
+    g))
+
+(def qr-ring-row ((g !i64-vec) (cy i64) (cx i64) (y i64) (x i64) (xhi i64) (align bool)) -> !i64-vec
+  (if (fx> x xhi)
+    g
+    (let* ((dy (fx- y cy))
+           (dx (fx- x cx))
+           (ady (if (fx< dy 0) (fx- 0 dy) dy))
+           (adx (if (fx< dx 0) (fx- 0 dx) dx))
+           (r (if (fx> ady adx) ady adx))
+           (bit
+             (cond
+               (align (if (or (fx= r 0) (fx= r 2)) 1 0))
+               ((or (fx= r 0) (fx= r 1) (fx= r 3)) 1)
+               (t 0))))
+      (qr-ring-row (qr-set-cell g y x bit) cy cx y (fx+ x 1) xhi align))))
+
+(def qr-ring-rows ((g !i64-vec) (cy i64) (cx i64) (y i64) (yhi i64) (xlo i64) (xhi i64) (align bool)) -> !i64-vec
+  (if (fx> y yhi)
+    g
+    (qr-ring-rows (qr-ring-row g cy cx y xlo xhi align) cy cx (fx+ y 1) yhi xlo xhi align)))
+
+(def qr-ring ((g !i64-vec) (cy i64) (cx i64) (sz i64) (align bool)) -> !i64-vec
+  (qr-ring-rows g cy cx (fx- cy sz) (fx+ cy sz) (fx- cx sz) (fx+ cx sz) align))
+
+(def qr-timing ((g !i64-vec) (i i64)) -> !i64-vec
+  (if (fx>= i 21)
+    g
+    (let ((v (fx- 1 (mod i 2))))
+      (qr-timing (qr-set-cell (qr-set-cell g 6 i v) i 6 v) (fx+ i 1)))))
+
+(def qr-fmt-place ((g !i64-vec) (fmt str) (i i64)) -> !i64-vec
+  (if (fx>= i 15)
+    g
+    (let* ((bit (fx- (byte fmt i) 48))
+           (ay (cond ((fx< i 8) 8) ((fx= i 8) 7) (t (fx- 14 i))))
+           (ax (cond ((fx< i 6) i) ((fx= i 6) 7) (t 8)))
+           (by (if (fx< i 7) (fx- 28 i) 8))
+           (bx (if (fx< i 7) 8 (fx+ 21 (fx- i 7)))))
+      (qr-fmt-place (qr-set-cell (qr-set-cell g ay ax bit) by bx bit) fmt (fx+ i 1)))))
+
+(def qr-fill-pair ((g !i64-vec) (stream &i64-vec) (y i64) (x i64)) -> !i64-vec
+  (let* ((k0 (i64-vec-ref g 841))
+         (idx0 (fx+ (fx* y 29) x))
+         (v0 (i64-vec-ref g idx0))
+         (x2 (fx- x 1))
+         (idx1 (fx+ (fx* y 29) x2))
+         (v1 (i64-vec-ref g idx1))
+         (bit0 (if (and (fx< v0 0) (fx< k0 567))
+                 (fxxor (i64-vec-ref stream k0) (if (fx= (mod (fx+ y x) 2) 0) 1 0))
+                 0))
+         (k1 (if (fx< v0 0) (fx+ k0 1) k0))
+         (bit1 (if (and (fx< v1 0) (fx< k1 567))
+                 (fxxor (i64-vec-ref stream k1) (if (fx= (mod (fx+ y x2) 2) 0) 1 0))
+                 0))
+         (k2 (if (fx< v1 0) (fx+ k1 1) k1))
+         ((g1 !i64-vec) (if (fx< v0 0) (i64-vec-set g idx0 bit0) g))
+         ((g2 !i64-vec) (if (fx< v1 0) (i64-vec-set g1 idx1 bit1) g1)))
+    (i64-vec-set g2 841 k2)))
+
+(def qr-fill-col ((g !i64-vec) (stream &i64-vec) (x i64) (y i64) (up bool)) -> !i64-vec
+  (if (or (fx< y 0) (fx>= y 29))
+    g
+    (qr-fill-col (qr-fill-pair g stream y x) stream x (if up (fx- y 1) (fx+ y 1)) up)))
+
+(def qr-fill-all ((g !i64-vec) (stream &i64-vec) (x i64) (up bool)) -> !i64-vec
+  (if (fx<= x 0)
+    g
+    (let ((cx (if (fx= x 6) 5 x)))
+      (qr-fill-all (qr-fill-col g stream cx (if up 28 0) up) stream (fx- cx 2) (not up)))))
+
+(def qr-cell-dark ((g &i64-vec) (y i64) (x i64)) -> bool
+  (and (fx>= y 0) (fx< y 29) (fx>= x 0) (fx< x 29) (fx= (i64-vec-ref g (fx+ (fx* y 29) x)) 1)))
+
+(def qr-pair-glyph ((top bool) (bot bool)) -> str
+  (cond
+    ((and (not top) (not bot)) (cat (bytes-byte 226) (bytes-byte 150) (bytes-byte 136)))
+    ((and (not top) bot) (cat (bytes-byte 226) (bytes-byte 150) (bytes-byte 128)))
+    ((and top (not bot)) (cat (bytes-byte 226) (bytes-byte 150) (bytes-byte 132)))
+    (t " ")))
+
+(def qr-render-row ((g &i64-vec) (y i64) (x i64) (acc (list str))) -> str
+  (if (fx>= x 31)
+    (bytes-concat (reverse acc))
+    (qr-render-row g y (fx+ x 1)
+      (cons (qr-pair-glyph (qr-cell-dark g y x) (qr-cell-dark g (fx+ y 1) x)) acc))))
+
+(def qr-render-rows ((g &i64-vec) (y i64) (acc (list str))) -> str
+  (if (fx> y 29)
+    (str-join (reverse acc) "\n")
+    (qr-render-rows g (fx+ y 2) (cons (cat "  " (qr-render-row g y -2 nil)) acc))))
+
+(def qr-stream-range ((words &i64-vec) (stream !i64-vec) (wi i64) (hi i64)) -> !i64-vec
+  (if (fx>= wi hi)
+    stream
+    (qr-stream-range words (qr-push-bits stream (fx* wi 8) (i64-vec-ref words wi) 8) (fx+ wi 1) hi)))
+
+(def qr-text ((text str)) -> (? str)
+  (let ((n (len text)))
+    (if (fx> n 53)
+      nil
+      (let* (((expv !i64-vec) (qr-gf-exp-vec))
+             ((logv !i64-vec) (qr-gf-log-vec expv))
+             (gen (qr-rs-gen expv logv 0 (list 1)))
+             ((bits0 !i64-vec) (i64-vec-make 440 0))
+             ((bits1 !i64-vec) (qr-push-bits bits0 0 4 4))
+             ((bits2 !i64-vec) (qr-push-bits bits1 4 n 8))
+             ((bits !i64-vec) (qr-push-data-bytes bits2 12 text 0 n))
+             (nbytes (fx/ (fx+ (fx+ (fx+ 12 (fx* n 8)) 4) 7) 8))
+             ((words0 !i64-vec) (i64-vec-make 70 0))
+             ((words1 !i64-vec) (qr-bits-to-words bits words0 0 nbytes))
+             ((words !i64-vec) (qr-pad-words words1 nbytes 0))
+             ((stream0 !i64-vec) (i64-vec-make 567 0))
+             ((stream1 !i64-vec) (qr-stream-range words stream0 0 55))
+             ((rem !i64-vec) (qr-rs-div expv logv words gen 0))
+             ((stream !i64-vec) (qr-stream-range rem stream1 55 70))
+             ((g0 !i64-vec) (i64-vec-set (i64-vec-make 842 -1) 841 0))
+             ((g1 !i64-vec) (qr-ring g0 3 3 4 nil))
+             ((g2 !i64-vec) (qr-ring g1 3 25 4 nil))
+             ((g3 !i64-vec) (qr-ring g2 25 3 4 nil))
+             ((g4 !i64-vec) (qr-ring g3 22 22 2 t))
+             ((g5 !i64-vec) (qr-timing g4 8))
+             ((g6 !i64-vec) (qr-fmt-place g5 "111011111000100" 0))
+             ((g7 !i64-vec) (qr-set-cell g6 21 8 1))
+             ((g8 !i64-vec) (qr-fill-all g7 stream 28 t)))
+        (qr-render-rows g8 -2 nil)))))
+
+;; ============================================================================
+;; 4. Environment, bob lookup, temp dir, cancelable subprocess runner
+;; ============================================================================
+
+(def exe-dir () -> str (!io !fs-ro !try)
+  (let* ((rl (xa-try (lambda () -> str (sys-readlink "/proc/self/exe"))))
+         (exe (if (eq (at rl 0) 'ok)
+                (str (at rl 1))
+                (let ((av (sys-argv))) (if (null av) "." (car av))))))
+    (path-dirname (path-abs exe (sys-getcwd)))))
+
+(def find-html-path () -> (? str) (!io !fs-ro !try)
+  (let* ((ed (exe-dir))
+         (c1 (p-join ed "bob-live.html"))
+         (c2 (path-norm (p-join ed "../tools/live/bob-live.html")))
+         (c3 (path-abs "tools/live/bob-live.html" (sys-getcwd))))
+    (cond
+      ((sh/file-p c1) c1)
+      ((sh/file-p c2) c2)
+      ((sh/file-p c3) c3)
+      (t nil))))
+
+(def find-bob-exe () -> (? str) (!io !fs-ro !exec !try)
+  (let* ((home (if-some (h (sh/getenv "HOME")) h ""))
+         (envb (sh/getenv "BOB"))
+         (ed (exe-dir)))
+    (if-some (eb envb)
+      (if (fx> (len eb) 0)
+        (let ((ep (expand-user eb home)))
+          (if (sh/exists-p ep) ep (sh/which ep)))
+        nil)
+      (let* ((r1 (p-join ed "bob-alien"))
+             (r2 (path-norm (p-join ed "../build/bob-alien")))
+             (r3 (path-norm (p-join ed "../../build/bob-alien"))))
+        (cond
+          ((sh/file-p r1) r1)
+          ((sh/file-p r2) r2)
+          ((sh/file-p r3) r3)
+          (t
+           (if-some (w1 (sh/which "bob-alien")) w1
+             (if-some (w2 (sh/which "bob")) w2
+               (let ((l1 (expand-user "~/.local/bin/bob-alien" home))
+                     (l2 (expand-user "~/.local/bin/bob" home)))
+                 (cond
+                   ((sh/file-p l1) l1)
+                   ((sh/file-p l2) l2)
+                   (t nil)))))))))))
+
+(def is-shebang-file-p ((p str)) -> bool (!fs-ro !try)
+  (let ((r (xa-try (lambda () -> str (read-file p)))))
+    (if (eq (at r 0) 'ok) (starts-with-p (str (at r 1)) "#!") nil)))
+
+(def pick-temp-base ((cwd str)) -> str (!io !fs !fs-ro !exec !try)
+  (if-some (bob (find-bob-exe))
+    (if (is-shebang-file-p bob)
+      (let* ((home (if-some (h (sh/getenv "HOME")) h ""))
+             (cache (p-join home ".cache/bob-live")))
+        (if (and (fx> (len home) 0) (sh/mkdir-p cache)) cache cwd))
+      "/tmp")
+    "/tmp"))
+
+(def make-temp-dir ((base str)) -> (? str) (!fs !exec)
+  (let* ((res (sys-exec (list "/bin/sh" "-c" "d=$(mktemp -d -- \"$1/bob-live-XXXXXX\") && chmod 700 \"$d\" && printf '%s' \"$d\"" "_" base) ""))
+         (out (trim-ws (nth 1 res))))
+    (if (and (fx= (car res) 0) (fx> (len out) 0)) out nil)))
+
+(def remove-file-quiet ((p str)) -> bool (!fs !try)
+  (let ((_r (xa-try (lambda () (sys-unlink p))))) t))
+
+(def remove-temp-dir ((dir str)) -> bool (!fs !fs-ro !exec !try)
+  (if (and (fx> (len dir) 0) (contains-p dir "bob-live-")) (sh/rm-rf dir) nil))
+
+(def safe-stat ((p str)) -> (? (pair i64 i64)) (!fs-ro !try)
+  (let ((r (xa-try (lambda () (sys-stat p)))))
+    (if (and (eq (at r 0) 'ok) (not (null (at r 1))))
+      (let ((st (at r 1)))
+        (cons (nth 1 st) (nth 0 st)))
+      nil)))
+
+(def safe-read-text ((p str)) -> (? str) (!fs-ro !try)
+  (let ((r (xa-try (lambda () -> str (read-file p)))))
+    (if (eq (at r 0) 'ok) (str (at r 1)) nil)))
+
+(def safe-write-bytes ((p str) (data str)) -> bool (!fs !try)
+  (let ((r (xa-try (lambda () (write-file p data)))))
+    (eq (at r 0) 'ok)))
+
+(def rand-key-loop ((raw str) (alpha str) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i 12)
+    (strbuf-to-str sb)
+    (rand-key-loop raw alpha (fx+ i 1) (strbuf-push-byte! sb (byte alpha (mod (byte raw i) 32))))))
+
+(def rand-key () -> str (!fs-ro)
+  (let* ((alpha (key-alphabet))
+         (raw (sys-random-bytes 12))
+         ((sb !strbuf) (strbuf-new 12)))
+    (rand-key-loop raw alpha 0 sb)))
+
+;; Detect host IPv4 address using kernel route lookup toward RFC 5737 TEST-NET-1 (sends zero packets).
+(def lan-address () -> (? str) (!exec)
+  (let* ((ex (sys-exec (list "ip" "route" "get" "192.0.2.1") ""))
+         (out (nth 1 ex)))
+    (if (not (fx= (car ex) 0))
+      nil
+      (let ((idx (string-find out " src " 0)))
+        (if (fx< idx 0)
+          nil
+          (let* ((s0 (fx+ idx 5))
+                 (sp (bytes-find-byte out s0 32))
+                 (lf (bytes-find-byte out s0 10))
+                 (end (cond
+                        ((and (fx>= sp 0) (fx>= lf 0)) (if (fx< sp lf) sp lf))
+                        ((fx>= sp 0) sp)
+                        ((fx>= lf 0) lf)
+                        (t (len out))))
+                 (ip (trim-ws (sub out s0 end))))
+            (if (fx> (len ip) 0) ip nil)))))))
+
+(def last-rparen-idx ((s str) (i i64)) -> i64
+  (cond
+    ((fx< i 0) -1)
+    ((fx= (byte s i) 41) i)
+    (t (last-rparen-idx s (fx- i 1)))))
+
+(def pid-alive-p ((pid i64)) -> bool (!fs-ro !try)
+  (let* ((st (sh/read-file-or (cat "/proc/" (str pid) "/stat") ""))
+         (idx (last-rparen-idx st (fx- (len st) 1))))
+    (and (fx> pid 1) (fx> idx 0) (fx> (len st) (fx+ idx 2))
+         (not (fx= (byte st (fx+ idx 2)) 90)))))
+
+(def read-pid-file ((pidf str)) -> i64 (!fs-ro !try)
+  (if-some (txt (safe-read-text pidf))
+    (if-some (v (parse-int-opt txt)) v 0)
+    0))
+
+(def await-pid-file ((pidf str) (tries i64)) -> i64 (!io !fs-ro !actors !try)
+  (let ((pid (read-pid-file pidf)))
+    (cond
+      ((fx> pid 1) pid)
+      ((fx<= tries 0) 0)
+      (t (progn (recv-match ((:after 10) nil)) (await-pid-file pidf (fx- tries 1)))))))
+
+(def kill-and-wait-bob ((ref i64) (pidf str) (tries-term i64) (sent-term bool) (sent-kill bool)) -> bool
+  (!io !fs-ro !exec !actors !try)
+  (let* ((pid (if (or sent-term sent-kill) (read-pid-file pidf) (await-pid-file pidf 20)))
+         (st1 (if (and (not sent-term) (fx> pid 1))
+                (let ((_k (sys-exec (list "kill" "-TERM" (str pid)) ""))) t)
+                sent-term)))
+    (cond
+      ((fx<= pid 1)
+       (recv-match
+         ((RunBobDone r _rc) :when (fx= r ref) t)
+         ((:after 2000) nil)))
+      ((and (not (pid-alive-p pid)) (fx> tries-term 0))
+       (recv-match
+         ((RunBobDone r _rc) :when (fx= r ref) t)
+         ((:after 2000) nil)))
+      ((and st1 (not sent-kill) (fx<= tries-term 0))
+       (let ((_k (sys-exec (list "kill" "-KILL" (str pid)) "")))
+         (recv-match
+           ((RunBobDone r _rc) :when (fx= r ref) t)
+           ((:after 2000) nil))))
+      (t
+       (recv-match
+         ((RunBobDone r _rc) :when (fx= r ref) t)
+         ((:after 50) (kill-and-wait-bob ref pidf (fx- tries-term 1) st1 sent-kill)))))))
+
+(def cancel-relay-loop ((wp (? (pid RunMsg))) (cancelled bool)) -> sym !actors
+  (recv-match
+    ((RelayReg p)
+     (if cancelled
+       (progn (send p (RunCancel)) (cancel-relay-loop p t))
+       (cancel-relay-loop p nil)))
+    ((RelayReset)
+     (cancel-relay-loop nil cancelled))
+    ((RelayCancel)
+     (if-some (p wp) (send p (RunCancel)) nil)
+     (cancel-relay-loop wp t))))
+
+;; Run bob with stdin, stdout/stderr captured to temp files, and cooperative cancellation (SIGTERM -> SIGKILL -> reap).
+(def run-bob-cancelable ((bob-args (list str)) (cwd str) (stdin-data str) (tmp-dir str)
+                         (stem str) (relay (pid RelayMsg)))
+                        -> RunRes (!io !fs !fs-ro !exec !actors !try)
+  (if-some (bob (find-bob-exe))
+    (let* ((pidf (cat tmp-dir "/" stem ".pid"))
+           (inf (cat tmp-dir "/" stem ".in"))
+           (outf (cat tmp-dir "/" stem ".out"))
+           (errf (cat tmp-dir "/" stem ".err")))
+      (if (not (safe-write-bytes inf stdin-data))
+        (RunDone 'err 1 "" "could not write stdin temp file")
+        (let* ((wrap "p=\"$PATH\"; for d in /usr/local/bin /opt/homebrew/bin \"$HOME/.orbstack/bin\" \"$HOME/.docker/bin\" /Applications/Docker.app/Contents/Resources/bin \"$HOME/.local/bin\"; do [ -d \"$d\" ] && case \":$p:\" in *\":$d:\"*) ;; *) p=\"$p:$d\";; esac; done; export PATH=\"$p\"; cwd=\"$1\"; pidf=\"$2\"; inf=\"$3\"; outf=\"$4\"; errf=\"$5\"; shift 5; cd \"$cwd\" && echo \"$$\" > \"$pidf\" && exec \"$@\" < \"$inf\" > \"$outf\" 2> \"$errf\"")
+               (argv (append (list "/bin/sh" "-c" wrap "_" cwd pidf inf outf errf bob) bob-args))
+               (sp (xa-try (lambda () (proc-spawn argv)))))
+          (if (not (eq (at sp 0) 'ok))
+            (progn
+              (remove-file-quiet inf)
+              (RunDone 'err 1 "" (cat "could not start " bob ": " (str (at sp 1)))))
+            (let* ((ph (at sp 1))
+                   ((me (pid RunMsg)) (self))
+                   (ref (net/acr-monotonic-ns)))
+              (send relay (RelayReg me))
+              (spawn (lambda ()
+                       (let ((wr (xa-try (lambda () -> i64 (proc-wait ph)))))
+                         (send me (RunBobDone ref (if (eq (at wr 0) 'ok) (at wr 1) -1)))))
+                     nil)
+              (recv-match
+                ((RunBobDone r rc) :when (fx= r ref)
+                 (let ((out (if-some (o (safe-read-text outf)) o ""))
+                       (err (if-some (e (safe-read-text errf)) e "")))
+                   (remove-file-quiet pidf)
+                   (remove-file-quiet inf)
+                   (remove-file-quiet outf)
+                   (remove-file-quiet errf)
+                   (RunDone 'ok (sh/norm-rc rc) out err)))
+                ((RunCancel)
+                 (kill-and-wait-bob ref pidf 60 nil nil)
+                 (remove-file-quiet pidf)
+                 (remove-file-quiet inf)
+                 (remove-file-quiet outf)
+                 (remove-file-quiet errf)
+                 (RunDone 'cancelled 1 "" ""))))))))
+    (RunDone 'err 1 "" "bob-alien was not found. Build it with 'make build' in the bob-alien repo (or install bob), put it on PATH, or set BOB to its path.")))
+
+(def run-bob-sync-box ((bob-args (list str)) (cwd str) (stdin-data str) (tmp-dir str) (stem str))
+                      -> RunRes (!io !fs !fs-ro !exec !actors !try)
+  (let* (((me (pid SyncReply)) (self))
+         (relay (spawn (lambda () (cancel-relay-loop nil nil)) nil)))
+    (spawn (lambda ()
+             (send me (SyncRes (run-bob-cancelable bob-args cwd stdin-data tmp-dir stem relay))))
+           nil)
+    (recv-match
+      ((SyncRes rr) rr)
+      ((RunCancel)
+       (send relay (RelayCancel))
+       (recv-match
+         ((SyncRes _rr) (RunDone 'cancelled 1 "" ""))
+         ((:after 5500) (RunDone 'cancelled 1 "" "")))))))
+
+;; Polymorphic JSON inspection helpers (zero `any`).
+(def (json-val-str v) ((x v)) -> str
+  (cond
+    ((stringp x) x)
+    ((eq x 'json-true) "True")
+    ((eq x 'json-false) "False")
+    ((eq x 'json-null) "None")
+    (t (str x))))
+
+(def (extract-parts-keys k v) ((parts (map k v)) (keys (list k)) (acc (list (pair str str))) (all-wt bool))
+                               -> (pair str bool)
+  (if (null keys)
+    (cons (kv-list-json (reverse acc)) all-wt)
+    (let* ((key (car keys))
+           (ks (str key))
+           (p (get parts key)))
+      (if (not (mapp p))
+        (extract-parts-keys parts (cdr keys) acc all-wt)
+        (let* ((has-f (has p "faces"))
+               (has-w (has p "watertight"))
+               (items1 (if (and has-f (fixnump (get p "faces")))
+                         (kv-put nil "faces" (str (get p "faces")))
+                         nil))
+               (wv (if has-w (get p "watertight") 'json-null))
+               (items2 (cond
+                         ((and has-w (eq wv 'json-true)) (kv-put items1 "watertight" "true"))
+                         ((and has-w (eq wv 'json-false)) (kv-put items1 "watertight" "false"))
+                         (t items1)))
+               (wt1 (and all-wt (not (and has-w (eq wv 'json-false))))))
+          (extract-parts-keys parts (cdr keys) (cons (cons ks (kv-list-json items2)) acc) wt1))))))
+
+(def (extract-parts-json v) ((rep v)) -> (pair str bool)
+  (if (not (mapp rep))
+    (cons "{}" t)
+    (let ((parts (get rep "parts")))
+      (if (not (mapp parts))
+        (cons "{}" t)
+        (extract-parts-keys parts (map-keys parts) nil t)))))
+
+(def (extract-vec-strs v) ((xs (vec v)) (i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n)
+    (reverse acc)
+    (extract-vec-strs xs (fx+ i 1) n (cons (json-val-str (at xs i)) acc))))
+
+(def (extract-warnings-list v) ((rep v)) -> (list str)
+  (if (not (mapp rep))
+    nil
+    (let ((ws (get rep "warnings")))
+      (if (not (vecp ws))
+        nil
+        (extract-vec-strs ws 0 (len ws) nil)))))
+
+(def warnings-fragile-p ((ws (list str))) -> bool
+  (cond
+    ((null ws) nil)
+    ((or (contains-p (car ws) "almost touch") (contains-p (car ws) "gap ")) t)
+    (t (warnings-fragile-p (cdr ws)))))
+
+(def compute-verdict-fallback ((parts-json str) (all-wt bool) (warns (list str))) -> str
+  (cond
+    ((equal parts-json "{}") "EMPTY_SCENE")
+    ((not all-wt) "NON_MANIFOLD")
+    ((warnings-fragile-p warns) "FRAGILE_TOLERANCE")
+    (t "VERIFIED_WATERTIGHT")))
+
+(def (extract-bob-error v) ((rc i64) (out str) (err str) (rep v)) -> str
+  (let* ((jerr (if (and (mapp rep) (has rep "error") (stringp (get rep "error"))) (str (get rep "error")) ""))
+         (raw (cond
+                ((fx> (len jerr) 0) jerr)
+                ((fx> (len (trim-ws err)) 0) (trim-ws err))
+                ((fx> (len (trim-ws out)) 0) (trim-ws out))
+                (t "")))
+         (msg (strip-prefix raw "error: ")))
+    (if (fx> (len msg) 0)
+      msg
+      (cat "bob stopped without a message (exit code " (str rc) ")"))))
+
+(def (rep-ok-p v) ((rc i64) (rep v)) -> bool
+  (and (fx= rc 0) (mapp rep) (has rep "ok") (eq (get rep "ok") 'json-true)))
+
+(def (rep-verdict v) ((rep v)) -> str
+  (if (and (mapp rep) (has rep "verdict") (stringp (get rep "verdict")))
+    (str (get rep "verdict"))
+    ""))
+
+(def (json-num-finite v) ((val v)) -> (? f64)
+  (cond
+    ((fixnump val)
+     (let ((fv (f64 val)))
+       (if (f64-le (f64-abs fv) 1.0e9) fv nil)))
+    ((f64p val)
+     (if (and (f64-finite-p val) (f64-le (f64-abs val) 1.0e9)) val nil))
+    (t nil)))
+
+(def (extract-vec3-extra v) ((val v)) -> (? (list f64))
+  (if (or (not (vecp val)) (not (fx= (len val) 3)))
+    nil
+    (if-some (a (json-num-finite (at val 0)))
+      (if-some (b (json-num-finite (at val 1)))
+        (if-some (c (json-num-finite (at val 2)))
+          (list a b c)
+          nil)
+        nil)
+      nil)))
+
+;; ============================================================================
+;; 5. State Manager Actor, Watcher, Build Worker, Render Worker
+;; ============================================================================
+
+(def build-state-json ((id str) (name str) (status str) (rev i64) (v i64)
+                       (src-id str) (err-json str) (parts-json str) (warns-json str)
+                       (verdict str) (ms i64) (hints-json str) (render-json str)) -> str
+  (let* ((k0 (list (cons "id" (json/quote-str id))
+                   (cons "name" (json/quote-str name))
+                   (cons "status" (json/quote-str status))
+                   (cons "rev" (str rev))
+                   (cons "v" (str v))))
+         (k1 (if (fx> (len src-id) 0) (kv-put k0 "src" (json/quote-str src-id)) k0))
+         (k2 (if (fx> (len err-json) 0) (kv-put k1 "error" err-json) k1))
+         (k3 (if (fx> (len parts-json) 0) (kv-put k2 "parts" parts-json) k2))
+         (k4 (if (fx> (len warns-json) 0) (kv-put k3 "warnings" warns-json) k3))
+         (k5 (if (fx> (len verdict) 0) (kv-put k4 "verdict" (json/quote-str verdict)) k4))
+         (k6 (if (fx>= ms 0) (kv-put k5 "ms" (str ms)) k5))
+         (k7 (if (fx> (len hints-json) 0) (kv-put k6 "hints" hints-json) k6))
+         (k8 (if (fx> (len render-json) 0) (kv-put k7 "render" render-json) k7)))
+    (kv-list-json k8)))
+
+(def make-err-json ((msg str) (source str)) -> str
+  (cat "{\"message\":" (json/quote-str msg) ",\"source\":" (json/quote-str source) "}"))
+
+(def notify-sse-waiters ((ws (list (pid SseMsg))) (v i64) (js str)) -> bool (!actors)
+  (if (null ws)
+    t
+    (progn
+      (send (car ws) (SseState v js))
+      (notify-sse-waiters (cdr ws) v js))))
+
+(def notify-sse-close ((ws (list (pid SseMsg)))) -> bool (!actors)
+  (if (null ws)
+    t
+    (progn
+      (send (car ws) (SseClose))
+      (notify-sse-close (cdr ws)))))
+
+(def remove-sse-pid ((xs (list (pid SseMsg))) (p (pid SseMsg))) -> (list (pid SseMsg))
+  (cond
+    ((null xs) nil)
+    ((equal (car xs) p) (remove-sse-pid (cdr xs) p))
+    (t (cons (car xs) (remove-sse-pid (cdr xs) p)))))
+
+(def make-render-json ((status str) (n i64) (rev i64) (what str) (ms i64) (err str)) -> str
+  (let* ((k0 (list (cons "status" (json/quote-str status))))
+         (k1 (if (fx> n 0) (kv-put k0 "n" (str n)) k0))
+         (k2 (if (fx>= rev 0) (kv-put k1 "rev" (str rev)) k1))
+         (k3 (if (fx> (len what) 0) (kv-put k2 "what" (json/quote-str what)) k2))
+         (k4 (if (fx>= ms 0) (kv-put k3 "ms" (str ms)) k3))
+         (k5 (if (fx> (len err) 0) (kv-put k4 "error" (json/quote-str err)) k4)))
+    (kv-list-json k5)))
+
+(def parse-render-req ((body str)) -> RenderAsk
+  (let ((pr (json/parse body)))
+    (if (not (car pr))
+      (RenderAskErr "invalid json")
+      (let ((ask (cdr pr)))
+        (if (not (mapp ask))
+          (RenderAskErr "expected an object")
+          (let ((a-opt (if (has ask "aspect") (json-num-finite (get ask "aspect")) 1.5)))
+            (if-some (a-raw a-opt)
+              (let* ((aspect (f64-clamp a-raw 0.4 2.5))
+                     (fine (and (has ask "fine") (eq (get ask "fine") 'json-true)))
+                     (has-view (and (has ask "view") (not (eq (get ask "view") 'json-null))))
+                     (long (if fine 1100 560))
+                     (w (if (f64-ge aspect 1.0) long (f64-round-i64 (f64* (f64 long) aspect))))
+                     (h (if (f64-ge aspect 1.0) (f64-round-i64 (f64/ (f64 long) aspect)) long))
+                     (what (cat (if has-view "this view" "the script's camera") ", " (str w) " x " (str h))))
+                (if (not has-view)
+                  (RenderAskOk w h fine what "")
+                  (let ((vw (get ask "view")))
+                    (if (not (mapp vw))
+                      (RenderAskErr "at and look are three numbers")
+                      (if-some (at-l (if (has vw "at") (extract-vec3-extra (get vw "at")) nil))
+                        (if-some (lk-l (if (has vw "look") (extract-vec3-extra (get vw "look")) nil))
+                          (if-some (fov-raw (if (has vw "fov") (json-num-finite (get vw "fov")) nil))
+                            (let* ((fov (f64-clamp fov-raw 1.0 170.0))
+                                   (extra (cat "\ncamera(("
+                                               (fmt-f9 (nth 0 at-l)) ", " (fmt-f9 (nth 1 at-l)) ", " (fmt-f9 (nth 2 at-l))
+                                               "), ("
+                                               (fmt-f9 (nth 0 lk-l)) ", " (fmt-f9 (nth 1 lk-l)) ", " (fmt-f9 (nth 2 lk-l))
+                                               "), fov=" (fmt-f9 fov) ", aperture=0, ortho=false)\n")))
+                              (RenderAskOk w h fine what extra))
+                            (RenderAskErr "expected a number"))
+                          (RenderAskErr "at and look are three numbers"))
+                        (RenderAskErr "at and look are three numbers"))))))
+              (RenderAskErr "expected a number"))))))))
+
+(def run-build-worker ((mgr (pid MgrMsg)) (job-id i64) (src str) (cwd str) (tmp-dir str) (out-n i64))
+                      -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let* ((t0 (net/acr-monotonic-ns))
+         (full (cat tmp-dir "/" (str out-n) ".glb"))
+         (arg (bob-rel-path full cwd))
+         (ev (run-bob-sync-box (list "eval" "--json" "--scene" "--out" arg "-") cwd src tmp-dir (cat "b" (str out-n)))))
+    (match ev
+      ((RunDone st rc out err)
+       (if (eq st 'cancelled)
+         (progn (remove-file-quiet full) nil)
+         (let* ((jp (json/parse out))
+                (rep (if (car jp) (cdr jp) (map))))
+           (if (not (rep-ok-p rc rep))
+             (let* ((msg (extract-bob-error rc out err rep))
+                    (ex (error-excerpt src msg)))
+               (remove-file-quiet full)
+               (send mgr (BuildErr job-id msg ex))
+               nil)
+             (if-some (model (safe-read-text full))
+               (let* ((_rm (remove-file-quiet full))
+                      (pr (extract-parts-json rep))
+                      (parts-json (car pr))
+                      (all-wt (cdr pr))
+                      (warns (extract-warnings-list rep))
+                      (warns-json (json-str-list warns))
+                      (rv (rep-verdict rep))
+                      (verdict (if (fx> (len rv) 0)
+                                 rv
+                                 (let ((ck (run-bob-sync-box (list "check" "--json" "-") cwd src tmp-dir (cat "c" (str out-n)))))
+                                   (match ck
+                                     ((RunDone cst _crc cout _cerr)
+                                      (if (eq cst 'cancelled)
+                                        ""
+                                        (let* ((cjp (json/parse cout))
+                                               (crep (if (car cjp) (cdr cjp) (map)))
+                                               (cv (rep-verdict crep)))
+                                          (if (fx> (len cv) 0)
+                                            cv
+                                            (compute-verdict-fallback parts-json all-wt warns)))))))))
+                      (ms (fx/ (fx- (net/acr-monotonic-ns) t0) 1000000))
+                      (hjson (extract-hints-json src)))
+                 (if (fx= (len verdict) 0)
+                   nil
+                   (progn (send mgr (BuildOk job-id src model parts-json warns-json verdict ms hjson)) t)))
+               (progn
+                 (remove-file-quiet full)
+                 (send mgr (BuildErr job-id "failed to read GLB output" ""))
+                 nil)))))))))
+
+(def run-render-worker ((mgr (pid MgrMsg)) (shot-id i64) (src str) (extra str) (cwd str) (tmp-dir str)
+                        (out-n i64) (w i64) (h i64) (fine bool) (fast bool) (rev i64) (what str))
+                       -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let* ((t0 (net/acr-monotonic-ns))
+         (full (cat tmp-dir "/" (str out-n) ".png"))
+         (arg (bob-rel-path full cwd))
+         (argv0 (list "eval" "--json" "--preview" "--frames" "1" "--size" (cat (str w) "x" (str h))))
+         (argv1 (if fine (append argv0 (list "--spp" "64")) argv0))
+         (argv2 (if fast (append argv1 (list "--fast")) argv1))
+         (argv (append argv2 (list "--render" arg "-")))
+         (ev (run-bob-sync-box argv cwd (cat src extra) tmp-dir (cat "r" (str out-n)))))
+    (match ev
+      ((RunDone st rc out err)
+       (if (eq st 'cancelled)
+         (progn (remove-file-quiet full) nil)
+         (let* ((jp (json/parse out))
+                (rep (if (car jp) (cdr jp) (map))))
+           (if (not (rep-ok-p rc rep))
+             (progn
+               (remove-file-quiet full)
+               (send mgr (RenderErr shot-id (extract-bob-error rc out err rep)))
+               nil)
+             (if-some (pic (safe-read-text full))
+               (let ((_rm (remove-file-quiet full))
+                     (ms (fx/ (fx- (net/acr-monotonic-ns) t0) 1000000)))
+                 (send mgr (RenderOk shot-id pic rev what ms))
+                 t)
+               (progn
+                 (remove-file-quiet full)
+                 (send mgr (RenderErr shot-id "failed to read PNG output"))
+                 nil)))))))))
+
+(def state-mgr-loop ((id str) (name str) (cwd str) (tmp-dir str) (fast bool)
+                     (status str) (rev i64) (v i64) (src-id str) (err-json str)
+                     (parts-json str) (warns-json str) (verdict str) (ms i64) (hints-json str)
+                     (r-status str) (r-n i64) (r-rev i64) (r-what str) (r-ms i64) (r-err str)
+                     (model str) (picture str) (good-src str) (closing bool)
+                     (job-id i64) (job-pid (? (pid RunMsg))) (shot-id i64) (shot-pid (? (pid RunMsg)))
+                     (out-n i64) (sse (list (pid SseMsg)))) -> sym (!io !fs !fs-ro !exec !actors !try)
+  (let* ((r-json (if (fx> (len r-status) 0) (make-render-json r-status r-n r-rev r-what r-ms r-err) ""))
+         (cur-js (build-state-json id name status rev v src-id err-json parts-json warns-json verdict ms hints-json r-json))
+         ((me (pid MgrMsg)) (self)))
+    (recv-match
+      ((GetState reply)
+       (send reply (StateAns cur-js))
+       (state-mgr-loop id name cwd tmp-dir fast status rev v src-id err-json parts-json warns-json verdict ms hints-json
+         r-status r-n r-rev r-what r-ms r-err model picture good-src closing job-id job-pid shot-id shot-pid out-n sse))
+      ((GetModel reply)
+       (send reply (BytesAns model))
+       (state-mgr-loop id name cwd tmp-dir fast status rev v src-id err-json parts-json warns-json verdict ms hints-json
+         r-status r-n r-rev r-what r-ms r-err model picture good-src closing job-id job-pid shot-id shot-pid out-n sse))
+      ((GetPicture reply)
+       (send reply (BytesAns picture))
+       (state-mgr-loop id name cwd tmp-dir fast status rev v src-id err-json parts-json warns-json verdict ms hints-json
+         r-status r-n r-rev r-what r-ms r-err model picture good-src closing job-id job-pid shot-id shot-pid out-n sse))
+      ((GetStatus reply)
+       (send reply (StatusAns status))
+       (state-mgr-loop id name cwd tmp-dir fast status rev v src-id err-json parts-json warns-json verdict ms hints-json
+         r-status r-n r-rev r-what r-ms r-err model picture good-src closing job-id job-pid shot-id shot-pid out-n sse))
+      ((SseSub wp)
+       (if closing
+         (progn
+           (send wp (SseClose))
+           (state-mgr-loop id name cwd tmp-dir fast status rev v src-id err-json parts-json warns-json verdict ms hints-json
+             r-status r-n r-rev r-what r-ms r-err model picture good-src closing job-id job-pid shot-id shot-pid out-n sse))
+         (progn
+           (send wp (SseState v cur-js))
+           (state-mgr-loop id name cwd tmp-dir fast status rev v src-id err-json parts-json warns-json verdict ms hints-json
+             r-status r-n r-rev r-what r-ms r-err model picture good-src closing job-id job-pid shot-id shot-pid out-n (cons wp sse)))))
+      ((SseUnsub wp)
+       (state-mgr-loop id name cwd tmp-dir fast status rev v src-id err-json parts-json warns-json verdict ms hints-json
+         r-status r-n r-rev r-what r-ms r-err model picture good-src closing job-id job-pid shot-id shot-pid out-n (remove-sse-pid sse wp)))
+      ((StartBuild src)
+       (if closing
+         'closed
+         (progn
+           (if-some (oldp job-pid) (send oldp (RunCancel)) nil)
+           (let* ((jid (fx+ job-id 1))
+                  (on (fx+ out-n 1))
+                  (sid (script-id src))
+                  (nv (fx+ v 1))
+                  (njs (build-state-json id name "building" rev nv sid err-json parts-json warns-json verdict ms hints-json r-json))
+                  (wp (spawn (lambda () (run-build-worker me jid src cwd tmp-dir on)) nil)))
+             (notify-sse-waiters sse nv njs)
+             (state-mgr-loop id name cwd tmp-dir fast "building" rev nv sid err-json parts-json warns-json verdict ms hints-json
+               r-status r-n r-rev r-what r-ms r-err model picture good-src closing jid wp shot-id shot-pid on sse)))))
+      ((SetError msg src-ex)
+       (let* ((ej (make-err-json msg src-ex))
+              (nv (fx+ v 1))
+              (njs (build-state-json id name "error" rev nv src-id ej parts-json warns-json verdict ms hints-json r-json)))
+         (notify-sse-waiters sse nv njs)
+         (state-mgr-loop id name cwd tmp-dir fast "error" rev nv src-id ej parts-json warns-json verdict ms hints-json
+           r-status r-n r-rev r-what r-ms r-err model picture good-src closing job-id job-pid shot-id shot-pid out-n sse)))
+      ((BuildOk jid bsrc bmodel bparts bwarns bverdict bms bhints)
+       (if (or closing (not (fx= jid job-id)))
+         (state-mgr-loop id name cwd tmp-dir fast status rev v src-id err-json parts-json warns-json verdict ms hints-json
+           r-status r-n r-rev r-what r-ms r-err model picture good-src closing job-id job-pid shot-id shot-pid out-n sse)
+         (let* ((nrev (fx+ rev 1))
+                (nv (fx+ v 1))
+                (njs (build-state-json id name "ok" nrev nv src-id "null" bparts bwarns bverdict bms bhints r-json)))
+           (notify-sse-waiters sse nv njs)
+           (state-mgr-loop id name cwd tmp-dir fast "ok" nrev nv src-id "null" bparts bwarns bverdict bms bhints
+             r-status r-n r-rev r-what r-ms r-err bmodel picture bsrc closing job-id nil shot-id shot-pid out-n sse))))
+      ((BuildErr jid msg ex)
+       (if (or closing (not (fx= jid job-id)))
+         (state-mgr-loop id name cwd tmp-dir fast status rev v src-id err-json parts-json warns-json verdict ms hints-json
+           r-status r-n r-rev r-what r-ms r-err model picture good-src closing job-id job-pid shot-id shot-pid out-n sse)
+         (let* ((ej (make-err-json msg ex))
+                (nv (fx+ v 1))
+                (njs (build-state-json id name "error" rev nv src-id ej parts-json warns-json verdict ms hints-json r-json)))
+           (notify-sse-waiters sse nv njs)
+           (state-mgr-loop id name cwd tmp-dir fast "error" rev nv src-id ej parts-json warns-json verdict ms hints-json
+             r-status r-n r-rev r-what r-ms r-err model picture good-src closing job-id nil shot-id shot-pid out-n sse))))
+      ((ReqRender reply w h fine what extra)
+       (cond
+         ((fx= (len good-src) 0)
+          (send reply (RenderAnsErr "there is no model yet"))
+          (state-mgr-loop id name cwd tmp-dir fast status rev v src-id err-json parts-json warns-json verdict ms hints-json
+            r-status r-n r-rev r-what r-ms r-err model picture good-src closing job-id job-pid shot-id shot-pid out-n sse))
+         ((or closing (not (null shot-pid)))
+          (send reply (RenderAnsOk))
+          (state-mgr-loop id name cwd tmp-dir fast status rev v src-id err-json parts-json warns-json verdict ms hints-json
+            r-status r-n r-rev r-what r-ms r-err model picture good-src closing job-id job-pid shot-id shot-pid out-n sse))
+         (t
+          (let* ((sid (fx+ shot-id 1))
+                 (on (fx+ out-n 1))
+                 (nv (fx+ v 1))
+                 (nrj (make-render-json "busy" r-n r-rev r-what r-ms r-err))
+                 (njs (build-state-json id name status rev nv src-id err-json parts-json warns-json verdict ms hints-json nrj))
+                 (wp (spawn (lambda () (run-render-worker me sid good-src extra cwd tmp-dir on w h fine fast rev what)) nil)))
+            (send reply (RenderAnsOk))
+            (notify-sse-waiters sse nv njs)
+            (state-mgr-loop id name cwd tmp-dir fast status rev nv src-id err-json parts-json warns-json verdict ms hints-json
+              "busy" r-n r-rev r-what r-ms r-err model picture good-src closing job-id job-pid sid wp on sse)))))
+      ((RenderOk sid pic rrev rwhat rms)
+       (if (or closing (not (fx= sid shot-id)))
+         (state-mgr-loop id name cwd tmp-dir fast status rev v src-id err-json parts-json warns-json verdict ms hints-json
+           r-status r-n r-rev r-what r-ms r-err model picture good-src closing job-id job-pid shot-id shot-pid out-n sse)
+         (let* ((nn (fx+ r-n 1))
+                (nv (fx+ v 1))
+                (nrj (make-render-json "ok" nn rrev rwhat rms ""))
+                (njs (build-state-json id name status rev nv src-id err-json parts-json warns-json verdict ms hints-json nrj)))
+           (notify-sse-waiters sse nv njs)
+           (state-mgr-loop id name cwd tmp-dir fast status rev nv src-id err-json parts-json warns-json verdict ms hints-json
+             "ok" nn rrev rwhat rms "" model pic good-src closing job-id job-pid sid nil out-n sse))))
+      ((RenderErr sid msg)
+       (if (or closing (not (fx= sid shot-id)))
+         (state-mgr-loop id name cwd tmp-dir fast status rev v src-id err-json parts-json warns-json verdict ms hints-json
+           r-status r-n r-rev r-what r-ms r-err model picture good-src closing job-id job-pid shot-id shot-pid out-n sse)
+         (let* ((nv (fx+ v 1))
+                (nrj (make-render-json "error" r-n r-rev r-what r-ms msg))
+                (njs (build-state-json id name status rev nv src-id err-json parts-json warns-json verdict ms hints-json nrj)))
+           (notify-sse-waiters sse nv njs)
+           (state-mgr-loop id name cwd tmp-dir fast status rev nv src-id err-json parts-json warns-json verdict ms hints-json
+             "error" r-n r-rev r-what r-ms msg model picture good-src closing job-id job-pid sid nil out-n sse))))
+      ((Shutdown reply)
+       (if-some (jp job-pid) (send jp (RunCancel)) nil)
+       (if-some (sp shot-pid) (send sp (RunCancel)) nil)
+       (notify-sse-close sse)
+       (send reply (ShutdownAck))
+       'closed))))
+
+;; File watcher (stat + script content check so rapid same-second same-size edits rebuild).
+(def stat-files-list ((cwd str) (files (list str))) -> (list (? (pair i64 i64))) (!fs-ro !try)
+  (if (null files) nil (cons (safe-stat (p-join cwd (car files))) (stat-files-list cwd (cdr files)))))
+
+(def stat-opt-eq-p ((a (? (pair i64 i64))) (b (? (pair i64 i64)))) -> bool
+  (if-some (pa a)
+    (if-some (pb b) (and (fx= (car pa) (car pb)) (fx= (cdr pa) (cdr pb))) nil)
+    (null b)))
+
+(def stats-list-eq-p ((a (list (? (pair i64 i64)))) (b (list (? (pair i64 i64))))) -> bool
+  (cond
+    ((and (null a) (null b)) t)
+    ((or (null a) (null b)) nil)
+    ((not (stat-opt-eq-p (car a) (car b))) nil)
+    (t (stats-list-eq-p (cdr a) (cdr b)))))
+
+(def mgr-get-status ((mgr (pid MgrMsg))) -> str (!actors)
+  (let (((me (pid MgrReply)) (self)))
+    (send mgr (GetStatus me))
+    (recv-match ((StatusAns s) s) ((:after 2000) ""))))
+
+(def watch-loop ((mgr (pid MgrMsg)) (script str) (cwd str) (seen-main (? (pair i64 i64)))
+                 (seen-files (list (? (pair i64 i64)))) (files (list str)) (last-src (? str))
+                 (gone-ns i64) (blank-ns i64)) -> sym (!io !fs-ro !actors !try)
+  (let ((stop (recv-match ((StopWatch) t) ((:after 0) nil))))
+    (if stop
+      'stopped
+      (let* ((st-now (safe-stat script))
+             (fstats-now (stat-files-list cwd files))
+             (text-now (if (null st-now) nil (safe-read-text script)))
+             (same-stat (and (stat-opt-eq-p st-now seen-main) (stats-list-eq-p fstats-now seen-files)))
+             (same-src
+               (and (not (null last-src))
+                 (not (null text-now))
+                 (equal (if-some (a last-src) a "") (if-some (b text-now) b "")))))
+        (cond
+          ((null st-now)
+           (let* ((now-ns (net/acr-monotonic-ns))
+                  (g0 (if (fx= gone-ns 0) now-ns gone-ns)))
+             (if (and (fx> (fx- now-ns g0) 700000000) (not (stat-opt-eq-p seen-main st-now)))
+               (progn
+                 (send mgr (SetError (cat "The file " script " is not there.") ""))
+                 (recv-match ((StopWatch) 'stopped)
+                   ((:after 50) (watch-loop mgr script cwd nil fstats-now files nil g0 0))))
+               (recv-match ((StopWatch) 'stopped)
+                 ((:after 50) (watch-loop mgr script cwd seen-main seen-files files last-src g0 0))))))
+          ((and same-stat same-src)
+           (recv-match ((StopWatch) 'stopped)
+             ((:after 50) (watch-loop mgr script cwd seen-main seen-files files last-src 0 0))))
+          (t
+           (recv-match
+             ((StopWatch) 'stopped)
+             ((:after 15)
+              (let ((st2 (safe-stat script)))
+                (if (not (stat-opt-eq-p st2 st-now))
+                  (watch-loop mgr script cwd seen-main seen-files files last-src 0 0)
+                  (if-some (txt (safe-read-text script))
+                    (if (and (blank-str-p txt) (not (null last-src)))
+                      (let* ((now-ns (net/acr-monotonic-ns))
+                             (b0 (if (fx= blank-ns 0) now-ns blank-ns)))
+                        (if (fx< (fx- now-ns b0) 1000000000)
+                          (recv-match ((StopWatch) 'stopped)
+                            ((:after 50) (watch-loop mgr script cwd seen-main seen-files files last-src 0 b0)))
+                          (let* ((nf (named-files txt))
+                                 (nfs (stat-files-list cwd nf)))
+                            (send mgr (StartBuild txt))
+                            (recv-match ((StopWatch) 'stopped)
+                              ((:after 50) (watch-loop mgr script cwd st2 nfs nf txt 0 0))))))
+                      (let* ((nf (named-files txt))
+                             (nfs (stat-files-list cwd nf))
+                             (same-all (and same-src
+                                            (list-str-eq-p nf files)
+                                            (not (null seen-main))
+                                            (stats-list-eq-p seen-files fstats-now))))
+                        (if (or (not same-all) (equal (mgr-get-status mgr) "error"))
+                          (send mgr (StartBuild txt))
+                          nil)
+                        (recv-match ((StopWatch) 'stopped)
+                          ((:after 50) (watch-loop mgr script cwd st2 nfs nf txt 0 0)))))
+                    (recv-match ((StopWatch) 'stopped)
+                      ((:after 50) (watch-loop mgr script cwd seen-main seen-files files last-src 0 0))))))))))))))
+
+;; ============================================================================
+;; 6. HTTP/1.1 + SSE server (CSP-locked, DNS-rebinding & CSRF guarded)
+;; ============================================================================
+
+(def allowed-host-p ((host-hdr str) (port i64) (ip str)) -> bool
+  (let* ((h (str-lower host-hdr))
+         (pstr (str port))
+         (p80 (fx= port 80)))
+    (or (equal h (cat "127.0.0.1:" pstr))
+        (equal h (cat "localhost:" pstr))
+        (and (fx> (len ip) 0) (equal h (cat ip ":" pstr)))
+        (and p80 (or (equal h "127.0.0.1")
+                     (equal h "localhost")
+                     (and (fx> (len ip) 0) (equal h ip)))))))
+
+(def hdr-get ((hdrs (map str (or str (list str)))) (k str)) -> (? str)
+  (if (has hdrs k)
+    (let ((v (get hdrs k)))
+      (cond
+        ((stringp v) v)
+        ((null v) "")
+        (t (car v))))
+    nil))
+
+(def query-param-first ((q str) (key str)) -> str
+  (match (obs/parse-unique-query-param q key)
+    ((obs/QpFound v) v)
+    (_ "")))
+
+(def sec-headers ((ct str) (csp str)) -> (map str str)
+  (map "content-type" ct
+       "cache-control" "no-store"
+       "x-content-type-options" "nosniff"
+       "referrer-policy" "no-referrer"
+       "cross-origin-resource-policy" "same-origin"
+       "content-security-policy" csp))
+
+(def http-reply ((code i64) (ct str) (csp str) (body str)) -> http/HttpResp
+  (http/acr-http-response code (sec-headers ct csp) body))
+
+(def check-allowed ((req http/HttpReq) (port i64) (ip str) (key str) (csp str)) -> (? http/HttpResp)
+  (let* ((hdrs (get req ':headers))
+         (method (get req ':method))
+         (path (get req ':path))
+         (query (get req ':query))
+         (host (if-some (h (hdr-get hdrs "host")) h ""))
+         (origin-o (hdr-get hdrs "origin"))
+         (site-o (hdr-get hdrs "sec-fetch-site"))
+         (opening (and (equal path "/") (not (equal method "POST")))))
+    (cond
+      ((not (allowed-host-p host port ip))
+       (http-reply 421 "text/plain; charset=utf-8" csp "Open the exact link that bob-live printed.\n"))
+      ((or
+         (if-some (o origin-o)
+           (not (equal (str-lower o) (cat "http://" (str-lower host))))
+           nil)
+         (if-some (s site-o)
+           (and (not opening) (not (or (equal s "same-origin") (equal s "none"))))
+           nil)
+         (and (equal method "POST") (null origin-o)))
+       (http-reply 403 "text/plain; charset=utf-8" csp "Requests from other sites are refused.\n"))
+      ((and (fx> (len key) 0) (not (obs/const-time-eq-p (query-param-first query "k") key)))
+       (http-reply 403 "text/plain; charset=utf-8" csp "This link needs its key: open the full link that bob-live printed.\n"))
+      (t nil))))
+
+(def sse-recv () -> (pair i64 str) (!io !actors)
+  (recv-match
+    ((SseClose) (cons -2 ""))
+    ((SseState nv js) (cons nv js))
+    ((:after 15000) (cons -1 ""))))
+
+(def sse-loop ((st http/HttpStreamHandle) (sent i64)) -> bool (!io !actors)
+  (let* ((ev (sse-recv))
+         (nv (car ev)))
+    (cond
+      ((fx= nv -2) t)
+      ((fx= nv -1)
+       (if (http/acr-http-stream-chunk st ": still here\n\n")
+         (sse-loop st sent)
+         nil))
+      ((fx= nv sent) (sse-loop st sent))
+      ((http/acr-http-stream-chunk st (cat "data: " (cdr ev) "\n\n"))
+       (sse-loop st nv))
+      (t nil))))
+
+(def handle-events ((req http/HttpReq) (mgr (pid MgrMsg)) (csp str)) -> http/HttpHandlerOut (!io !actors)
+  (let ((st (http/acr-http-stream-start req 200 (sec-headers "text/event-stream" csp))))
+    (if (not (get st ':ok))
+      (http/acr-http-stream-end st)
+      (let (((me (pid SseMsg)) (self)))
+        (http/acr-http-stream-chunk st "retry: 1000\n\n")
+        (send mgr (SseSub me))
+        (sse-loop st -1)
+        (send mgr (SseUnsub me))
+        (http/acr-http-stream-end st)))))
+
+(def mgr-get-bytes ((mgr (pid MgrMsg)) (is-model bool)) -> str (!actors)
+  (let (((me (pid MgrReply)) (self)))
+    (send mgr (if is-model (GetModel me) (GetPicture me)))
+    (recv-match ((BytesAns b) b) ((:after 5000) ""))))
+
+(def handle-http-req ((req http/HttpReq) (mgr (pid MgrMsg)) (page str) (csp str)
+                      (port i64) (ip str) (key str)) -> http/HttpHandlerOut (!io !actors)
+  (if-some (denied (check-allowed req port ip key csp))
+    denied
+    (let ((method (get req ':method))
+          (path (get req ':path)))
+      (cond
+        ((or (equal method "GET") (equal method "HEAD"))
+         (cond
+           ((equal path "/")
+            (http-reply 200 "text/html; charset=utf-8" csp page))
+           ((equal path "/state")
+            (let (((me (pid MgrReply)) (self)))
+              (send mgr (GetState me))
+              (let ((js (recv-match ((StateAns s) s) ((:after 5000) "{}"))))
+                (http-reply 200 "application/json" csp js))))
+           ((equal path "/model.glb")
+            (let ((m (mgr-get-bytes mgr t)))
+              (if (fx> (len m) 0)
+                (http-reply 200 "model/gltf-binary" csp m)
+                (http-reply 404 "text/plain; charset=utf-8" csp "Not found.\n"))))
+           ((equal path "/render.png")
+            (let ((p (mgr-get-bytes mgr nil)))
+              (if (fx> (len p) 0)
+                (http-reply 200 "image/png" csp p)
+                (http-reply 404 "text/plain; charset=utf-8" csp "Not found.\n"))))
+           ((and (equal path "/events") (equal method "GET"))
+            (handle-events req mgr csp))
+           (t
+            (http-reply 404 "text/plain; charset=utf-8" csp "Not found.\n"))))
+        ((equal method "POST")
+         (let* ((body (get req ':body))
+                (n (len body)))
+           (if (or (not (equal path "/render")) (fx<= n 0) (fx> n 4096))
+             (http-reply 400 "text/plain; charset=utf-8" csp "not a render request\n")
+             (match (parse-render-req body)
+               ((RenderAskErr msg)
+                (http-reply 400 "text/plain; charset=utf-8" csp (cat msg "\n")))
+               ((RenderAskOk w h fine what extra)
+                (let (((me (pid MgrReply)) (self)))
+                  (send mgr (ReqRender me w h fine what extra))
+                  (let ((ans (recv-match
+                               ((RenderAnsOk) "")
+                               ((RenderAnsErr msg) msg)
+                               ((:after 5000) "timeout"))))
+                    (if (fx= (len ans) 0)
+                      (http-reply 202 "text/plain; charset=utf-8" csp "Rendering.\n")
+                      (http-reply 400 "text/plain; charset=utf-8" csp (cat ans "\n"))))))))))
+        (t
+         (http-reply 404 "text/plain; charset=utf-8" csp "Not found.\n"))))))
+
+(def already-open-p ((port i64) (preview-id str)) -> bool (!io)
+  (if-some (resp (http/acr-http-request "127.0.0.1" port "GET" "/state" (map) "" 1000))
+    (if (fx= (get resp ':status) 200)
+      (let ((pr (json/parse (get resp ':body))))
+        (and (car pr) (mapp (cdr pr)) (has (cdr pr) "id") (equal (get (cdr pr) "id") preview-id)))
+      nil)
+    nil))
+
+(def port-cell-loop ((p i64)) -> sym !actors
+  (recv-match
+    ((PortSet np) (port-cell-loop np))
+    ((PortGet reply) (progn (send reply (PortVal p)) (port-cell-loop p)))))
+
+(def get-port-cell ((pc (pid PortMsg))) -> i64 !actors
+  (let (((me (pid PortAns)) (self)))
+    (send pc (PortGet me))
+    (recv-match ((PortVal p) p) ((:after 2000) 0))))
+
+(def start-server-on ((bind-port i64) (mgr (pid MgrMsg)) (page str) (csp str) (ip str) (key str))
+                     -> (? http/HttpServerHandle) (!io !actors)
+  (let* ((known (if (fx< bind-port 0) (fx- 0 bind-port) bind-port))
+         (pc (spawn (lambda () (port-cell-loop known)) nil))
+         (srv (http/acr-http-start bind-port
+                (lambda (req)
+                  (let ((p (if (fx> known 0) known (get-port-cell pc))))
+                    (handle-http-req req mgr page csp p ip key)))
+                (map ':accept-poll-ms 100 ':max-body-bytes 8192))))
+    (if-some (s srv)
+      (progn (send pc (PortSet (http/acr-http-port s))) s)
+      nil)))
+
+(def start-server-scan ((p i64) (hi i64) (mgr (pid MgrMsg)) (page str) (csp str) (ip str) (key str))
+                       -> (? http/HttpServerHandle) (!io !actors)
+  (if (fx> p hi)
+    nil
+    (if-some (s (start-server-on (fx- 0 p) mgr page csp ip key))
+      s
+      (start-server-scan (fx+ p 1) hi mgr page csp ip key))))
+
+(def try-open-chromium-loop ((cands (list str)) (link str)) -> bool (!fs-ro !exec)
+  (if (null cands)
+    nil
+    (if-some (bin (sh/which (car cands)))
+      (progn
+        (sys-exec (list "/bin/sh" "-c" "\"$1\" --app=\"$2\" --window-size=1280,860 >/dev/null 2>&1 &" "_" bin link) "")
+        t)
+      (try-open-chromium-loop (cdr cands) link))))
+
+(def open-browser-app ((link str) (tab bool)) -> bool (!fs-ro !exec)
+  (let* ((disp (sh/getenv "DISPLAY"))
+         (wdisp (sh/getenv "WAYLAND_DISPLAY"))
+         (has-gui (or (if-some (d disp) (fx> (len d) 0) nil)
+                      (if-some (d wdisp) (fx> (len d) 0) nil)))
+         (wsl (not (null (sh/getenv "WSL_DISTRO_NAME")))))
+    (cond
+      ((and (not has-gui) (not wsl)) nil)
+      ((and (not tab) (try-open-chromium-loop (list "google-chrome" "google-chrome-stable" "chromium" "chromium-browser" "microsoft-edge" "microsoft-edge-stable" "brave-browser") link)) t)
+      ((and (not has-gui) wsl (not (null (sh/which "wslview"))))
+       (progn (sys-exec (list "/bin/sh" "-c" "wslview \"$1\" >/dev/null 2>&1 &" "_" link) "") t))
+      ((not (null (sh/which "xdg-open")))
+       (progn (sys-exec (list "/bin/sh" "-c" "xdg-open \"$1\" >/dev/null 2>&1 &" "_" link) "") t))
+      (t nil))))
+
+(def watch-stdin-loop ((target (pid StopMsg))) -> bool (!io !fs-rw !actors)
+  (let ((chunk (sys-fd-read-bytes 0 1024)))
+    (if (fx<= (len chunk) 0)
+      (progn (send target (ShutdownReq)) t)
+      (watch-stdin-loop target))))
+
+(def wait-sig-stop ((target (pid StopMsg))) -> bool (!io !actors)
+  (if-some (_sig (net/acr-signal-wait -1))
+    (progn (send target (ShutdownReq)) t)
+    (wait-sig-stop target)))
+
+(def wait-sig-page ((target (pid PageMsg))) -> bool (!io !actors)
+  (if-some (_sig (net/acr-signal-wait -1))
+    (progn (send target (PageShutdown)) t)
+    (wait-sig-page target)))
+
+;; ============================================================================
+;; 7. Standalone --page exporter with SIGINT/SIGTERM cancellation
+;; ============================================================================
+
+(def write-page-final ((out-path str) (html str) (json-out bool)) -> i64 (!io !fs !fs-rw !fs-ro !try)
+  (if (not (safe-write-bytes out-path html))
+    (progn (eprint (cat "no page was written: could not write " out-path)) 1)
+    (let* ((sz (len html))
+           (abs-out (path-abs out-path (sys-getcwd))))
+      (if json-out
+        (print-out (cat "{\"page\":" (json/quote-str abs-out) ",\"bytes\":" (str sz) "}"))
+        (print-out (cat out-path ", " (fmt-f1 (f64/ (f64 sz) 1.0e6)) " MB")))
+      0)))
+
+(def run-page-await ((me (pid PageMsg)) (relay (pid RelayMsg)) (script str) (cwd str)
+                     (tmp-dir str) (page str) (out-path str) (want-pic bool) (fast bool) (json-out bool)
+                     (src str) (model str) (parts-json str) (hjson str) (pic-wh i64))
+                    -> i64 (!io !fs !fs-rw !fs-ro !exec !actors !try)
+  (recv-match
+    ((PageShutdown)
+     (send relay (RelayCancel))
+     (recv-match
+       ((PageBuildRes _rr) nil)
+       ((PageRenderRes _rr) nil)
+       ((:after 5500) nil))
+     (eprint "stopped: no page was written")
+     1)
+    ((PageErr msg)
+     (eprint (cat "no page was written: " msg))
+     1)
+    ((PageBuildRes rr)
+     (match rr
+       ((RunDone st rc out err)
+        (let ((glb-full (cat tmp-dir "/1.glb"))
+              (src-txt (if-some (s (safe-read-text script)) s src)))
+          (if (not (eq st 'ok))
+            (progn
+              (remove-file-quiet glb-full)
+              (if (eq st 'cancelled)
+                (eprint "stopped: no page was written")
+                (eprint (cat "no page was written: " err)))
+              1)
+            (let* ((jp (json/parse out))
+                   (rep (if (car jp) (cdr jp) (map))))
+              (if (not (rep-ok-p rc rep))
+                (let* ((msg (extract-bob-error rc out err rep))
+                       (ex (error-excerpt src-txt msg))
+                       (full-msg (if (fx> (len ex) 0) (cat msg "\n" ex) msg)))
+                  (remove-file-quiet glb-full)
+                  (eprint (cat "no page was written: " full-msg))
+                  1)
+                (if-some (mod (safe-read-text glb-full))
+                  (let* ((_rm (remove-file-quiet glb-full))
+                         (pj (car (extract-parts-json rep)))
+                         (hj (extract-hints-json src-txt))
+                         (name (path-strip-ext (path-basename script))))
+                    (if (not want-pic)
+                      (write-page-final out-path (build-standalone-html page name pj hj "" mod "") json-out)
+                      (let* ((aspect (f64-clamp (camera-aspect mod) 0.4 2.5))
+                             (w (if (f64-ge aspect 1.0) 1100 (f64-round-i64 (f64* 1100.0 aspect))))
+                             (h (if (f64-ge aspect 1.0) (f64-round-i64 (f64/ 1100.0 aspect)) 1100))
+                             (png-full (cat tmp-dir "/2.png"))
+                             (png-arg (bob-rel-path png-full cwd))
+                             (a0 (list "eval" "--json" "--preview" "--frames" "1" "--size" (cat (str w) "x" (str h)) "--spp" "64"))
+                             (a1 (if fast (append a0 (list "--fast")) a0))
+                             (argv (append a1 (list "--render" png-arg "-"))))
+                        (send relay (RelayReset))
+                        (spawn (lambda ()
+                                 (send me (PageRenderRes (run-bob-cancelable argv cwd src-txt tmp-dir "p2" relay))))
+                               nil)
+                        (run-page-await me relay script cwd tmp-dir page out-path want-pic fast json-out
+                          src-txt mod pj hj (fx+ (fxshl w 16) h)))))
+                  (progn
+                    (remove-file-quiet glb-full)
+                    (eprint "no page was written: failed to read GLB output")
+                    1)))))))))
+    ((PageRenderRes rr)
+     (match rr
+       ((RunDone st rc out err)
+        (let ((png-full (cat tmp-dir "/2.png")))
+          (if (not (eq st 'ok))
+            (progn
+              (remove-file-quiet png-full)
+              (if (eq st 'cancelled)
+                (eprint "stopped: no page was written")
+                (eprint (cat "no page was written: the picture failed: " err)))
+              1)
+            (let* ((jp (json/parse out))
+                   (rep (if (car jp) (cdr jp) (map))))
+              (if (not (rep-ok-p rc rep))
+                (progn
+                  (remove-file-quiet png-full)
+                  (eprint (cat "no page was written: the picture failed: " (extract-bob-error rc out err rep)))
+                  1)
+                (if-some (pic (safe-read-text png-full))
+                  (let* ((_rm (remove-file-quiet png-full))
+                         (name (path-strip-ext (path-basename script)))
+                         (w (fxshr pic-wh 16))
+                         (h (fxand pic-wh 65535))
+                         (rjson (make-render-json "ok" 1 1 (cat (str w) " x " (str h)) 0 "")))
+                    (write-page-final out-path (build-standalone-html page name parts-json hjson rjson model pic) json-out))
+                  (progn
+                    (remove-file-quiet png-full)
+                    (eprint "no page was written: the picture failed: could not read PNG output")
+                    1)))))))))))
+
+(def run-page-export ((script str) (cwd str) (tmp-dir str) (page str) (out-path str)
+                      (want-pic bool) (fast bool) (json-out bool)) -> i64 (!io !fs !fs-rw !fs-ro !exec !actors !try)
+  (let* (((me (pid PageMsg)) (self))
+         (relay (spawn (lambda () (cancel-relay-loop nil nil)) nil)))
+    (spawn (lambda () (wait-sig-page me)) nil)
+    (if-some (src (safe-read-text script))
+      (let* ((glb-full (cat tmp-dir "/1.glb"))
+             (glb-arg (bob-rel-path glb-full cwd)))
+        (spawn (lambda ()
+                 (send me (PageBuildRes (run-bob-cancelable (list "eval" "--json" "--scene" "--out" glb-arg "-") cwd src tmp-dir "p1" relay))))
+               nil)
+        (run-page-await me relay script cwd tmp-dir page out-path want-pic fast json-out src "" "" "" 0))
+      (progn (eprint (cat "no page was written: " script ": could not read file")) 1))))
+
+;; ============================================================================
+;; 8. CLI parsing and entrypoint
+;; ============================================================================
+
+(def usage-text () -> str
+  (cat "usage: bob-live [-h] [--lan] [--fast] [--port PORT] [--cwd CWD] [--no-open]\n"
+       "                [--tab] [--json] [--page FILE.html] [--no-picture] [--stdin]\n"
+       "                script\n"
+       "\n"
+       "Live 3D preview of a Bob script in a window or browser.\n"))
+
+(def cli-err ((msg str)) -> CliCfg
+  (CliCfgVal "" nil nil nil 0 "." nil nil nil "" nil nil nil msg))
+
+(def parse-cli ((args (list str)) (script str) (lan bool) (fast bool) (has-port bool) (port i64)
+                (cwd str) (no-open bool) (tab bool) (json-out bool) (page-out str)
+                (no-picture bool) (use-stdin bool) (help bool) (err str))
+               -> CliCfg
+  (if (null args)
+    (CliCfgVal script lan fast has-port port cwd no-open tab json-out page-out no-picture use-stdin help err)
+    (let ((a (car args)) (rest (cdr args)))
+      (cond
+        ((or (equal a "-h") (equal a "--help"))
+         (CliCfgVal script lan fast has-port port cwd no-open tab json-out page-out no-picture use-stdin t ""))
+        ((equal a "--lan")
+         (parse-cli rest script t fast has-port port cwd no-open tab json-out page-out no-picture use-stdin help err))
+        ((equal a "--fast")
+         (parse-cli rest script lan t has-port port cwd no-open tab json-out page-out no-picture use-stdin help err))
+        ((equal a "--no-open")
+         (parse-cli rest script lan fast has-port port cwd t tab json-out page-out no-picture use-stdin help err))
+        ((equal a "--tab")
+         (parse-cli rest script lan fast has-port port cwd no-open t json-out page-out no-picture use-stdin help err))
+        ((equal a "--json")
+         (parse-cli rest script lan fast has-port port cwd no-open tab t page-out no-picture use-stdin help err))
+        ((equal a "--no-picture")
+         (parse-cli rest script lan fast has-port port cwd no-open tab json-out page-out t use-stdin help err))
+        ((equal a "--stdin")
+         (parse-cli rest script lan fast has-port port cwd no-open tab json-out page-out no-picture t help err))
+        ((equal a "--port")
+         (if (null rest)
+           (cli-err "argument --port: expected one argument")
+           (if-some (pv (parse-int-opt (car rest)))
+             (parse-cli (cdr rest) script lan fast t pv cwd no-open tab json-out page-out no-picture use-stdin help err)
+             (cli-err (cat "argument --port: invalid int value: '" (car rest) "'")))))
+        ((starts-with-p a "--port=")
+         (let ((ps (sub a 7 (len a))))
+           (if-some (pv (parse-int-opt ps))
+             (parse-cli rest script lan fast t pv cwd no-open tab json-out page-out no-picture use-stdin help err)
+             (cli-err (cat "argument --port: invalid int value: '" ps "'")))))
+        ((equal a "--cwd")
+         (if (null rest)
+           (cli-err "argument --cwd: expected one argument")
+           (parse-cli (cdr rest) script lan fast has-port port (car rest) no-open tab json-out page-out no-picture use-stdin help err)))
+        ((starts-with-p a "--cwd=")
+         (parse-cli rest script lan fast has-port port (sub a 6 (len a)) no-open tab json-out page-out no-picture use-stdin help err))
+        ((equal a "--page")
+         (if (null rest)
+           (cli-err "argument --page: expected one argument")
+           (parse-cli (cdr rest) script lan fast has-port port cwd no-open tab json-out (car rest) no-picture use-stdin help err)))
+        ((starts-with-p a "--page=")
+         (parse-cli rest script lan fast has-port port cwd no-open tab json-out (sub a 7 (len a)) no-picture use-stdin help err))
+        ((equal a "--")
+         (if (and (not (null rest)) (fx= (len script) 0))
+           (parse-cli (cdr rest) (car rest) lan fast has-port port cwd no-open tab json-out page-out no-picture use-stdin help err)
+           (cli-err "unrecognized arguments")))
+        ((starts-with-p a "-")
+         (cli-err (cat "unrecognized arguments: " a)))
+        ((fx= (len script) 0)
+         (parse-cli rest a lan fast has-port port cwd no-open tab json-out page-out no-picture use-stdin help err))
+        (t
+         (cli-err (cat "unrecognized arguments: " a)))))))
+
+(def shutdown-mgr ((mgr (pid MgrMsg)) (wait-ms i64)) -> bool (!actors)
+  (let (((me (pid MgrReply)) (self)))
+    (send mgr (Shutdown me))
+    (recv-match ((ShutdownAck) t) ((:after wait-ms) nil))))
+
+(def run-live-server ((script str) (cwd str) (tmp-dir str) (page str) (lan bool) (fast bool)
+                      (has-port bool) (port-arg i64) (no-open bool) (tab bool)
+                      (json-out bool) (use-stdin bool)) -> i64 (!io !fs !fs-rw !fs-ro !exec !actors !try)
+  (let* ((abs-script (path-abs script cwd))
+         (abs-cwd (path-abs cwd (sys-getcwd)))
+         (real-script (let ((rr (xa-try (lambda () -> str (sys-readlink abs-script)))))
+                        (if (eq (at rr 0) 'ok) (path-abs (str (at rr 1)) (path-dirname abs-script)) abs-script)))
+         (pid-id (script-id real-script))
+         (name (path-basename abs-script))
+         (csp (live-csp page))
+         (ip (if lan (if-some (x (lan-address)) x "") ""))
+         (key (if lan (rand-key) ""))
+         (mgr (spawn (lambda ()
+                       (state-mgr-loop pid-id name abs-cwd tmp-dir fast
+                         "building" 0 0 "" "" "" "" "" -1 "" "" 0 -1 "" -1 "" "" "" "" nil 0 nil 0 nil 0 nil))
+                     nil))
+         (srv-opt (cond
+                    (has-port
+                     (let ((bp (if (and lan (fx> port-arg 0)) (fx- 0 port-arg) port-arg)))
+                       (start-server-on bp mgr page csp ip key)))
+                    (lan
+                     (start-server-scan (default-port) 8520 mgr page csp ip key))
+                    (t
+                     (if-some (s (start-server-on (default-port) mgr page csp ip key))
+                       s
+                       (if (already-open-p (default-port) pid-id)
+                         nil
+                         (start-server-on 0 mgr page csp ip key)))))))
+    (if-some (srv srv-opt)
+      (let* ((bound-port (http/acr-http-port srv))
+             (tail (cat ":" (str bound-port) "/" (if (fx> (len key) 0) (cat "?k=" key) "")))
+             (link (cat "http://127.0.0.1" tail))
+             (lan-url (if (fx> (len ip) 0) (cat "http://" ip tail) ""))
+             ((me (pid StopMsg)) (self)))
+        (spawn (lambda () (wait-sig-stop me)) nil)
+        (if use-stdin (spawn (lambda () (watch-stdin-loop me)) nil) nil)
+        (let ((watcher (spawn (lambda () (watch-loop mgr abs-script abs-cwd nil nil nil nil 0 0)) nil)))
+          (if json-out
+            (print-out (if (fx> (len lan-url) 0)
+                         (cat "{\"url\":" (json/quote-str link) ",\"lan\":" (json/quote-str lan-url) "}")
+                         (cat "{\"url\":" (json/quote-str link) "}")))
+            (progn
+              (print-out (cat "Bob live: " name "\n  this computer: " link))
+              (cond
+                ((fx> (len lan-url) 0)
+                 (print-out (cat "  this network:  " lan-url "\n  Anyone with that link can watch until you stop. Scan it with a phone:"))
+                 (if-some (qt (qr-text lan-url)) (print-out qt) nil))
+                (lan
+                 (print-out "  No network address was found, so only this computer can open it."))
+                (t nil))
+              (print-out "  Save the script to update the view. Ctrl+C stops.")))
+          (if (not no-open) (open-browser-app link tab) nil)
+          (recv-match ((ShutdownReq) nil))
+          (send watcher (StopWatch))
+          (shutdown-mgr mgr 6000)
+          (http/acr-http-stop srv)
+          0))
+      (if (and (not lan) (or (not has-port) (fx> port-arg 0))
+               (already-open-p (if has-port port-arg (default-port)) pid-id))
+        (let* ((p (if has-port port-arg (default-port)))
+               (link (cat "http://127.0.0.1:" (str p) "/")))
+          (if json-out
+            (print-out (cat "{\"url\":" (json/quote-str link) ",\"already_open\":true}"))
+            (print-out (cat "Already open: " link)))
+          (if (not no-open) (open-browser-app link tab) nil)
+          (shutdown-mgr mgr 2000)
+          0)
+        (progn
+          (shutdown-mgr mgr 2000)
+          (eprint (cat "cannot use port " (str (if has-port port-arg (default-port))) ": address in use or invalid"))
+          1)))))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-rw !fs-ro !exec !actors !try)
+  (let* ((raw-args (sys-argv))
+         (tail (if (null raw-args) nil (cdr raw-args)))
+         (cfg (parse-cli tail "" nil nil nil 0 "." nil nil nil "" nil nil nil "")))
+    (match cfg
+      ((CliCfgVal script lan fast has-port port-arg cwd no-open tab json-out page-out no-picture use-stdin help err)
+       (cond
+         (help (progn (write-stdout (usage-text)) 0))
+         ((fx> (len err) 0) (progn (eprint (cat "bob-live: error: " err)) 2))
+         ((fx= (len script) 0) (progn (eprint "bob-live: error: the following arguments are required: script") 2))
+         ((not (sh/file-p script)) (progn (eprint (cat "bob-live: error: " script ": no such file")) 2))
+         ((and (fx> (len page-out) 0)
+               (not (or (ends-with-ci-p page-out ".html") (ends-with-ci-p page-out ".htm"))))
+          (progn (eprint "bob-live: error: --page writes a web page: give it a name ending in .html") 2))
+         ((not (sh/dir-p cwd)) (progn (eprint (cat "bob-live: error: " cwd ": no such folder")) 2))
+         (t
+          (if-some (hpath (find-html-path))
+            (if-some (page (safe-read-text hpath))
+              (progn
+                (net/acr-signal-arm)
+                (if-some (tmp-dir (make-temp-dir (pick-temp-base (path-abs cwd (sys-getcwd)))))
+                  (let ((rc (if (fx> (len page-out) 0)
+                              (run-page-export script (path-abs cwd (sys-getcwd)) tmp-dir page page-out (not no-picture) fast json-out)
+                              (run-live-server script cwd tmp-dir page lan fast has-port port-arg no-open tab json-out use-stdin))))
+                    (remove-temp-dir tmp-dir)
+                    rc)
+                  (progn (eprint "bob-live: error: could not create temporary directory") 1)))
+              (progn (eprint "bob-live needs bob-live.html beside it. Run Bob's installer again.") 1))
+            (progn (eprint "bob-live needs bob-live.html beside it. Run Bob's installer again.") 1))))))))

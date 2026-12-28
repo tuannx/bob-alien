@@ -1,0 +1,245 @@
+;;; bob_lang_lex.aln -- Lexer for the Bob-Pipe (.pipe) modeling language.
+;;; Pure --caps none --strict-types module matching Bob v1.3 lang.rt::lex.
+
+(module bob_lang_lex
+  (export TokKind TkNum TkStr TkId TkSym TkNl TkEof tokkind-p
+          Token make-token token-p token-kind token-fval token-sval token-line token-col
+          lex-pipe)
+
+  (import bob_base :as bb)
+
+  (data TokKind
+    (TkNum)
+    (TkStr)
+    (TkId)
+    (TkSym)
+    (TkNl)
+    (TkEof))
+
+  (struct Token
+    (kind TokKind)
+    (fval f64)
+    (sval str)
+    (line i64)
+    (col i64))
+
+  (def- id-start-p ((c i64)) -> bool
+    (or (and (fx>= c 97) (fx<= c 122))
+        (and (fx>= c 65) (fx<= c 90))
+        (fx= c 95)))
+
+  (def- digit-p ((c i64)) -> bool
+    (and (fx>= c 48) (fx<= c 57)))
+
+  (def- id-cont-p ((c i64)) -> bool
+    (or (id-start-p c) (digit-p c)))
+
+  (def- skip-comment ((s str) (i i64) (n i64)) -> i64
+    (if (or (fx>= i n) (fx= (byte s i) 10))
+      i
+      (skip-comment s (fx+ i 1) n)))
+
+  (def- scan-num-mant ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (let ((c (byte s i))) (or (digit-p c) (fx= c 46))))
+      (scan-num-mant s (fx+ i 1) n)
+      i))
+
+  (def- scan-digits ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (digit-p (byte s i)))
+      (scan-digits s (fx+ i 1) n)
+      i))
+
+  (def- scan-num ((s str) (i i64) (n i64)) -> i64
+    (let ((j (scan-num-mant s i n)))
+      (if (and (fx< j n) (or (fx= (byte s j) 101) (fx= (byte s j) 69)))
+        (let* ((k0 (fx+ j 1))
+               (k1 (if (and (fx< k0 n) (or (fx= (byte s k0) 45) (fx= (byte s k0) 43))) (fx+ k0 1) k0)))
+          (if (and (fx< k1 n) (digit-p (byte s k1)))
+            (scan-digits s k1 n)
+            j))
+        j)))
+
+  (def- scan-id ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (id-cont-p (byte s i)))
+      (scan-id s (fx+ i 1) n)
+      i))
+
+  (def- scan-str ((s str) (q i64) (i i64) (n i64) (line i64) (ls i64)) -> (tuple i64 i64 i64 bool)
+    (if (fx>= i n)
+      (vec i line ls nil)
+      (let ((c (byte s i)))
+        (cond
+          ((fx= c q) (vec i line ls t))
+          ((fx= c 10) (scan-str s q (fx+ i 1) n (fx+ line 1) (fx+ i 1)))
+          (t (scan-str s q (fx+ i 1) n line ls))))))
+
+  (def- two-char-op-p ((s str)) -> bool
+    (or (equal s "//")
+        (equal s "**")
+        (equal s "==")
+        (equal s "!=")
+        (equal s "<=")
+        (equal s ">=")
+        (equal s "+=")
+        (equal s "-=")
+        (equal s "*=")
+        (equal s "/=")))
+
+  (def- single-sym-p ((c i64)) -> bool
+    (or (fx= c 43) (fx= c 45) (fx= c 42) (fx= c 47) (fx= c 37)
+        (fx= c 40) (fx= c 41) (fx= c 91) (fx= c 93) (fx= c 123) (fx= c 125)
+        (fx= c 44) (fx= c 61) (fx= c 124) (fx= c 58) (fx= c 60) (fx= c 62)
+        (fx= c 46)))
+
+  (def- pos-str ((line i64) (col i64)) -> str
+    (if (fx< line 0)
+      (pos-str 0 col)
+      (cat "line " (number-to-string line) " col " (number-to-string col))))
+
+  (def- lex-err ((line i64) (col i64) (msg str)) -> (bb/Res (vec Token) str)
+    (if (fx< line 0)
+      (lex-err 0 col msg)
+      (bb/Err (cat (pos-str line col) ": " msg))))
+
+  (def- open-err ((ch i64) (oline i64) (ocol i64)) -> (bb/Res (vec Token) str)
+    (if (fx< ch 0)
+      (open-err 0 oline ocol)
+      (bb/Err (cat (pos-str oline ocol)
+                   ": unclosed '"
+                   (cond ((fx= ch 40) "(") ((fx= ch 91) "[") (t "{"))
+                   "'"))))
+
+  (def- nl-tok-p ((t0 Token)) -> bool
+    (match (token-kind t0) (TkNl t) (_ nil)))
+
+  (def- sym-is-pipe ((t0 Token)) -> bool
+    (match (token-kind t0) (TkSym (equal (token-sval t0) "|")) (_ nil)))
+
+  (def- sym-is-cont ((t0 Token)) -> bool
+    (match (token-kind t0)
+      (TkSym
+       (let ((s (token-sval t0)))
+         (or (equal s "|") (equal s "+") (equal s "-") (equal s "*") (equal s "/") (equal s "="))))
+      (_ nil)))
+
+  (def- skip-nl-run ((toks (vec Token)) (j i64) (n i64)) -> i64
+    (if (and (fx< j n) (nl-tok-p (vec-ref toks j)))
+      (skip-nl-run toks (fx+ j 1) n)
+      j))
+
+  (def- join-lines-loop ((toks (vec Token)) (k i64) (n i64) (acc (list Token))) -> (vec Token)
+    (if (fx>= k n)
+      (bb/list-to-vec (reverse acc))
+      (let ((t0 (vec-ref toks k)))
+        (if (nl-tok-p t0)
+          (let* ((j (skip-nl-run toks k n))
+                 (next-pipe (and (fx< j n) (sym-is-pipe (vec-ref toks j))))
+                 (prev-cont (or (null acc) (sym-is-cont (car acc)))))
+            (if (or next-pipe prev-cont)
+              (join-lines-loop toks j n acc)
+              (join-lines-loop toks j n (cons t0 acc))))
+          (join-lines-loop toks (fx+ k 1) n (cons t0 acc))))))
+
+  (def- lex-skip-zeros ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (fx= (byte s i) 48)) (lex-skip-zeros s (fx+ i 1) n) i))
+
+  (def- lex-count-digits ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (and (fx< i n) (digit-p (byte s i))) (lex-count-digits s (fx+ i 1) n (fx+ acc 1)) acc))
+
+  (def- lex-parse-exp ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (and (fx< i n) (digit-p (byte s i)))
+      (let ((na (if (fx< acc 1000) (fx+ (fx* acc 10) (fx- (byte s i) 48)) 1000)))
+        (lex-parse-exp s (fx+ i 1) n na))
+      acc))
+
+  (def- lex-overflow-p ((s str) (n i64)) -> bool
+    (let* ((ep (bb/str-find-from s "e" 0))
+           (ei (if (fx>= ep 0) ep (bb/str-find-from s "E" 0))))
+      (if (or (fx< ei 0) (fx>= (fx+ ei 1) n))
+        nil
+        (let* ((e0 (fx+ ei 1))
+               (c (byte s e0)))
+          (if (fx= c 45)
+            nil
+            (let* ((e1 (if (fx= c 43) (fx+ e0 1) e0))
+                   (ev (lex-parse-exp s e1 n 0))
+                   (z0 (lex-skip-zeros s 0 ei)))
+              (cond
+                ((fx< ev 309) nil)
+                ((and (fx< z0 ei) (digit-p (byte s z0)))
+                 (fx> (fx+ (fx- (lex-count-digits s z0 ei 0) 1) ev) 308))
+                ((and (fx< z0 ei) (fx= (byte s z0) 46))
+                 (let ((z1 (lex-skip-zeros s (fx+ z0 1) ei)))
+                   (and (fx< z1 ei)
+                        (fx> (fx- ev (fx- z1 z0)) 308))))
+                (t nil))))))))
+
+  (def- lex-num-val ((txt str) (v f64)) -> f64
+    (if (and (not (f64= v 0.0)) (bb/f64-finite-p v) (lex-overflow-p txt (len txt)))
+      (f64* v 1.0e308)
+      v))
+
+  (def- lex-loop ((s str) (i i64) (n i64) (line i64) (ls i64) (depth i64)
+                   (open-ch i64) (open-line i64) (open-col i64)
+                   (acc (list Token))) -> (bb/Res (vec Token) str)
+    (if (fx>= i n)
+      (if (fx> depth 0)
+        (open-err open-ch open-line open-col)
+        (let* ((col (fx+ (fx- i ls) 1))
+               (raw (bb/list-to-vec (reverse (cons (make-token (TkEof) 0.0 "" line col)
+                                                   (cons (make-token (TkNl) 0.0 "" line col) acc))))))
+          (bb/Ok (join-lines-loop raw 0 (vec-len raw) nil))))
+      (let ((c (byte s i))
+            (col (fx+ (fx- i ls) 1)))
+        (cond
+          ((fx= c 35)
+           (lex-loop s (skip-comment s i n) n line ls depth open-ch open-line open-col acc))
+          ((fx= c 10)
+           (let ((nacc (if (fx<= depth 0) (cons (make-token (TkNl) 0.0 "" line col) acc) acc)))
+             (lex-loop s (fx+ i 1) n (fx+ line 1) (fx+ i 1) depth open-ch open-line open-col nacc)))
+          ((or (fx= c 32) (fx= c 9) (fx= c 13) (fx= c 59))
+           (let ((nacc (if (and (fx= c 59) (fx<= depth 0)) (cons (make-token (TkNl) 0.0 "" line col) acc) acc)))
+             (lex-loop s (fx+ i 1) n line ls depth open-ch open-line open-col nacc)))
+          ((or (digit-p c) (and (fx= c 46) (fx< (fx+ i 1) n) (digit-p (byte s (fx+ i 1)))))
+           (let* ((j (scan-num s i n))
+                  (txt (sub s i j)))
+             (match (bb/parse-f64 txt)
+               ((bb/Some v)
+                (lex-loop s j n line ls depth open-ch open-line open-col
+                  (cons (make-token (TkNum) (lex-num-val txt v) txt line col) acc)))
+               (bb/None (lex-err line col (cat "bad number '" txt "'"))))))
+          ((id-start-p c)
+           (let ((j (scan-id s i n)))
+             (lex-loop s j n line ls depth open-ch open-line open-col
+               (cons (make-token (TkId) 0.0 (sub s i j) line col) acc))))
+          ((or (fx= c 34) (fx= c 39))
+           (let* ((sr (scan-str s c (fx+ i 1) n line ls))
+                  (end-i (at sr 0)))
+             (if (not (at sr 3))
+               (lex-err line col "unterminated string")
+               (lex-loop s (fx+ end-i 1) n (at sr 1) (at sr 2) depth open-ch open-line open-col
+                 (cons (make-token (TkStr) 0.0 (sub s (fx+ i 1) end-i) line col) acc)))))
+          ((and (fx<= (fx+ i 2) n) (two-char-op-p (sub s i (fx+ i 2))))
+           (lex-loop s (fx+ i 2) n line ls depth open-ch open-line open-col
+             (cons (make-token (TkSym) 0.0 (sub s i (fx+ i 2)) line col) acc)))
+          ((single-sym-p c)
+           (let* ((is-open (or (fx= c 40) (fx= c 91) (fx= c 123)))
+                  (is-close (or (fx= c 41) (fx= c 93) (fx= c 125)))
+                  (ndepth (cond (is-open (fx+ depth 1)) (is-close (fx- depth 1)) (t depth)))
+                  (top0 (and is-open (fx= depth 0))))
+             (if (fx< ndepth 0)
+               (lex-err line col (cat "unexpected '" (sub s i (fx+ i 1)) "'"))
+               (lex-loop s (fx+ i 1) n line ls ndepth
+                 (if top0 c open-ch) (if top0 line open-line) (if top0 col open-col)
+                 (cons (make-token (TkSym) 0.0 (sub s i (fx+ i 1)) line col) acc)))))
+          (t (lex-err line col (cat "unexpected character '" (sub s i (fx+ i 1)) "'")))))))
+
+  (def lex-pipe ((src str)) -> (bb/Res (vec Token) str)
+    (let* ((n (len src))
+           (start (if (and (fx>= n 3)
+                           (fx= (byte src 0) 239)
+                           (fx= (byte src 1) 187)
+                           (fx= (byte src 2) 191))
+                    3
+                    0)))
+      (lex-loop src start n 1 start 0 0 1 1 nil))))

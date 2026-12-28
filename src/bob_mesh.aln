@@ -1,0 +1,2774 @@
+;;; bob_mesh.aln -- Polygon meshes, materials, triangulation, welding, and verified diagnostics.
+;;; Pure --caps none --strict-types module matching Bob v1.3 mesh.rt.
+;;; Watertightness delegates directly to formally verified bob_kernel/is-closed.
+
+(module bob_mesh
+  (export fn-none fn-solid fn-cloth
+          sh-checker sh-noise sh-marble sh-wood sh-gradient sh-brick sh-voronoi
+          sh-wave sh-stripes sh-alpine sh-windows sh-ripple sh-other
+          shader-name shader-kind
+          Material make-material material-p
+          material-name material-color material-alpha material-metallic material-roughness
+          material-emissive material-emission-strength material-transmission material-ior
+          material-depth material-clearcoat material-sheen
+          material-shader material-sk material-color2 material-shader-scale material-bump
+          material-snow material-lit material-fx material-edge material-aniso material-rough-var
+          material-fin material-fin-k material-rest material-vary material-brush
+          material-tscale material-ti material-sss material-sss-radius material-sss-color
+          material-with-name material-with-color material-with-alpha material-with-metallic
+          material-with-roughness material-with-emissive material-with-emission-strength
+          material-with-transmission material-with-ior material-with-depth
+          material-with-clearcoat material-with-sheen material-with-shader material-with-sk
+          material-with-color2 material-with-shader-scale material-with-bump material-with-snow
+          material-with-lit material-with-fx material-with-edge material-with-aniso
+          material-with-rough-var material-with-fin material-with-fin-k material-with-vary
+          material-with-brush material-with-tscale material-with-sss material-with-sss-radius
+          material-with-sss-color material-with-axes material-axes
+          material-default material-turns material-fit material-finish-kind
+          material-set-shader material-set-shader-kind material-turn
+          Pivot make-pivot pivot-p pivot-mode pivot-at pivot-with-mode pivot-with-at
+          Mesh make-mesh mesh-p mesh-verts mesh-faces mesh-mat mesh-smooth mesh-pivot
+          mesh-with-verts mesh-with-faces mesh-with-mat mesh-with-smooth mesh-with-pivot
+          mesh-face-count mesh-vert-count mesh-make-revolve
+          TriMesh make-trimesh trimesh-p trimesh-verts trimesh-tris
+          Report make-report report-p
+          report-verts report-faces report-tris report-boundary-edges report-nonmanifold-edges
+          report-watertight report-volume report-area report-genus report-shells report-open-at
+          mesh-empty mesh-dup mesh-crease mesh-look-of mesh-extent mesh-bbox
+          mesh-face-normal mesh-orient mesh-transform mesh-translate mesh-scale-xyz
+          mesh-turn mesh-transformed mesh-flip
+          mesh-append mesh-build
+          face-is-convex warped-quad quad-split splits split-warped
+          tri-mesh even-mesh stl-mesh tri-vol-area tri-volume tri-area mesh-volume mesh-area
+          mesh-weld mesh-shells mesh-report mesh-is-watertight mesh-twin
+          sort-i64-vec iota-i64)
+
+  (import bob_base :as bb)
+  (import bob_math :as bm)
+  (import bob_kernel :as bk)
+
+  ;; Module-local unboxed scalar helpers (avoid cross-module f64 boxing).
+  (def- ms-f64-neg ((x f64)) -> f64 (f64- 0.0 x))
+  (def- ms-fabs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+  (def- ms-fmin ((a f64) (b f64)) -> f64 (if (f64< a b) a b))
+  (def- ms-fmax ((a f64) (b f64)) -> f64 (if (f64> a b) a b))
+  (def- ms-fclamp ((x f64) (lo f64) (hi f64)) -> f64
+    (cond
+      ((f64< x lo) lo)
+      ((f64> x hi) hi)
+      (t x)))
+  (def- ms-f64<= ((a f64) (b f64)) -> bool (or (f64< a b) (f64= a b)))
+  (def- ms-f64>= ((a f64) (b f64)) -> bool (or (f64> a b) (f64= a b)))
+
+  (def fn-none () -> i64 1)
+  (def fn-solid () -> i64 2)
+  (def fn-cloth () -> i64 3)
+
+  (def sh-checker () -> i64 1)
+  (def sh-noise () -> i64 2)
+  (def sh-marble () -> i64 3)
+  (def sh-wood () -> i64 4)
+  (def sh-gradient () -> i64 5)
+  (def sh-brick () -> i64 6)
+  (def sh-voronoi () -> i64 7)
+  (def sh-wave () -> i64 8)
+  (def sh-stripes () -> i64 9)
+  (def sh-alpine () -> i64 10)
+  (def sh-windows () -> i64 11)
+  (def sh-ripple () -> i64 12)
+  (def sh-other () -> i64 13)
+
+  (def shader-name ((k i64)) -> str
+    (cond
+      ((fx= k 1) "checker")
+      ((fx= k 2) "noise")
+      ((fx= k 3) "marble")
+      ((fx= k 4) "wood")
+      ((fx= k 5) "gradient")
+      ((fx= k 6) "brick")
+      ((fx= k 7) "voronoi")
+      ((fx= k 8) "wave")
+      ((fx= k 9) "stripes")
+      ((fx= k 10) "alpine")
+      ((fx= k 11) "windows")
+      ((fx= k 12) "ripple")
+      (t "")))
+
+  (def- shader-kind-loop ((s str) (k i64)) -> i64
+    (cond
+      ((fx>= k 13) 13)
+      ((equal (shader-name k) s) k)
+      (t (shader-kind-loop s (fx+ k 1)))))
+
+  (def shader-kind ((s str)) -> i64
+    (if (fx= (len s) 0) 0 (shader-kind-loop s 1)))
+
+  ;; Full PBR + procedural Material matching Bob mesh.rt::Material.
+  (struct Material
+    (name str)
+    (color bm/V3)
+    (alpha f64)
+    (metallic f64)
+    (roughness f64)
+    (emissive bm/V3)
+    (emission-strength f64)
+    (transmission f64)
+    (ior f64)
+    (depth f64)
+    (clearcoat f64)
+    (sheen f64)
+    (shader str)
+    (sk i64)
+    (color2 bm/V3)
+    (shader-scale f64)
+    (bump f64)
+    (snow f64)
+    (lit f64)
+    (fx bm/V3)
+    (edge bm/V3)
+    (aniso f64)
+    (rough-var f64)
+    (fin i64)
+    (fin-k f64)
+    (rest i64)
+    (vary f64)
+    (brush i64)
+    (tscale f64)
+    (ti (vec i64))
+    (sss f64)
+    (sss-radius bm/V3)
+    (sss-color bm/V3)
+    (axes (tuple bm/V3 bm/V3 bm/V3)))
+
+  (def material-default () -> Material
+    (make-material
+      "default"
+      (bm/v3 0.8 0.8 0.8)
+      1.0
+      0.0
+      0.5
+      (bm/v3-zero)
+      1.0
+      0.0
+      1.45
+      0.0
+      0.0
+      0.0
+      ""
+      0
+      (bm/v3 0.1 0.1 0.1)
+      -4.0
+      0.0
+      0.0
+      0.0
+      (bm/v3-zero)
+      (bm/v3-zero)
+      0.0
+      0.0
+      0
+      0.0
+      0
+      -1.0
+      0
+      1.0
+      (vec 0 0 0 0 0)
+      0.0
+      (bm/v3 0.003 0.0015 0.001)
+      (bm/v3-zero)
+      (vec (bm/v3 1.0 0.0 0.0) (bm/v3 0.0 1.0 0.0) (bm/v3 0.0 0.0 1.0))))
+
+  (def material-set-shader ((m Material) (s str)) -> Material
+    (material-with-sk (material-with-shader m s) (shader-kind s)))
+
+  (def material-set-shader-kind ((m Material) (k i64)) -> Material
+    (material-with-sk (material-with-shader m (shader-name k)) k))
+
+  (def material-turn ((m Material) (xf bm/Mat)) -> Material
+    (let ((m00 (bm/mat-m00 xf)) (m01 (bm/mat-m01 xf)) (m02 (bm/mat-m02 xf))
+          (m10 (bm/mat-m10 xf)) (m11 (bm/mat-m11 xf)) (m12 (bm/mat-m12 xf))
+          (m20 (bm/mat-m20 xf)) (m21 (bm/mat-m21 xf)) (m22 (bm/mat-m22 xf)))
+      (if (and (f64= m00 1.0) (f64= m01 0.0) (f64= m02 0.0)
+               (f64= m10 0.0) (f64= m11 1.0) (f64= m12 0.0)
+               (f64= m20 0.0) (f64= m21 0.0) (f64= m22 1.0))
+        m
+        (let* ((ax (material-axes m))
+               (a0 (at ax 0)) (a1 (at ax 1)) (a2 (at ax 2))
+               (x0 (bm/v3-x a0)) (y0 (bm/v3-y a0)) (z0 (bm/v3-z a0))
+               (x1 (bm/v3-x a1)) (y1 (bm/v3-y a1)) (z1 (bm/v3-z a1))
+               (x2 (bm/v3-x a2)) (y2 (bm/v3-y a2)) (z2 (bm/v3-z a2))
+               (nx (bm/v3 (f64+ (f64+ (f64* m00 x0) (f64* m01 y0)) (f64* m02 z0))
+                          (f64+ (f64+ (f64* m10 x0) (f64* m11 y0)) (f64* m12 z0))
+                          (f64+ (f64+ (f64* m20 x0) (f64* m21 y0)) (f64* m22 z0))))
+               (ny (bm/v3 (f64+ (f64+ (f64* m00 x1) (f64* m01 y1)) (f64* m02 z1))
+                          (f64+ (f64+ (f64* m10 x1) (f64* m11 y1)) (f64* m12 z1))
+                          (f64+ (f64+ (f64* m20 x1) (f64* m21 y1)) (f64* m22 z1))))
+               (nz (bm/v3 (f64+ (f64+ (f64* m00 x2) (f64* m01 y2)) (f64* m02 z2))
+                          (f64+ (f64+ (f64* m10 x2) (f64* m11 y2)) (f64* m12 z2))
+                          (f64+ (f64+ (f64* m20 x2) (f64* m21 y2)) (f64* m22 z2)))))
+          (material-with-axes m (vec nx ny nz))))))
+
+  (def material-turns ((m Material)) -> bool
+    (let* ((ti (material-ti m))
+           (no-tex (and (fx= (vec-ref ti 0) 0)
+                        (fx= (vec-ref ti 1) 0)
+                        (fx= (vec-ref ti 2) 0)
+                        (fx= (vec-ref ti 3) 0)
+                        (fx= (vec-ref ti 4) 0)))
+           (sk (material-sk m)))
+      (and no-tex
+           (cond
+             ((fx= sk 0)
+              (or (fx> (material-fin m) 1)
+                  (fx> (material-brush m) 0)
+                  (f64> (bm/v3-y (material-fx m)) 0.0)
+                  (f64> (material-rough-var m) 0.0)))
+             ((or (fx= sk 6) (fx= sk 11))
+              (f64= (bm/v3-z (at (material-axes m) 2)) 1.0))
+             ((or (fx= sk 5) (fx= sk 10) (fx= sk 12)) nil)
+             (t t)))))
+
+  (def material-fit ((m Material) (size f64) (unit f64)) -> Material
+    (let* ((s (ms-fmax (f64* size unit) 1.0e-9))
+           (sc0 (material-shader-scale m))
+           (k (material-sk m))
+           (real-p (or (fx= k 2) (fx= k 6) (fx= k 10) (fx= k 11) (fx= k 12)))
+           (f (f64* (f64* unit (ms-fmax (f64/ 0.6 s) 1.0))
+                    (if real-p 1.0 (ms-fmin (f64/ 4.0 s) 1.0))))
+           (m1 (if (f64< sc0 0.0)
+                 (material-with-bump
+                   (material-with-shader-scale m (f64* (ms-f64-neg sc0) f))
+                   (f64/ (material-bump m) f))
+                 m))
+           (fk (f64* (f64* unit (ms-fclamp (f64/ 5.0 s) 3.0 50.0))
+                     (ms-fmin (f64/ 4.0 s) 1.0)))
+           (m2 (material-with-fin-k m1 fk)))
+      (if (f64< (bm/v3-max-comp (material-sss-radius m2)) (f64* size 1.0e-4))
+        (material-with-sss m2 0.0)
+        m2)))
+
+  (def material-finish-kind ((m Material)) -> i64
+    (let ((sk (material-sk m)))
+      (cond
+        ((or (f64> (material-transmission m) 0.0)
+             (f64> (bm/v3-max-comp (material-emissive m)) 0.0)
+             (f64< (material-alpha m) 1.0)
+             (not (or (fx= sk 0) (fx= sk 3))))
+         0)
+        ((ms-f64>= (material-sheen m) 1.0) 3)
+        (t 2))))
+
+  ;; GLB node pivot: 1=point, 2=origin, 3=center, 4=base.
+  (struct Pivot (mode i64) (at bm/V3))
+
+  ;; Compact parametric representation for large clean pole-to-pole revolutions (e.g. sphere 4096x2048).
+  (struct RevolveSpec
+    (prof (vec bm/V2))
+    (segs i64)
+    (phase f64)
+    (flipped bool)
+    (has-xf bool)
+    (xf bm/Mat))
+
+  ;; Polygon mesh matching Bob mesh.rt::Mesh (transparently materializes MeshRev on mesh-verts/mesh-faces).
+  (data Mesh
+    (MeshRaw (verts (vec bm/V3)) (faces (vec (vec i64))) (mat Material) (smooth f64) (pivot (bb/Opt Pivot)))
+    (MeshRev (spec RevolveSpec) (mat Material) (smooth f64) (pivot (bb/Opt Pivot))))
+
+  (def- rev-trig-fill ((ct !f64-vec) (st !f64-vec) (segs i64) (phase f64) (j i64)) -> (tuple f64-vec f64-vec)
+    (if (fx>= j segs)
+      (vec ct st)
+      (let* ((a (f64+ phase (f64/ (f64* (bm/tau) (f64 j)) (f64 segs))))
+             ((ct1 !f64-vec) (f64-vec-set ct j (bm/m-cos a)))
+             ((st1 !f64-vec) (f64-vec-set st j (bm/m-sin a))))
+        (rev-trig-fill ct1 st1 segs phase (fx+ j 1)))))
+
+  (def- rev-pt ((has-xf bool) (xf bm/Mat) (x f64) (y f64) (z f64)) -> bm/V3
+    (let ((p (bm/v3 x y z)))
+      (if has-xf (bm/mat-pt xf p) p)))
+
+  (def- rev-fill-ring-v ((out (!vec bm/V3)) (ct &f64-vec) (st &f64-vec) (r f64) (z f64)
+                         (has-xf bool) (xf bm/Mat) (base i64) (j i64) (segs i64)) -> (!vec bm/V3)
+    (if (fx>= j segs)
+      out
+      (rev-fill-ring-v
+        (vec-set out (fx+ base j)
+          (rev-pt has-xf xf (f64* r (f64-vec-ref ct j)) (f64* r (f64-vec-ref st j)) z))
+        ct st r z has-xf xf base (fx+ j 1) segs)))
+
+  (def- rev-fill-rings-v ((out (!vec bm/V3)) (prof (&vec bm/V2)) (ct &f64-vec) (st &f64-vec)
+                          (has-xf bool) (xf bm/Mat) (i i64) (n-1 i64) (segs i64)) -> (!vec bm/V3)
+    (if (fx>= i n-1)
+      out
+      (let* ((pt (vec-ref prof i))
+             (base (fx+ 1 (fx* (fx- i 1) segs)))
+             ((o1 (!vec bm/V3)) (rev-fill-ring-v out ct st (bm/v2-x pt) (bm/v2-y pt) has-xf xf base 0 segs)))
+        (rev-fill-rings-v o1 prof ct st has-xf xf (fx+ i 1) n-1 segs))))
+
+  (def- rev-materialize-verts ((sp RevolveSpec)) -> (vec bm/V3)
+    (let* ((prof (revolvespec-prof sp))
+           (n (vec-len prof))
+           (segs (revolvespec-segs sp))
+           (has-xf (revolvespec-has-xf sp))
+           (xf (revolvespec-xf sp))
+           (nv (fx+ 2 (fx* (fx- n 2) segs)))
+           (tr (rev-trig-fill (f64-vec-make segs 0.0) (f64-vec-make segs 0.0) segs (revolvespec-phase sp) 0))
+           (ct (at tr 0))
+           (st (at tr 1))
+           ((o0 (!vec bm/V3)) (vec-make nv (bm/v3-zero)))
+           ((o1 (!vec bm/V3)) (vec-set o0 0 (rev-pt has-xf xf 0.0 0.0 (bm/v2-y (vec-ref prof 0)))))
+           ((o2 (!vec bm/V3)) (rev-fill-rings-v o1 prof ct st has-xf xf 1 (fx- n 1) segs)))
+      (vec-set o2 (fx- nv 1) (rev-pt has-xf xf 0.0 0.0 (bm/v2-y (vec-ref prof (fx- n 1)))))))
+
+  (def- rev-fill-pole-lo ((out (!vec (vec i64))) (segs i64) (flipped bool) (j i64)) -> (!vec (vec i64))
+    (if (fx>= j segs)
+      out
+      (let* ((jn (if (fx< (fx+ j 1) segs) (fx+ j 1) 0))
+             (f (if flipped (vec (fx+ 1 j) (fx+ 1 jn) 0) (vec 0 (fx+ 1 jn) (fx+ 1 j)))))
+        (rev-fill-pole-lo (vec-set out j f) segs flipped (fx+ j 1)))))
+
+  (def- rev-fill-quad-band ((out (!vec (vec i64))) (foff i64) (a i64) (b i64) (segs i64) (flipped bool) (j i64)) -> (!vec (vec i64))
+    (if (fx>= j segs)
+      out
+      (let* ((jn (if (fx< (fx+ j 1) segs) (fx+ j 1) 0))
+             (f (if flipped
+                  (vec (fx+ b j) (fx+ b jn) (fx+ a jn) (fx+ a j))
+                  (vec (fx+ a j) (fx+ a jn) (fx+ b jn) (fx+ b j)))))
+        (rev-fill-quad-band (vec-set out (fx+ foff j) f) foff a b segs flipped (fx+ j 1)))))
+
+  (def- rev-fill-quad-bands ((out (!vec (vec i64))) (i i64) (n-2 i64) (segs i64) (flipped bool)) -> (!vec (vec i64))
+    (if (fx>= i n-2)
+      out
+      (let* ((a (fx+ 1 (fx* (fx- i 1) segs)))
+             (b (fx+ a segs))
+             ((o1 (!vec (vec i64))) (rev-fill-quad-band out (fx* i segs) a b segs flipped 0)))
+        (rev-fill-quad-bands o1 (fx+ i 1) n-2 segs flipped))))
+
+  (def- rev-fill-pole-hi ((out (!vec (vec i64))) (foff i64) (a i64) (p i64) (segs i64) (flipped bool) (j i64)) -> (!vec (vec i64))
+    (if (fx>= j segs)
+      out
+      (let* ((jn (if (fx< (fx+ j 1) segs) (fx+ j 1) 0))
+             (f (if flipped (vec p (fx+ a jn) (fx+ a j)) (vec (fx+ a j) (fx+ a jn) p))))
+        (rev-fill-pole-hi (vec-set out (fx+ foff j) f) foff a p segs flipped (fx+ j 1)))))
+
+  (def- rev-materialize-faces ((sp RevolveSpec)) -> (vec (vec i64))
+    (let* ((n (vec-len (revolvespec-prof sp)))
+           (segs (revolvespec-segs sp))
+           (flipped (revolvespec-flipped sp))
+           (nf (fx* (fx- n 1) segs))
+           (p-hi (fx+ 1 (fx* (fx- n 2) segs)))
+           (a-hi (fx+ 1 (fx* (fx- n 3) segs)))
+           ((o0 (!vec (vec i64))) (vec-make nf (vec)))
+           ((o1 (!vec (vec i64))) (rev-fill-pole-lo o0 segs flipped 0))
+           ((o2 (!vec (vec i64))) (rev-fill-quad-bands o1 1 (fx- n 2) segs flipped)))
+      (rev-fill-pole-hi o2 (fx* (fx- n 2) segs) a-hi p-hi segs flipped 0)))
+
+  (def- rev-tri-va ((ax f64) (ay f64) (az f64) (bx f64) (by f64) (bz f64) (cx f64) (cy f64) (cz f64)) -> (tuple f64 f64)
+    (let* ((bcx (f64- (f64* by cz) (f64* bz cy)))
+           (bcy (f64- (f64* bz cx) (f64* bx cz)))
+           (bcz (f64- (f64* bx cy) (f64* by cx)))
+           (dv (f64+ (f64+ (f64* ax bcx) (f64* ay bcy)) (f64* az bcz)))
+           (abx (f64- bx ax)) (aby (f64- by ay)) (abz (f64- bz az))
+           (acx (f64- cx ax)) (acy (f64- cy ay)) (acz (f64- cz az))
+           (crx (f64- (f64* aby acz) (f64* abz acy)))
+           (cry (f64- (f64* abz acx) (f64* abx acz)))
+           (crz (f64- (f64* abx acy) (f64* aby acx)))
+           (da (f64* (f64sqrt (f64+ (f64+ (f64* crx crx) (f64* cry cry)) (f64* crz crz))) 0.5)))
+      (vec dv da)))
+
+  (def- rev-wedge-va-loop ((prof (&vec bm/V2)) (i i64) (n-1 i64) (c0 f64) (s0 f64) (c1 f64) (s1 f64)
+                           (vacc f64) (aacc f64)) -> (tuple f64 f64)
+    (if (fx>= i n-1)
+      (vec vacc aacc)
+      (let* ((pa (vec-ref prof i))
+             (pb (vec-ref prof (fx+ i 1)))
+             (ra (bm/v2-x pa)) (za (bm/v2-y pa))
+             (rb (bm/v2-x pb)) (zb (bm/v2-y pb)))
+        (cond
+          ((fx= i 0)
+           (let ((r (rev-tri-va 0.0 0.0 za (f64* rb c1) (f64* rb s1) zb (f64* rb c0) (f64* rb s0) zb)))
+             (rev-wedge-va-loop prof (fx+ i 1) n-1 c0 s0 c1 s1 (f64+ vacc (at r 0)) (f64+ aacc (at r 1)))))
+          ((fx= (fx+ i 1) n-1)
+           (let ((r (rev-tri-va (f64* ra c0) (f64* ra s0) za (f64* ra c1) (f64* ra s1) za 0.0 0.0 zb)))
+             (rev-wedge-va-loop prof (fx+ i 1) n-1 c0 s0 c1 s1 (f64+ vacc (at r 0)) (f64+ aacc (at r 1)))))
+          (t
+           (let* ((a0x (f64* ra c0)) (a0y (f64* ra s0))
+                  (a1x (f64* ra c1)) (a1y (f64* ra s1))
+                  (b0x (f64* rb c0)) (b0y (f64* rb s0))
+                  (b1x (f64* rb c1)) (b1y (f64* rb s1))
+                  (r1 (rev-tri-va a0x a0y za a1x a1y za b1x b1y zb))
+                  (r2 (rev-tri-va a0x a0y za b1x b1y zb b0x b0y zb)))
+             (rev-wedge-va-loop prof (fx+ i 1) n-1 c0 s0 c1 s1
+               (f64+ vacc (f64+ (at r1 0) (at r2 0)))
+               (f64+ aacc (f64+ (at r1 1) (at r2 1))))))))))
+
+  (def- rev-tri-area-xf ((ax f64) (ay f64) (az f64) (bx f64) (by f64) (bz f64) (cx f64) (cy f64) (cz f64)
+                         (m00 f64) (m01 f64) (m02 f64) (m10 f64) (m11 f64) (m12 f64) (m20 f64) (m21 f64) (m22 f64)) -> f64
+    (let* ((dx1 (f64- bx ax)) (dy1 (f64- by ay)) (dz1 (f64- bz az))
+           (dx2 (f64- cx ax)) (dy2 (f64- cy ay)) (dz2 (f64- cz az))
+           (abx (f64+ (f64+ (f64* m00 dx1) (f64* m01 dy1)) (f64* m02 dz1)))
+           (aby (f64+ (f64+ (f64* m10 dx1) (f64* m11 dy1)) (f64* m12 dz1)))
+           (abz (f64+ (f64+ (f64* m20 dx1) (f64* m21 dy1)) (f64* m22 dz1)))
+           (acx (f64+ (f64+ (f64* m00 dx2) (f64* m01 dy2)) (f64* m02 dz2)))
+           (acy (f64+ (f64+ (f64* m10 dx2) (f64* m11 dy2)) (f64* m12 dz2)))
+           (acz (f64+ (f64+ (f64* m20 dx2) (f64* m21 dy2)) (f64* m22 dz2)))
+           (crx (f64- (f64* aby acz) (f64* abz acy)))
+           (cry (f64- (f64* abz acx) (f64* abx acz)))
+           (crz (f64- (f64* abx acy) (f64* aby acx))))
+      (f64* (f64sqrt (f64+ (f64+ (f64* crx crx) (f64* cry cry)) (f64* crz crz))) 0.5)))
+
+  (def- rev-stream-area-j ((ct &f64-vec) (st &f64-vec) (segs i64) (i i64) (n-1 i64)
+                           (ra f64) (za f64) (rb f64) (zb f64)
+                           (m00 f64) (m01 f64) (m02 f64) (m10 f64) (m11 f64) (m12 f64) (m20 f64) (m21 f64) (m22 f64)
+                           (j i64) (acc f64)) -> f64
+    (if (fx>= j segs)
+      acc
+      (let* ((jn (if (fx< (fx+ j 1) segs) (fx+ j 1) 0))
+             (c0 (f64-vec-ref ct j)) (s0 (f64-vec-ref st j))
+             (c1 (f64-vec-ref ct jn)) (s1 (f64-vec-ref st jn))
+             (da
+               (cond
+                 ((fx= i 0)
+                  (rev-tri-area-xf 0.0 0.0 za (f64* rb c1) (f64* rb s1) zb (f64* rb c0) (f64* rb s0) zb
+                    m00 m01 m02 m10 m11 m12 m20 m21 m22))
+                 ((fx= (fx+ i 1) n-1)
+                  (rev-tri-area-xf (f64* ra c0) (f64* ra s0) za (f64* ra c1) (f64* ra s1) za 0.0 0.0 zb
+                    m00 m01 m02 m10 m11 m12 m20 m21 m22))
+                 (t
+                  (let ((a0x (f64* ra c0)) (a0y (f64* ra s0))
+                        (a1x (f64* ra c1)) (a1y (f64* ra s1))
+                        (b0x (f64* rb c0)) (b0y (f64* rb s0))
+                        (b1x (f64* rb c1)) (b1y (f64* rb s1)))
+                    (f64+
+                      (rev-tri-area-xf a0x a0y za a1x a1y za b1x b1y zb m00 m01 m02 m10 m11 m12 m20 m21 m22)
+                      (rev-tri-area-xf a0x a0y za b1x b1y zb b0x b0y zb m00 m01 m02 m10 m11 m12 m20 m21 m22)))))))
+        (rev-stream-area-j ct st segs i n-1 ra za rb zb m00 m01 m02 m10 m11 m12 m20 m21 m22 (fx+ j 1) (f64+ acc da)))))
+
+  (def- rev-stream-area-i ((prof (&vec bm/V2)) (ct &f64-vec) (st &f64-vec) (segs i64) (i i64) (n-1 i64)
+                           (m00 f64) (m01 f64) (m02 f64) (m10 f64) (m11 f64) (m12 f64) (m20 f64) (m21 f64) (m22 f64)
+                           (acc f64)) -> f64
+    (if (fx>= i n-1)
+      acc
+      (let* ((pa (vec-ref prof i))
+             (pb (vec-ref prof (fx+ i 1)))
+             (nacc (rev-stream-area-j ct st segs i n-1 (bm/v2-x pa) (bm/v2-y pa) (bm/v2-x pb) (bm/v2-y pb)
+                     m00 m01 m02 m10 m11 m12 m20 m21 m22 0 acc)))
+        (rev-stream-area-i prof ct st segs (fx+ i 1) n-1 m00 m01 m02 m10 m11 m12 m20 m21 m22 nacc))))
+
+  (def- rev-vol-area-xf ((prof (&vec bm/V2)) (n i64) (segs i64) (phase f64)
+                         (xf bm/Mat) (v-signed f64) (a0 f64) (d i64)) -> (tuple f64 f64)
+    (if (fx< d 0)
+      (rev-vol-area-xf prof n segs phase xf v-signed a0 0)
+      (let* ((m00 (bm/mat-m00 xf)) (m01 (bm/mat-m01 xf)) (m02 (bm/mat-m02 xf))
+             (m10 (bm/mat-m10 xf)) (m11 (bm/mat-m11 xf)) (m12 (bm/mat-m12 xf))
+             (m20 (bm/mat-m20 xf)) (m21 (bm/mat-m21 xf)) (m22 (bm/mat-m22 xf))
+             (vol (f64* v-signed (bm/mat-det xf)))
+             (l0 (f64+ (f64+ (f64* m00 m00) (f64* m10 m10)) (f64* m20 m20)))
+             (l1 (f64+ (f64+ (f64* m01 m01) (f64* m11 m11)) (f64* m21 m21)))
+             (l2 (f64+ (f64+ (f64* m02 m02) (f64* m12 m12)) (f64* m22 m22)))
+             (d01 (f64+ (f64+ (f64* m00 m01) (f64* m10 m11)) (f64* m20 m21)))
+             (d12 (f64+ (f64+ (f64* m01 m02) (f64* m11 m12)) (f64* m21 m22)))
+             (d20 (f64+ (f64+ (f64* m02 m00) (f64* m12 m10)) (f64* m22 m20)))
+             (tol (f64* 1.0e-11 (ms-fmax 1.0 (ms-fmax l0 (ms-fmax l1 l2)))))
+             (sim (and (ms-f64<= (ms-fabs (f64- l0 l1)) tol)
+                       (ms-f64<= (ms-fabs (f64- l1 l2)) tol)
+                       (ms-f64<= (ms-fabs d01) tol)
+                       (ms-f64<= (ms-fabs d12) tol)
+                       (ms-f64<= (ms-fabs d20) tol))))
+        (if sim
+          (vec vol (f64* a0 l0))
+          (with-arena
+            (let* ((tr (rev-trig-fill (f64-vec-make segs 0.0) (f64-vec-make segs 0.0) segs phase 0))
+                   (area (rev-stream-area-i prof (at tr 0) (at tr 1) segs 0 (fx- n 1)
+                           m00 m01 m02 m10 m11 m12 m20 m21 m22 0.0)))
+              (vec vol area)))))))
+
+  (def- rev-vol-area ((sp RevolveSpec)) -> (tuple f64 f64)
+    (let* ((prof (revolvespec-prof sp))
+           (n (vec-len prof))
+           (segs (revolvespec-segs sp))
+           (phase (revolvespec-phase sp))
+           (c0 (bm/m-cos phase))
+           (s0 (bm/m-sin phase))
+           (a1 (f64+ phase (f64/ (bm/tau) (f64 segs))))
+           (c1 (bm/m-cos a1))
+           (s1 (bm/m-sin a1))
+           (w (rev-wedge-va-loop prof 0 (fx- n 1) c0 s0 c1 s1 0.0 0.0))
+           (v0 (f64/ (f64* (at w 0) (f64 segs)) 6.0))
+           (a0 (f64* (at w 1) (f64 segs)))
+           (v-signed (if (revolvespec-flipped sp) (ms-f64-neg v0) v0)))
+      (if (not (revolvespec-has-xf sp))
+        (vec v-signed a0)
+        (rev-vol-area-xf prof n segs phase (revolvespec-xf sp) v-signed a0 0))))
+
+  (def- rev-bbox-trig ((segs i64) (phase f64)
+                       (m00 f64) (m01 f64) (m10 f64) (m11 f64) (m20 f64) (m21 f64)
+                       (j i64) (mn0 f64) (mx0 f64) (mn1 f64) (mx1 f64) (mn2 f64) (mx2 f64))
+    -> (tuple f64 f64 f64 f64 f64 f64)
+    (if (fx>= j segs)
+      (vec mn0 mx0 mn1 mx1 mn2 mx2)
+      (let* ((a (f64+ phase (f64/ (f64* (bm/tau) (f64 j)) (f64 segs))))
+             (c (bm/m-cos a))
+             (s (bm/m-sin a))
+             (u0 (f64+ (f64* m00 c) (f64* m01 s)))
+             (u1 (f64+ (f64* m10 c) (f64* m11 s)))
+             (u2 (f64+ (f64* m20 c) (f64* m21 s))))
+        (rev-bbox-trig segs phase m00 m01 m10 m11 m20 m21 (fx+ j 1)
+          (if (f64< u0 mn0) u0 mn0) (if (f64> u0 mx0) u0 mx0)
+          (if (f64< u1 mn1) u1 mn1) (if (f64> u1 mx1) u1 mx1)
+          (if (f64< u2 mn2) u2 mn2) (if (f64> u2 mx2) u2 mx2)))))
+
+  (def- rev-bbox-prof ((prof (&vec bm/V2)) (i i64) (n i64)
+                       (mn0 f64) (mx0 f64) (mn1 f64) (mx1 f64) (mn2 f64) (mx2 f64)
+                       (m02 f64) (m03 f64) (m12 f64) (m13 f64) (m22 f64) (m23 f64)
+                       (lox f64) (loy f64) (loz f64) (hix f64) (hiy f64) (hiz f64)) -> bm/Aabb
+    (if (fx>= i n)
+      (bm/make-aabb (bm/v3 lox loy loz) (bm/v3 hix hiy hiz))
+      (let* ((pt (vec-ref prof i))
+             (r (if (or (fx= i 0) (fx= (fx+ i 1) n)) 0.0 (bm/v2-x pt)))
+             (z (bm/v2-y pt))
+             (bx (f64+ (f64* m02 z) m03))
+             (by (f64+ (f64* m12 z) m13))
+             (bz (f64+ (f64* m22 z) m23))
+             (xl (f64+ bx (f64* r mn0))) (xh (f64+ bx (f64* r mx0)))
+             (yl (f64+ by (f64* r mn1))) (yh (f64+ by (f64* r mx1)))
+             (zl (f64+ bz (f64* r mn2))) (zh (f64+ bz (f64* r mx2))))
+        (rev-bbox-prof prof (fx+ i 1) n mn0 mx0 mn1 mx1 mn2 mx2 m02 m03 m12 m13 m22 m23
+          (if (f64< xl lox) xl lox) (if (f64< yl loy) yl loy) (if (f64< zl loz) zl loz)
+          (if (f64> xh hix) xh hix) (if (f64> yh hiy) yh hiy) (if (f64> zh hiz) zh hiz)))))
+
+  (def- rev-bbox ((sp RevolveSpec)) -> bm/Aabb
+    (let* ((prof (revolvespec-prof sp))
+           (n (vec-len prof))
+           (segs (revolvespec-segs sp))
+           (phase (revolvespec-phase sp))
+           (xf (if (revolvespec-has-xf sp) (revolvespec-xf sp) (bm/mat-id)))
+           (tb (rev-bbox-trig segs phase
+                 (bm/mat-m00 xf) (bm/mat-m01 xf) (bm/mat-m10 xf) (bm/mat-m11 xf) (bm/mat-m20 xf) (bm/mat-m21 xf)
+                 0 1.0e300 -1.0e300 1.0e300 -1.0e300 1.0e300 -1.0e300)))
+      (rev-bbox-prof prof 0 n
+        (at tb 0) (at tb 1) (at tb 2) (at tb 3) (at tb 4) (at tb 5)
+        (bm/mat-m02 xf) (bm/mat-m03 xf) (bm/mat-m12 xf) (bm/mat-m13 xf) (bm/mat-m22 xf) (bm/mat-m23 xf)
+        1.0e300 1.0e300 1.0e300 -1.0e300 -1.0e300 -1.0e300)))
+
+  (def make-mesh ((vs (vec bm/V3)) (fs (vec (vec i64))) (mat Material) (smooth f64) (pivot (bb/Opt Pivot))) -> Mesh
+    (MeshRaw vs fs mat smooth pivot))
+
+  (def mesh-verts ((m Mesh)) -> (vec bm/V3)
+    (match m
+      ((MeshRaw vs _ _ _ _) vs)
+      ((MeshRev sp _ _ _) (rev-materialize-verts sp))))
+
+  (def mesh-faces ((m Mesh)) -> (vec (vec i64))
+    (match m
+      ((MeshRaw _ fs _ _ _) fs)
+      ((MeshRev sp _ _ _) (rev-materialize-faces sp))))
+
+  (def mesh-mat ((m Mesh)) -> Material
+    (match m
+      ((MeshRaw _ _ mat _ _) mat)
+      ((MeshRev _ mat _ _) mat)))
+
+  (def mesh-smooth ((m Mesh)) -> f64
+    (match m
+      ((MeshRaw _ _ _ sm _) sm)
+      ((MeshRev _ _ sm _) sm)))
+
+  (def mesh-pivot ((m Mesh)) -> (bb/Opt Pivot)
+    (match m
+      ((MeshRaw _ _ _ _ pv) pv)
+      ((MeshRev _ _ _ pv) pv)))
+
+  (def mesh-with-verts ((m Mesh) (vs (vec bm/V3))) -> Mesh
+    (match m
+      ((MeshRaw _ fs mat sm pv) (MeshRaw vs fs mat sm pv))
+      ((MeshRev sp mat sm pv) (MeshRaw vs (rev-materialize-faces sp) mat sm pv))))
+
+  (def mesh-with-faces ((m Mesh) (fs (vec (vec i64)))) -> Mesh
+    (match m
+      ((MeshRaw vs _ mat sm pv) (MeshRaw vs fs mat sm pv))
+      ((MeshRev sp mat sm pv) (MeshRaw (rev-materialize-verts sp) fs mat sm pv))))
+
+  (def mesh-with-mat ((m Mesh) (mat Material)) -> Mesh
+    (match m
+      ((MeshRaw vs fs _ sm pv) (MeshRaw vs fs mat sm pv))
+      ((MeshRev sp _ sm pv) (MeshRev sp mat sm pv))))
+
+  (def mesh-with-smooth ((m Mesh) (sm f64)) -> Mesh
+    (match m
+      ((MeshRaw vs fs mat _ pv) (MeshRaw vs fs mat sm pv))
+      ((MeshRev sp mat _ pv) (MeshRev sp mat sm pv))))
+
+  (def mesh-with-pivot ((m Mesh) (pv (bb/Opt Pivot))) -> Mesh
+    (match m
+      ((MeshRaw vs fs mat sm _) (MeshRaw vs fs mat sm pv))
+      ((MeshRev sp mat sm _) (MeshRev sp mat sm pv))))
+
+  (def mesh-face-count ((m Mesh)) -> i64
+    (match m
+      ((MeshRaw _ fs _ _ _) (vec-len fs))
+      ((MeshRev sp _ _ _) (fx* (fx- (vec-len (revolvespec-prof sp)) 1) (revolvespec-segs sp)))))
+
+  (def mesh-vert-count ((m Mesh)) -> i64
+    (match m
+      ((MeshRaw vs _ _ _ _) (vec-len vs))
+      ((MeshRev sp _ _ _) (fx+ 2 (fx* (fx- (vec-len (revolvespec-prof sp)) 2) (revolvespec-segs sp))))))
+
+  (def mesh-make-revolve ((prof (vec bm/V2)) (segs i64) (phase f64)) -> Mesh
+    (let* ((sp0 (make-revolvespec prof segs phase nil nil (bm/mat-id)))
+           (va (rev-vol-area sp0))
+           (sp1 (if (f64< (at va 0) 0.0) (make-revolvespec prof segs phase t nil (bm/mat-id)) sp0)))
+      (MeshRev sp1 (material-default) 0.0 (bb/None))))
+
+  ;; Triangulated mesh with flat 3*nt i64-vec indices (matches bob_kernel/is-closed).
+  (struct TriMesh (verts (vec bm/V3)) (tris i64-vec))
+
+  ;; Mesh diagnostics report matching Bob mesh.rt::Report.
+  (struct Report
+    (verts i64)
+    (faces i64)
+    (tris i64)
+    (boundary-edges i64)
+    (nonmanifold-edges i64)
+    (watertight bool)
+    (volume f64)
+    (area f64)
+    (genus i64)
+    (shells i64)
+    (open-at bm/V3))
+
+  (def mesh-empty () -> Mesh
+    (make-mesh (vec) (vec) (material-default) 0.0 (bb/None)))
+
+  (def mesh-build ((vs (vec bm/V3)) (fs (vec (vec i64)))) -> Mesh
+    (make-mesh vs fs (material-default) 0.0 (bb/None)))
+
+  (def mesh-dup ((m Mesh)) -> Mesh m)
+
+  (def mesh-crease ((m Mesh)) -> f64
+    (let ((sm (mesh-smooth m)))
+      (if (f64= sm 0.0) 35.0 (ms-fmax sm 0.0))))
+
+  (def mesh-look-of ((dst Mesh) (src Mesh)) -> Mesh
+    (mesh-with-pivot
+      (mesh-with-smooth
+        (mesh-with-mat dst (mesh-mat src))
+        (mesh-smooth src))
+      (mesh-pivot src)))
+
+  ;; Bounding box of a vertex vector matching mesh.rt::extent (fmin(lo, p) / fmax(hi, p) from ±1e300).
+  (def- extent-loop ((vs (&vec bm/V3)) (i i64) (n i64)
+                     (lox f64) (loy f64) (loz f64)
+                     (hix f64) (hiy f64) (hiz f64)) -> bm/Aabb
+    (if (fx>= i n)
+      (bm/make-aabb (bm/v3 lox loy loz) (bm/v3 hix hiy hiz))
+      (let* ((p (vec-ref vs i))
+             (px (bm/v3-x p)) (py (bm/v3-y p)) (pz (bm/v3-z p)))
+        (extent-loop vs (fx+ i 1) n
+          (if (f64< lox px) lox px) (if (f64< loy py) loy py) (if (f64< loz pz) loz pz)
+          (if (f64> hix px) hix px) (if (f64> hiy py) hiy py) (if (f64> hiz pz) hiz pz)))))
+
+  (def mesh-extent ((vs (vec bm/V3))) -> bm/Aabb
+    (let ((n (vec-len vs)))
+      (if (fx= n 0)
+        (bm/make-aabb (bm/v3-zero) (bm/v3-zero))
+        (extent-loop vs 0 n 1.0e300 1.0e300 1.0e300 -1.0e300 -1.0e300 -1.0e300))))
+
+  (def mesh-bbox ((m Mesh)) -> bm/Aabb
+    (match m
+      ((MeshRaw vs _ _ _ _) (mesh-extent vs))
+      ((MeshRev sp _ _ _) (rev-bbox sp))))
+
+  ;; Newell's method face normal.
+  (def- face-normal-loop ((vs (vec bm/V3)) (f (vec i64)) (i i64) (k i64) (nx f64) (ny f64) (nz f64)) -> bm/V3
+    (if (fx>= i k)
+      (bm/v3-norm (bm/v3 nx ny nz))
+      (let* ((j (if (fx< (fx+ i 1) k) (fx+ i 1) 0))
+             (a (vec-ref vs (vec-ref f i)))
+             (b (vec-ref vs (vec-ref f j)))
+             (ax (bm/v3-x a)) (ay (bm/v3-y a)) (az (bm/v3-z a))
+             (bx (bm/v3-x b)) (by (bm/v3-y b)) (bz (bm/v3-z b)))
+        (face-normal-loop vs f (fx+ i 1) k
+          (f64+ nx (f64* (f64- ay by) (f64+ az bz)))
+          (f64+ ny (f64* (f64- az bz) (f64+ ax bx)))
+          (f64+ nz (f64* (f64- ax bx) (f64+ ay by)))))))
+
+  (def mesh-face-normal ((m Mesh) (f (vec i64))) -> bm/V3
+    (face-normal-loop (mesh-verts m) f 0 (vec-len f) 0.0 0.0 0.0))
+
+  ;; Reverse a vec of i64.
+  (def- rev-i64-fill ((out (!vec i64)) (src (vec i64)) (i i64) (n i64)) -> (!vec i64)
+    (if (fx>= i n)
+      out
+      (rev-i64-fill (vec-set out i (vec-ref src (fx- (fx- n 1) i))) src (fx+ i 1) n)))
+
+  (def- rev-face ((f (vec i64))) -> (vec i64)
+    (let ((n (vec-len f)))
+      (if (fx<= n 1)
+        f
+        (let (((out (!vec i64)) (vec-make n 0)))
+          (rev-i64-fill out f 0 n)))))
+
+  (def- flip-faces-fill ((out (!vec (vec i64))) (fs (vec (vec i64))) (i i64) (n i64)) -> (!vec (vec i64))
+    (if (fx>= i n)
+      out
+      (flip-faces-fill (vec-set out i (rev-face (vec-ref fs i))) fs (fx+ i 1) n)))
+
+  (def mesh-flip ((m Mesh)) -> Mesh
+    (match m
+      ((MeshRev sp mat sm pv)
+       (MeshRev (revolvespec-with-flipped sp (not (revolvespec-flipped sp))) mat sm pv))
+      ((MeshRaw _ fs _ _ _)
+       (let ((n (vec-len fs)))
+         (if (fx= n 0)
+           m
+           (let (((out (!vec (vec i64))) (vec-make n (vec-ref fs 0))))
+             (mesh-with-faces m (flip-faces-fill out fs 0 n))))))))
+
+  ;; Signed volume sum (6x) over polygon fans for orient().
+  (def- orient-fan-sum ((vs (&vec bm/V3)) (f (&vec i64)) (ax f64) (ay f64) (az f64)
+                        (i i64) (k i64) (acc f64)) -> f64
+    (if (fx>= i k)
+      acc
+      (let* ((b (vec-ref vs (vec-ref f (fx- i 1))))
+             (c (vec-ref vs (vec-ref f i)))
+             (bx (bm/v3-x b)) (by (bm/v3-y b)) (bz (bm/v3-z b))
+             (cx (bm/v3-x c)) (cy (bm/v3-y c)) (cz (bm/v3-z c))
+             (bcx (f64- (f64* by cz) (f64* bz cy)))
+             (bcy (f64- (f64* bz cx) (f64* bx cz)))
+             (bcz (f64- (f64* bx cy) (f64* by cx)))
+             (dv (f64+ (f64+ (f64* ax bcx) (f64* ay bcy)) (f64* az bcz))))
+        (orient-fan-sum vs f ax ay az (fx+ i 1) k (f64+ acc dv)))))
+
+  (def- orient-vol-loop ((vs (&vec bm/V3)) (fs (&vec (vec i64))) (i i64) (n i64) (acc f64)) -> f64
+    (if (fx>= i n)
+      acc
+      (let* ((f (vec-ref fs i))
+             (k (vec-len f))
+             (add (if (fx>= k 3)
+                    (let ((a (vec-ref vs (vec-ref f 0))))
+                      (orient-fan-sum vs f (bm/v3-x a) (bm/v3-y a) (bm/v3-z a) 2 k 0.0))
+                    0.0)))
+        (orient-vol-loop vs fs (fx+ i 1) n (f64+ acc add)))))
+
+  (def mesh-orient ((m Mesh)) -> Mesh
+    (match m
+      ((MeshRev sp _ _ _)
+       (if (f64< (at (rev-vol-area sp) 0) 0.0) (mesh-flip m) m))
+      ((MeshRaw vs fs _ _ _)
+       (let ((v (orient-vol-loop vs fs 0 (vec-len fs) 0.0)))
+         (if (f64< v 0.0) (mesh-flip m) m)))))
+
+  ;; Flat 12-f64 buffer avoids both cross-module mat-pt calls and >6 f64 arg spills.
+  (def- xform-verts-flat ((out (!vec bm/V3)) (vs (&vec bm/V3)) (mf &f64-vec) (i i64) (n i64)) -> (!vec bm/V3)
+    (if (fx>= i n)
+      out
+      (let* ((p (vec-ref vs i))
+             (px (bm/v3-x p)) (py (bm/v3-y p)) (pz (bm/v3-z p))
+             (nx (f64+ (f64+ (f64+ (f64* (f64-vec-ref mf 0) px) (f64* (f64-vec-ref mf 1) py))
+                             (f64* (f64-vec-ref mf 2) pz))
+                       (f64-vec-ref mf 3)))
+             (ny (f64+ (f64+ (f64+ (f64* (f64-vec-ref mf 4) px) (f64* (f64-vec-ref mf 5) py))
+                             (f64* (f64-vec-ref mf 6) pz))
+                       (f64-vec-ref mf 7)))
+             (nz (f64+ (f64+ (f64+ (f64* (f64-vec-ref mf 8) px) (f64* (f64-vec-ref mf 9) py))
+                             (f64* (f64-vec-ref mf 10) pz))
+                       (f64-vec-ref mf 11))))
+        (xform-verts-flat (vec-set out i (bm/v3 nx ny nz)) vs mf (fx+ i 1) n))))
+
+  (def- mat->flat12 ((xf bm/Mat)) -> f64-vec
+    (let* (((m0 !f64-vec) (f64-vec-make 12 0.0))
+           ((m1 !f64-vec) (f64-vec-set m0 0 (bm/mat-m00 xf)))
+           ((m2 !f64-vec) (f64-vec-set m1 1 (bm/mat-m01 xf)))
+           ((m3 !f64-vec) (f64-vec-set m2 2 (bm/mat-m02 xf)))
+           ((m4 !f64-vec) (f64-vec-set m3 3 (bm/mat-m03 xf)))
+           ((m5 !f64-vec) (f64-vec-set m4 4 (bm/mat-m10 xf)))
+           ((m6 !f64-vec) (f64-vec-set m5 5 (bm/mat-m11 xf)))
+           ((m7 !f64-vec) (f64-vec-set m6 6 (bm/mat-m12 xf)))
+           ((m8 !f64-vec) (f64-vec-set m7 7 (bm/mat-m13 xf)))
+           ((m9 !f64-vec) (f64-vec-set m8 8 (bm/mat-m20 xf)))
+           ((m10 !f64-vec) (f64-vec-set m9 9 (bm/mat-m21 xf)))
+           ((m11 !f64-vec) (f64-vec-set m10 10 (bm/mat-m22 xf))))
+      (f64-vec-set m11 11 (bm/mat-m23 xf))))
+
+  (def- translate-verts-fill ((out (!vec bm/V3)) (vs (&vec bm/V3)) (dx f64) (dy f64) (dz f64)
+                              (i i64) (n i64)) -> (!vec bm/V3)
+    (if (fx>= i n)
+      out
+      (let ((p (vec-ref vs i)))
+        (translate-verts-fill
+          (vec-set out i (bm/v3 (f64+ (bm/v3-x p) dx) (f64+ (bm/v3-y p) dy) (f64+ (bm/v3-z p) dz)))
+          vs dx dy dz (fx+ i 1) n))))
+
+  (def- scale-verts-fill ((out (!vec bm/V3)) (vs (&vec bm/V3)) (sx f64) (sy f64) (sz f64)
+                          (i i64) (n i64)) -> (!vec bm/V3)
+    (if (fx>= i n)
+      out
+      (let ((p (vec-ref vs i)))
+        (scale-verts-fill
+          (vec-set out i (bm/v3 (f64* (bm/v3-x p) sx) (f64* (bm/v3-y p) sy) (f64* (bm/v3-z p) sz)))
+          vs sx sy sz (fx+ i 1) n))))
+
+  (def mesh-translate ((m Mesh) (dx f64) (dy f64) (dz f64)) -> Mesh
+    (if (and (f64= dx 0.0) (f64= dy 0.0) (f64= dz 0.0))
+      m
+      (match m
+        ((MeshRev sp mat sm pv0)
+         (let* ((xf (bm/mat-trans (bm/v3 dx dy dz)))
+                (nxf (if (revolvespec-has-xf sp) (bm/mat-mul xf (revolvespec-xf sp)) xf))
+                (sp1 (make-revolvespec (revolvespec-prof sp) (revolvespec-segs sp) (revolvespec-phase sp)
+                       (revolvespec-flipped sp) t nxf))
+                (np (match pv0
+                      ((bb/Some pv)
+                       (let ((pa (pivot-at pv)))
+                         (bb/Some (pivot-with-at pv (bm/v3 (f64+ (bm/v3-x pa) dx) (f64+ (bm/v3-y pa) dy) (f64+ (bm/v3-z pa) dz))))))
+                      (bb/None (bb/None)))))
+           (MeshRev sp1 mat sm np)))
+        ((MeshRaw vs fs mat sm pv0)
+         (let* ((n (vec-len vs))
+                (nvs (if (fx= n 0)
+                       vs
+                       (translate-verts-fill (vec-make n (bm/v3-zero)) vs dx dy dz 0 n)))
+                (np (match pv0
+                      ((bb/Some pv)
+                       (let ((pa (pivot-at pv)))
+                         (bb/Some (pivot-with-at pv (bm/v3 (f64+ (bm/v3-x pa) dx) (f64+ (bm/v3-y pa) dy) (f64+ (bm/v3-z pa) dz))))))
+                      (bb/None (bb/None)))))
+           (MeshRaw nvs fs mat sm np))))))
+
+  (def mesh-scale-xyz ((m Mesh) (sx f64) (sy f64) (sz f64)) -> Mesh
+    (if (and (f64= sx 1.0) (f64= sy 1.0) (f64= sz 1.0))
+      m
+      (let ((neg-det (f64< (f64* (f64* sx sy) sz) 0.0)))
+        (match m
+          ((MeshRev sp mat sm pv0)
+           (let* ((xf (bm/mat-scale (bm/v3 sx sy sz)))
+                  (nxf (if (revolvespec-has-xf sp) (bm/mat-mul xf (revolvespec-xf sp)) xf))
+                  (nfl (if neg-det (not (revolvespec-flipped sp)) (revolvespec-flipped sp)))
+                  (sp1 (make-revolvespec (revolvespec-prof sp) (revolvespec-segs sp) (revolvespec-phase sp)
+                         nfl t nxf))
+                  (np (match pv0
+                        ((bb/Some pv)
+                         (let ((pa (pivot-at pv)))
+                           (bb/Some (pivot-with-at pv (bm/v3 (f64* (bm/v3-x pa) sx) (f64* (bm/v3-y pa) sy) (f64* (bm/v3-z pa) sz))))))
+                        (bb/None (bb/None)))))
+             (MeshRev sp1 mat sm np)))
+          ((MeshRaw vs fs mat sm pv0)
+           (let* ((n (vec-len vs))
+                  (nvs (if (fx= n 0)
+                         vs
+                         (scale-verts-fill (vec-make n (bm/v3-zero)) vs sx sy sz 0 n)))
+                  (np (match pv0
+                        ((bb/Some pv)
+                         (let ((pa (pivot-at pv)))
+                           (bb/Some (pivot-with-at pv (bm/v3 (f64* (bm/v3-x pa) sx) (f64* (bm/v3-y pa) sy) (f64* (bm/v3-z pa) sz))))))
+                        (bb/None (bb/None))))
+                  (m1 (MeshRaw nvs fs mat sm np)))
+             (if neg-det (mesh-flip m1) m1)))))))
+
+  (def mesh-transform ((m Mesh) (xf bm/Mat)) -> Mesh
+    (match m
+      ((MeshRev sp mat sm pv0)
+       (let* ((nxf (if (revolvespec-has-xf sp) (bm/mat-mul xf (revolvespec-xf sp)) xf))
+              (nfl (if (f64< (bm/mat-det xf) 0.0) (not (revolvespec-flipped sp)) (revolvespec-flipped sp)))
+              (sp1 (make-revolvespec (revolvespec-prof sp) (revolvespec-segs sp) (revolvespec-phase sp) nfl t nxf))
+              (np (match pv0
+                    ((bb/Some pv) (bb/Some (pivot-with-at pv (bm/mat-pt xf (pivot-at pv)))))
+                    (bb/None (bb/None)))))
+         (MeshRev sp1 mat sm np)))
+      ((MeshRaw vs fs mat sm pv0)
+       (let* ((n (vec-len vs))
+              (nvs (if (fx= n 0)
+                     vs
+                     (xform-verts-flat (vec-make n (bm/v3-zero)) vs (mat->flat12 xf) 0 n)))
+              (m1 (MeshRaw nvs fs mat sm
+                    (match pv0
+                      ((bb/Some pv) (bb/Some (pivot-with-at pv (bm/mat-pt xf (pivot-at pv)))))
+                      (bb/None (bb/None))))))
+         (if (f64< (bm/mat-det xf) 0.0) (mesh-flip m1) m1)))))
+
+  (def mesh-turn ((m Mesh) (xf bm/Mat)) -> Mesh
+    (let ((m1 (mesh-transform m xf)))
+      (mesh-with-mat m1 (material-turn (mesh-mat m1) xf))))
+
+  (def mesh-transformed ((m Mesh) (xf bm/Mat)) -> Mesh
+    (mesh-transform m xf))
+
+  ;; Append vertices and shifted faces from b onto a.
+  (def- copy-verts-fill ((out (!vec bm/V3)) (src (&vec bm/V3)) (dst-off i64) (i i64) (n i64)) -> (!vec bm/V3)
+    (if (fx>= i n)
+      out
+      (copy-verts-fill (vec-set out (fx+ dst-off i) (vec-ref src i)) src dst-off (fx+ i 1) n)))
+
+  (def- shift-face-fill ((out (!vec i64)) (f (vec i64)) (base i64) (i i64) (k i64)) -> (!vec i64)
+    (if (fx>= i k)
+      out
+      (shift-face-fill (vec-set out i (fx+ (vec-ref f i) base)) f base (fx+ i 1) k)))
+
+  (def- shift-face ((f (vec i64)) (base i64)) -> (vec i64)
+    (if (fx= base 0)
+      f
+      (let* ((k (vec-len f))
+             ((out (!vec i64)) (vec-make k 0)))
+        (shift-face-fill out f base 0 k))))
+
+  (def- copy-faces-fill ((out (!vec (vec i64))) (src (vec (vec i64))) (dst-off i64) (base i64) (i i64) (n i64)) -> (!vec (vec i64))
+    (if (fx>= i n)
+      out
+      (copy-faces-fill
+        (vec-set out (fx+ dst-off i) (shift-face (vec-ref src i) base))
+        src dst-off base (fx+ i 1) n)))
+
+  (def mesh-append ((a Mesh) (b Mesh)) -> Mesh
+    (let* ((va (mesh-verts a)) (vb (mesh-verts b))
+           (fa (mesh-faces a)) (fb (mesh-faces b))
+           (na (vec-len va)) (nb (vec-len vb))
+           (ma (vec-len fa)) (mb (vec-len fb)))
+      (cond
+        ((fx= mb 0) a)
+        ((fx= ma 0) (mesh-look-of b a))
+        (t
+         (let* (((nv (!vec bm/V3)) (vec-make (fx+ na nb) (bm/v3-zero)))
+                ((nf (!vec (vec i64))) (vec-make (fx+ ma mb) (vec-ref fa 0))))
+           (mesh-with-faces
+             (mesh-with-verts a (copy-verts-fill (copy-verts-fill nv va 0 0 na) vb na 0 nb))
+             (copy-faces-fill (copy-faces-fill nf fa 0 0 0 ma) fb ma na 0 mb)))))))
+
+  ;; --------------------------------------------------------------------------
+  ;; Sorting helper for i64-vec (insertion sort <= 32, top-down mergesort > 32)
+  ;; --------------------------------------------------------------------------
+
+  (def- iota-i64-fill ((out !i64-vec) (i i64) (n i64)) -> !i64-vec
+    (if (fx>= i n)
+      out
+      (iota-i64-fill (i64-vec-set out i i) (fx+ i 1) n)))
+
+  (def iota-i64 ((n i64)) -> !i64-vec
+    (if (fx<= n 0)
+      (i64-vec-make 0 0)
+      (iota-i64-fill (i64-vec-make n 0) 0 n)))
+
+  (def- ins-shift-i64 ((v !i64-vec) (j i64) (key i64)) -> !i64-vec
+    (if (fx<= j 0)
+      (i64-vec-set v j key)
+      (let ((prev (i64-vec-ref v (fx- j 1))))
+        (if (> prev key)
+          (ins-shift-i64 (i64-vec-set v j prev) (fx- j 1) key)
+          (i64-vec-set v j key)))))
+
+  (def- ins-sort-i64 ((v !i64-vec) (lo i64) (hi i64) (i i64)) -> !i64-vec
+    (if (fx>= i hi)
+      v
+      (let ((key (i64-vec-ref v i)))
+        (ins-sort-i64 (ins-shift-i64 v i key) lo hi (fx+ i 1)))))
+
+  (def- copy-slice-i64 ((dst !i64-vec) (src i64-vec) (src-off i64) (i i64) (cnt i64)) -> !i64-vec
+    (if (fx>= i cnt)
+      dst
+      (copy-slice-i64 (i64-vec-set dst i (i64-vec-ref src (fx+ src-off i))) src src-off (fx+ i 1) cnt)))
+
+  (def- merge-two-i64 ((dst !i64-vec) (a i64-vec) (b i64-vec)
+                        (ia i64) (na i64) (ib i64) (nb i64) (k i64)) -> !i64-vec
+    (cond
+      ((and (fx>= ia na) (fx>= ib nb)) dst)
+      ((fx>= ia na) (merge-two-i64 (i64-vec-set dst k (i64-vec-ref b ib)) a b ia na (fx+ ib 1) nb (fx+ k 1)))
+      ((fx>= ib nb) (merge-two-i64 (i64-vec-set dst k (i64-vec-ref a ia)) a b (fx+ ia 1) na ib nb (fx+ k 1)))
+      ((<= (i64-vec-ref a ia) (i64-vec-ref b ib))
+       (merge-two-i64 (i64-vec-set dst k (i64-vec-ref a ia)) a b (fx+ ia 1) na ib nb (fx+ k 1)))
+      (t (merge-two-i64 (i64-vec-set dst k (i64-vec-ref b ib)) a b ia na (fx+ ib 1) nb (fx+ k 1)))))
+
+  (def- sort-i64-range ((src i64-vec) (lo i64) (hi i64)) -> i64-vec
+    (let ((cnt (fx- hi lo)))
+      (if (fx<= cnt 24)
+        (ins-sort-i64 (copy-slice-i64 (i64-vec-make cnt 0) src lo 0 cnt) 0 cnt 1)
+        (let* ((mid (fx+ lo (fxshr cnt 1)))
+               (left (sort-i64-range src lo mid))
+               (right (sort-i64-range src mid hi)))
+          (merge-two-i64 (i64-vec-make cnt 0) left right 0 (i64-vec-len left) 0 (i64-vec-len right) 0)))))
+
+  (def sort-i64-vec ((v i64-vec)) -> i64-vec
+    (let ((n (i64-vec-len v)))
+      (if (fx<= n 1)
+        v
+        (sort-i64-range v 0 n))))
+
+  ;; Binary search in sorted i64-vec[lo..hi).
+  (def- bsearch-i64 ((v i64-vec) (key i64) (lo i64) (hi i64)) -> bool
+    (if (fx>= lo hi)
+      nil
+      (let* ((mid (fx+ lo (fxshr (fx- hi lo) 1)))
+             (mv (i64-vec-ref v mid)))
+        (cond
+          ((= mv key) t)
+          ((< mv key) (bsearch-i64 v key (fx+ mid 1) hi))
+          (t (bsearch-i64 v key lo mid))))))
+
+  ;; Undirected edge key packed into 61-bit fixnum (a < b, base 2^28).
+  (def- edge-key-u ((a i64) (b i64)) -> i64
+    (if (fx< a b)
+      (+ (* a 268435456) b)
+      (+ (* b 268435456) a)))
+
+  ;; --------------------------------------------------------------------------
+  ;; Triangulation: warped quads, convexity, ear clipping, tri-mesh, stl-mesh
+  ;; --------------------------------------------------------------------------
+
+  (def- bends-p-xyz ((ax f64) (ay f64) (az f64) (bx f64) (by f64) (bz f64)
+                     (nx f64) (ny f64) (nz f64) (l f64)) -> bool
+    (let* ((cx (f64- (f64* ay bz) (f64* az by)))
+           (cy (f64- (f64* az bx) (f64* ax bz)))
+           (cz (f64- (f64* ax by) (f64* ay bx)))
+           (d (f64+ (f64+ (f64* cx nx) (f64* cy ny)) (f64* cz nz))))
+      (not (f64> d (f64* 1.0e-9 l)))))
+
+  (def- bends-p-sq ((ax f64) (ay f64) (az f64) (bx f64) (by f64) (bz f64)
+                    (nx0 f64) (ny0 f64) (nz0 f64) (nl2 f64) (la2 f64) (lb2 f64)) -> bool
+    (let* ((cx (f64- (f64* ay bz) (f64* az by)))
+           (cy (f64- (f64* az bx) (f64* ax bz)))
+           (cz (f64- (f64* ax by) (f64* ay bx)))
+           (d (f64+ (f64+ (f64* cx nx0) (f64* cy ny0)) (f64* cz nz0))))
+      (if (not (f64> d 0.0))
+        t
+        (not (f64> (f64* d d) (f64* (f64* 1.0e-18 nl2) (f64* la2 lb2)))))))
+
+  (def- quad-split-vs ((vs (&vec bm/V3)) (f (vec i64))) -> i64
+    (if (fx< (vec-len f) 0)
+      (quad-split-vs vs f)
+      (let* ((p0 (vec-ref vs (vec-ref f 0)))
+           (p1 (vec-ref vs (vec-ref f 1)))
+           (p2 (vec-ref vs (vec-ref f 2)))
+           (p3 (vec-ref vs (vec-ref f 3)))
+           (x0 (bm/v3-x p0)) (y0 (bm/v3-y p0)) (z0 (bm/v3-z p0))
+           (x1 (bm/v3-x p1)) (y1 (bm/v3-y p1)) (z1 (bm/v3-z p1))
+           (x2 (bm/v3-x p2)) (y2 (bm/v3-y p2)) (z2 (bm/v3-z p2))
+           (x3 (bm/v3-x p3)) (y3 (bm/v3-y p3)) (z3 (bm/v3-z p3))
+           (nx0 (f64+ (f64+ (f64* (f64- y0 y1) (f64+ z0 z1))
+                            (f64* (f64- y1 y2) (f64+ z1 z2)))
+                      (f64+ (f64* (f64- y2 y3) (f64+ z2 z3))
+                            (f64* (f64- y3 y0) (f64+ z3 z0)))))
+           (ny0 (f64+ (f64+ (f64* (f64- z0 z1) (f64+ x0 x1))
+                            (f64* (f64- z1 z2) (f64+ x1 x2)))
+                      (f64+ (f64* (f64- z2 z3) (f64+ x2 x3))
+                            (f64* (f64- z3 z0) (f64+ x3 x0)))))
+           (nz0 (f64+ (f64+ (f64* (f64- x0 x1) (f64+ y0 y1))
+                            (f64* (f64- x1 x2) (f64+ y1 y2)))
+                      (f64+ (f64* (f64- x2 x3) (f64+ y2 y3))
+                            (f64* (f64- x3 x0) (f64+ y3 y0)))))
+           (nl2 (f64+ (f64+ (f64* nx0 nx0) (f64* ny0 ny0)) (f64* nz0 nz0)))
+           (e0x (f64- x1 x0)) (e0y (f64- y1 y0)) (e0z (f64- z1 z0))
+           (e1x (f64- x2 x1)) (e1y (f64- y2 y1)) (e1z (f64- z2 z1))
+           (e2x (f64- x3 x2)) (e2y (f64- y3 y2)) (e2z (f64- z3 z2))
+           (e3x (f64- x0 x3)) (e3y (f64- y0 y3)) (e3z (f64- z0 z3))
+           (l02 (f64+ (f64+ (f64* e0x e0x) (f64* e0y e0y)) (f64* e0z e0z)))
+           (l12 (f64+ (f64+ (f64* e1x e1x) (f64* e1y e1y)) (f64* e1z e1z)))
+           (l22 (f64+ (f64+ (f64* e2x e2x) (f64* e2y e2y)) (f64* e2z e2z)))
+           (l32 (f64+ (f64+ (f64* e3x e3x) (f64* e3y e3y)) (f64* e3z e3z)))
+           (fast-ok (and (f64> nl2 1.0e-180) (f64< nl2 1.0e180)
+                         (f64< l02 1.0e90) (f64< l12 1.0e90) (f64< l22 1.0e90) (f64< l32 1.0e90)))
+           (bends
+             (if fast-ok
+               (or (bends-p-sq e0x e0y e0z e1x e1y e1z nx0 ny0 nz0 nl2 l02 l12)
+                   (bends-p-sq e1x e1y e1z e2x e2y e2z nx0 ny0 nz0 nl2 l12 l22)
+                   (bends-p-sq e2x e2y e2z e3x e3y e3z nx0 ny0 nz0 nl2 l22 l32)
+                   (bends-p-sq e3x e3y e3z e0x e0y e0z nx0 ny0 nz0 nl2 l32 l02))
+               (let* ((nl (f64sqrt nl2))
+                      (inv-nl (if (f64> nl 1.0e-300) (f64/ 1.0 nl) 0.0))
+                      (nx (if (f64> nl 1.0e-300) (f64* nx0 inv-nl) 0.0))
+                      (ny (if (f64> nl 1.0e-300) (f64* ny0 inv-nl) 0.0))
+                      (nz (if (f64> nl 1.0e-300) (f64* nz0 inv-nl) 1.0))
+                      (l0 (f64sqrt l02)) (l1 (f64sqrt l12)) (l2 (f64sqrt l22)) (l3 (f64sqrt l32)))
+                 (or (bends-p-xyz e0x e0y e0z e1x e1y e1z nx ny nz (f64* l0 l1))
+                     (bends-p-xyz e1x e1y e1z e2x e2y e2z nx ny nz (f64* l1 l2))
+                     (bends-p-xyz e2x e2y e2z e3x e3y e3z nx ny nz (f64* l2 l3))
+                     (bends-p-xyz e3x e3y e3z e0x e0y e0z nx ny nz (f64* l3 l0)))))))
+      (if bends
+        0
+        (let* ((d02x (f64- x2 x0)) (d02y (f64- y2 y0)) (d02z (f64- z2 z0))
+               (d13x (f64- x3 x1)) (d13y (f64- y3 y1)) (d13z (f64- z3 z1))
+               (d02l2 (f64+ (f64+ (f64* d02x d02x) (f64* d02y d02y)) (f64* d02z d02z)))
+               (d13l2 (f64+ (f64+ (f64* d13x d13x) (f64* d13y d13y)) (f64* d13z d13z)))
+               (p30x (f64- x3 x0)) (p30y (f64- y3 y0)) (p30z (f64- z3 z0))
+               (crx (f64- (f64* d02y p30z) (f64* d02z p30y)))
+               (cry (f64- (f64* d02z p30x) (f64* d02x p30z)))
+               (crz (f64- (f64* d02x p30y) (f64* d02y p30x)))
+               (vol (ms-fabs (f64+ (f64+ (f64* e0x crx) (f64* e0y cry)) (f64* e0z crz))))
+               (m2 (if (f64> d02l2 d13l2) d02l2 d13l2)))
+          (if (and (f64< m2 1.0e90)
+                   (not (f64> (f64* vol vol) (f64* 1.0e-12 (f64* (f64* m2 m2) m2)))))
+            3
+            (let ((e (f64+ (f64sqrt d02l2) (f64sqrt d13l2))))
+              (cond
+                ((not (f64> vol (f64* (f64* (f64* 1.0e-6 e) e) e))) 3)
+                ((f64< d13l2 d02l2) 2)
+                (t 1)))))))))
+
+  (def quad-split ((m Mesh) (f (vec i64))) -> i64
+    (quad-split-vs (mesh-verts m) f))
+
+  (def warped-quad ((m Mesh) (f (vec i64))) -> i64
+    (if (fx= (vec-len f) 4)
+      (let ((w (quad-split m f)))
+        (if (fx< w 3) w 0))
+      0))
+
+  (def- diag-key ((f (vec i64)) (w i64)) -> i64
+    (edge-key-u (vec-ref f (fx- w 1)) (vec-ref f (fx+ w 1))))
+
+  (def- convexity-loop ((vs (vec bm/V3)) (f (vec i64)) (n bm/V3) (k i64) (i i64)
+                        (b bm/V3) (e2 bm/V3) (l2 f64) (collinear bool)) -> (tuple bool bool)
+    (if (fx>= i k)
+      (vec t collinear)
+      (let* ((j0 (fx+ i 2))
+             (j (if (fx< j0 k) j0 (fx- j0 k)))
+             (c (vec-ref vs (vec-ref f j)))
+             (ne (bm/v3-sub c b))
+             (nl (bm/v3-len ne))
+             (cr (bm/v3-dot (bm/v3-cross e2 ne) n))
+             (sc (f64* l2 nl)))
+        (cond
+          ((f64< cr (f64* -1.0e-9 sc)) (vec nil collinear))
+          (t (convexity-loop vs f n k (fx+ i 1) c ne nl (or collinear (ms-f64<= cr (f64* 1.0e-9 sc)))))))))
+
+  (def- convexity-in ((m Mesh) (f (vec i64)) (n bm/V3)) -> (tuple bool bool)
+    (let ((k (vec-len f)))
+      (if (fx< k 2)
+        (vec t (fx= k 1))
+        (let* ((vs (mesh-verts m))
+               (b (vec-ref vs (vec-ref f 1)))
+               (e2 (bm/v3-sub b (vec-ref vs (vec-ref f 0))))
+               (l2 (bm/v3-len e2)))
+          (convexity-loop vs f n k 0 b e2 l2 nil)))))
+
+  (def face-is-convex ((m Mesh) (f (vec i64))) -> bool
+    (at (convexity-in m f (mesh-face-normal m f)) 0))
+
+  ;; Compute splits array for all faces (with shared-diagonal tie-breaking matching mesh.rt::splits).
+  (def- splits-scan ((vs (&vec bm/V3)) (fs (&vec (vec i64))) (i i64) (n i64) (ws !u8-vec) (ks (list i64))) -> (tuple u8-vec (list i64))
+    (if (fx>= i n)
+      (vec ws ks)
+      (let* ((f (vec-ref fs i))
+             (w (if (fx= (vec-len f) 4) (quad-split-vs vs f) 0))
+             ((ws1 !u8-vec) (if (fx= w 0) ws (u8-vec-set ws i w)))
+             (nks (if (or (fx= w 1) (fx= w 2)) (cons (diag-key f w) ks) ks)))
+        (splits-scan vs fs (fx+ i 1) n ws1 nks))))
+
+  (def- collect-dups ((ks i64-vec) (i i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i n)
+      (reverse acc)
+      (let ((cur (i64-vec-ref ks i))
+            (prv (i64-vec-ref ks (fx- i 1))))
+        (if (and (= cur prv) (or (null acc) (not (= (car acc) cur))))
+          (collect-dups ks (fx+ i 1) n (cons cur acc))
+          (collect-dups ks (fx+ i 1) n acc)))))
+
+  (def- collect-fan-face ((f (vec i64)) (f0 i64) (j i64) (k i64) (acc (list i64))) -> (list i64)
+    (if (fx>= (fx+ j 1) k)
+      acc
+      (collect-fan-face f f0 (fx+ j 1) k (cons (edge-key-u f0 (vec-ref f j)) acc))))
+
+  (def- collect-fan-all ((m Mesh) (fs (&vec (vec i64))) (ws &u8-vec) (i i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i n)
+      acc
+      (let* ((f (vec-ref fs i))
+             (k (vec-len f))
+             (w (u8-vec-ref ws i))
+             (use-fan (or (fx= w 3)
+                          (and (fx> k 4)
+                               (let ((cv (convexity-in m f (mesh-face-normal m f))))
+                                 (and (at cv 0) (not (at cv 1))))))))
+        (collect-fan-all m fs ws (fx+ i 1) n
+          (if use-fan (collect-fan-face f (vec-ref f 0) 2 k acc) acc)))))
+
+  (def- list-to-i64-fill ((out !i64-vec) (xs (list i64)) (i i64)) -> !i64-vec
+    (if (null xs) out (list-to-i64-fill (i64-vec-set out i (car xs)) (cdr xs) (fx+ i 1))))
+
+  (def- list-to-i64-vec ((xs (list i64))) -> i64-vec
+    (if (null xs)
+      (i64-vec-make 0 0)
+      (list-to-i64-fill (i64-vec-make (length xs) 0) xs 0)))
+
+  (def- copy-u8-fill ((dst !u8-vec) (src &u8-vec) (i i64) (n i64)) -> !u8-vec
+    (if (fx>= i n) dst (copy-u8-fill (u8-vec-set dst i (u8-vec-ref src i)) src (fx+ i 1) n)))
+
+  (def- splits-fix-loop ((fs (&vec (vec i64))) (ws !u8-vec) (fan i64-vec) (dup (map i64 bool))
+                         (seen (map i64 bool)) (i i64) (n i64)) -> !u8-vec
+    (if (fx>= i n)
+      ws
+      (let ((w (u8-vec-ref ws i)))
+        (if (or (fx= w 1) (fx= w 2))
+          (let ((k (diag-key (vec-ref fs i) w)))
+            (if (or (bsearch-i64 fan k 0 (i64-vec-len fan)) (map-has seen k))
+              (splits-fix-loop fs (u8-vec-set ws i (if (fx= w 1) 2 1)) fan dup seen (fx+ i 1) n)
+              (let ((ns (if (map-has dup k) (map-put seen k t) seen)))
+                (splits-fix-loop fs ws fan dup ns (fx+ i 1) n))))
+          (splits-fix-loop fs ws fan dup seen (fx+ i 1) n)))))
+
+  (def- dups-to-map ((xs (list i64)) (m (map i64 bool))) -> (map i64 bool)
+    (if (null xs) m (dups-to-map (cdr xs) (map-put m (car xs) t))))
+
+  (def splits ((m Mesh)) -> u8-vec
+    (let* ((vs (mesh-verts m))
+           (fs (mesh-faces m))
+           (n (vec-len fs))
+           (sr (splits-scan vs fs 0 n (u8-vec-make n 0) nil))
+           (ws (at sr 0))
+           (klist (at sr 1)))
+      (if (null klist)
+        ws
+        (let* ((ks (bk/sort-edges (list-to-i64-vec klist)))
+               (dups (dups-to-map (collect-dups ks 1 (i64-vec-len ks) nil) (map)))
+               (fan (bk/sort-edges (list-to-i64-vec (collect-fan-all m fs ws 0 n nil))))
+               ((wm !u8-vec) (copy-u8-fill (u8-vec-make n 0) ws 0 n)))
+          (splits-fix-loop fs wm fan dups (map) 0 n)))))
+
+  ;; Split warped quads into triangles.
+  (def- split-warped-loop ((fs (&vec (vec i64))) (ws &u8-vec) (i i64) (n i64) (acc (list (vec i64)))) -> (vec (vec i64))
+    (if (fx>= i n)
+      (bb/list-to-vec (reverse acc))
+      (let* ((f (vec-ref fs i))
+             (w (u8-vec-ref ws i)))
+        (if (or (fx= w 1) (fx= w 2))
+          (let* ((s (fx- w 1))
+                 (c0 (vec-ref f (fxmod s 4)))
+                 (c1 (vec-ref f (fxmod (fx+ s 1) 4)))
+                 (c2 (vec-ref f (fxmod (fx+ s 2) 4)))
+                 (c3 (vec-ref f (fxmod (fx+ s 3) 4))))
+            (split-warped-loop fs ws (fx+ i 1) n (cons (vec c0 c2 c3) (cons (vec c0 c1 c2) acc))))
+          (split-warped-loop fs ws (fx+ i 1) n (cons f acc))))))
+
+  (def split-warped ((m Mesh)) -> Mesh
+    (let* ((fs (mesh-faces m))
+           (n (vec-len fs)))
+      (if (fx>= (faces-tris-only-count fs 0 n 0) 0)
+        m
+        (let ((ws (splits m)))
+          (mesh-with-faces m (split-warped-loop fs ws 0 n nil))))))
+
+  ;; Unboxed 3D left-of test reading coordinates directly from flat p3 f64-vec (3 f64 args -> zero spills).
+  (def- ear-left-of-flat ((p3 &f64-vec) (pi i64) (ui i64) (vi i64) (nx f64) (ny f64) (nz f64)) -> bool
+    (let* ((po (fx* pi 3)) (uo (fx* ui 3)) (vo (fx* vi 3))
+           (ux (f64-vec-ref p3 uo)) (uy (f64-vec-ref p3 (fx+ uo 1))) (uz (f64-vec-ref p3 (fx+ uo 2)))
+           (ex (f64- (f64-vec-ref p3 vo) ux))
+           (ey (f64- (f64-vec-ref p3 (fx+ vo 1)) uy))
+           (ez (f64- (f64-vec-ref p3 (fx+ vo 2)) uz))
+           (qx (f64- (f64-vec-ref p3 po) ux))
+           (qy (f64- (f64-vec-ref p3 (fx+ po 1)) uy))
+           (qz (f64- (f64-vec-ref p3 (fx+ po 2)) uz))
+           (cx (f64- (f64* ey qz) (f64* ez qy)))
+           (cy (f64- (f64* ez qx) (f64* ex qz)))
+           (cz (f64- (f64* ex qy) (f64* ey qx))))
+      (ms-f64>= (f64+ (f64+ (f64* cx nx) (f64* cy ny)) (f64* cz nz)) 0.0)))
+
+  (def- ear-pt-eq-flat ((p3 &f64-vec) (i i64) (j i64)) -> bool
+    (let ((oi (fx* i 3)) (oj (fx* j 3)))
+      (and (f64= (f64-vec-ref p3 oi) (f64-vec-ref p3 oj))
+           (f64= (f64-vec-ref p3 (fx+ oi 1)) (f64-vec-ref p3 (fx+ oj 1)))
+           (f64= (f64-vec-ref p3 (fx+ oi 2)) (f64-vec-ref p3 (fx+ oj 2))))))
+
+  (def- ear-pt-in-tri-flat ((p3 &f64-vec) (pi i64) (ia i64) (ib i64) (ic i64)
+                           (nx f64) (ny f64) (nz f64)) -> bool
+    (and (not (ear-pt-eq-flat p3 pi ia))
+         (not (ear-pt-eq-flat p3 pi ib))
+         (not (ear-pt-eq-flat p3 pi ic))
+         (ear-left-of-flat p3 pi ic ia nx ny nz)
+         (ear-left-of-flat p3 pi ia ib nx ny nz)
+         (ear-left-of-flat p3 pi ib ic nx ny nz)))
+
+  (def- ear-fill-p3 ((p3 !f64-vec) (vs (&vec bm/V3)) (f (&vec i64)) (i i64) (k i64)) -> !f64-vec
+    (if (fx>= i k)
+      p3
+      (let* ((p (vec-ref vs (vec-ref f i)))
+             (o (fx* i 3))
+             ((a1 !f64-vec) (f64-vec-set p3 o (bm/v3-x p)))
+             ((a2 !f64-vec) (f64-vec-set a1 (fx+ o 1) (bm/v3-y p)))
+             ((a3 !f64-vec) (f64-vec-set a2 (fx+ o 2) (bm/v3-z p))))
+        (ear-fill-p3 a3 vs f (fx+ i 1) k))))
+
+  (def- ear-isqrt-loop ((k i64) (g i64)) -> i64
+    (if (or (fx>= g 32) (fx> (fx* (fx+ g 1) (fx+ g 1)) k))
+      g
+      (ear-isqrt-loop k (fx+ g 1))))
+
+  (def- ear-uv-bounds ((p3 &f64-vec) (u-ax i64) (v-ax i64) (i i64) (k i64)
+                       (ulo f64) (uhi f64) (vlo f64) (vhi f64)) -> (tuple f64 f64 f64 f64)
+    (if (fx>= i k)
+      (vec ulo uhi vlo vhi)
+      (let* ((o (fx* i 3))
+             (u (f64-vec-ref p3 (fx+ o u-ax)))
+             (v (f64-vec-ref p3 (fx+ o v-ax))))
+        (ear-uv-bounds p3 u-ax v-ax (fx+ i 1) k
+          (if (f64< u ulo) u ulo) (if (f64> u uhi) u uhi)
+          (if (f64< v vlo) v vlo) (if (f64> v vhi) v vhi)))))
+
+  (def- ear-cell-clamp ((val f64) (lo f64) (inv f64) (g i64)) -> i64
+    (let ((c (bb/safe-f64->i64 (f64* (f64- val lo) inv))))
+      (cond
+        ((fx< c 0) 0)
+        ((fx>= c g) (fx- g 1))
+        (t c))))
+
+  (def- ear-build-grid ((grid !i64-vec) (g2 i64) (g i64) (p3 &f64-vec) (u-ax i64) (v-ax i64)
+                        (gp &f64-vec) (i i64) (k i64)) -> !i64-vec
+    (if (fx>= i k)
+      grid
+      (let* ((o (fx* i 3))
+             (cx (ear-cell-clamp (f64-vec-ref p3 (fx+ o u-ax)) (f64-vec-ref gp 0) (f64-vec-ref gp 2) g))
+             (cy (ear-cell-clamp (f64-vec-ref p3 (fx+ o v-ax)) (f64-vec-ref gp 1) (f64-vec-ref gp 3) g))
+             (cell (fx+ (fx* cy g) cx))
+             (old (i64-vec-ref grid cell))
+             ((g1 !i64-vec) (i64-vec-set grid (fx+ g2 i) old))
+             ((g2v !i64-vec) (i64-vec-set g1 cell i)))
+        (ear-build-grid g2v g2 g p3 u-ax v-ax gp (fx+ i 1) k))))
+
+  (def- ear-grid-chain-hit ((p3 &f64-vec) (st &i64-vec) (alive-off i64) (grid &i64-vec) (g2 i64)
+                           (node i64) (ia i64) (ib i64) (ic i64) (nx f64) (ny f64) (nz f64)) -> bool
+    (cond
+      ((fx< node 0) nil)
+      ((and (fx= (i64-vec-ref st (fx+ alive-off node)) 1)
+            (not (fx= node ia)) (not (fx= node ib)) (not (fx= node ic))
+            (ear-pt-in-tri-flat p3 node ia ib ic nx ny nz))
+       t)
+      (t
+       (ear-grid-chain-hit p3 st alive-off grid g2 (i64-vec-ref grid (fx+ g2 node)) ia ib ic nx ny nz))))
+
+  (def- ear-grid-scan-x ((p3 &f64-vec) (st &i64-vec) (alive-off i64) (grid &i64-vec) (g2 i64)
+                        (row-off i64) (x i64) (x1 i64) (ia i64) (ib i64) (ic i64)
+                        (nx f64) (ny f64) (nz f64)) -> bool
+    (cond
+      ((fx> x x1) nil)
+      ((ear-grid-chain-hit p3 st alive-off grid g2 (i64-vec-ref grid (fx+ row-off x)) ia ib ic nx ny nz) t)
+      (t (ear-grid-scan-x p3 st alive-off grid g2 row-off (fx+ x 1) x1 ia ib ic nx ny nz))))
+
+  (def- ear-grid-scan-y ((p3 &f64-vec) (st &i64-vec) (alive-off i64) (grid &i64-vec) (g2 i64) (g i64)
+                        (x0 i64) (x1 i64) (y i64) (y1 i64) (ia i64) (ib i64) (ic i64)
+                        (nx f64) (ny f64) (nz f64)) -> bool
+    (cond
+      ((fx> y y1) nil)
+      ((ear-grid-scan-x p3 st alive-off grid g2 (fx* y g) x0 x1 ia ib ic nx ny nz) t)
+      (t (ear-grid-scan-y p3 st alive-off grid g2 g x0 x1 (fx+ y 1) y1 ia ib ic nx ny nz))))
+
+  (def- ear-any-inside-lin ((p3 &f64-vec) (st &i64-vec) (alive-off i64) (u-ax i64) (v-ax i64)
+                            (ia i64) (ib i64) (ic i64) (nx f64) (ny f64) (nz f64)
+                            (i i64) (k i64)) -> bool
+    (if (fx>= i k)
+      nil
+      (let ((ok (and (fx= (i64-vec-ref st (fx+ alive-off i)) 1)
+                     (not (fx= i ia)) (not (fx= i ib)) (not (fx= i ic))
+                     (let* ((oa (fx* ia 3)) (ob (fx* ib 3)) (oc (fx* ic 3)) (oi (fx* i 3))
+                            (au (f64-vec-ref p3 (fx+ oa u-ax))) (bu (f64-vec-ref p3 (fx+ ob u-ax))) (cu (f64-vec-ref p3 (fx+ oc u-ax)))
+                            (pu (f64-vec-ref p3 (fx+ oi u-ax))))
+                       (and (ms-f64>= pu (ms-fmin au (ms-fmin bu cu)))
+                            (ms-f64<= pu (ms-fmax au (ms-fmax bu cu)))
+                            (let ((av (f64-vec-ref p3 (fx+ oa v-ax))) (bv (f64-vec-ref p3 (fx+ ob v-ax))) (cv (f64-vec-ref p3 (fx+ oc v-ax)))
+                                  (pv (f64-vec-ref p3 (fx+ oi v-ax))))
+                              (and (ms-f64>= pv (ms-fmin av (ms-fmin bv cv)))
+                                   (ms-f64<= pv (ms-fmax av (ms-fmax bv cv)))
+                                   (ear-pt-in-tri-flat p3 i ia ib ic nx ny nz))))))))
+        (if ok t (ear-any-inside-lin p3 st alive-off u-ax v-ax ia ib ic nx ny nz (fx+ i 1) k)))))
+
+  (def- ear-any-inside ((p3 &f64-vec) (st &i64-vec) (alive-off i64) (grid &i64-vec) (g i64)
+                        (u-ax i64) (v-ax i64) (gp &f64-vec)
+                        (ia i64) (ib i64) (ic i64) (nx f64) (ny f64) (nz f64) (k i64)) -> bool
+    (if (fx<= g 0)
+      (ear-any-inside-lin p3 st alive-off u-ax v-ax ia ib ic nx ny nz 0 k)
+      (let* ((oa (fx* ia 3)) (ob (fx* ib 3)) (oc (fx* ic 3))
+             (au (f64-vec-ref p3 (fx+ oa u-ax))) (bu (f64-vec-ref p3 (fx+ ob u-ax))) (cu (f64-vec-ref p3 (fx+ oc u-ax)))
+             (av (f64-vec-ref p3 (fx+ oa v-ax))) (bv (f64-vec-ref p3 (fx+ ob v-ax))) (cv (f64-vec-ref p3 (fx+ oc v-ax)))
+             (ulo (f64-vec-ref gp 0)) (vlo (f64-vec-ref gp 1))
+             (iu (f64-vec-ref gp 2)) (iv (f64-vec-ref gp 3))
+             (x0 (ear-cell-clamp (ms-fmin au (ms-fmin bu cu)) ulo iu g))
+             (x1 (ear-cell-clamp (ms-fmax au (ms-fmax bu cu)) ulo iu g))
+             (y0 (ear-cell-clamp (ms-fmin av (ms-fmin bv cv)) vlo iv g))
+             (y1 (ear-cell-clamp (ms-fmax av (ms-fmax bv cv)) vlo iv g)))
+        (ear-grid-scan-y p3 st alive-off grid (fx* g g) g x0 x1 y0 y1 ia ib ic nx ny nz))))
+
+  (def- ear-find ((p3 &f64-vec) (st &i64-vec) (next-off i64) (alive-off i64)
+                   (grid &i64-vec) (g i64) (u-ax i64) (v-ax i64) (gp &f64-vec)
+                   (nx f64) (ny f64) (nz f64) (cur i64) (k i64) (steps i64)) -> i64
+    (if (fx>= steps k)
+      -1
+      (let* ((ia (i64-vec-ref st cur))
+             (ic (i64-vec-ref st (fx+ next-off cur)))
+             (oa (fx* ia 3)) (ob (fx* cur 3)) (oc (fx* ic 3))
+             (ax (f64-vec-ref p3 oa)) (ay (f64-vec-ref p3 (fx+ oa 1))) (az (f64-vec-ref p3 (fx+ oa 2)))
+             (bax (f64- (f64-vec-ref p3 ob) ax)) (bay (f64- (f64-vec-ref p3 (fx+ ob 1)) ay)) (baz (f64- (f64-vec-ref p3 (fx+ ob 2)) az))
+             (cax (f64- (f64-vec-ref p3 oc) ax)) (cay (f64- (f64-vec-ref p3 (fx+ oc 1)) ay)) (caz (f64- (f64-vec-ref p3 (fx+ oc 2)) az))
+             (crx (f64- (f64* bay caz) (f64* baz cay)))
+             (cry (f64- (f64* baz cax) (f64* bax caz)))
+             (crz (f64- (f64* bax cay) (f64* bay cax)))
+             (area (f64+ (f64+ (f64* crx nx) (f64* cry ny)) (f64* crz nz))))
+        (if (and (f64> area 1.0e-14)
+                 (not (ear-any-inside p3 st alive-off grid g u-ax v-ax gp ia cur ic nx ny nz k)))
+          cur
+          (ear-find p3 st next-off alive-off grid g u-ax v-ax gp nx ny nz ic k (fx+ steps 1))))))
+
+  (def- ear-init-st ((st !i64-vec) (next-off i64) (alive-off i64) (i i64) (k i64)) -> !i64-vec
+    (if (fx>= i k)
+      st
+      (let* ((pv (if (fx= i 0) (fx- k 1) (fx- i 1)))
+             (nx (if (fx= (fx+ i 1) k) 0 (fx+ i 1)))
+             ((s1 !i64-vec) (i64-vec-set st i pv))
+             ((s2 !i64-vec) (i64-vec-set s1 (fx+ next-off i) nx))
+             ((s3 !i64-vec) (i64-vec-set s2 (fx+ alive-off i) 1)))
+        (ear-init-st s3 next-off alive-off (fx+ i 1) k))))
+
+  (def- ear-rest ((st &i64-vec) (alive-off i64) (i i64) (k i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i k)
+      (reverse acc)
+      (ear-rest st alive-off (fx+ i 1) k (if (fx= (i64-vec-ref st (fx+ alive-off i)) 1) (cons i acc) acc))))
+
+  (def- ear-fan-rest ((f (vec i64)) (r0 i64) (rs (list i64)) (acc (list i64))) -> (list i64)
+    (cond
+      ((or (null rs) (null (cdr rs))) acc)
+      (t (ear-fan-rest f r0 (cdr rs)
+           (cons (vec-ref f (car (cdr rs))) (cons (vec-ref f (car rs)) (cons (vec-ref f r0) acc)))))))
+
+  (def- ear-loop ((p3 &f64-vec) (f (vec i64)) (st !i64-vec) (next-off i64) (alive-off i64)
+                  (grid &i64-vec) (g i64) (u-ax i64) (v-ax i64) (gp &f64-vec)
+                  (nx f64) (ny f64) (nz f64) (head i64) (left i64) (k i64) (acc (list i64))) -> (list i64)
+    (if (fx<= left 3)
+      (let ((rs (ear-rest st alive-off 0 k nil)))
+        (if (null rs) acc (ear-fan-rest f (car rs) (cdr rs) acc)))
+      (let ((ib (ear-find p3 st next-off alive-off grid g u-ax v-ax gp nx ny nz head k 0)))
+        (if (fx< ib 0)
+          (let ((rs (ear-rest st alive-off 0 k nil)))
+            (if (null rs) acc (ear-fan-rest f (car rs) (cdr rs) acc)))
+          (let* ((ia (i64-vec-ref st ib))
+                 (ic (i64-vec-ref st (fx+ next-off ib)))
+                 ((s1 !i64-vec) (i64-vec-set st ic ia))
+                 ((s2 !i64-vec) (i64-vec-set s1 (fx+ next-off ia) ic))
+                 ((s3 !i64-vec) (i64-vec-set s2 (fx+ alive-off ib) 0))
+                 (nacc (cons (vec-ref f ic) (cons (vec-ref f ib) (cons (vec-ref f ia) acc)))))
+            (ear-loop p3 f s3 next-off alive-off grid g u-ax v-ax gp nx ny nz
+              (if (fx= ib head) ic head) (fx- left 1) k nacc))))))
+
+  (def- ear-clip-face ((m Mesh) (f (vec i64)) (n bm/V3) (acc (list i64))) -> (list i64)
+    (let* ((k (vec-len f))
+           (p3 (ear-fill-p3 (f64-vec-make (fx* k 3) 0.0) (mesh-verts m) f 0 k))
+           ((st !i64-vec) (ear-init-st (i64-vec-make (fx* k 3) 0) k (fx* k 2) 0 k))
+           (nx (bm/v3-x n)) (ny (bm/v3-y n)) (nz (bm/v3-z n))
+           (anx (ms-fabs nx)) (any (ms-fabs ny)) (anz (ms-fabs nz))
+           (u-ax (if (and (ms-f64>= anx any) (ms-f64>= anx anz)) 1 0))
+           (v-ax (if (or (and (ms-f64>= anx any) (ms-f64>= anx anz))
+                         (and (ms-f64>= any anx) (ms-f64>= any anz)))
+                   2 1))
+           (use-grid (fx>= k 48))
+           (g0 (if use-grid (ear-isqrt-loop k 4) 0))
+           (bd (if use-grid (ear-uv-bounds p3 u-ax v-ax 0 k 1.0e300 -1.0e300 1.0e300 -1.0e300) (vec 0.0 0.0 0.0 0.0)))
+           (du (f64- (at bd 1) (at bd 0)))
+           (dv (f64- (at bd 3) (at bd 2)))
+           (g (if (and use-grid (f64> du 0.0) (f64> dv 0.0)) g0 0))
+           ((gp0 !f64-vec) (f64-vec-make 4 0.0))
+           ((gp1 !f64-vec) (if (fx> g 0) (f64-vec-set gp0 0 (at bd 0)) gp0))
+           ((gp2 !f64-vec) (if (fx> g 0) (f64-vec-set gp1 1 (at bd 2)) gp1))
+           ((gp3 !f64-vec) (if (fx> g 0) (f64-vec-set gp2 2 (f64/ (f64 g) du)) gp2))
+           ((gp4 !f64-vec) (if (fx> g 0) (f64-vec-set gp3 3 (f64/ (f64 g) dv)) gp3))
+           (grid (if (fx> g 0)
+                   (ear-build-grid (i64-vec-make (fx+ (fx* g g) k) -1) (fx* g g) g p3 u-ax v-ax gp4 0 k)
+                   (i64-vec-make 0 -1))))
+      (ear-loop p3 f st k (fx* k 2) grid g u-ax v-ax gp4 nx ny nz 0 k k acc)))
+
+  (def- fan-convex-acc ((f (vec i64)) (f0 i64) (i i64) (k i64) (acc (list i64))) -> (list i64)
+    (if (fx>= (fx+ i 1) k)
+      acc
+      (fan-convex-acc f f0 (fx+ i 1) k
+        (cons (vec-ref f (fx+ i 1)) (cons (vec-ref f i) (cons f0 acc))))))
+
+  (def- fan-collinear-acc ((f (vec i64)) (ci i64) (i i64) (k i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i k)
+      acc
+      (let ((nxt (if (fx< (fx+ i 1) k) (fx+ i 1) 0)))
+        (fan-collinear-acc f ci (fx+ i 1) k
+          (cons (vec-ref f nxt) (cons (vec-ref f i) (cons ci acc)))))))
+
+  (def- sum-face-verts ((vs (vec bm/V3)) (f (vec i64)) (i i64) (k i64) (acc bm/V3)) -> bm/V3
+    (if (fx>= i k) acc (sum-face-verts vs f (fx+ i 1) k (bm/v3-add acc (vec-ref vs (vec-ref f i))))))
+
+  ;; Fast-path check: returns triangle count if all faces have <= 3 vertices (skips splits entirely), else -1.
+  (def- faces-tris-only-count ((fs (&vec (vec i64))) (i i64) (n i64) (nt i64)) -> i64
+    (if (fx>= i n)
+      nt
+      (let ((k (vec-len (vec-ref fs i))))
+        (cond
+          ((fx= k 3) (faces-tris-only-count fs (fx+ i 1) n (fx+ nt 1)))
+          ((fx< k 3) (faces-tris-only-count fs (fx+ i 1) n nt))
+          (t -1)))))
+
+  (def- tri-fill-tris-only ((fs (&vec (vec i64))) (i i64) (n i64) (o i64) (out !i64-vec)) -> !i64-vec
+    (if (fx>= i n)
+      out
+      (let ((f (vec-ref fs i)))
+        (if (fx= (vec-len f) 3)
+          (let* (((o1 !i64-vec) (i64-vec-set out o (vec-ref f 0)))
+                 ((o2 !i64-vec) (i64-vec-set o1 (fx+ o 1) (vec-ref f 1)))
+                 ((o3 !i64-vec) (i64-vec-set o2 (fx+ o 2) (vec-ref f 2))))
+            (tri-fill-tris-only fs (fx+ i 1) n (fx+ o 3) o3))
+          (tri-fill-tris-only fs (fx+ i 1) n o out)))))
+
+  (def- tri-fill-tris-only-i32 ((fs (&vec (vec i64))) (i i64) (n i64) (o i64) (out !i32-vec)) -> !i32-vec
+    (if (fx>= i n)
+      out
+      (let ((f (vec-ref fs i)))
+        (if (fx= (vec-len f) 3)
+          (let* (((o1 !i32-vec) (i32-vec-set out o (vec-ref f 0)))
+                 ((o2 !i32-vec) (i32-vec-set o1 (fx+ o 1) (vec-ref f 1)))
+                 ((o3 !i32-vec) (i32-vec-set o2 (fx+ o 2) (vec-ref f 2))))
+            (tri-fill-tris-only-i32 fs (fx+ i 1) n (fx+ o 3) o3))
+          (tri-fill-tris-only-i32 fs (fx+ i 1) n o out)))))
+
+  ;; Zero-cons fast path count: returns total triangle count when all faces are tris or quads with w in {1,2,3}, else -1.
+  (def- tri-count-fast ((fs (&vec (vec i64))) (ws &u8-vec) (i i64) (n i64) (nt i64)) -> i64
+    (if (fx>= i n)
+      nt
+      (let* ((k (vec-len (vec-ref fs i)))
+             (w (u8-vec-ref ws i)))
+        (cond
+          ((fx< k 3) (tri-count-fast fs ws (fx+ i 1) n nt))
+          ((fx= k 3) (tri-count-fast fs ws (fx+ i 1) n (fx+ nt 1)))
+          ((and (fx= k 4) (or (fx= w 1) (fx= w 2) (fx= w 3))) (tri-count-fast fs ws (fx+ i 1) n (fx+ nt 2)))
+          (t -1)))))
+
+  (def- iv-set-face-rec ((out !i64-vec) (o i64) (a i64) (b i64) (c i64) (d i64) (is-quad bool) (j i64)) -> !i64-vec
+    (let ((lim (if is-quad 6 3)))
+      (if (fx>= j lim)
+        out
+        (let ((v (cond ((or (fx= j 0) (fx= j 3)) a)
+                       ((fx= j 1) b)
+                       ((or (fx= j 2) (fx= j 4)) c)
+                       (t d))))
+          (iv-set-face-rec (i64-vec-set out (fx+ o j) v) o a b c d is-quad (fx+ j 1))))))
+
+  (def- i32v-set-face-rec ((out !i32-vec) (o i64) (a i64) (b i64) (c i64) (d i64) (is-quad bool) (j i64)) -> !i32-vec
+    (let ((lim (if is-quad 6 3)))
+      (if (fx>= j lim)
+        out
+        (let ((v (cond ((or (fx= j 0) (fx= j 3)) a)
+                       ((fx= j 1) b)
+                       ((or (fx= j 2) (fx= j 4)) c)
+                       (t d))))
+          (i32v-set-face-rec (i32-vec-set out (fx+ o j) v) o a b c d is-quad (fx+ j 1))))))
+
+  (def- tri-fill-fast ((fs (&vec (vec i64))) (ws &u8-vec) (i i64) (n i64) (o i64) (out !i64-vec)) -> !i64-vec
+    (if (fx>= i n)
+      out
+      (let* ((f (vec-ref fs i))
+             (k (vec-len f))
+             (w (u8-vec-ref ws i)))
+        (cond
+          ((fx< k 3) (tri-fill-fast fs ws (fx+ i 1) n o out))
+          ((fx= k 3)
+           (tri-fill-fast fs ws (fx+ i 1) n (fx+ o 3)
+             (iv-set-face-rec out o (vec-ref f 0) (vec-ref f 1) (vec-ref f 2) 0 nil 0)))
+          (t
+           (let ((s (if (fx= w 3) 0 (fx- w 1))))
+             (tri-fill-fast fs ws (fx+ i 1) n (fx+ o 6)
+               (iv-set-face-rec out o
+                 (vec-ref f (fxand s 3)) (vec-ref f (fxand (fx+ s 1) 3))
+                 (vec-ref f (fxand (fx+ s 2) 3)) (vec-ref f (fxand (fx+ s 3) 3)) t 0))))))))
+
+  (def- tri-fill-fast-i32 ((fs (&vec (vec i64))) (ws &u8-vec) (i i64) (n i64) (o i64) (out !i32-vec)) -> !i32-vec
+    (if (fx>= i n)
+      out
+      (let* ((f (vec-ref fs i))
+             (k (vec-len f))
+             (w (u8-vec-ref ws i)))
+        (cond
+          ((fx< k 3) (tri-fill-fast-i32 fs ws (fx+ i 1) n o out))
+          ((fx= k 3)
+           (tri-fill-fast-i32 fs ws (fx+ i 1) n (fx+ o 3)
+             (i32v-set-face-rec out o (vec-ref f 0) (vec-ref f 1) (vec-ref f 2) 0 nil 0)))
+          (t
+           (let ((s (if (fx= w 3) 0 (fx- w 1))))
+             (tri-fill-fast-i32 fs ws (fx+ i 1) n (fx+ o 6)
+               (i32v-set-face-rec out o
+                 (vec-ref f (fxand s 3)) (vec-ref f (fxand (fx+ s 1) 3))
+                 (vec-ref f (fxand (fx+ s 2) 3)) (vec-ref f (fxand (fx+ s 3) 3)) t 0))))))))
+
+  ;; Recursive halving of convex polygons for even-mesh (mesh.rt::triangulate, lean=true).
+  (def- halve-convex-acc ((f (&vec i64)) (todo (list (pair i64 i64))) (acc (list i64))) -> (list i64)
+    (if (null todo)
+      acc
+      (let* ((seg (car todo))
+             (rest (cdr todo))
+             (i (car seg))
+             (j (cdr seg))
+             (k (fxshr (fx+ i j) 1)))
+        (if (fx> k i)
+          (halve-convex-acc f
+            (cons (cons k j) (cons (cons i k) rest))
+            (cons (vec-ref f j) (cons (vec-ref f k) (cons (vec-ref f i) acc))))
+          (halve-convex-acc f rest acc)))))
+
+  ;; Triangulate all faces returning (TriMesh verts tris-i64-vec).
+  (def- tri-loop ((m Mesh) (fs (&vec (vec i64))) (ws &u8-vec) (i i64) (n i64)
+                   (lean bool) (extra-v (list bm/V3)) (nv i64) (acc (list i64))) -> (tuple (list bm/V3) (list i64))
+    (if (fx>= i n)
+      (vec extra-v acc)
+      (let* ((f (vec-ref fs i))
+             (k (vec-len f))
+             (w (u8-vec-ref ws i)))
+        (cond
+          ((fx< k 3) (tri-loop m fs ws (fx+ i 1) n lean extra-v nv acc))
+          ((fx= k 3)
+           (tri-loop m fs ws (fx+ i 1) n lean extra-v nv
+             (cons (vec-ref f 2) (cons (vec-ref f 1) (cons (vec-ref f 0) acc)))))
+          ((or (fx= w 1) (fx= w 2) (fx= w 3))
+           (let* ((s (if (fx= w 3) 0 (fx- w 1)))
+                  (c0 (vec-ref f (fxand s 3)))
+                  (c1 (vec-ref f (fxand (fx+ s 1) 3)))
+                  (c2 (vec-ref f (fxand (fx+ s 2) 3)))
+                  (c3 (vec-ref f (fxand (fx+ s 3) 3)))
+                  (a1 (cons c2 (cons c1 (cons c0 acc))))
+                  (a2 (cons c3 (cons c2 (cons c0 a1)))))
+             (tri-loop m fs ws (fx+ i 1) n lean extra-v nv a2)))
+          (t
+           (let* ((nrm (mesh-face-normal m f))
+                  (cv (convexity-in m f nrm))
+                  (is-cv (at cv 0))
+                  (is-col (at cv 1)))
+             (cond
+               ((and is-cv lean)
+                (tri-loop m fs ws (fx+ i 1) n lean extra-v nv (halve-convex-acc f (list (cons 0 (fx- k 1))) acc)))
+               ((and is-cv (not is-col))
+                (tri-loop m fs ws (fx+ i 1) n lean extra-v nv (fan-convex-acc f (vec-ref f 0) 1 k acc)))
+               (is-cv
+                (let* ((c (bm/v3-scale (sum-face-verts (mesh-verts m) f 0 k (bm/v3-zero)) (f64/ 1.0 (f64 k))))
+                       (ci nv))
+                  (tri-loop m fs ws (fx+ i 1) n lean (cons c extra-v) (fx+ nv 1) (fan-collinear-acc f ci 0 k acc))))
+               (t
+                (tri-loop m fs ws (fx+ i 1) n lean extra-v nv (ear-clip-face m f nrm acc))))))))))
+
+  (def- append-verts-list ((base (vec bm/V3)) (extra-rev (list bm/V3))) -> (vec bm/V3)
+    (if (null extra-rev)
+      base
+      (let* ((nb (vec-len base))
+             (ex (bb/list-to-vec (reverse extra-rev)))
+             (ne (vec-len ex))
+             ((out (!vec bm/V3)) (vec-make (fx+ nb ne) (bm/v3-zero))))
+        (copy-verts-fill (copy-verts-fill out base 0 0 nb) ex nb 0 ne))))
+
+  (def- tri-mesh-impl ((m Mesh) (lean bool)) -> TriMesh
+    (let* ((vs (mesh-verts m))
+           (fs (mesh-faces m))
+           (n (vec-len fs))
+           (nt-only (faces-tris-only-count fs 0 n 0)))
+      (if (fx>= nt-only 0)
+        (make-trimesh vs (tri-fill-tris-only fs 0 n 0 (i64-vec-make (fx* nt-only 3) 0)))
+        (let* ((ws (splits m))
+               (nt-fast (tri-count-fast fs ws 0 n 0)))
+          (if (fx>= nt-fast 0)
+            (make-trimesh vs (tri-fill-fast fs ws 0 n 0 (i64-vec-make (fx* nt-fast 3) 0)))
+            (let* ((r (tri-loop m fs ws 0 n lean nil (vec-len vs) nil))
+                   (all-v (append-verts-list vs (at r 0)))
+                   (tris (list-to-i64-vec (reverse (at r 1)))))
+              (make-trimesh all-v tris)))))))
+
+  (def tri-mesh ((m Mesh)) -> TriMesh
+    (tri-mesh-impl m nil))
+
+  ;; Direct i32-vec triangulation (avoids i64-vec allocation and cons+reverse storm on mixed quad+cap meshes like terrain).
+  (def- tri-count-base-i32 ((fs (&vec (vec i64))) (ws &u8-vec) (i i64) (n i64)
+                            (nt i64) (extra (list i64))) -> (tuple i64 (list i64))
+    (if (fx>= i n)
+      (vec nt (reverse extra))
+      (let* ((k (vec-len (vec-ref fs i)))
+             (w (u8-vec-ref ws i)))
+        (cond
+          ((fx< k 3) (tri-count-base-i32 fs ws (fx+ i 1) n nt extra))
+          ((fx= k 3) (tri-count-base-i32 fs ws (fx+ i 1) n (fx+ nt 1) extra))
+          ((and (fx= k 4) (or (fx= w 1) (fx= w 2) (fx= w 3)))
+           (tri-count-base-i32 fs ws (fx+ i 1) n (fx+ nt 2) extra))
+          (t (tri-count-base-i32 fs ws (fx+ i 1) n nt (cons i extra)))))))
+
+  (def- tri-extra-loop ((m Mesh) (fs (&vec (vec i64))) (extra (list i64))
+                        (extra-v (list bm/V3)) (nv i64) (acc (list i64))) -> (tuple (list bm/V3) (list i64))
+    (if (null extra)
+      (vec extra-v acc)
+      (let* ((f (vec-ref fs (car extra)))
+             (k (vec-len f))
+             (nrm (mesh-face-normal m f))
+             (cv (convexity-in m f nrm))
+             (is-cv (at cv 0))
+             (is-col (at cv 1)))
+        (cond
+          ((and is-cv (not is-col))
+           (tri-extra-loop m fs (cdr extra) extra-v nv (fan-convex-acc f (vec-ref f 0) 1 k acc)))
+          (is-cv
+           (let* ((c (bm/v3-scale (sum-face-verts (mesh-verts m) f 0 k (bm/v3-zero)) (f64/ 1.0 (f64 k))))
+                  (ci nv))
+             (tri-extra-loop m fs (cdr extra) (cons c extra-v) (fx+ nv 1) (fan-collinear-acc f ci 0 k acc))))
+          (t
+           (tri-extra-loop m fs (cdr extra) extra-v nv (ear-clip-face m f nrm acc)))))))
+
+  (def- tri-fill-base-i32 ((fs (&vec (vec i64))) (ws &u8-vec) (i i64) (n i64) (o i64) (out !i32-vec)) -> !i32-vec
+    (if (fx>= i n)
+      out
+      (let* ((f (vec-ref fs i))
+             (k (vec-len f))
+             (w (u8-vec-ref ws i)))
+        (cond
+          ((fx= k 3)
+           (tri-fill-base-i32 fs ws (fx+ i 1) n (fx+ o 3)
+             (i32v-set-face-rec out o (vec-ref f 0) (vec-ref f 1) (vec-ref f 2) 0 nil 0)))
+          ((and (fx= k 4) (or (fx= w 1) (fx= w 2) (fx= w 3)))
+           (let ((s (if (fx= w 3) 0 (fx- w 1))))
+             (tri-fill-base-i32 fs ws (fx+ i 1) n (fx+ o 6)
+               (i32v-set-face-rec out o
+                 (vec-ref f (fxand s 3)) (vec-ref f (fxand (fx+ s 1) 3))
+                 (vec-ref f (fxand (fx+ s 2) 3)) (vec-ref f (fxand (fx+ s 3) 3)) t 0))))
+          (t (tri-fill-base-i32 fs ws (fx+ i 1) n o out))))))
+
+  (def- i32-copy-list-rev ((out !i32-vec) (xs (list i64)) (pos i64)) -> !i32-vec
+    (if (null xs)
+      out
+      (i32-copy-list-rev (i32-vec-set out pos (car xs)) (cdr xs) (fx- pos 1))))
+
+  (def- tri-mesh-i32 ((m Mesh)) -> (tuple (vec bm/V3) i32-vec)
+    (let* ((vs (mesh-verts m))
+           (fs (mesh-faces m))
+           (n (vec-len fs))
+           (nt-only (faces-tris-only-count fs 0 n 0)))
+      (if (fx>= nt-only 0)
+        (vec vs (tri-fill-tris-only-i32 fs 0 n 0 (i32-vec-make (fx* nt-only 3) 0)))
+        (let* ((ws (splits m))
+               (bc (tri-count-base-i32 fs ws 0 n 0 nil))
+               (nt-base (at bc 0))
+               (extra (at bc 1)))
+          (if (null extra)
+            (vec vs (tri-fill-fast-i32 fs ws 0 n 0 (i32-vec-make (fx* nt-base 3) 0)))
+            (let* ((er (tri-extra-loop m fs extra nil (vec-len vs) nil))
+                   (all-v (append-verts-list vs (at er 0)))
+                   (el (at er 1))
+                   (elen (length el))
+                   (base3 (fx* nt-base 3))
+                   ((out0 !i32-vec) (tri-fill-base-i32 fs ws 0 n 0 (i32-vec-make (fx+ base3 elen) 0)))
+                   (out1 (i32-copy-list-rev out0 el (fx- (fx+ base3 elen) 1))))
+              (vec all-v out1)))))))
+
+  (def stl-mesh ((m Mesh)) -> TriMesh
+    (tri-mesh m))
+
+  ;; --------------------------------------------------------------------------
+  ;; Even flat-face triangulation (mesh.rt::Flats, even, even_mesh)
+  ;; Packed half-edge array `he` (!i32-vec of length 2*n):
+  ;;   of[h]   = he[h]
+  ;;   twin[h] = he[n + h]
+  ;; --------------------------------------------------------------------------
+
+  (def- he-next ((h i64)) -> i64
+    (if (fx= (fxmod h 3) 2) (fx- h 2) (fx+ h 1)))
+
+  (def- he-div3 ((h i64)) -> i64
+    (fx->i64 (/ h 3)))
+
+  (def- he-tri-normal ((a bm/V3) (b bm/V3) (c bm/V3)) -> bm/V3
+    (bm/v3-cross (bm/v3-sub b a) (bm/v3-sub c a)))
+
+  (def- he-angle-dot ((c bm/V3) (a bm/V3) (b bm/V3)) -> f64
+    (bm/v3-dot (bm/v3-sub a c) (bm/v3-sub b c)))
+
+  (def- he-angle-sin ((c bm/V3) (a bm/V3) (b bm/V3)) -> f64
+    (bm/v3-len (bm/v3-cross (bm/v3-sub a c) (bm/v3-sub b c))))
+
+  (def- he-v3-zero-p ((v bm/V3)) -> bool
+    (and (f64= (bm/v3-x v) 0.0) (f64= (bm/v3-y v) 0.0) (f64= (bm/v3-z v) 0.0)))
+
+  (def- he-wide ((vs (&vec bm/V3)) (he &i32-vec) (h i64) (p bm/V3)) -> bm/V3
+    (let* ((a (he-next h))
+           (b (he-next a)))
+      (he-tri-normal p (vec-ref vs (i32-vec-ref he a)) (vec-ref vs (i32-vec-ref he b)))))
+
+  (def- he-level ((up (&vec bm/V3)) (h i64) (g i64)) -> bool
+    (f64> (bm/v3-dot (vec-ref up (he-div3 h)) (vec-ref up (he-div3 g))) 0.99999999999))
+
+  (def- he-join ((he !i32-vec) (n i64) (x i64) (y i64)) -> !i32-vec
+    (let* (((h1 !i32-vec) (if (fx>= x 0) (i32-vec-set he (fx+ n x) y) he)))
+      (if (fx>= y 0) (i32-vec-set h1 (fx+ n y) x) h1)))
+
+  (def- he-next-pow2 ((cap i64) (need i64)) -> i64
+    (if (fx>= cap need) cap (he-next-pow2 (fxshl cap 1) need)))
+
+  (def- he-edge-hash ((a i64) (b i64) (mask i64)) -> i64
+    (let* ((h0 (fxor (fx* (fxand a 1073741823) 73856093) (fx* (fxand b 1073741823) 19349663)))
+           (h1 (fxor h0 (fxshr h0 13))))
+      (fxand h1 mask)))
+
+  (def- he-probe ((tab &i32-vec) (he &i32-vec) (a i64) (b i64) (i i64) (mask i64)) -> i64
+    (let ((g (i32-vec-ref tab i)))
+      (if (or (fx< g 0)
+              (and (fx= (i32-vec-ref he g) a)
+                   (fx= (i32-vec-ref he (he-next g)) b)))
+        i
+        (he-probe tab he a b (fxand (fx+ i 1) mask) mask))))
+
+  (def- he-link-loop ((he !i32-vec) (h i64) (n i64) (mask i64) (tab !i32-vec)) -> !i32-vec
+    (if (fx>= h n)
+      he
+      (let* ((a (i32-vec-ref he h))
+             (b (i32-vec-ref he (he-next h)))
+             (i0 (he-probe tab he a b (he-edge-hash a b mask) mask))
+             ((tab1 !i32-vec) (i32-vec-set tab i0 h))
+             (i1 (he-probe tab1 he b a (he-edge-hash b a mask) mask))
+             (g (i32-vec-ref tab1 i1))
+             ((he1 !i32-vec) (if (and (fx>= g 0) (not (fx= a b)) (fx= (i32-vec-ref he (fx+ n g)) -1))
+                               (he-join he n g h)
+                               he)))
+        (he-link-loop he1 (fx+ h 1) n mask tab1))))
+
+  (def- he-fan-loop ((he &i32-vec) (n i64) (g i64) (h i64) (acc (list i64))) -> (bb/Opt (vec i64))
+    (if (fx< h 0)
+      (bb/None)
+      (let* ((nacc (cons h acc))
+             (nh (i32-vec-ref he (fx+ n (he-next (he-next h))))))
+        (if (fx= nh g)
+          (bb/Some (bb/list-to-vec (reverse nacc)))
+          (he-fan-loop he n g nh nacc)))))
+
+  (def- he-fan-count ((vs (&vec bm/V3)) (he &i32-vec) (n i64) (up (&vec bm/V3))
+                      (fan (&vec i64)) (i i64) (flen i64) (cnt i64) (e0 bm/V3) (e1 bm/V3))
+    -> (tuple i64 bm/V3 bm/V3)
+    (if (fx>= i flen)
+      (vec cnt e0 e1)
+      (let ((h (vec-ref fan i)))
+        (if (not (he-level up h (i32-vec-ref he (fx+ n h))))
+          (let ((q (vec-ref vs (i32-vec-ref he (he-next h)))))
+            (he-fan-count vs he n up fan (fx+ i 1) flen (fx+ cnt 1)
+              (if (fx= (fxand cnt 1) 0) q e0)
+              (if (fx= (fxand cnt 1) 1) q e1)))
+          (he-fan-count vs he n up fan (fx+ i 1) flen cnt e0 e1)))))
+
+  (def- he-drop-all-ok ((vs (&vec bm/V3)) (he &i32-vec) (up (&vec bm/V3))
+                        (fan (&vec i64)) (h i64) (ng i64) (w bm/V3) (i i64) (flen i64)) -> bool
+    (if (fx>= i flen)
+      t
+      (let ((f (vec-ref fan i)))
+        (if (or (fx= f h)
+                (fx= f ng)
+                (f64> (bm/v3-dot (bm/v3-norm (he-wide vs he f w)) (vec-ref up (he-div3 f))) 0.5))
+          (he-drop-all-ok vs he up fan h ng w (fx+ i 1) flen)
+          nil))))
+
+  (def- he-drop-find ((vs (&vec bm/V3)) (he &i32-vec) (n i64) (up (&vec bm/V3))
+                      (fan (&vec i64)) (cnt i64) (i i64) (flen i64)) -> i64
+    (if (fx>= i flen)
+      -1
+      (let* ((h (vec-ref fan i))
+             (g (i32-vec-ref he (fx+ n h)))
+             (w (vec-ref vs (i32-vec-ref he (he-next h)))))
+        (if (and (or (fx= cnt 0) (not (he-level up h g)))
+                 (he-drop-all-ok vs he up fan h (he-next g) w 0 flen))
+          h
+          (he-drop-find vs he n up fan cnt (fx+ i 1) flen)))))
+
+  (def- he-drop-retarget ((he !i32-vec) (fan (&vec i64)) (to i64) (i i64) (flen i64)) -> !i32-vec
+    (if (fx>= i flen)
+      he
+      (he-drop-retarget (i32-vec-set he (vec-ref fan i) to) fan to (fx+ i 1) flen)))
+
+  (def- he-kill-tri ((he !i32-vec) (n i64) (h i64)) -> !i32-vec
+    (let* ((a (he-next h))
+           (b (he-next a))
+           (tx (i32-vec-ref he (fx+ n a)))
+           (ty (i32-vec-ref he (fx+ n b)))
+           ((he1 !i32-vec) (he-join he n tx ty))
+           ((he2 !i32-vec) (i32-vec-set he1 h -1))
+           ((he3 !i32-vec) (i32-vec-set he2 a -1)))
+      (i32-vec-set he3 b -1)))
+
+  (def- he-drop-apply ((he !i32-vec) (n i64) (fan (&vec i64)) (h i64)) -> !i32-vec
+    (let* ((g (i32-vec-ref he (fx+ n h)))
+           (to (i32-vec-ref he (he-next h)))
+           ((he1 !i32-vec) (he-drop-retarget he fan to 0 (vec-len fan)))
+           ((he2 !i32-vec) (he-kill-tri he1 n h)))
+      (he-kill-tri he2 n g)))
+
+  (def- he-drop-if-ok ((vs (&vec bm/V3)) (he !i32-vec) (n i64) (up (&vec bm/V3))
+                       (fan (&vec i64))) -> !i32-vec
+    (let* ((flen (vec-len fan))
+           (p (vec-ref vs (i32-vec-ref he (vec-ref fan 0))))
+           (fc (he-fan-count vs he n up fan 0 flen 0 p p))
+           (cnt (at fc 0))
+           (e0 (at fc 1))
+           (e1 (at fc 2))
+           (x (he-angle-dot p e0 e1))
+           (y (he-angle-sin p e0 e1)))
+      (if (or (fx< flen 3)
+              (and (fx> cnt 0) (or (not (fx= cnt 2)) (f64> y (f64* -1.0e-7 x)))))
+        he
+        (let ((h (he-drop-find vs he n up fan cnt 0 flen)))
+          (if (fx>= h 0) (he-drop-apply he n fan h) he)))))
+
+  (def- he-turn-can-flip ((vs (&vec bm/V3)) (he &i32-vec) (n i64) (up (&vec bm/V3)) (h i64)) -> bool
+    (let ((g (i32-vec-ref he (fx+ n h))))
+      (if (or (fx< g 0) (fx< (i32-vec-ref he h) 0))
+        nil
+        (let* ((th (he-div3 h))
+               (tg (he-div3 g))
+               (p (vec-ref up th))
+               (q (vec-ref up tg)))
+          (if (and (not (he-level up h g)) (not (he-v3-zero-p p)) (not (he-v3-zero-p q)))
+            nil
+            (let* ((h1 (he-next h))
+                   (g1 (he-next g))
+                   (h2 (he-next h1))
+                   (g2 (he-next g1))
+                   (a (vec-ref vs (i32-vec-ref he h)))
+                   (b (vec-ref vs (i32-vec-ref he g)))
+                   (c (vec-ref vs (i32-vec-ref he h2)))
+                   (d (vec-ref vs (i32-vec-ref he g2)))
+                   (m (if (he-v3-zero-p p) q p))
+                   (s0 (he-angle-dot c a b))
+                   (x (he-angle-sin c a b))
+                   (t0 (he-angle-dot d a b))
+                   (y (he-angle-sin d a b))
+                   (s (f64* s0 y))
+                   (tt (f64* t0 x))
+                   (e (f64* 1.0e-6 (f64+ (f64+ (ms-fabs s) (ms-fabs tt)) (f64* x y))))
+                   (st (f64+ s tt)))
+              (if (f64> st e)
+                nil
+                (let* ((k (bm/v3-len (bm/v3-sub d c)))
+                       (ab (bm/v3-len (bm/v3-sub b a)))
+                       (want (or (f64< st (ms-f64-neg e)) (f64< k (f64* ab 0.999999))))
+                       (wmin (ms-fmin (bm/v3-dot (he-wide vs he h d) m)
+                                      (bm/v3-dot (he-wide vs he g c) m))))
+                  (and want (f64> wmin (f64* (f64* 1.0e-9 k) k)))))))))))
+
+  (def- he-flip-he ((he !i32-vec) (n i64) (h i64) (g i64) (h1 i64) (g1 i64) (h2 i64) (g2 i64)) -> !i32-vec
+    (let* ((tx (i32-vec-ref he (fx+ n g1)))
+           (ty (i32-vec-ref he (fx+ n h1)))
+           ((he1 !i32-vec) (i32-vec-set he h1 (i32-vec-ref he g2)))
+           ((he2 !i32-vec) (i32-vec-set he1 g1 (i32-vec-ref he1 h2)))
+           ((he3 !i32-vec) (he-join he2 n h tx))
+           ((he4 !i32-vec) (he-join he3 n g ty)))
+      (he-join he4 n h1 g1)))
+
+  (def- he-settle ((vs (&vec bm/V3)) (he !i32-vec) (n i64) (up (!vec bm/V3))
+                   (todo (list i64)) (left i64)) -> (tuple i32-vec (vec bm/V3))
+    (if (or (null todo) (fx<= left 0))
+      (vec he up)
+      (let ((h (car todo))
+            (rest (cdr todo)))
+        (if (he-turn-can-flip vs he n up h)
+          (let* ((g (i32-vec-ref he (fx+ n h)))
+                 (th (he-div3 h))
+                 (tg (he-div3 g))
+                 (p (vec-ref up th))
+                 (m (if (he-v3-zero-p p) (vec-ref up tg) p))
+                 (h1 (he-next h))
+                 (g1 (he-next g))
+                 (h2 (he-next h1))
+                 (g2 (he-next g1))
+                 ((up1 (!vec bm/V3)) (vec-set up th m))
+                 ((up2 (!vec bm/V3)) (vec-set up1 tg m))
+                 ((he1 !i32-vec) (he-flip-he he n h g h1 g1 h2 g2)))
+            (he-settle vs he1 n up2 (cons g2 (cons g (cons h2 (cons h rest)))) (fx- left 1)))
+          (he-settle vs he n up rest (fx- left 1))))))
+
+  (def- he-drop-loop ((vs (&vec bm/V3)) (he !i32-vec) (n i64) (up (&vec bm/V3))
+                      (near !u8-vec) (h i64)) -> !i32-vec
+    (if (fx>= h n)
+      he
+      (let ((v (i32-vec-ref he h)))
+        (if (and (fx>= v 0) (fx= (u8-vec-ref near v) 1))
+          (let* (((near1 !u8-vec) (u8-vec-set near v 0))
+                 ((he1 !i32-vec) (match (he-fan-loop he n h h nil)
+                                   ((bb/Some fan) (he-drop-if-ok vs he n up fan))
+                                   (bb/None he))))
+            (he-drop-loop vs he1 n up near1 (fx+ h 1)))
+          (he-drop-loop vs he n up near (fx+ h 1))))))
+
+  (def- he-collect-edges ((he &i32-vec) (n i64) (h i64) (acc (list i64))) -> (list i64)
+    (if (fx>= h n)
+      acc
+      (he-collect-edges he n (fx+ h 1) (if (fx< h (i32-vec-ref he (fx+ n h))) (cons h acc) acc))))
+
+  (def- he-mark-face-near ((near !u8-vec) (f (&vec i64)) (j i64) (k i64)) -> !u8-vec
+    (if (fx>= j k)
+      near
+      (he-mark-face-near (u8-vec-set near (vec-ref f j) 1) f (fx+ j 1) k)))
+
+  (def- he-mark-one-face ((vs (&vec bm/V3)) (ts &i64-vec) (nt i64) (k i64)
+                          (j i64) (lim-j i64) (i i64) (good bool) (any-bad bool)
+                          (has-b bool) (b0 i64) (b1 i64) (b2 i64) (fan i64))
+    -> (tuple i64 bool bool i64 i64 i64 i64)
+    (if (fx>= j lim-j)
+      (vec i any-bad has-b b0 b1 b2 fan)
+      (let* ((valid (fx< i nt))
+             (o (fx* i 3))
+             (t0 (if valid (i64-vec-ref ts o) 0))
+             (t1 (if valid (i64-vec-ref ts (fx+ o 1)) 0))
+             (t2 (if valid (i64-vec-ref ts (fx+ o 2)) 0))
+             (check (and valid good))
+             (a (if check (vec-ref vs t0) (bm/v3-zero)))
+             (b (if check (vec-ref vs t1) (bm/v3-zero)))
+             (c (if check (vec-ref vs t2) (bm/v3-zero)))
+             (y (if check (he-angle-sin a b c) 0.0))
+             (far (if check (ms-fmax (bm/v3-len2 (bm/v3-sub a b)) (bm/v3-len2 (bm/v3-sub c a))) 0.0))
+             (lim0 (cond ((fx> k 4) 0.015) ((fx= k 4) 1.0e-6) (t 0.0)))
+             (fan-res (if (and check (fx= k 3))
+                        (if (and has-b (fx= b0 t0) (fx= b2 t1) (f64< y (f64* far 0.02)))
+                          (let* ((u (he-tri-normal a b c))
+                                 (v (he-tri-normal a (vec-ref vs b1) (vec-ref vs b2))))
+                            (if (f64> (bm/v3-dot u v) (f64* (f64* 0.99999999999 (bm/v3-len u)) (bm/v3-len v)))
+                              (let ((nf (fx+ fan 1)))
+                                (vec nf (if (fx> nf 1) 1.0 0.0)))
+                              (vec fan lim0)))
+                          (vec 0 lim0))
+                        (vec fan lim0)))
+             (nfan (at fan-res 0))
+             (lim (at fan-res 1))
+             (bad (and check (f64< y (f64* far lim)))))
+        (he-mark-one-face vs ts nt k (fx+ j 1) lim-j (fx+ i 1)
+          (if bad nil good) (or any-bad bad) valid
+          (if valid t0 b0) (if valid t1 b1) (if valid t2 b2) nfan))))
+
+  (def- he-mark-near-all ((vs (&vec bm/V3)) (ts &i64-vec) (nt i64) (fs (&vec (vec i64)))
+                          (fi i64) (nf i64) (i i64) (any bool)
+                          (has-b bool) (b0 i64) (b1 i64) (b2 i64) (fan i64) (near !u8-vec))
+    -> (tuple bool u8-vec)
+    (if (fx>= fi nf)
+      (vec any near)
+      (let* ((f (vec-ref fs fi))
+             (k (vec-len f)))
+        (if (fx< k 3)
+          (he-mark-near-all vs ts nt fs (fx+ fi 1) nf i any has-b b0 b1 b2 fan near)
+          (let* ((r (he-mark-one-face vs ts nt k 0 (fx- k 2) i t nil has-b b0 b1 b2 fan))
+                 (bad (at r 1))
+                 ((near1 !u8-vec) (if bad (he-mark-face-near near f 0 k) near)))
+            (he-mark-near-all vs ts nt fs (fx+ fi 1) nf (at r 0) (or any bad) (at r 2)
+              (at r 3) (at r 4) (at r 5) (at r 6) near1))))))
+
+  (def- he-count-active ((ts &i64-vec) (near &u8-vec) (t-i i64) (nt i64) (act i64)) -> i64
+    (if (fx>= t-i nt)
+      act
+      (let* ((o (fx* t-i 3))
+             (hit (or (fx= (u8-vec-ref near (i64-vec-ref ts o)) 1)
+                      (fx= (u8-vec-ref near (i64-vec-ref ts (fx+ o 1))) 1)
+                      (fx= (u8-vec-ref near (i64-vec-ref ts (fx+ o 2))) 1))))
+        (he-count-active ts near (fx+ t-i 1) nt (if hit (fx+ act 1) act)))))
+
+  (def- he-fill-active ((vs (&vec bm/V3)) (ts &i64-vec) (near &u8-vec) (t-i i64) (nt i64)
+                        (ai i64) (oi i64) (he !i32-vec) (up (!vec bm/V3)) (out !i64-vec) (todo (list i64)))
+    -> (tuple i32-vec (vec bm/V3) i64-vec (list i64))
+    (if (fx>= t-i nt)
+      (vec he up out todo)
+      (let* ((o (fx* t-i 3))
+             (t0 (i64-vec-ref ts o))
+             (t1 (i64-vec-ref ts (fx+ o 1)))
+             (t2 (i64-vec-ref ts (fx+ o 2)))
+             (hit (or (fx= (u8-vec-ref near t0) 1)
+                      (fx= (u8-vec-ref near t1) 1)
+                      (fx= (u8-vec-ref near t2) 1))))
+        (if hit
+          (let* ((a (vec-ref vs t0))
+                 (b (vec-ref vs t1))
+                 (c (vec-ref vs t2))
+                 (x (he-angle-dot a b c))
+                 (y (he-angle-sin a b c))
+                 (flat (ms-f64<= y (f64* 1.0e-6 (f64+ (ms-fabs x) y))))
+                 (nrm (if flat (bm/v3-zero) (bm/v3-norm (he-tri-normal a b c))))
+                 (ho (fx* ai 3))
+                 ((he1 !i32-vec) (i32-vec-set he ho t0))
+                 ((he2 !i32-vec) (i32-vec-set he1 (fx+ ho 1) t1))
+                 ((he3 !i32-vec) (i32-vec-set he2 (fx+ ho 2) t2))
+                 ((up1 (!vec bm/V3)) (vec-set up ai nrm))
+                 (ntodo (if flat (cons (fx+ ho 2) (cons (fx+ ho 1) (cons ho todo))) todo)))
+            (he-fill-active vs ts near (fx+ t-i 1) nt (fx+ ai 1) oi he3 up1 out ntodo))
+          (let* ((oo (fx* oi 3))
+                 ((out1 !i64-vec) (i64-vec-set out oo t0))
+                 ((out2 !i64-vec) (i64-vec-set out1 (fx+ oo 1) t1))
+                 ((out3 !i64-vec) (i64-vec-set out2 (fx+ oo 2) t2)))
+            (he-fill-active vs ts near (fx+ t-i 1) nt ai (fx+ oi 1) he up out3 todo))))))
+
+  (def- he-count-kept ((he &i32-vec) (h i64) (n i64) (cnt i64)) -> i64
+    (if (fx>= h n)
+      cnt
+      (he-count-kept he (fx+ h 3) n (if (fx>= (i32-vec-ref he h) 0) (fx+ cnt 1) cnt))))
+
+  (def- he-copy-kept ((he &i32-vec) (h i64) (n i64) (oi i64) (out !i64-vec)) -> !i64-vec
+    (if (fx>= h n)
+      out
+      (let ((t0 (i32-vec-ref he h)))
+        (if (fx>= t0 0)
+          (let* ((oo (fx* oi 3))
+                 ((o1 !i64-vec) (i64-vec-set out oo t0))
+                 ((o2 !i64-vec) (i64-vec-set o1 (fx+ oo 1) (i32-vec-ref he (fx+ h 1))))
+                 ((o3 !i64-vec) (i64-vec-set o2 (fx+ oo 2) (i32-vec-ref he (fx+ h 2)))))
+            (he-copy-kept he (fx+ h 3) n (fx+ oi 1) o3))
+          (he-copy-kept he (fx+ h 3) n oi out)))))
+
+  (def- he-copy-i64 ((src &i64-vec) (dst !i64-vec) (i i64) (n i64)) -> !i64-vec
+    (if (fx>= i n)
+      dst
+      (he-copy-i64 src (i64-vec-set dst i (i64-vec-ref src i)) (fx+ i 1) n)))
+
+  (def- he-copy-i32 ((src &i32-vec) (dst !i32-vec) (i i64) (n i64)) -> !i32-vec
+    (if (fx>= i n)
+      dst
+      (he-copy-i32 src (i32-vec-set dst i (i32-vec-ref src i)) (fx+ i 1) n)))
+
+  (def- he-copy-v3 ((src (&vec bm/V3)) (dst (!vec bm/V3)) (i i64) (n i64)) -> (!vec bm/V3)
+    (if (fx>= i n)
+      dst
+      (he-copy-v3 src (vec-set dst i (vec-ref src i)) (fx+ i 1) n)))
+
+  (def- he-copy-u8 ((src &u8-vec) (dst !u8-vec) (i i64) (n i64)) -> !u8-vec
+    (if (fx>= i n)
+      dst
+      (he-copy-u8 src (u8-vec-set dst i (u8-vec-ref src i)) (fx+ i 1) n)))
+
+  (def- even-tris ((vs (&vec bm/V3)) (ts &i64-vec) (nv i64) (nt i64) (near-ro &u8-vec)) -> i64-vec
+    (let* ((act (he-count-active ts near-ro 0 nt 0))
+           (inact (fx- nt act))
+           (n (fx* act 3))
+           (fa (he-fill-active vs ts near-ro 0 nt 0 0
+                 (i32-vec-make (fx* n 2) -1) (vec-make act (bm/v3-zero)) (i64-vec-make (fx* inact 3) 0) nil))
+           (untouched (at fa 2))
+           (todo0 (at fa 3))
+           (cap (he-next-pow2 8 (fx* n 2)))
+           ((he0 !i32-vec) (he-copy-i32 (at fa 0) (i32-vec-make (fx* n 2) -1) 0 (fx* n 2)))
+           ((he1 !i32-vec) (he-link-loop he0 0 n (fx- cap 1) (i32-vec-make cap -1)))
+           ((up0 (!vec bm/V3)) (he-copy-v3 (at fa 1) (vec-make act (bm/v3-zero)) 0 act))
+           (s1 (he-settle vs he1 n up0 todo0 (fx* n 16)))
+           (s1-he (at s1 0))
+           (s1-up (at s1 1))
+           ((he2 !i32-vec) (he-copy-i32 s1-he (i32-vec-make (fx* n 2) -1) 0 (fx* n 2)))
+           ((near1 !u8-vec) (he-copy-u8 near-ro (u8-vec-make nv 0) 0 nv))
+           ((he3 !i32-vec) (he-drop-loop vs he2 n s1-up near1 0))
+           (todo2 (he-collect-edges he3 n 0 nil))
+           ((up1 (!vec bm/V3)) (he-copy-v3 s1-up (vec-make act (bm/v3-zero)) 0 act))
+           (s2 (he-settle vs he3 n up1 todo2 (fx* n 16)))
+           (he4 (at s2 0))
+           (kept (he-count-kept he4 0 n 0))
+           (total (fx+ inact kept))
+           ((res0 !i64-vec) (i64-vec-make (fx* total 3) 0))
+           ((res1 !i64-vec) (he-copy-i64 untouched res0 0 (fx* inact 3))))
+      (he-copy-kept he4 0 n inact res1)))
+
+  (def even-mesh ((m Mesh)) -> TriMesh
+    (let* ((tm (tri-mesh-impl m t))
+           (vs (trimesh-verts tm))
+           (ts (trimesh-tris tm))
+           (nv (vec-len vs))
+           (nt (fx->i64 (/ (i64-vec-len ts) 3))))
+      (if (or (fx= nv 0) (fx= nt 0))
+        tm
+        (let* ((mr (he-mark-near-all vs ts nt (mesh-faces m) 0 (vec-len (mesh-faces m))
+                     0 nil nil 0 0 0 0 (u8-vec-make nv 0)))
+               (any (at mr 0))
+               (near (at mr 1)))
+          (if (not any)
+            tm
+            (make-trimesh vs (even-tris vs ts nv nt near)))))))
+
+  (def- tri-vol-area-loop ((vs (&vec bm/V3)) (ts &i64-vec) (i i64) (n i64) (vacc f64) (aacc f64)) -> (tuple f64 f64)
+    (if (fx>= i n)
+      (vec (f64/ vacc 6.0) aacc)
+      (let* ((a (vec-ref vs (i64-vec-ref ts i)))
+             (b (vec-ref vs (i64-vec-ref ts (fx+ i 1))))
+             (c (vec-ref vs (i64-vec-ref ts (fx+ i 2))))
+             (ax (bm/v3-x a)) (ay (bm/v3-y a)) (az (bm/v3-z a))
+             (bx (bm/v3-x b)) (by (bm/v3-y b)) (bz (bm/v3-z b))
+             (cx (bm/v3-x c)) (cy (bm/v3-y c)) (cz (bm/v3-z c))
+             (bcx (f64- (f64* by cz) (f64* bz cy)))
+             (bcy (f64- (f64* bz cx) (f64* bx cz)))
+             (bcz (f64- (f64* bx cy) (f64* by cx)))
+             (dv (f64+ (f64+ (f64* ax bcx) (f64* ay bcy)) (f64* az bcz)))
+             (abx (f64- bx ax)) (aby (f64- by ay)) (abz (f64- bz az))
+             (acx (f64- cx ax)) (acy (f64- cy ay)) (acz (f64- cz az))
+             (crx (f64- (f64* aby acz) (f64* abz acy)))
+             (cry (f64- (f64* abz acx) (f64* abx acz)))
+             (crz (f64- (f64* abx acy) (f64* aby acx)))
+             (da (f64* (f64sqrt (f64+ (f64+ (f64* crx crx) (f64* cry cry)) (f64* crz crz))) 0.5)))
+        (tri-vol-area-loop vs ts (fx+ i 3) n (f64+ vacc dv) (f64+ aacc da)))))
+
+  (def tri-vol-area ((tm TriMesh)) -> (tuple f64 f64)
+    (tri-vol-area-loop (trimesh-verts tm) (trimesh-tris tm) 0 (i64-vec-len (trimesh-tris tm)) 0.0 0.0))
+
+  (def tri-volume ((tm TriMesh)) -> f64
+    (at (tri-vol-area tm) 0))
+
+  (def tri-area ((tm TriMesh)) -> f64
+    (at (tri-vol-area tm) 1))
+
+  (def mesh-volume ((m Mesh)) -> f64
+    (match m
+      ((MeshRev sp _ _ _) (at (rev-vol-area sp) 0))
+      ((MeshRaw _ _ _ _ _) (tri-volume (tri-mesh m)))))
+
+  (def mesh-area ((m Mesh)) -> f64
+    (match m
+      ((MeshRev sp _ _ _) (at (rev-vol-area sp) 1))
+      ((MeshRaw _ _ _ _ _) (tri-area (tri-mesh m)))))
+
+  ;; --------------------------------------------------------------------------
+  ;; Vertex welding using 60-bit fixnum spatial hash (matches mesh.rt::weld)
+  ;; --------------------------------------------------------------------------
+
+  (def- cell-idx ((x f64) (h f64)) -> i64
+    (if (f64= h 0.0)
+      (cell-idx x 1.0)
+      (bb/safe-f64->i64-floor (f64/ x h))))
+
+  (def- cell-key-big ((cx i64) (cy i64) (cz i64)) -> int
+    (+ (* (+ cx 1152921504606846976) 5316911983139663491615228241121378304)
+       (+ (* (+ cy 1152921504606846976) 2305843009213693952)
+          (+ cz 1152921504606846976))))
+
+  (def- cell-key-fx ((cx i64) (cy i64) (cz i64) (ox i64) (oy i64) (oz i64)) -> i64
+    (fxor (fxshl (fx+ (fx- cx ox) 1) 40)
+          (fxor (fxshl (fx+ (fx- cy oy) 1) 20)
+                (fx+ (fx- cz oz) 1))))
+
+  (def- weld-cell-bounds ((vs (&vec bm/V3)) (i i64) (n i64) (h f64)
+                          (minx i64) (miny i64) (minz i64)
+                          (maxx i64) (maxy i64) (maxz i64)) -> (tuple i64 i64 i64 i64 i64 i64)
+    (if (fx>= i n)
+      (vec minx miny minz maxx maxy maxz)
+      (let* ((p (vec-ref vs i))
+             (cx (cell-idx (bm/v3-x p) h))
+             (cy (cell-idx (bm/v3-y p) h))
+             (cz (cell-idx (bm/v3-z p) h)))
+        (weld-cell-bounds vs (fx+ i 1) n h
+          (if (fx< cx minx) cx minx) (if (fx< cy miny) cy miny) (if (fx< cz minz) cz minz)
+          (if (fx> cx maxx) cx maxx) (if (fx> cy maxy) cy maxy) (if (fx> cz maxz) cz maxz)))))
+
+  (def- weld-check-bucket ((ids (list i64)) (pts (&vec bm/V3))
+                           (px f64) (py f64) (pz f64) (eps2 f64)) -> i64
+    (if (null ids)
+      -1
+      (let* ((id (car ids))
+             (q (vec-ref pts id))
+             (dx (f64- (bm/v3-x q) px))
+             (dy (f64- (bm/v3-y q) py))
+             (dz (f64- (bm/v3-z q) pz))
+             (d2 (f64+ (f64+ (f64* dx dx) (f64* dy dy)) (f64* dz dz))))
+        (if (not (f64> d2 eps2))
+          id
+          (weld-check-bucket (cdr ids) pts px py pz eps2)))))
+
+  (def- weld-find-near-i64 ((grid (map i64 (list i64))) (pts (&vec bm/V3))
+                            (px f64) (py f64) (pz f64) (ox i64) (oy i64) (oz i64)
+                            (x0 i64) (x1 i64) (y0 i64) (y1 i64) (z0 i64) (z1 i64)
+                            (x i64) (y i64) (z i64) (eps2 f64)) -> i64
+    (if (or (fx> x x1) (fx> y y1) (fx> z z1))
+      -1
+      (let* ((k (cell-key-fx x y z ox oy oz))
+             (ids (map-get-or grid k nil))
+             (hit (if (null ids) -1 (weld-check-bucket ids pts px py pz eps2))))
+        (cond
+          ((fx>= hit 0) hit)
+          ((fx< z z1) (weld-find-near-i64 grid pts px py pz ox oy oz x0 x1 y0 y1 z0 z1 x y (fx+ z 1) eps2))
+          ((fx< y y1) (weld-find-near-i64 grid pts px py pz ox oy oz x0 x1 y0 y1 z0 z1 x (fx+ y 1) z0 eps2))
+          ((fx< x x1) (weld-find-near-i64 grid pts px py pz ox oy oz x0 x1 y0 y1 z0 z1 (fx+ x 1) y0 z0 eps2))
+          (t -1)))))
+
+  (def- weld-find-near-big ((grid (map int (list i64))) (pts (&vec bm/V3))
+                            (px f64) (py f64) (pz f64)
+                            (x0 i64) (x1 i64) (y0 i64) (y1 i64) (z0 i64) (z1 i64)
+                            (x i64) (y i64) (z i64) (eps2 f64)) -> i64
+    (if (or (fx> x x1) (fx> y y1) (fx> z z1))
+      -1
+      (let* ((k (cell-key-big x y z))
+             (ids (map-get-or grid k nil))
+             (hit (if (null ids) -1 (weld-check-bucket ids pts px py pz eps2))))
+        (cond
+          ((fx>= hit 0) hit)
+          ((fx< z z1) (weld-find-near-big grid pts px py pz x0 x1 y0 y1 z0 z1 x y (fx+ z 1) eps2))
+          ((fx< y y1) (weld-find-near-big grid pts px py pz x0 x1 y0 y1 z0 z1 x (fx+ y 1) z0 eps2))
+          ((fx< x x1) (weld-find-near-big grid pts px py pz x0 x1 y0 y1 z0 z1 (fx+ x 1) y0 z0 eps2))
+          (t -1)))))
+
+  (def- finish-weld ((newv (&vec bm/V3)) (remap i64-vec) (new-cnt i64)) -> (tuple (vec bm/V3) i64-vec)
+    (let (((out (!vec bm/V3)) (vec-make new-cnt (bm/v3-zero))))
+      (vec (copy-verts-fill out newv 0 0 new-cnt) remap)))
+
+  (def- weld-lo-c ((c i64) (x f64) (e1 f64) (h f64)) -> i64
+    (let ((v (cell-idx (f64- x e1) h)))
+      (cond
+        ((fx> v c) c)
+        ((fx<= c -1152921504600000000) c)
+        ((fx< v (fx- c 1)) (fx- c 1))
+        (t v))))
+
+  (def- weld-hi-c ((c i64) (x f64) (e1 f64) (h f64)) -> i64
+    (let ((v (cell-idx (f64+ x e1) h)))
+      (cond
+        ((fx< v c) c)
+        ((fx>= c 1152921504600000000) c)
+        ((fx> v (fx+ c 1)) (fx+ c 1))
+        (t v))))
+
+  (def- weld-bounds-3 ((px f64) (py f64) (pz f64) (e1 f64) (h f64) (ax i64)
+                       (cx i64) (cy i64) (cz i64)
+                       (x0 i64) (x1 i64) (y0 i64) (y1 i64) (z0 i64) (z1 i64))
+    -> (tuple i64 i64 i64 i64 i64 i64 i64 i64 i64)
+    (if (fx>= ax 3)
+      (vec cx cy cz x0 x1 y0 y1 z0 z1)
+      (let* ((v (cond ((fx= ax 0) px) ((fx= ax 1) py) (t pz)))
+             (c (cell-idx v h))
+             (lo (weld-lo-c c v e1 h))
+             (hi (weld-hi-c c v e1 h)))
+        (weld-bounds-3 px py pz e1 h (fx+ ax 1)
+          (if (fx= ax 0) c cx) (if (fx= ax 1) c cy) (if (fx= ax 2) c cz)
+          (if (fx= ax 0) lo x0) (if (fx= ax 0) hi x1)
+          (if (fx= ax 1) lo y0) (if (fx= ax 1) hi y1)
+          (if (fx= ax 2) lo z0) (if (fx= ax 2) hi z1)))))
+
+  (def- weld-verts-i64 ((vs (&vec bm/V3)) (i i64) (n i64) (e1 f64) (eps2 f64) (h f64)
+                        (ox i64) (oy i64) (oz i64)
+                        (grid (map i64 (list i64))) (newv (!vec bm/V3)) (remap !i64-vec)
+                        (new-cnt i64)) -> (tuple (vec bm/V3) i64-vec)
+    (if (fx>= i n)
+      (finish-weld newv remap new-cnt)
+      (let* ((p (vec-ref vs i))
+             (px (bm/v3-x p)) (py (bm/v3-y p)) (pz (bm/v3-z p))
+             (wb (weld-bounds-3 px py pz e1 h 0 0 0 0 0 0 0 0 0 0))
+             (cx (at wb 0)) (cy (at wb 1)) (cz (at wb 2))
+             (x0 (at wb 3)) (x1 (at wb 4)) (y0 (at wb 5)) (y1 (at wb 6)) (z0 (at wb 7)) (z1 (at wb 8))
+             (hit (weld-find-near-i64 grid newv px py pz ox oy oz x0 x1 y0 y1 z0 z1 x0 y0 z0 eps2)))
+        (if (fx>= hit 0)
+          (weld-verts-i64 vs (fx+ i 1) n e1 eps2 h ox oy oz grid newv (i64-vec-set remap i hit) new-cnt)
+          (let* ((k (cell-key-fx cx cy cz ox oy oz))
+                 (ng (map-put grid k (cons new-cnt (map-get-or grid k nil))))
+                 ((nv1 (!vec bm/V3)) (vec-set newv new-cnt p))
+                 ((rm1 !i64-vec) (i64-vec-set remap i new-cnt)))
+            (weld-verts-i64 vs (fx+ i 1) n e1 eps2 h ox oy oz ng nv1 rm1 (fx+ new-cnt 1)))))))
+
+  (def- weld-verts-big ((vs (&vec bm/V3)) (i i64) (n i64) (e1 f64) (eps2 f64) (h f64)
+                        (grid (map int (list i64))) (newv (!vec bm/V3)) (remap !i64-vec)
+                        (new-cnt i64)) -> (tuple (vec bm/V3) i64-vec)
+    (if (fx>= i n)
+      (finish-weld newv remap new-cnt)
+      (let* ((p (vec-ref vs i))
+             (px (bm/v3-x p)) (py (bm/v3-y p)) (pz (bm/v3-z p))
+             (wb (weld-bounds-3 px py pz e1 h 0 0 0 0 0 0 0 0 0 0))
+             (cx (at wb 0)) (cy (at wb 1)) (cz (at wb 2))
+             (x0 (at wb 3)) (x1 (at wb 4)) (y0 (at wb 5)) (y1 (at wb 6)) (z0 (at wb 7)) (z1 (at wb 8))
+             (hit (weld-find-near-big grid newv px py pz x0 x1 y0 y1 z0 z1 x0 y0 z0 eps2)))
+        (if (fx>= hit 0)
+          (weld-verts-big vs (fx+ i 1) n e1 eps2 h grid newv (i64-vec-set remap i hit) new-cnt)
+          (let* ((k (cell-key-big cx cy cz))
+                 (ng (map-put grid k (cons new-cnt (map-get-or grid k nil))))
+                 ((nv1 (!vec bm/V3)) (vec-set newv new-cnt p))
+                 ((rm1 !i64-vec) (i64-vec-set remap i new-cnt)))
+            (weld-verts-big vs (fx+ i 1) n e1 eps2 h ng nv1 rm1 (fx+ new-cnt 1)))))))
+
+  (def- dedup-face-loop ((f (&vec i64)) (remap &i64-vec) (j i64) (k i64) (acc (list i64))) -> (list i64)
+    (if (fx>= j k)
+      (reverse acc)
+      (let ((r (i64-vec-ref remap (vec-ref f j))))
+        (if (or (null acc) (not (fx= (car acc) r)))
+          (dedup-face-loop f remap (fx+ j 1) k (cons r acc))
+          (dedup-face-loop f remap (fx+ j 1) k acc)))))
+
+  (def- trim-face-wrap ((xs (list i64))) -> (list i64)
+    (if (or (null xs) (null (cdr xs)))
+      xs
+      (let ((rev (reverse xs)))
+        (if (fx= (car xs) (car rev))
+          (trim-face-wrap (reverse (cdr rev)))
+          xs))))
+
+  (def- weld-faces-loop ((fs (&vec (vec i64))) (remap &i64-vec) (i i64) (n i64) (acc (list (vec i64)))) -> (vec (vec i64))
+    (if (fx>= i n)
+      (bb/list-to-vec (reverse acc))
+      (let* ((f (vec-ref fs i))
+             (nf (trim-face-wrap (dedup-face-loop f remap 0 (vec-len f) nil))))
+        (if (fx>= (length nf) 3)
+          (weld-faces-loop fs remap (fx+ i 1) n (cons (bb/list-to-vec nf) acc))
+          (weld-faces-loop fs remap (fx+ i 1) n acc)))))
+
+  (def mesh-weld ((m Mesh) (eps f64)) -> Mesh
+    (with-arena
+      (let* ((vs (mesh-verts m))
+             (n (vec-len vs)))
+        (if (fx= n 0)
+          m
+          (let* ((e (if (f64> eps 0.0) eps 1.0e-12))
+                 (h (f64* e 4.0))
+                 (e1 (f64* e 1.0001))
+                 (eps2 (f64* e e))
+                 (p0 (vec-ref vs 0))
+                 (c0x (cell-idx (bm/v3-x p0) h))
+                 (c0y (cell-idx (bm/v3-y p0) h))
+                 (c0z (cell-idx (bm/v3-z p0) h))
+                 (cb (weld-cell-bounds vs 1 n h c0x c0y c0z c0x c0y c0z))
+                 (ox (at cb 0)) (oy (at cb 1)) (oz (at cb 2))
+                 (fits-fx (and (< (- (at cb 3) ox) 1048570)
+                               (< (- (at cb 4) oy) 1048570)
+                               (< (- (at cb 5) oz) 1048570)))
+                 ((newv (!vec bm/V3)) (vec-make n (bm/v3-zero)))
+                 ((remap !i64-vec) (i64-vec-make n 0))
+                 (wr (if fits-fx
+                       (weld-verts-i64 vs 0 n e1 eps2 h ox oy oz (map) newv remap 0)
+                       (weld-verts-big vs 0 n e1 eps2 h (map) newv remap 0)))
+                 (nvs (at wr 0))
+                 (rm (at wr 1))
+                 (nfs (weld-faces-loop (mesh-faces m) rm 0 (vec-len (mesh-faces m)) nil)))
+            (mesh-with-faces (mesh-with-verts m nvs) nfs))))))
+
+  ;; --------------------------------------------------------------------------
+  ;; In-place i32-vec Union-Find shells, O(V+T) CSR half-edge pairing, Report, and twin()
+  ;; --------------------------------------------------------------------------
+
+  ;; Lazy-initialized union-find on i32-vec (parent[v] == -1 means vertex v is unused).
+  (def- uf-find-lazy ((p &i32-vec) (x i64)) -> i64
+    (let ((px (i32-vec-ref p x)))
+      (if (or (fx< px 0) (fx= px x)) x (uf-find-lazy p px))))
+
+  (def- uf-compress-lazy ((p !i32-vec) (x i64) (root i64)) -> !i32-vec
+    (let ((px (i32-vec-ref p x)))
+      (cond
+        ((fx= px root) p)
+        ((or (fx< px 0) (fx= px x)) (i32-vec-set p x root))
+        (t (uf-compress-lazy (i32-vec-set p x root) px root)))))
+
+  (def- uf-unite-lazy ((p !i32-vec) (a i64) (b i64)) -> !i32-vec
+    (if (fx< a 0)
+      (uf-unite-lazy p 0 b)
+      (let* ((pa0 (i32-vec-ref p a))
+             (pb0 (i32-vec-ref p b)))
+        (if (and (fx>= pa0 0) (fx= pa0 pb0))
+          p
+          (let* ((pa (uf-find-lazy p a))
+                 (pb (uf-find-lazy p b)))
+            (if (fx= pa pb)
+              (let (((p0 !i32-vec) (if (fx< (i32-vec-ref p pa) 0) (i32-vec-set p pa pa) p)))
+                (uf-compress-lazy p0 a pa))
+              (let* ((lo (if (fx< pa pb) pa pb))
+                     (hi (if (fx< pa pb) pb pa))
+                     ((p0 !i32-vec) (if (fx< (i32-vec-ref p lo) 0) (i32-vec-set p lo lo) p))
+                     ((p1 !i32-vec) (i32-vec-set p0 hi lo)))
+                (uf-compress-lazy (uf-compress-lazy p1 a lo) b lo))))))))
+
+  (def- count-shells-parent ((parent &i32-vec) (i i64) (n i64) (nv i64) (sh i64)) -> (tuple i64 i64)
+    (if (fx>= i n)
+      (vec nv sh)
+      (let ((pi (i32-vec-ref parent i)))
+        (if (fx< pi 0)
+          (count-shells-parent parent (fx+ i 1) n nv sh)
+          (count-shells-parent parent (fx+ i 1) n (fx+ nv 1) (if (fx= pi i) (fx+ sh 1) sh))))))
+
+  (def- shells-faces-inner ((p !i32-vec) (f (&vec i64)) (f0 i64) (j i64) (k i64)) -> !i32-vec
+    (if (fx>= j k)
+      p
+      (shells-faces-inner (uf-unite-lazy p (vec-ref f j) f0) f f0 (fx+ j 1) k)))
+
+  (def- shells-faces-loop ((p !i32-vec) (fs (&vec (vec i64))) (i i64) (n i64)) -> !i32-vec
+    (if (fx>= i n)
+      p
+      (let* ((f (vec-ref fs i))
+             (k (vec-len f)))
+        (if (fx= k 0)
+          (shells-faces-loop p fs (fx+ i 1) n)
+          (shells-faces-loop (shells-faces-inner p f (vec-ref f 0) 0 k) fs (fx+ i 1) n)))))
+
+  (def mesh-shells ((m Mesh)) -> i64
+    (match m
+      ((MeshRev _ _ _ _) 1)
+      ((MeshRaw vs fs _ _ _)
+       (with-arena
+         (let ((nv (vec-len vs)))
+           (if (fx= nv 0)
+             0
+             (let ((parent (shells-faces-loop (i32-vec-make nv -1) fs 0 (vec-len fs))))
+               (at (count-shells-parent parent 0 nv 0 0) 1))))))))
+
+  ;; O(V + T) CSR per-vertex half-edge pairing (exact equivalent to bob_kernel/is-closed, no sort, no 33M cap).
+  ;; end has length nv+2; end[nv+1] is ok flag (1=ok, 0=invalid).
+  (def- paired-count-deg ((ts &i32-vec) (i i64) (n i64) (nv i64) (ok-slot i64) (end !i32-vec)) -> !i32-vec
+    (if (fx>= i n)
+      end
+      (let ((a (i32-vec-ref ts i))
+            (b (i32-vec-ref ts (fx+ i 1)))
+            (c (i32-vec-ref ts (fx+ i 2))))
+        (if (or (fx< a 0) (fx>= a nv) (fx< b 0) (fx>= b nv) (fx< c 0) (fx>= c nv)
+                (fx= a b) (fx= b c) (fx= c a))
+          (i32-vec-set end ok-slot 0)
+          (let* ((a1 (fx+ a 1))
+                 (b1 (fx+ b 1))
+                 (c1 (fx+ c 1))
+                 ((e1 !i32-vec) (i32-vec-set end a1 (fx+ (i32-vec-ref end a1) 1)))
+                 ((e2 !i32-vec) (i32-vec-set e1 b1 (fx+ (i32-vec-ref e1 b1) 1)))
+                 ((e3 !i32-vec) (i32-vec-set e2 c1 (fx+ (i32-vec-ref e2 c1) 1))))
+            (paired-count-deg ts (fx+ i 3) n nv ok-slot e3))))))
+
+  (def- paired-prefix ((end !i32-vec) (v i64) (nv i64)) -> !i32-vec
+    (if (fx>= v nv)
+      end
+      (let* ((v1 (fx+ v 1))
+             (sum (fx+ (i32-vec-ref end v1) (i32-vec-ref end v))))
+        (paired-prefix (i32-vec-set end v1 sum) v1 nv))))
+
+  (def- paired-scatter ((ts &i32-vec) (base i64) (j i64) (n i64)
+                        (end !i32-vec) (out-nbr !i32-vec) (in-nbr !i32-vec))
+    -> (tuple i32-vec i32-vec i32-vec)
+    (if (fx>= base n)
+      (vec end out-nbr in-nbr)
+      (let* ((u (i32-vec-ref ts (fx+ base j)))
+             (v (i32-vec-ref ts (fx+ base (cond ((fx= j 0) 1) ((fx= j 1) 2) (t 0)))))
+             (w (i32-vec-ref ts (fx+ base (cond ((fx= j 0) 2) ((fx= j 1) 0) (t 1)))))
+             (eu (i32-vec-ref end u))
+             ((o1 !i32-vec) (i32-vec-set out-nbr eu v))
+             ((i1 !i32-vec) (i32-vec-set in-nbr eu w))
+             ((e1 !i32-vec) (i32-vec-set end u (fx+ eu 1)))
+             (nb (if (fx= j 2) (fx+ base 3) base))
+             (nj (if (fx= j 2) 0 (fx+ j 1))))
+        (paired-scatter ts nb nj n e1 o1 i1))))
+
+  (def- paired-check-out ((out-nbr &i32-vec) (i i64) (hi i64) (m i64) (ok-slot i64) (seen !i32-vec)) -> !i32-vec
+    (if (fx>= i hi)
+      seen
+      (let ((x (i32-vec-ref out-nbr i)))
+        (if (fx= (i32-vec-ref seen x) m)
+          (i32-vec-set seen ok-slot 0)
+          (paired-check-out out-nbr (fx+ i 1) hi m ok-slot (i32-vec-set seen x m))))))
+
+  (def- paired-check-in ((in-nbr &i32-vec) (i i64) (hi i64) (m i64) (m1 i64) (ok-slot i64) (seen !i32-vec)) -> !i32-vec
+    (if (fx>= i hi)
+      seen
+      (let ((x (i32-vec-ref in-nbr i)))
+        (if (not (fx= (i32-vec-ref seen x) m))
+          (i32-vec-set seen ok-slot 0)
+          (paired-check-in in-nbr (fx+ i 1) hi m m1 ok-slot (i32-vec-set seen x m1))))))
+
+  (def- paired-verify ((end &i32-vec) (out-nbr &i32-vec) (in-nbr &i32-vec) (v i64) (nv i64)
+                       (lo i64) (seen !i32-vec)) -> bool
+    (if (fx>= v nv)
+      t
+      (let ((hi (i32-vec-ref end v)))
+        (if (fx= lo hi)
+          (paired-verify end out-nbr in-nbr (fx+ v 1) nv hi seen)
+          (let* ((m (fx+ (fxshl v 1) 1))
+                 ((s1 !i32-vec) (paired-check-out out-nbr lo hi m nv seen)))
+            (if (fx= (i32-vec-ref s1 nv) 0)
+              nil
+              (let (((s2 !i32-vec) (paired-check-in in-nbr lo hi m (fx+ m 1) nv s1)))
+                (if (fx= (i32-vec-ref s2 nv) 0)
+                  nil
+                  (paired-verify end out-nbr in-nbr (fx+ v 1) nv hi s2)))))))))
+
+  (def- paired-tris-i32 ((ts &i32-vec) (nv i64)) -> bool
+    (let ((tlen (i32-vec-len ts)))
+      (cond
+        ((or (fx< nv 0) (fx> nv 1073741820) (not (fx= (fxmod tlen 3) 0))) nil)
+        ((fx= tlen 0) t)
+        ((fx= nv 0) nil)
+        (t
+         (let* ((ok-slot (fx+ nv 1))
+                ((e0 !i32-vec) (i32-vec-set (i32-vec-make (fx+ nv 2) 0) ok-slot 1))
+                ((e1 !i32-vec) (paired-count-deg ts 0 tlen nv ok-slot e0)))
+           (if (fx= (i32-vec-ref e1 ok-slot) 0)
+             nil
+             (let* (((e2 !i32-vec) (paired-prefix e1 0 nv))
+                    (sc (paired-scatter ts 0 0 tlen e2 (i32-vec-make tlen 0) (i32-vec-make tlen 0)))
+                    ((seen0 !i32-vec) (i32-vec-set (i32-vec-make (fx+ nv 1) 0) nv 1)))
+               (paired-verify (at sc 0) (at sc 1) (at sc 2) 0 nv 0 seen0))))))))
+
+  ;; Fused single-pass volume, area, and union-find shells over i32-vec triangles.
+  (def- report-vol-area-shells ((vs (&vec bm/V3)) (ts &i32-vec) (i i64) (n i64)
+                                (vacc f64) (aacc f64) (parent !i32-vec)) -> (tuple f64 f64 i32-vec)
+    (if (fx>= i n)
+      (vec (f64/ vacc 6.0) aacc parent)
+      (let* ((ia (i32-vec-ref ts i))
+             (ib (i32-vec-ref ts (fx+ i 1)))
+             (ic (i32-vec-ref ts (fx+ i 2)))
+             (a (vec-ref vs ia))
+             (b (vec-ref vs ib))
+             (c (vec-ref vs ic))
+             (ax (bm/v3-x a)) (ay (bm/v3-y a)) (az (bm/v3-z a))
+             (bx (bm/v3-x b)) (by (bm/v3-y b)) (bz (bm/v3-z b))
+             (cx (bm/v3-x c)) (cy (bm/v3-y c)) (cz (bm/v3-z c))
+             (bcx (f64- (f64* by cz) (f64* bz cy)))
+             (bcy (f64- (f64* bz cx) (f64* bx cz)))
+             (bcz (f64- (f64* bx cy) (f64* by cx)))
+             (dv (f64+ (f64+ (f64* ax bcx) (f64* ay bcy)) (f64* az bcz)))
+             (abx (f64- bx ax)) (aby (f64- by ay)) (abz (f64- bz az))
+             (acx (f64- cx ax)) (acy (f64- cy ay)) (acz (f64- cz az))
+             (crx (f64- (f64* aby acz) (f64* abz acy)))
+             (cry (f64- (f64* abz acx) (f64* abx acz)))
+             (crz (f64- (f64* abx acy) (f64* aby acx)))
+             (da (f64* (f64sqrt (f64+ (f64+ (f64* crx crx) (f64* cry cry)) (f64* crz crz))) 0.5))
+             ((p1 !i32-vec) (uf-unite-lazy (uf-unite-lazy parent ia ib) ib ic)))
+        (report-vol-area-shells vs ts (fx+ i 3) n (f64+ vacc dv) (f64+ aacc da) p1))))
+
+  ;; Count forward (a < b) and backward (b < a) directed triangle edges over i32-vec.
+  (def- count-dir-edges-i32 ((ts &i32-vec) (i i64) (n i64) (nf i64) (nb i64)) -> (tuple i64 i64)
+    (if (fx>= i n)
+      (vec nf nb)
+      (let* ((v0 (i32-vec-ref ts i))
+             (v1 (i32-vec-ref ts (fx+ i 1)))
+             (v2 (i32-vec-ref ts (fx+ i 2)))
+             (f1 (if (fx< v0 v1) 1 0))
+             (f2 (if (fx< v1 v2) 1 0))
+             (f3 (if (fx< v2 v0) 1 0))
+             (df (fx+ (fx+ f1 f2) f3)))
+        (count-dir-edges-i32 ts (fx+ i 3) n (fx+ nf df) (fx+ nb (fx- 3 df))))))
+
+  (def- fill-dir-edges-i32 ((ts &i32-vec) (base i64) (j i64) (n i64) (fi i64) (bi i64)
+                            (fk !i64-vec) (bk !i64-vec)) -> (tuple i64-vec i64-vec)
+    (if (fx>= base n)
+      (vec fk bk)
+      (let* ((a (i32-vec-ref ts (fx+ base j)))
+             (b (i32-vec-ref ts (fx+ base (if (fx= j 2) 0 (fx+ j 1)))))
+             (k (edge-key-u a b))
+             (fwd (fx< a b))
+             ((fk1 !i64-vec) (if fwd (i64-vec-set fk fi k) fk))
+             ((bk1 !i64-vec) (if fwd bk (i64-vec-set bk bi k)))
+             (fi1 (if fwd (fx+ fi 1) fi))
+             (bi1 (if fwd bi (fx+ bi 1)))
+             (nb (if (fx= j 2) (fx+ base 3) base))
+             (nj (if (fx= j 2) 0 (fx+ j 1))))
+        (fill-dir-edges-i32 ts nb nj n fi1 bi1 fk1 bk1))))
+
+  (def- count-run ((v &i64-vec) (i i64) (n i64) (key i64) (c i64)) -> (tuple i64 i64)
+    (if (and (fx< i n) (= (i64-vec-ref v i) key))
+      (count-run v (fx+ i 1) n key (fx+ c 1))
+      (vec i c)))
+
+  (def- edge-stats-loop ((fk &i64-vec) (bk &i64-vec) (tv (&vec bm/V3)) (i i64) (j i64) (nf i64) (nb i64)
+                         (boundary i64) (nonman i64) (nedges i64) (open-at bm/V3)) -> (tuple i64 i64 i64 bm/V3)
+    (if (and (fx>= i nf) (fx>= j nb))
+      (vec boundary nonman nedges open-at)
+      (let* ((key (if (or (fx>= j nb) (and (fx< i nf) (<= (i64-vec-ref fk i) (i64-vec-ref bk j))))
+                    (i64-vec-ref fk i)
+                    (i64-vec-ref bk j)))
+             (rf (count-run fk i nf key 0))
+             (rb (count-run bk j nb key 0))
+             (ni (at rf 0))
+             (fw (at rf 1))
+             (nj (at rb 0))
+             (bw (at rb 1))
+             (first-bad (fx= (fx+ boundary nonman) 0))
+             (is-bnd (fx= (fx+ fw bw) 1))
+             (is-nm (and (not is-bnd) (not (and (fx= fw 1) (fx= bw 1)))))
+             (nbnd (if is-bnd (fx+ boundary 1) boundary))
+             (nnm (if is-nm (fx+ nonman 1) nonman))
+             (noa (if (and first-bad (fx> (fx+ nbnd nnm) 0))
+                    (let* ((a (fx->i64 (/ key 268435456)))
+                           (b (fx->i64 (mod key 268435456))))
+                      (bm/v3-lerp (vec-ref tv a) (vec-ref tv b) 0.5))
+                    open-at)))
+        (edge-stats-loop fk bk tv ni nj nf nb nbnd nnm (fx+ nedges 1) noa))))
+
+  (def- sort-edge-keys ((ks i64-vec)) -> i64-vec
+    (if (fx<= (i64-vec-len ks) 33554432)
+      (bk/sort-edges ks)
+      (sort-i64-vec ks)))
+
+  (def- fx->i64 ((x int)) -> i64
+    (if (fixnump x) x 0))
+
+  (def mesh-report ((m Mesh)) -> Report
+    (match m
+      ((MeshRev sp _ _ _)
+       (let* ((n (vec-len (revolvespec-prof sp)))
+              (segs (revolvespec-segs sp))
+              (nv (fx+ 2 (fx* (fx- n 2) segs)))
+              (nf (fx* (fx- n 1) segs))
+              (nt (fx* 2 (fx* (fx- n 2) segs)))
+              (va (rev-vol-area sp)))
+         (make-report nv nf nt 0 0 t (at va 0) (at va 1) 0 1 (bm/v3-zero))))
+      ((MeshRaw mvs mfs _ _ _)
+       (with-arena
+         (let* ((tm (tri-mesh-i32 m))
+                (tv (at tm 0))
+                (ts (at tm 1))
+                (nverts (vec-len tv))
+                (tlen (i32-vec-len ts))
+                (nt-fx (fx->i64 (/ tlen 3)))
+                (vas (if (fx= nverts 0)
+                       (vec 0.0 0.0 (i32-vec-make 0 0))
+                       (report-vol-area-shells tv ts 0 tlen 0.0 0.0 (i32-vec-make nverts -1))))
+                (vol (at vas 0))
+                (area (at vas 1))
+                (cs (count-shells-parent (at vas 2) 0 nverts 0 0))
+                (nv (at cs 0))
+                (sh (at cs 1))
+                (tight (paired-tris-i32 ts nverts))
+                (es (if tight
+                      (vec 0 0 (fx->i64 (/ (fx* nt-fx 3) 2)) (bm/v3-zero))
+                      (let* ((cnts (count-dir-edges-i32 ts 0 tlen 0 0))
+                             (nf (at cnts 0))
+                             (nb (at cnts 1))
+                             (er (fill-dir-edges-i32 ts 0 0 tlen 0 0 (i64-vec-make nf 0) (i64-vec-make nb 0)))
+                             (fk (sort-edge-keys (at er 0)))
+                             (bk (sort-edge-keys (at er 1))))
+                        (edge-stats-loop fk bk tv 0 0 nf nb 0 0 0 (bm/v3-zero)))))
+                (boundary (at es 0))
+                (nonman (at es 1))
+                (nedges (at es 2))
+                (open-at (at es 3))
+                (chi (fx+ (fx- nv nedges) nt-fx))
+                (genus (fx->i64 (/ (fx- (fx* 2 sh) chi) 2))))
+           (make-report
+             (vec-len mvs)
+             (vec-len mfs)
+             nt-fx
+             boundary
+             nonman
+             (and tight (and (fx= boundary 0) (fx= nonman 0)))
+             vol
+             area
+             genus
+             sh
+             open-at))))))
+
+  (def mesh-is-watertight ((m Mesh)) -> bool
+    (match m
+      ((MeshRev _ _ _ _) t)
+      ((MeshRaw _ _ _ _ _)
+       (with-arena
+         (let* ((tm (tri-mesh-i32 m))
+                (tv (at tm 0))
+                (ts (at tm 1)))
+           (paired-tris-i32 ts (vec-len tv)))))))
+
+  ;; Check if two meshes are identical up to pure translation (for GLB instancing).
+  (def- same-i64-vec ((a (&vec i64)) (b (&vec i64)) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((fx= (vec-ref a i) (vec-ref b i)) (same-i64-vec a b (fx+ i 1) n))
+      (t nil)))
+
+  (def- same-faces ((a (&vec (vec i64))) (b (&vec (vec i64))) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let* ((fa (vec-ref a i)) (fb (vec-ref b i)) (ka (vec-len fa)))
+        (if (and (fx= ka (vec-len fb)) (same-i64-vec fa fb 0 ka))
+          (same-faces a b (fx+ i 1) n)
+          nil))))
+
+  (def- same-verts-shifted ((a (&vec bm/V3)) (b (&vec bm/V3)) (by bm/V3) (tol2 f64) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((d2 (bm/v3-len2 (bm/v3-sub (bm/v3-sub (vec-ref b i) (vec-ref a i)) by))))
+        (if (f64> d2 tol2)
+          nil
+          (same-verts-shifted a b by tol2 (fx+ i 1) n)))))
+
+  (def- twin-loop ((known (vec Mesh)) (m Mesh) (nv i64) (nf i64) (i i64) (end i64)) -> (bb/Opt i64)
+    (if (fx<= i end)
+      (bb/None)
+      (let* ((j (fx- i 1))
+             (o (vec-ref known j)))
+        (if (and (fx= (mesh-vert-count o) nv)
+                 (fx= (mesh-face-count o) nf)
+                 (let* ((mvs (mesh-verts m))
+                        (ovs (mesh-verts o))
+                        (p (vec-ref mvs 0))
+                        (by (bm/v3-sub p (vec-ref ovs 0)))
+                        (sz2 (f64* (bm/v3-len2 (bm/v3-sub (vec-ref mvs (fx- nv 1)) p)) 1.0e-20)))
+                   (and (same-verts-shifted ovs mvs by sz2 0 nv)
+                        (same-faces (mesh-faces o) (mesh-faces m) 0 nf))))
+          (bb/Some j)
+          (twin-loop known m nv nf j end)))))
+
+  (def mesh-twin ((known (vec Mesh)) (m Mesh)) -> (bb/Opt i64)
+    (let ((nv (mesh-vert-count m)))
+      (if (fx= nv 0)
+        (bb/None)
+        (let* ((n (vec-len known))
+               (end (if (fx> n 256) (fx- n 256) 0)))
+          (twin-loop known m nv (mesh-face-count m) n end))))))

@@ -1,0 +1,190 @@
+;;; bob_spec_data.aln -- Verbatim Bob v1.3.1 spec.txt and 2-pass topic/symbol lookup.
+;;; Pure --caps none --strict-types module matching Bob v1.3.1 lang.rt::spec_text/has_word.
+
+(module bob_spec_data
+  (export spec-all spec-text spec-gbnf spec-json)
+  (import bob_base :as bb)
+
+  (def spec-all () -> str
+    "Bob-Pipe (Sculta-Pipe compatible): Z up, metres, degrees, # comments. More: bob spec materials|scene|anim|rig|sculta|cli|all\nname = shape(...) | op(...) | ...  (a line starting with | continues; _name: not exported)\n x = 0.5; def f(a, b=a*2) = expr; [e for i in range(n) if c]; a if c else b (b | op is b's alone); L[-1] L[1:3]; points (x,y,z)\n + - * / // % ** sqrt sin cos tan (of radians: sin(radians(90)) is 1) asin acos atan atan2 exp log pow int float abs floor ceil round min max len sum range linspace zip str pi radians degrees\n rand(i,seed=0) clamp(x,lo,hi) spline(pts,n=8)\nArgs by position or name. Shapes are centred on the origin and take at=(x,y,z)|[points] (a copy at each), z0= (its bottom; at= adds), rot=(rx,ry,rz)\n box(sx,sy=sx,sz=sy) cyl(r,h,axis=z) cone(r0,r1,h) sphere(r) icosphere(r,subdiv) torus(R,r) (in XY) pipe(ro,ri,h): round ones take segs=32\n polygon(n,r,h) plane(sx,sy) extrude2d([(x,y),...],h|z0,z1,holes=) (z 0..h) revolve([(r,z),...],segs=32) (about z; last=first: a ring)\n tube([(x,y,z),...],r=0.08|[r,...]) arc_tube(center,rx,rz=rx,start=-90,end=90,r=0.08) sweep(profile2d,path3d)\nOps: add(b,at=) cut(b,at=) intersect(b) (or a+b a-b a*b) mirror(x|y|z) (keeps the original too) array(n,(dx,dy,dz)) radial(n,r=,axis=)\n move(x,y,z) rot(rx,ry,rz,origin=) scale(s|sx,sy,sz) align(x|y|z,min|center|max,val) on(base) align_z0(z)\n bevel(vertical|horizontal|top_rim|bottom_rim|outer_rim|rim|convex|all,w,segs=1) (segs=1 chamfers) fillet(same,segs=4)\n shell(t,open_top=true) offset(t) subsurf(levels) smooth(angle=35) flat() units(\"mm\") del(\"name\")\n 2D: extrude2d(rect2d(60,40) | fillet2d(6) | cut2d(circle2d(5)), 0,5)\n More, each explained by bob spec NAME: slot2d regpoly2d offset2d union2d chamfer2d solidify gear thread text3d loft sheet bezier nurbs deform inst group pivot join inset bisect remesh decimate unwrap smooth_add smooth_cut terrain volume bbox section clearance print assert\nLook: mat(\"preset\"|color=(r,g,b),metallic=,roughness=), presets:\n steel brushed_steel chrome aluminum gold brass copper glass water plastic rubber ceramic wood walnut marble concrete fabric neon leather skin brick clay leaf; colours in names count: red_plastic\n light(\"area\"|\"point\"|\"spot\"|\"sun\",at=,look=|dir=,power=W,size=) camera(at,look,fov=40) render(size=(w,h),spp=32)\n Defaults: studio lights, a camera framing the parts, ground. photo() makes a photograph. Where faces share a plane the later part shows, and any part over the ground.\nCheck: bob eval f.pipe: warnings; per part F faces, WT watertight, pieces if not 1, g genus if not 0, vol, bbox. bob-live f.pipe: live view\n Look: -q (no report) --preview --render f.png. Final: -q --render f.png --out f.glb|.stl|.obj|.3mf (only the last part; --scene: all)\n User wants it fast or quick, or a draft of a video: add --fast (drawn, no ray tracing), and tell them so. Final or photoreal: leave it out\nPitfalls: cyl(1,2) spans z -1..1. A cutter must pass right through or it leaves a skin.\n Solids touching only along an edge leak: overlap them. Cut a hollow body's cavity after adding its handle.\nExample:\n _leg = cyl(0.03, 0.72, z0=0)\n table = box(1.2, 0.8, 0.04, z0=0.7) | bevel(vertical, 0.05, segs=6)\n  | add(_leg, at=[(x,y,0) for x in (-0.5,0.5) for y in (-0.3,0.3)]) | mat(\"walnut\")\n light(\"area\", at=(-2,-3,4), look=(0,0,0), power=600, size=1)\n camera((2,-2.5,1.8), (0,0,0.4), fov=35)\n\n@materials\nmat(name, color=(r,g,b[,a]), metallic=, roughness=, transmission=, ior=, depth=, clearcoat=, sheen=, emissive=(r,g,b), emission=strength, alpha=)\n Colours (color=, color2=, emissive=, light and world colours) are sRGB as in CSS: (r,g,b) from 0 to 1, or a hex string, #rrggbb in quotes.\n A name containing a preset uses it (old_steel is steel); without color= a colour word tints it: red green navy beige ..., dark or light. Others are plain. color(r,g,b,a) sets only the colour.\n shader=checker|noise|marble|wood|gradient|brick|voronoi|wave|stripes|alpine|windows|ripple, color2=, scale= (without it, set by the size of the part), bump= (ripple: water streaks, bump=8)\n mat(\"water\"): ior 1.33, color= is what 1 m of it lets through (depth=m); add shader=\"ripple\", scale=3, bump=8 for waves; sink it into its basin so no faces coincide\n clearcoat_tex= replaces clearcoat with boxed linear luminance (0..1, not in GLB)\n texture=\"f.hdr\"|\"f.png\", rough_tex=, bump_tex=, tscale=tile m: photo maps boxed on in world space (tools/totex.py makes them); color= tints, emissive= lights the picture (signs, screens)\n  An OBJ with UVs has them on by its UVs, and in the GLB, also normal_tex= (OpenGL, bump= strength); tscale= or uv=false boxes them on. PNG colour is sRGB, the rest linear\n round=m: edges shade as if rounded by m (render(round=) for all); by default a little, 0: sharp\n wear=0..1 smudges (presets are a little uneven and fabric is woven; wear=0: spotless); dirt=0..1 grime in crevices; aniso=0..1 brushed metal, brush=spun|sunburst grooves round|out from the vertical axis; rough_var=0..1 uneven gloss; edge=(r,g,b) metal grazing tint; plank=m wood boards m wide; vary=0..1 how much copies and alike pieces of a join differ (3 or more; 0: not)\n subsurface=0..1, sss_radius=m|(r,g,b), sss_color=: light scatters inside (wax; skin, ceramic and marble have it)\n mat(\"windows\", scale=floors/m, bay=width in floors, lit=0.5): walls of windows with rooms behind them, floors from the foot of the part, lamps dim by day (glass color2, frames color); whole houses: building() in examples/buildings.pipe; lit=1 on another shader makes its light parts glow\n grime=0..1 on brick, windows and shader noise (concrete): patches, rain streaks from the top, dirt at the foot. brick at scale 9: bricks 22 cm long\n mat(\"alpine\", snow=z): grass (color), rock (color2) on steep faces, snow above z\npart | fur(length=m, density=1, thick=m, lift=0.5, clump=0.5, curl=0, jitter=0.4, lie=(0,0,-1), color=, tip=): hair, grass, carpet or plush on all of the part, after mat() and best last. fur() alone suits the size of the part; thick= is at the root\n lie= the way it lies, lift=0 flat..1 on end, clump= in locks, curl=, jitter= how uneven: 0..1. density=1 hides the skin (to 20). Without color= each strand has the colour of the skin under it (texture and shader too); tip= the colour at its end\n grass: fur(length=0.05, thick=0.0015, density=0.6, lift=0.9, jitter=0.7, tip=); carpet: lift=1, curl=0.5; plush: length=0.01, lift=0.8, clump=0.8. It follows bind() and rot(). Files leave the strands out; render on the CPU\n@scene\nlight(kind, at=|[points], dir=|look=, color=, power=W, radius=, angle=deg, blend=, size=m|(w,h) area w across, h up) sun(dir, strength=); camera(at, look, fov=40, aperture=, focus=, ortho=false)\n a sun shines along dir=, power=3; others need 10 W at 0.5 m, 40 at 1 m, 1000 at 5 m; keep them outside solids\nworld(top=, horizon=, bottom=, color=, strength=, sun=(x,y,z), sun_strength=, sun_color=, sun_size=deg, fog=density, fog_color=, fog_height=m, glow=(r,g,b), glow_height=0.12)\n sun= points toward the sun (low z: sunset); glow= is city light near the horizon\n world(physical=haze 1..10, sun=(x,y,z)): physical sky (day, sunset, twilight); with fog=, fog_height= blue aerial haze\nsnow(amount=1, size=1, wind=(x,y,z) in m/s or a number along x, gust=0..1, fog=density, drift=) falling snow in real sizes, lit by the scene, streaked by the shutter and out of focus where the lens is; 3 is a blizzard. drift= is how much blows along the ground (z=0)\nrain(amount=1, size=1, wind=, gust=, fog=, wet=0..1) also wets what faces up, with puddles. Snow that lies on things is yours to make: mat(\"snow\", color=(0.9,0.92,0.95), subsurface=0.4, sss_radius=0.02)\nfog(density=0.02, height=m): fog that lamps, sun and glowing parts light, with halos and beams; 0.02 hides what is 200 m off. wind((x,y,z), gust=0.4): the wind for snow, rain, fog and fur. Render on the CPU\n world(hdri=\"f.hdr\", rotation=deg, strength=): light and backdrop from an equirectangular .hdr\nrender(size=(w,h), spp=32, bounces=6 (12 with glass or water), denoise=true, exposure=0, ground=true, view=iso|front|back|left|right|top, tonemap=aces|filmic|agx|none, studio=false, clamp=10, bloom=auto|0..1, round=m, lens=0..1, transparent=false, fast=false, seed=, threads=)\n Without exposure=, a far too bright picture is darkened. lens: vignetting, fringes, grain. transparent: RGBA PNG without ground or sky (sky still lights). ground(color=, roughness=, shader=...) is under the lowest part; ground=false if things hang\nphoto(as render()): a photograph: the lens is focused on what look= is at (camera(aperture=0): all sharp), film tones, grain, spp=96, and by default a room lit by a window on the left instead of the studio\nterrain(sx,sy,height,res=128,seed=0,octaves=6,ridged=false,falloff=0..0.5,scale=feature size,flat=(x,y,r) lake basin): solid heightfield, flat ground at z=0\n@anim\nrender(frames=1, fps=30, shutter=0) reruns the script per frame with t (seconds), frame (0..frames-1), frames, fps set (a still has t=0)\n e.g. rot(0,0,90*t), camera((4*cos(t),4*sin(t),2),(0,0,0)), power=lerp(20,80,ease(t)); shutter=0.5 blurs over half of each frame's time what follows t\nkeys(t,[(0,v0),(0.5,v1),(2,v2,\"in\")],ease=\"smooth\",loop=false|true|\"pingpong\"): the value at time t: numbers, tuples, hex colours or poses; a third item is the easing into that key\n easings: smooth linear hold in out bounce spring; ease(x,\"smooth\") eases 0..1; lerp(a,b,x) takes the same values\npart | follow(path,u,bank=0): puts a part (or pose) made at the origin facing -y at u (0..1) of a smooth curve through the points, heading along it; bank=m/s leans into turns\n follow(path,u) alone gives [point, turn, length]: camera(follow(path,u)[0], target); a path that ends at its first point goes round\nf.png writes f_0000.png f_0001.png ...; f.gif loops; f.y4m raw video (ffmpeg -i f.y4m f.mp4)\n--out f.glb has a clip of the frames: parts that move, turn or scale, bound parts (more: rig) and the camera. A part whose shape changes stays a still. STL, OBJ and 3MF have frame 0\neach frame is a full render: try --fast, or --preview --frames 4, first\nExample:\n render(frames=72, fps=24, shutter=0.5)\n _way = [(2,0,0),(0,2,0),(-2,0,0),(0,-2,0),(2,0,0)]\n _body = box(0.5,1,0.25,z0=0.1) | bevel(all,0.08)\n car = _body | follow(_way,t/3,bank=3) | mat(\"paint\",color=(0.75,0.19,0.13))\n ball = sphere(0.15) | move(keys(t,[(0,(0,0,1.5)),(1,(0,0,0.15),\"bounce\"),(3,(0,0,1.5))]))\n camera(keys(t,[(0,(5,-4,3)),(3,(4,-5,2))]), follow(_way,t/3)[0])\n--json has the numbers of frame 0\n@rig\nskeleton(\"biped\"|\"bird\"|\"quadruped\",size=1): bones for a body that faces -y with its left at +x; size is its height, wingspan or shoulder height. print(rig) lists joints and parents\n biped: hips spine chest neck head shoulder arm forearm hand fingers thigh shin foot toes; bird: body neck head tail wing forewing wingtip thigh shin foot (sides _l _r)\n (0,30,0) lowers arm_l or wing_l and raises arm_r or wing_r\n NAME=(x,y,z) moves a joint to fit your body, an _l one also its _r; add=[(name,head,tail,parent),...] adds bones\nskeleton([(name,head,tail,parent),...]): your own, parents first; the first has parent 0; head 0 is the parent's tail; x_l also makes x_r\npose(rig,NAME=turn,...,move=(x,y,z)): a turn is degrees toward the front (up, for bones that point to the front or back) or (rx,ry,rz) as in rot(), about the joint; the bones after it follow\n pose(rig,[(\"arm_l\",30),...]) takes names as text; poses add up\nreach(pose,\"foot_l\",(x,y,z),bend=(0,-1,0),turn=(rx,ry,rz)): bends the two bones above to put that joint at the point, the knee toward bend=; turn= holds the foot at that angle. Feet placed so do not slide\ncycle(rig,\"walk\",n,style=1): the pose after n cycles; without n, as fast as life. biped and quadruped: walk run idle; biped, n 0..1: jump turn wave attack; bird: flap glide. style= is how large the moves are, stride=m the ground a cycle covers\n It stays on the spot; path=[points] walks along them with planted feet, travel=true goes straight on\n mix it: pose(cycle(...),head=(0,0,20)), keys(t,[(0,walk),(1,run)]) between two poses\nclips(\"idle\",\"walk\",\"jump\",spin=1.5), first in the script, for games: --out f.glb has these clips by name, each from t=0 with its name in `clip`; own ones need their seconds\n p = cycle(rig,clip) if clip!=\"spin\" else pose(rig,hips=(0,0,240*t)). All repeat but jump turn wave attack and once=[\"spin\"]; Godot repeats names that end in _loop\n skeleton(...,root=true): a bone on the ground that path= and travel= move; names=\"humanoid\" (Unity, Godot, VRM)|\"mixamo\"|\"unreal\"; add=[(\"weapon\",head,tail,\"hand_r\",\"socket\")] to attach things\n detail levels: body_LOD0 = _b | bind(p), body_LOD1 = _b | decimate(0.3) | bind(p)\np = jiggle(p,[\"tail\",\"ear_l\"],stiffness=3,damping=0.2): these bones and those after them swing like springs (stiffness: swings a second)\n gravity=9.8, wind=(x,y,z) in m/s2; avoid=[\"chest\"], radius=0.05 keeps them out of bones; loop=seconds closes a repeat; bend=60 is the most they bend; slide=true shifts instead of turning (a belly)\nbone(pose,\"hand_l\",along=0): the point of a posed bone, 0 its joint, 1 its end\npart | bind(pose): bends the part, modelled around the skeleton at rest, with automatic weights: best for one closed mesh (remesh() makes one). bind(pose,\"head\") or a list: with those bones only (eyes, hats)\n bind after every change of shape; smooth() and mat() can follow\n--out f.glb writes all bound parts with a skin and a clip of the frames, at rest facing +z; it loops if the pose repeats after frames/fps seconds\nExample (waves):\n render(frames=24, fps=24)\n rig = skeleton(\"biped\", 1.7, forearm_l=(0.36,0,1.13), hand_l=(0.5,0,0.93))\n _half = join(tube([(0.1,0,0.9),(0.09,0,0.5),(0.09,0.01,0.05)], [0.09,0.065,0.05]), tube([(0.09,0.03,0.04),(0.09,-0.16,0.03)], [0.04,0.03]),\n  tube([(0,0,1.35),(0.18,0,1.36),(0.36,0,1.13),(0.5,0,0.93),(0.56,0,0.82)], [0.06,0.06,0.045,0.035,0.03]))\n _body = join(_half | mirror(x), tube([(0,0,0.85),(0,0,1.1),(0,0,1.35),(0,0,1.5)], [0.14,0.13,0.14,0.05]), sphere(0.11, at=(0,0,1.6))) | remesh(0.02)\n w = sin(2*pi*t)\n p = pose(rig, hips=(0,3*w,0), arm_l=(0,-60,0), forearm_l=(0,-55+25*w,0), arm_r=(0,-28,0), move=(0.03*w,0,-0.02))\n p = reach(p, \"foot_l\", (0.09,0.01,0.08), bend=(0,-1,0), turn=(0,0,0))\n p = reach(p, \"foot_r\", (-0.09,0.01,0.08), bend=(0,-1,0), turn=(0,0,0))\n eyes = sphere(0.014, at=[(0.04,-0.1,1.62),(-0.04,-0.1,1.62)]) | bind(p, \"head\") | mat(\"eye\", color=(0.07,0.07,0.07))\n body = _body | bind(p) | smooth(60) | mat(\"skin\", color=(0.79,0.56,0.42))\n@sculta\n2D sketches, for extrude2d(sketch,z0,z1), are lists [(x,y),...], or lists of such loops (one in another is a hole, one in that solid):\n rect2d(w,h,at=(x,y),r=0,segs=8) circle2d(r,at=,segs=32) ellipse2d(rx,ry,at=) slot2d(length,width,at=) regpoly2d(n,r,at=,rot=0)\n sketch | fillet2d(r,segs=6) | chamfer2d(d) | offset2d(d,join=miter|round) (below 0 inward; every loop by itself, so d above 0 widens holes too) | union2d(b) | cut2d(b) | intersect2d(b)\nloft([(z,[(x,y),...]),...],segs=24,t=0,align=true): sections sorted by z, point counts may differ; t>0 is an open wall\nloft([[(x,y,z),...],...],closed=false): skins 3D sections of one point count in order (a one-point section is a tip)\nsheet(rows=[[(x,y,z),...],...],t=0.02,wrap_u=false): a grid of points thickened t (cloth, leaf); wrap_u (or closed) joins each row's ends\nsweep(profile2d,path3d,scale_end=1|scale=[...]|scales=[...],twist=deg,closed=false,cap=flat|round|round_tip,up=(x,y,z)): profile x along d x Z, y along d x x, or y kept to the side of up=; scale, twist act at path points: give a dense path; a scale of 0 at an end is a point; a closed path needs at least 3 distinct points and cannot double back\ngear(teeth,module=1,h=1,pressure_angle=20,bore=0): involute spur gear centred on z=0, tooth 0 on +x; two mesh at module*(z1+z2)/2, the second (z2 even) turned 180/z2\n bore gives a 32-sided hole; it must not touch or cross the tooth-root outline\nthread(r_minor,r_major=1.15*r_minor,pitch=0.3*r_minor,turns=4,segs=28): screw thread from z=0 to pitch*turns; on a bolt: align_z0(z) it a little into the head, then add(); a nut or lid that fits: cut(rod_and_thread | offset(0.3)), in mm\ntext3d(\"TEXT\",size=0.5,depth=0.1,lang=en): block letters A-Z 0-9 -._:&!?',/+() and Turkish ones, centred in x and y, on z=0; lang=tr draws i with its dot\nload(\"file.stl|.obj|.glb|.gltf|.3mf|.ply|.off\",yup=,part=\"name\"): import a mesh (alias import; yup turns Y-up into Z-up, which GLB does itself), all of the file or one part of it; as a statement, load(f,parts=true) adds every part under its name\nresample(pts,segs=24,cubic=true,smooth=0): an open path as segs+1 points, evenly spaced by point index; smooth (0 to 1) relaxes corners first\nbezier(pts,segs=24) spline(pts,n=8,closed=false): smooth 2D/3D curves for paths and profiles\nnurbs(pts,degree=3,segs=32,weights=[...]) (alias bspline; degree 1 to 5): a curve from the first point to the last, pulled toward the others, harder by a larger weight\ninst(part,at=[...],rot=,scale=,name=): copies as parts name_0 name_1 ... (name: the part's)\ngroup(\"a/b\",[\"part\",...],pivot=(x,y,z)): GLB parent nodes a > b over the parts (a name takes its inst copies); pivot= is the node origin (hinge, joint)\npivot(\"origin\"|\"center\"|\"base\"|(x,y,z)): the part's node origin in a GLB; pivot(\"base\") as a statement: the default of all parts\ninset(top|bottom|sides|left|right|front|back|all,amt,depth=0) borders each selected face (depth above 0 raises it)\nbisect(normal=(0,0,1),offset=0,clear_inner=false) keeps the side opposite the normal; offset is signed distance\nremesh(voxel_size=0) rebuilds a quad surface (0: bbox diagonal / 28)\nsmooth_add(b,r,voxel_size=0,at=) smooth_cut smooth_intersect (sadd scut sintersect): a round of about r where they meet, as one fine mesh; what is thinner than a voxel is lost; voxel_size here and in remesh is at least 1/128 of the longest side\nunwrap(angle=45,margin=0.01): UVs for texture=: cut where it turns more than angle, laid flat and packed into the unit square, margin apart; in the GLB. Last, after cuts and bevels. vcolor, tangents and decal_anchor are left out with a warning\ndecimate(ratio|faces=N): fewer triangles (without either up to half, as far as the shape stays), bind() weights stay\njoin(part,[parts],...): one part of meshes as they are, no boolean: fast for many overlapping pieces (branches)\ntube(...,segs=12,cap=,scales=) arc_tube(...,segs=24): ring segments; sphere and torus take rings=\ndeform(bend|twist|taper,axis=z,angle=45) (taper: factor=0.5) deform(curve,path=[(x,y,z),...],axis=z) deform(lattice,corners=[8 absolute pts in (x,y,z) bit order]); subdivs= refines (not lattice)\ndeform(shear,axis=z,dir=x|-x|...,angle=|factor=0.5) deform(noise,amount=0.2,scale=1,seed=0,octaves=4,subdivs=0); noise(x,y,z,seed=0) is a number from 0 to 1\nscatter(part,count,seed=0,faces=all|top|...): places on its surface, for at=; repair(weld_tol=0,fill_holes=true,fix_winding=true) closes and tidies a loaded mesh\nsolidify(t,offset=-1,open_top=false) subsurf(levels,crease=0|deg|true (20)); bevel(vertical) rounds a prism's inner corners too\nSculta names work too: cube cylinder uvsphere tube_cyl lathe prism ngon helix text translate rotate chamfer hollow subdivide union subtract difference material instance remove unit rad lamp sky settings, radius= segments= width=...\n@cli\nbob eval [--json|--full] [--strict|--no-strict] [--out f.TYPE]... [--draw f.svg] [--format TYPE] [--render f.png|.gif|.y4m] [--fast] [--preview] [--scene] [--spp N] [--size WxH] [--frames N] [--fps F] [--set name=value]... [script|-]\nbob eval [options] [--out-dir DIR] [--ext TYPE|png]... [--variant \"a=1;b=2\"]... a.pipe b.pipe ...   bob render --out f.png|.gif|.y4m [options] script   bob inspect [--json] FILE   bob convert IN OUT... [--from U] [--to U]   bob spec [topic]   bob version   TYPE: glb|stl|obj|3mf|step|usdz|usda|ply|off|amf|dae|x3d|wrl|svg\n --json: {\"ok\",\"elapsed_ms\",\"parts\":{name:{faces,watertight,volume,bbox_min,bbox_max}}} to 4 digits; a part adds components if not 1, genus if not 0,\n  material if set, boundary_edges, non_manifold_edges, open_at if leaky; then lights, warnings, log, written, render if any. Error: {\"ok\":false,\"error\":\"line L col C: ...\"}\n inspect reads what load() does; --json returns exact diagnostics of each part; on error it returns {\"ok\":false,\"error\":...} and exits 1.\n volume(p) and bbox(p) return numbers; section(part,z), clearance(a,b), print(...) write to \"log\"\n assert <expr>[, \"message\"] stops the script unless it holds: assert clearance(a,b) >= 0.2 (below 0: they share room), grounded(p,z=0) connected(p) size_x(p) size_y size_z volume(p) section_loops(p,z) section_area(p,z)\n  swing_clear(a,b,origin=,axis=z,deg=90,steps=24) slide_clear(a,b,dir=x,dist=1): the least gap while a moves, 0 if it hits b\n Without --json: a line per part (WT=NO leaks: NM, B count bad edges, open_at is one); 3 or more numbered parts with the same checks are one line, leaf_0..93, with the box of all (sizes vary: not mere copies). -q: only errors and the warnings of the script\n --full: every field (verts tris surface_area eval_ms), exact. --out writes the last part or all bound to a skeleton, --scene all (GLB keeps lights, camera). --preview: 400 px, 8 spp\n convert reads what load() does and takes the other options too. --from: the unit of the numbers in IN (else what a 3MF says, m for GLB, mm); --to: scales them to this unit\n 3MF, STEP, AMF: watertight parts only, in mm (from units()), each with its name and colour. STEP has plane faces, no cylinders\n SVG (--draw f.svg): a drawing, 120 mm for the longest side: front (from -y), right and top view with hidden lines and sizes\n GLB: in metres (from units()). USDZ, USDA, DAE, X3D, WRL: also in metres, Y up, with names and plain materials; no textures, lights or clips. PLY, OFF, OBJ, STL: the numbers as they are\n --no-strict builds a self-crossing extrude2d/revolve outline with a warning instead of an error\n --help prints this usage (also for eval and render); version and --version also print https://github.com/Bndrwe/bob\n --set w=2 (or \"w=2;top=\\\"steel\\\"\"): the value, any expression, replaces the script's first top-level w = ...; an unknown name is an error\n --format TYPE selects the type written by --out regardless of its suffix, such as model.glb.tmp; batch runs use --ext instead\n --visibility (with --json): adds \"visibility\":{\"width\":W,\"height\":H,\"parts\":{name:{\"visible_pixels\":N,\"visible_bbox_px\":[l,t,r,b]|null}}}\n  one ray per pixel centre through the scene camera and size; first surface hit counts, glass too, ground can hide but is not a part\n Batch: several scripts, --out-dir, --ext or --variant run each script (and each variant: the --variant sets on top of --set) in one process,\n  writing DIR/<stem>.<ext> (DIR/<stem>_<k>.<ext> for variant k; DIR must exist; --ext defaults to glb) and one --json line each with\n  \"script\" (and \"set\") first, in order. A script whose files an earlier one of the batch wrote fails. A failing one does not stop the rest; any failing exits 1. Outputs match single runs byte for byte\n")
+
+  (def- spec-id-byte-p ((c i64)) -> bool
+    (or (and (fx>= c 97) (fx<= c 122))
+        (and (fx>= c 65) (fx<= c 90))
+        (and (fx>= c 48) (fx<= c 57))
+        (fx= c 95)))
+
+  (def- has-word-loop ((s str) (t0 str) (n i64) (tn i64) (i i64)) -> bool
+    (let ((k (bb/str-find-from s t0 i)))
+      (if (fx< k 0)
+        nil
+        (let* ((end (fx+ k tn))
+               (left-bad (and (fx> k 0) (spec-id-byte-p (byte s (fx- k 1)))))
+               (many (and (fx< end n)
+                          (fx= (byte s end) 115)
+                          (or (fx>= (fx+ end 1) n) (not (fx= (byte s (fx+ end 1)) 61)))))
+               (end2 (if many (fx+ end 1) end))
+               (right-bad (and (fx< end2 n) (spec-id-byte-p (byte s end2)))))
+          (if (and (not left-bad) (not right-bad))
+            t
+            (has-word-loop s t0 n tn (fx+ k 1)))))))
+
+  (def- has-word ((s str) (t0 str)) -> bool
+    (let ((tn (len t0)))
+      (if (fx= tn 0)
+        nil
+        (has-word-loop s t0 (len s) tn 0))))
+
+  (def- line-pad ((l str)) -> i64
+    (let ((n (len l)))
+      (cond
+        ((and (fx>= n 2) (fx= (byte l 0) 32) (fx= (byte l 1) 32)) 2)
+        ((and (fx>= n 1) (fx= (byte l 0) 32)) 1)
+        (t 0))))
+
+  (def- spec-scan-pass ((s str) (n i64) (core i64) (t0 str) (tcall str) (own bool)
+                        (i i64) (on i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let* ((j0 (bb/str-find-from s "\n" i))
+             (j (if (fx< j0 0) n j0))
+             (l (sub s i j))
+             (skip (bb/str-starts-with l " More"))
+             (hit (and (not skip) (if own (has-word l t0) (bb/str-has l t0))))
+             (pad (line-pad l))
+             (on1 (if (fx<= pad on)
+                    (if (and hit
+                             (fx> i core)
+                             (or (bb/str-has l tcall)
+                                 (bb/str-starts-with (sub l pad (len l)) t0)))
+                      pad
+                      9)
+                    on))
+             ((sb1 !strbuf) (if (or hit (fx> pad on1))
+                              (strbuf-push-byte! (strbuf-push-str! sb l) 10)
+                              sb)))
+        (spec-scan-pass s n core t0 tcall own (fx+ j 1) on1 sb1))))
+
+  (def- spec-lookup ((s str) (topic str)) -> str
+    (let* ((n (len s))
+           (c0 (bb/str-find-from s "\n@" 0))
+           (core (if (fx< c0 0) 0 c0))
+           (tcall (cat topic "("))
+           (p1 (spec-scan-pass s n core topic tcall t 0 9 (strbuf-new 256))))
+      (if (fx> (len p1) 0)
+        p1
+        (spec-scan-pass s n core topic tcall nil 0 9 (strbuf-new 256)))))
+
+  (def spec-text ((topic str)) -> str
+    (let ((s (spec-all)))
+      (cond
+        ((equal topic "all") s)
+        ((equal topic "")
+         (let ((j (bb/str-find-from s "\n@" 1)))
+           (if (fx< j 0) s (sub s 0 j))))
+        (t
+         (let* ((needle (cat "\n@" topic "\n"))
+                (i (bb/str-find-from s needle 0)))
+           (if (fx>= i 0)
+             (let* ((start (fx+ i 1))
+                    (j (bb/str-find-from s "\n@" (fx+ start 1))))
+               (if (fx< j 0)
+                 (sub s start
+                   (if (and (fx> (len s) start) (fx= (byte s (fx- (len s) 1)) 10))
+                     (fx- (len s) 1)
+                     (len s)))
+                 (sub s start j)))
+             (spec-lookup s topic)))))))
+
+  ;; Deterministic llama.cpp GBNF grammar covering the full Bob-Pipe DSL.
+  (def spec-gbnf () -> str
+    (cat
+      "# Bob-Pipe DSL GBNF grammar (deterministic, bob 1.3.1)\n"
+      "root ::= ws (stmt (stmt-sep stmt)* stmt-sep?)? ws\n"
+      "stmt-sep ::= (hws comment? \"\\n\" | hws \";\") ws\n"
+      "comment ::= \"#\" [^\\n]*\n"
+      "ws ::= ([ \\t\\r\\n] | comment)*\n"
+      "hws ::= [ \\t]*\n"
+      "cont ::= (hws comment? \"\\n\" hws)?\n"
+      "\n"
+      "stmt ::= def-stmt | assert-stmt | assign-stmt | expr\n"
+      "def-stmt ::= \"def\" hws ident hws \"(\" ws param-list? ws \")\" hws (\":\" | \"=\") ws expr\n"
+      "param-list ::= param (ws \",\" ws param)* (ws \",\")?\n"
+      "param ::= ident (ws \"=\" ws expr)?\n"
+      "assert-stmt ::= \"assert\" [ \\t]+ expr (hws \",\" ws expr)?\n"
+      "assign-stmt ::= ident hws \"=\" hws expr\n"
+      "\n"
+      "expr ::= pipe-expr (hws \"if\" [ \\t]+ bool-or hws \"else\" [ \\t]+ expr)?\n"
+      "pipe-expr ::= bool-or (cont \"|\" hws pipe-step)*\n"
+      "pipe-step ::= (op-name | ident) (hws \"(\" ws call-args? ws \")\")?\n"
+      "\n"
+      "bool-or ::= bool-and (hws \"or\" [ \\t]+ bool-and)*\n"
+      "bool-and ::= bool-not (hws \"and\" [ \\t]+ bool-not)*\n"
+      "bool-not ::= (\"not\" [ \\t]+ bool-not) | compare\n"
+      "compare ::= add-expr (hws cmp-op hws add-expr)?\n"
+      "cmp-op ::= \"==\" | \"!=\" | \"<=\" | \">=\" | \"<\" | \">\"\n"
+      "add-expr ::= mul-expr (hws (\"+\" | \"-\") hws mul-expr)*\n"
+      "mul-expr ::= unary-expr (hws (\"//\" | \"*\" | \"/\" | \"%\") hws unary-expr)*\n"
+      "unary-expr ::= (\"-\" | \"+\") unary-expr | power-expr\n"
+      "power-expr ::= postfix (hws \"**\" hws unary-expr)?\n"
+      "postfix ::= atom (hws \"[\" ws slice-or-index ws \"]\")*\n"
+      "slice-or-index ::= expr? ws \":\" ws expr? | expr\n"
+      "\n"
+      "atom ::= number | string | bool-lit | none-lit | const-lit | call | ident | tuple-or-paren | list-or-comp\n"
+      "call ::= units-call | mat-call | (builtin-fn | ident) hws \"(\" ws call-args? ws \")\"\n"
+      "units-call ::= (\"units\" | \"unit\") hws \"(\" ws (unit-lit | expr) ws \")\"\n"
+      "mat-call ::= (\"mat\" | \"material\") hws \"(\" ws (mat-preset (ws \",\" ws call-args)? | call-args?) ws \")\"\n"
+      "call-args ::= call-arg (ws \",\" ws call-arg)* (ws \",\")?\n"
+      "call-arg ::= ident ws \"=\" ws expr | expr\n"
+      "tuple-or-paren ::= vec3 | \"(\" ws (expr (ws \",\" ws expr)* (ws \",\")?)? ws \")\"\n"
+      "list-or-comp ::= \"[\" ws (expr comp-clause+ | expr (ws \",\" ws expr)* (ws \",\")?)? ws \"]\"\n"
+      "comp-clause ::= ws \"for\" ws comp-vars ws \"in\" ws bool-or (ws \"if\" ws bool-or)?\n"
+      "comp-vars ::= \"(\" ws ident (ws \",\" ws ident)* (ws \",\")? ws \")\" | ident (ws \",\" ws ident)*\n"
+      "\n"
+      "number ::= ([0-9]+ (\".\" [0-9]*)? | \".\" [0-9]+) ([eE] [+-]? [0-9]+)?\n"
+      "string ::= \"\\\"\" [^\"\\n]* \"\\\"\" | \"'\" [^'\\n]* \"'\"\n"
+      "bool-lit ::= \"true\" | \"True\" | \"false\" | \"False\"\n"
+      "none-lit ::= \"none\" | \"None\"\n"
+      "const-lit ::= \"pi\" | \"tau\"\n"
+      "unit-lit ::= \"\\\"mm\\\"\" | \"\\\"cm\\\"\" | \"\\\"m\\\"\" | \"\\\"in\\\"\" | \"\\\"ft\\\"\" | \"'mm'\" | \"'cm'\" | \"'m'\" | \"'in'\" | \"'ft'\"\n"
+      "mat-preset ::= \"\\\"steel\\\"\" | \"\\\"brushed_steel\\\"\" | \"\\\"chrome\\\"\" | \"\\\"aluminum\\\"\" | \"\\\"gold\\\"\" | \"\\\"brass\\\"\" | \"\\\"copper\\\"\" | \"\\\"glass\\\"\" | \"\\\"water\\\"\" | \"\\\"plastic\\\"\" | \"\\\"rubber\\\"\" | \"\\\"ceramic\\\"\" | \"\\\"wood\\\"\" | \"\\\"walnut\\\"\" | \"\\\"marble\\\"\" | \"\\\"concrete\\\"\" | \"\\\"fabric\\\"\" | \"\\\"neon\\\"\" | \"\\\"leather\\\"\" | \"\\\"skin\\\"\" | \"\\\"brick\\\"\" | \"\\\"clay\\\"\" | \"\\\"leaf\\\"\"\n"
+      "vec3 ::= \"(\" ws expr ws \",\" ws expr ws \",\" ws expr ws \")\"\n"
+      "ident ::= [a-zA-Z_] [a-zA-Z0-9_]*\n"
+      "\n"
+      "builtin-fn ::= prim-fn | sketch2d-fn | csg-fn | mod-fn | look-fn | scene-fn | weather-fn | anim-rig-fn | query-fn | math-fn | io-fn\n"
+      "op-name ::= csg-fn | mod-fn | look-fn | anim-rig-fn | \"follow\"\n"
+      "prim-fn ::= \"box\" | \"cube\" | \"cyl\" | \"cylinder\" | \"cone\" | \"sphere\" | \"uvsphere\" | \"icosphere\" | \"torus\" | \"pipe\" | \"tube_cyl\" | \"polygon\" | \"ngon\" | \"plane\" | \"extrude2d\" | \"prism\" | \"revolve\" | \"lathe\" | \"tube\" | \"arc_tube\" | \"sweep\" | \"loft\" | \"sheet\" | \"gear\" | \"thread\" | \"helix\" | \"text3d\" | \"text\" | \"terrain\"\n"
+      "sketch2d-fn ::= \"rect2d\" | \"circle2d\" | \"ellipse2d\" | \"slot2d\" | \"regpoly2d\" | \"fillet2d\" | \"chamfer2d\" | \"offset2d\" | \"union2d\" | \"cut2d\" | \"intersect2d\"\n"
+      "csg-fn ::= \"add\" | \"union\" | \"cut\" | \"sub\" | \"diff\" | \"subtract\" | \"difference\" | \"intersect\" | \"inter\" | \"smooth_add\" | \"sadd\" | \"blend\" | \"smooth_cut\" | \"scut\" | \"smooth_intersect\" | \"sintersect\" | \"bisect\" | \"slice\" | \"join\" | \"merge\"\n"
+      "mod-fn ::= \"move\" | \"translate\" | \"rot\" | \"rotate\" | \"scale\" | \"align\" | \"align_z0\" | \"on\" | \"sit_on\" | \"mirror\" | \"array\" | \"radial\" | \"bevel\" | \"chamfer\" | \"fillet\" | \"shell\" | \"solidify\" | \"hollow\" | \"inset\" | \"offset\" | \"subsurf\" | \"subdivide\" | \"deform\" | \"remesh\" | \"decimate\" | \"lod\" | \"repair\" | \"unwrap\" | \"smooth\" | \"flat\" | \"flip\" | \"weld\" | \"dup\" | \"copy\" | \"pivot\" | \"inst\" | \"instance\" | \"group\" | \"del\" | \"remove\"\n"
+      "look-fn ::= \"mat\" | \"material\" | \"color\" | \"shader\" | \"fur\" | \"hair\" | \"vcolor\" | \"tangents\" | \"decal_anchor\" | \"intent\"\n"
+      "scene-fn ::= \"light\" | \"lamp\" | \"sun\" | \"camera\" | \"world\" | \"sky\" | \"render\" | \"settings\" | \"photo\" | \"ground\" | \"floor\" | \"units\" | \"unit\"\n"
+      "weather-fn ::= \"snow\" | \"rain\" | \"fog\" | \"wind\"\n"
+      "anim-rig-fn ::= \"keys\" | \"ease\" | \"lerp\" | \"follow\" | \"skeleton\" | \"clips\" | \"jiggle\" | \"bind\" | \"pose\" | \"reach\" | \"bone\" | \"cycle\"\n"
+      "query-fn ::= \"clearance\" | \"swing_clear\" | \"slide_clear\" | \"section\" | \"section_area\" | \"section_loops\" | \"scatter\" | \"grounded\" | \"connected\" | \"bbox\" | \"size\" | \"dims\" | \"size_x\" | \"size_y\" | \"size_z\" | \"center\" | \"volume\" | \"area\" | \"top\" | \"bottom\" | \"print\" | \"assert\"\n"
+      "math-fn ::= \"sqrt\" | \"sin\" | \"cos\" | \"tan\" | \"asin\" | \"acos\" | \"atan\" | \"atan2\" | \"abs\" | \"floor\" | \"ceil\" | \"round\" | \"radians\" | \"rad\" | \"degrees\" | \"deg\" | \"exp\" | \"log\" | \"int\" | \"float\" | \"pow\" | \"clamp\" | \"min\" | \"max\" | \"len\" | \"sum\" | \"range\" | \"linspace\" | \"spline\" | \"bezier\" | \"nurbs\" | \"bspline\" | \"resample\" | \"str\" | \"zip\" | \"rand\" | \"noise\"\n"
+      "io-fn ::= \"load\" | \"import\"\n"))
+
+  (def- spec-categories-json () -> str
+    (cat "{\"primitives\":[\"box\",\"cyl\",\"cone\",\"sphere\",\"icosphere\",\"torus\",\"pipe\",\"polygon\",\"plane\",\"extrude2d\",\"revolve\",\"tube\",\"arc_tube\",\"sweep\",\"loft\",\"sheet\",\"gear\",\"thread\",\"text3d\",\"terrain\",\"load\"],"
+         "\"sketches2d\":[\"rect2d\",\"circle2d\",\"ellipse2d\",\"slot2d\",\"regpoly2d\",\"fillet2d\",\"chamfer2d\",\"offset2d\",\"union2d\",\"cut2d\",\"intersect2d\"],"
+         "\"csg\":[\"add\",\"cut\",\"intersect\",\"smooth_add\",\"smooth_cut\",\"smooth_intersect\",\"bisect\",\"join\"],"
+         "\"modifiers\":[\"move\",\"rot\",\"scale\",\"align\",\"align_z0\",\"on\",\"mirror\",\"array\",\"radial\",\"bevel\",\"fillet\",\"shell\",\"solidify\",\"inset\",\"offset\",\"subsurf\",\"deform\",\"remesh\",\"decimate\",\"repair\",\"unwrap\",\"smooth\",\"flat\",\"flip\",\"weld\",\"dup\",\"pivot\",\"inst\",\"group\",\"del\"],"
+         "\"materials\":[\"mat\",\"color\",\"shader\",\"fur\",\"hair\",\"vcolor\",\"tangents\",\"decal_anchor\",\"intent\"],"
+         "\"scene\":[\"light\",\"sun\",\"camera\",\"world\",\"render\",\"photo\",\"ground\",\"units\"],"
+         "\"weather\":[\"snow\",\"rain\",\"fog\",\"wind\"],"
+         "\"rig_anim\":[\"keys\",\"ease\",\"lerp\",\"follow\",\"skeleton\",\"clips\",\"jiggle\",\"bind\",\"pose\",\"reach\",\"bone\",\"cycle\"],"
+         "\"queries\":[\"clearance\",\"swing_clear\",\"slide_clear\",\"section\",\"section_area\",\"section_loops\",\"scatter\",\"grounded\",\"connected\",\"bbox\",\"size\",\"size_x\",\"size_y\",\"size_z\",\"center\",\"volume\",\"area\",\"top\",\"bottom\",\"print\",\"assert\"],"
+         "\"math\":[\"sqrt\",\"sin\",\"cos\",\"tan\",\"asin\",\"acos\",\"atan\",\"atan2\",\"abs\",\"floor\",\"ceil\",\"round\",\"radians\",\"degrees\",\"exp\",\"log\",\"int\",\"float\",\"pow\",\"clamp\",\"min\",\"max\",\"len\",\"sum\",\"range\",\"linspace\",\"spline\",\"bezier\",\"nurbs\",\"resample\",\"str\",\"zip\",\"rand\",\"noise\"]}"))
+
+  ;; Compact structured JSON spec lookup; returns "" for unknown topic.
+  (def spec-json ((topic str)) -> str
+    (let* ((tkey (if (fx= (len topic) 0) "core" topic))
+           (txt (spec-text (if (equal topic "core") "" topic))))
+      (if (fx= (len txt) 0)
+        ""
+        (let* ((show-cats (or (equal tkey "core") (equal topic "all")))
+               (s0 (cat "{\"ok\":true,\"version\":\"1.3.1\",\"topic\":" (bb/json-quote tkey t)
+                        ",\"topics\":[\"core\",\"materials\",\"scene\",\"anim\",\"rig\",\"sculta\",\"cli\"]"))
+               (s1 (if show-cats (cat s0 ",\"categories\":" (spec-categories-json)) s0)))
+          (cat s1 ",\"text\":" (bb/json-quote txt t) "}"))))))

@@ -1,0 +1,4630 @@
+{
+  "schema_version": "1.1.0",
+  "generated_date": "2026-12-27",
+  "generated_at_utc": "2026-12-27T21:44:08Z",
+  "pillars": [
+    {
+      "id": "P1",
+      "name": "Performance & Compute",
+      "weight": 22.0
+    },
+    {
+      "id": "P2",
+      "name": "Memory & Footprint",
+      "weight": 16.0
+    },
+    {
+      "id": "P3",
+      "name": "Geometry, CAD & Rendering Fidelity",
+      "weight": 20.0
+    },
+    {
+      "id": "P4",
+      "name": "Correctness, Safety & Verifiability",
+      "weight": 16.0
+    },
+    {
+      "id": "P5",
+      "name": "Formats, Interop & Ecosystem",
+      "weight": 14.0
+    },
+    {
+      "id": "P6",
+      "name": "Agentic DX & Developer Productivity",
+      "weight": 12.0
+    }
+  ],
+  "dimensions": [
+    {
+      "id": "D1.1",
+      "pillar": "P1",
+      "name": "Execution Speed",
+      "weight": 14.0
+    },
+    {
+      "id": "D1.2",
+      "pillar": "P1",
+      "name": "Parallel & Scaling",
+      "weight": 8.0
+    },
+    {
+      "id": "D2.1",
+      "pillar": "P2",
+      "name": "Runtime Memory",
+      "weight": 10.0
+    },
+    {
+      "id": "D2.2",
+      "pillar": "P2",
+      "name": "Distribution Footprint",
+      "weight": 6.0
+    },
+    {
+      "id": "D3.1",
+      "pillar": "P3",
+      "name": "Modeling & Topology",
+      "weight": 12.0
+    },
+    {
+      "id": "D3.2",
+      "pillar": "P3",
+      "name": "Rendering & Visuals",
+      "weight": 8.0
+    },
+    {
+      "id": "D4.1",
+      "pillar": "P4",
+      "name": "Formal & Type Safety",
+      "weight": 8.0
+    },
+    {
+      "id": "D4.2",
+      "pillar": "P4",
+      "name": "Testing & Resilience",
+      "weight": 8.0
+    },
+    {
+      "id": "D5.1",
+      "pillar": "P5",
+      "name": "I/O, Standards & Interop",
+      "weight": 8.0
+    },
+    {
+      "id": "D5.2",
+      "pillar": "P5",
+      "name": "Ecosystem & Tooling",
+      "weight": 6.0
+    },
+    {
+      "id": "D6.1",
+      "pillar": "P6",
+      "name": "Token Efficiency & Discoverability",
+      "weight": 6.0
+    },
+    {
+      "id": "D6.2",
+      "pillar": "P6",
+      "name": "Agentic Loop & DX",
+      "weight": 6.0
+    }
+  ],
+  "axes": [
+    {
+      "id": "A01",
+      "dimension": "D1.1",
+      "pillar": "P1",
+      "name": "Cold-Start Latency",
+      "weight": 2.0,
+      "anchor": "100 - 20*log10(max(ms, 0.25)/0.25); <=0.25ms=100, 1ms=88, 10ms=68, 452ms=35"
+    },
+    {
+      "id": "A02",
+      "dimension": "D1.1",
+      "pillar": "P1",
+      "name": "Simple Eval / Script Throughput",
+      "weight": 3.0,
+      "anchor": "96 - 30*log10(ratio vs bob-v1.3.1 on 32-task bench); 1x=96, 2x=87, 251x=24"
+    },
+    {
+      "id": "A03",
+      "dimension": "D1.1",
+      "pillar": "P1",
+      "name": "CSG Boolean Speed",
+      "weight": 4.0,
+      "anchor": "93 - 28*log10(ratio vs bob-v1.3.1); Manifold 4.0 parallel=98, 27x=53"
+    },
+    {
+      "id": "A04",
+      "dimension": "D1.1",
+      "pillar": "P1",
+      "name": "Modifier / Mesh Ops Speed",
+      "weight": 2.0,
+      "anchor": "Bevel/shell/decimate/remesh/subsurf/smooth-blend throughput (0=none, 100=fastest native)"
+    },
+    {
+      "id": "A05",
+      "dimension": "D1.1",
+      "pillar": "P1",
+      "name": "CPU Render / Raytrace Speed",
+      "weight": 3.0,
+      "anchor": "92 - 28*log10(ratio vs bob-v1.3.1 160/320 CPU PT+DN); 0=no renderer"
+    },
+    {
+      "id": "A06",
+      "dimension": "D1.2",
+      "pillar": "P1",
+      "name": "Multi-Core Determinism & Scaling",
+      "weight": 3.0,
+      "anchor": "Deterministic multi-thread CPU utilization across CSG/render/eval"
+    },
+    {
+      "id": "A07",
+      "dimension": "D1.2",
+      "pillar": "P1",
+      "name": "Large-Mesh Asymptotic Scaling",
+      "weight": 3.0,
+      "anchor": "Spatial sorting/BVH/local face-subset booleans on 100s of cuts or 100k+ tris"
+    },
+    {
+      "id": "A08",
+      "dimension": "D1.2",
+      "pillar": "P1",
+      "name": "GPU / Accelerator Readiness",
+      "weight": 2.0,
+      "anchor": "Production GPU path tracing/CSG (CUDA/OptiX/HIP/Metal/cloud GPU)=90-100, CPU-only=0-20"
+    },
+    {
+      "id": "A09",
+      "dimension": "D2.1",
+      "pillar": "P2",
+      "name": "Idle / Cold-Start Peak RSS",
+      "weight": 2.0,
+      "anchor": "100 - 28*log10(max(mb, 0.5)/0.5); <=0.5MB=100, 3.2MB=77, 4.5MB=73, 199MB=27"
+    },
+    {
+      "id": "A10",
+      "dimension": "D2.1",
+      "pillar": "P2",
+      "name": "Complex Assembly Peak RSS",
+      "weight": 4.0,
+      "anchor": "Peak RSS on multi-part assemblies & complex scenes (1.8MB=96, 8MB=78, 222MB=34, >1GB=20-25)"
+    },
+    {
+      "id": "A11",
+      "dimension": "D2.1",
+      "pillar": "P2",
+      "name": "Render / Denoiser Memory Overhead",
+      "weight": 2.0,
+      "anchor": "Peak RSS & denoiser delta for CPU/preview render (0=no renderer)"
+    },
+    {
+      "id": "A12",
+      "dimension": "D2.1",
+      "pillar": "P2",
+      "name": "Bounded-Heap / OOM Safety",
+      "weight": 2.0,
+      "anchor": "Hard heap limits, arena reuse, zero-swap/zero-OOM stress evidence"
+    },
+    {
+      "id": "A13",
+      "dimension": "D2.2",
+      "pillar": "P2",
+      "name": "Single-Binary / Runtime Size",
+      "weight": 4.0,
+      "anchor": "100 - 29*log10(max(mb, 1.27)/1.27); 1.27MB=100, 7.6MB=77, 80MB=48, 616MB=22, 767MB=19"
+    },
+    {
+      "id": "A14",
+      "dimension": "D2.2",
+      "pillar": "P2",
+      "name": "Zero-Dependency Portability",
+      "weight": 2.0,
+      "anchor": "Static binary/WASM, zero external runtime/network/account, OS+arch breadth"
+    },
+    {
+      "id": "A15",
+      "dimension": "D3.1",
+      "pillar": "P3",
+      "name": "Boolean Watertightness & Robustness",
+      "weight": 4.0,
+      "anchor": "Guaranteed manifold output, coplanar/tangent handling, self-checked WT=ok"
+    },
+    {
+      "id": "A16",
+      "dimension": "D3.1",
+      "pillar": "P3",
+      "name": "B-Rep / Analytic Precision vs Mesh",
+      "weight": 3.0,
+      "anchor": "True NURBS/analytic B-Rep STEP=90-100, analytic lifter=70-80, faceted mesh=30-50"
+    },
+    {
+      "id": "A17",
+      "dimension": "D3.1",
+      "pillar": "P3",
+      "name": "Modifiers (Bevel/Shell/Offset/Deform/Decimate)",
+      "weight": 3.0,
+      "anchor": "Breadth & robustness of 3D modeling/refinement/deformation operators"
+    },
+    {
+      "id": "A18",
+      "dimension": "D3.1",
+      "pillar": "P3",
+      "name": "2D Sketching, Loft & Assembly Ergonomics",
+      "weight": 2.0,
+      "anchor": "Constraint sketchers, loft/sweep, joints/mates, hierarchies & clearance checks"
+    },
+    {
+      "id": "A19",
+      "dimension": "D3.2",
+      "pillar": "P3",
+      "name": "Fast Preview / Rasterizer",
+      "weight": 2.0,
+      "anchor": "Real-time/draft preview speed & shading fidelity (0=no renderer)"
+    },
+    {
+      "id": "A20",
+      "dimension": "D3.2",
+      "pillar": "P3",
+      "name": "Path-Tracing Quality & Denoising",
+      "weight": 3.0,
+      "anchor": "Physically based PT (HDRI/SSS/DoF/AgX/denoiser); 100=Cycles, 0=none"
+    },
+    {
+      "id": "A21",
+      "dimension": "D3.2",
+      "pillar": "P3",
+      "name": "Weather / Materials / Rigging / Animation",
+      "weight": 3.0,
+      "anchor": "PBR/procedural shaders, textures, fur, snow/rain/fog/wind, skeletal rigging, video"
+    },
+    {
+      "id": "A22",
+      "dimension": "D4.1",
+      "pillar": "P4",
+      "name": "Formal Verification / Kernel Proofs",
+      "weight": 4.0,
+      "anchor": "Machine-checked SMT/contract proofs (whole program=95-100, kernel=80-90, types/fuzz=25-45)"
+    },
+    {
+      "id": "A23",
+      "dimension": "D4.1",
+      "pillar": "P4",
+      "name": "Effect Isolation & Memory Safety",
+      "weight": 4.0,
+      "anchor": "Capability confinement (--caps none), sandboxing, memory-safe language"
+    },
+    {
+      "id": "A24",
+      "dimension": "D4.2",
+      "pillar": "P4",
+      "name": "Adversarial / Corrupt-Input Resilience",
+      "weight": 3.0,
+      "anchor": "Red-team/fuzzing/corrupt-file/DoS/timeout resistance with zero crashes"
+    },
+    {
+      "id": "A25",
+      "dimension": "D4.2",
+      "pillar": "P4",
+      "name": "Deterministic Reproducibility",
+      "weight": 3.0,
+      "anchor": "Byte-exact/hash-stable geometry & renders across runs/platforms"
+    },
+    {
+      "id": "A26",
+      "dimension": "D4.2",
+      "pillar": "P4",
+      "name": "Continuous Vitals / Regression Gates",
+      "weight": 2.0,
+      "anchor": "Automated perf/RSS/correctness SLO gates, historical tracking, CI benchmarks"
+    },
+    {
+      "id": "A27",
+      "dimension": "D5.1",
+      "pillar": "P5",
+      "name": "3D Export/Import Breadth, Units, Normals & UV Fidelity",
+      "weight": 8.0,
+      "anchor": "GLB/STEP/3MF/STL/USDZ/FBX/OBJ/PLY/SVG coverage + unit scaling, normals & UVs"
+    },
+    {
+      "id": "A28",
+      "dimension": "D5.2",
+      "pillar": "P5",
+      "name": "Ecosystem, Plugins & Companion Tools (MCP/Live/GUI)",
+      "weight": 6.0,
+      "anchor": "GUI, MCP servers, live preview, plugins/libraries, community & host bridges"
+    },
+    {
+      "id": "A29",
+      "dimension": "D6.1",
+      "pillar": "P6",
+      "name": "Script Token Efficiency, Spec Lookup & Onboarding",
+      "weight": 6.0,
+      "anchor": "Per-task token compactness (blender.json), progressive spec CLI, llms.txt/GBNF"
+    },
+    {
+      "id": "A30",
+      "dimension": "D6.2",
+      "pillar": "P6",
+      "name": "Self-Checking Diagnostics, Rollback, Corpus & API Stability",
+      "weight": 6.0,
+      "anchor": "Strict rollback, inline WT/clearance checks + LLM training corpus & API stability"
+    }
+  ],
+  "entities": [
+    {
+      "id": "bob-alien",
+      "name": "bob-alien",
+      "role": "subject",
+      "version": "1.3.1-parity (live vitals)",
+      "language": "Alien (.aln)",
+      "kernel": "Local-face CSG + BSP + SAH BVH",
+      "license": "Local / rewrite of MIT Bndrwe/bob",
+      "url": "local:/home/antigravity/bob-alien"
+    },
+    {
+      "id": "bob-v1.3.1",
+      "name": "Bndrwe/bob v1.3.1",
+      "role": "competitor",
+      "version": "1.3.1 (commit 3cf0390)",
+      "language": "Rattle (.rt)",
+      "kernel": "Local-face CSG + BSP + SAH BVH",
+      "license": "MIT",
+      "url": "https://github.com/Bndrwe/bob"
+    },
+    {
+      "id": "sculta-0.5.1",
+      "name": "Sculta 0.5.1",
+      "role": "competitor",
+      "version": "0.5.1 (formerly Forma)",
+      "language": "Rust / WASM",
+      "kernel": "Manifold CSG + STEP AP214 lifter",
+      "license": "GPL-3.0",
+      "url": "https://github.com/wrong-nebula/sculta"
+    },
+    {
+      "id": "blender-4.0.2",
+      "name": "Blender 4.0.2 (headless bpy)",
+      "role": "competitor",
+      "version": "4.0.2 (bench); Dec 2026 latest 5.3.1 / 5.2 LTS",
+      "language": "C / C++ / Python (bpy)",
+      "kernel": "bmesh + EXACT Bool + Cycles/EEVEE",
+      "license": "GPLv2+",
+      "url": "https://www.blender.org/"
+    },
+    {
+      "id": "openscad-2026",
+      "name": "OpenSCAD 2026.11-RC1",
+      "role": "competitor",
+      "version": "2026.11-RC1 (Manifold default Aug 2025)",
+      "language": "C++ / OpenSCAD DSL / WASM",
+      "kernel": "Manifold (default) / CGAL fallback",
+      "license": "GPL-2.0-or-later",
+      "url": "https://openscad.org/"
+    },
+    {
+      "id": "cadquery-2.8",
+      "name": "CadQuery 2.8.0",
+      "role": "competitor",
+      "version": "2.8.0 (Jun 2026) + OCP 8.0.1",
+      "language": "Python + C++ (OCCT)",
+      "kernel": "OpenCASCADE (OCCT) B-Rep",
+      "license": "Apache-2.0",
+      "url": "https://github.com/CadQuery/cadquery"
+    },
+    {
+      "id": "build123d-0.15",
+      "name": "Build123d 0.15.0",
+      "role": "competitor",
+      "version": "0.15.0 (Dec 2026) + OCP 8.0.1",
+      "language": "Python + C++ (OCCT)",
+      "kernel": "OpenCASCADE (OCCT) B-Rep",
+      "license": "Apache-2.0",
+      "url": "https://pypi.org/project/build123d/"
+    },
+    {
+      "id": "freecad-26.3",
+      "name": "FreeCAD 26.3",
+      "role": "competitor",
+      "version": "26.3 (Dec 2026, follows 1.1)",
+      "language": "C++ / Python",
+      "kernel": "OpenCASCADE 8 B-Rep + TNP",
+      "license": "LGPL-2.0-or-later",
+      "url": "https://github.com/FreeCAD/FreeCAD/releases"
+    },
+    {
+      "id": "jscad-2.13",
+      "name": "JSCAD (@jscad/modeling 2.13)",
+      "role": "competitor",
+      "version": "2.13.0 (V3 alpha Apr 2026)",
+      "language": "JavaScript / TypeScript",
+      "kernel": "Pure-JS BSP-tree CSG",
+      "license": "MIT",
+      "url": "https://github.com/jscad/OpenJSCAD.org"
+    },
+    {
+      "id": "manifold-4.0",
+      "name": "Manifold 4.0.0 (manifold3d)",
+      "role": "competitor",
+      "version": "4.0.0 (Dec 2026)",
+      "language": "C++ / Python / TS-WASM / Rust port",
+      "kernel": "Guaranteed-manifold triangle CSG",
+      "license": "Apache-2.0",
+      "url": "https://github.com/elalish/manifold"
+    },
+    {
+      "id": "zoo-kcl-3.0",
+      "name": "Zoo KCL 3.0 (KittyCAD)",
+      "role": "competitor",
+      "version": "KCL 3.0 / Design Studio 1.5.3 (Oct 2026)",
+      "language": "Rust/TS/WASM client + KCL DSL",
+      "kernel": "Proprietary cloud GPU B-Rep engine",
+      "license": "MIT (client/lang) + Closed (engine)",
+      "url": "https://zoo.dev/blog/kcl-3"
+    }
+  ],
+  "evidence_totals": {
+    "DOCS_VERIFIED": 196,
+    "EST_ARCH": 71,
+    "LIVE_MEASURED": 36,
+    "UPSTREAM_BENCH": 27
+  },
+  "meta": {
+    "bob_alien_vitals_label": "v8-beyond-all",
+    "bob_alien_vitals_timestamp": "2026-12-27T21:38:43Z",
+    "bob_alien_vitals_score": 92.82,
+    "bob_alien_binary_bytes": 9015480,
+    "bob_alien_small_bytes": 4032792,
+    "bob_v131_binary_bytes": 1273785,
+    "bob_alien_assy_gm_mb": 42.6,
+    "bob_alien_assy_count": 7,
+    "bob_alien_assy_labels": [
+      "bicycle",
+      "walk_cycle",
+      "pond_real",
+      "tree_real",
+      "mod_decimate",
+      "gear_train",
+      "mod_pegboard_4x"
+    ],
+    "a10_mode": "apples_to_apples_31_plus_heavy6",
+    "a10_apples_to_apples": {
+      "tasks_31": {
+        "count": 31,
+        "alien_gm_mb": 10.176,
+        "ref_gm_mb": 1.684,
+        "ratio": 6.042,
+        "score": 73.3
+      },
+      "tasks_32": {
+        "count": 32,
+        "alien_gm_mb": 10.206,
+        "ref_gm_mb": 1.712,
+        "ratio": 5.961
+      },
+      "heavy_6": {
+        "count": 6,
+        "alien_gm_mb": 45.25,
+        "ref_gm_mb": 19.09,
+        "ratio": 2.37,
+        "score": 85.1,
+        "per_case": {
+          "bicycle": {
+            "alien_mb": 31.47,
+            "ref_mb": 9.4,
+            "ratio": 3.348
+          },
+          "walk_cycle": {
+            "alien_mb": 48.18,
+            "ref_mb": 18.53,
+            "ratio": 2.6
+          },
+          "pond_real": {
+            "alien_mb": 109.64,
+            "ref_mb": 85.18,
+            "ratio": 1.287
+          },
+          "tree_real": {
+            "alien_mb": 204.14,
+            "ref_mb": 133.03,
+            "ratio": 1.535
+          },
+          "mod_decimate_8k_1k": {
+            "alien_mb": 14.76,
+            "ref_mb": 5.6,
+            "ratio": 2.638
+          },
+          "mod_pegboard_4x": {
+            "alien_mb": 17.13,
+            "ref_mb": 4.38,
+            "ratio": 3.911
+          }
+        }
+      }
+    },
+    "bob_alien_tree_ratio": 1.55,
+    "bob_v131_tree_rss_mb": 133.0,
+    "vs_v131_loaded": true,
+    "vs_v131_snapshot": {
+      "source": "/tmp/v8_vs_v131.json",
+      "cold_start": {
+        "version": {
+          "bob-alien": {
+            "real_ms": 0.407,
+            "peak_rss_kb": 4400
+          },
+          "bob-v1.3": {
+            "real_ms": 0.2908,
+            "peak_rss_kb": 384
+          }
+        },
+        "box_eval": {
+          "bob-alien": {
+            "real_ms": 0.9042,
+            "peak_rss_kb": 9008
+          },
+          "bob-v1.3": {
+            "real_ms": 0.4977,
+            "peak_rss_kb": 1116
+          }
+        }
+      },
+      "modifier_stress": {
+        "mod_shell_nonconvex": {
+          "bob-alien": {
+            "real_ms": 7.9959,
+            "peak_rss_kb": 11184
+          },
+          "bob-v1.3": {
+            "real_ms": 5.1049,
+            "peak_rss_kb": 2140
+          }
+        },
+        "mod_decimate_8k_1k": {
+          "bob-alien": {
+            "real_ms": 63.8902,
+            "peak_rss_kb": 14764
+          },
+          "bob-v1.3": {
+            "real_ms": 43.1286,
+            "peak_rss_kb": 5596
+          }
+        },
+        "mod_remesh_fine": {
+          "bob-alien": {
+            "real_ms": 15.0822,
+            "peak_rss_kb": 19180
+          },
+          "bob-v1.3": {
+            "real_ms": 9.1258,
+            "peak_rss_kb": 4060
+          }
+        },
+        "mod_pegboard_4x": {
+          "bob-alien": {
+            "real_ms": 16.9976,
+            "peak_rss_kb": 17128
+          },
+          "bob-v1.3": {
+            "real_ms": 8.8697,
+            "peak_rss_kb": 4380
+          }
+        }
+      },
+      "examples": {
+        "bicycle": {
+          "bob-alien": {
+            "real_ms": 121.6465,
+            "peak_rss_kb": 31472
+          },
+          "bob-v1.3": {
+            "real_ms": 65.644,
+            "peak_rss_kb": 9400
+          }
+        },
+        "walk_cycle": {
+          "bob-alien": {
+            "real_ms": 263.8447,
+            "peak_rss_kb": 48180
+          },
+          "bob-v1.3": {
+            "real_ms": 139.1047,
+            "peak_rss_kb": 18528
+          }
+        },
+        "pond_real": {
+          "bob-alien": {
+            "real_ms": 480.1397,
+            "peak_rss_kb": 109640
+          },
+          "bob-v1.3": {
+            "real_ms": 471.6107,
+            "peak_rss_kb": 85184
+          }
+        },
+        "tree_real": {
+          "bob-alien": {
+            "real_ms": 1222.6604,
+            "peak_rss_kb": 204144
+          },
+          "bob-v1.3": {
+            "real_ms": 582.4749,
+            "peak_rss_kb": 133032
+          }
+        },
+        "gear_train": {
+          "bob-alien": {
+            "real_ms": 71.0977,
+            "peak_rss_kb": 29440
+          },
+          "bob-v1.3": {
+            "real_ms": 39.2745,
+            "peak_rss_kb": 8696
+          }
+        }
+      },
+      "io_uv_rig": {
+        "rig_walk_cycle_glb": {
+          "bob-alien": {
+            "real_ms": 774.3689,
+            "peak_rss_kb": 105832
+          },
+          "bob-v1.3": {
+            "real_ms": 587.6006,
+            "peak_rss_kb": 33976
+          }
+        }
+      },
+      "phase4": {
+        "vis_160x120": {
+          "bob-alien": {
+            "real_ms": 15.5574,
+            "peak_rss_kb": 17140
+          },
+          "bob-v1.3": {
+            "real_ms": 7.842,
+            "peak_rss_kb": 4124
+          }
+        },
+        "vis_320x240": {
+          "bob-alien": {
+            "real_ms": 20.2401,
+            "peak_rss_kb": 25396
+          },
+          "bob-v1.3": {
+            "real_ms": 13.9238,
+            "peak_rss_kb": 4124
+          }
+        },
+        "render_studio_160x120_spp16_dn_on": {
+          "bob-alien": {
+            "real_ms": 342.87,
+            "peak_rss_kb": 35528
+          },
+          "bob-v1.3": {
+            "real_ms": 156.6855,
+            "peak_rss_kb": 7420
+          }
+        },
+        "render_studio_160x120_spp16_dn_off": {
+          "bob-alien": {
+            "real_ms": 337.469,
+            "peak_rss_kb": 29264
+          },
+          "bob-v1.3": {
+            "real_ms": 155.4421,
+            "peak_rss_kb": 5720
+          }
+        },
+        "render_studio_320x240_spp8_dn_on": {
+          "bob-alien": {
+            "real_ms": 805.9197,
+            "peak_rss_kb": 72176
+          },
+          "bob-v1.3": {
+            "real_ms": 344.0114,
+            "peak_rss_kb": 16860
+          }
+        }
+      },
+      "bench_tasks": {
+        "arched_bridge": {
+          "bob-alien": {
+            "real_ms": 1.574,
+            "peak_rss_kb": 9392
+          },
+          "bob-v1.3": {
+            "real_ms": 1.0963,
+            "peak_rss_kb": 1372
+          }
+        },
+        "beveled_enclosure": {
+          "bob-alien": {
+            "real_ms": 1.4674,
+            "peak_rss_kb": 9264
+          },
+          "bob-v1.3": {
+            "real_ms": 0.8572,
+            "peak_rss_kb": 1372
+          }
+        },
+        "bolt": {
+          "bob-alien": {
+            "real_ms": 1.3801,
+            "peak_rss_kb": 9264
+          },
+          "bob-v1.3": {
+            "real_ms": 1.0454,
+            "peak_rss_kb": 1436
+          }
+        },
+        "chess_pawn": {
+          "bob-alien": {
+            "real_ms": 4.9092,
+            "peak_rss_kb": 11184
+          },
+          "bob-v1.3": {
+            "real_ms": 4.062,
+            "peak_rss_kb": 2844
+          }
+        },
+        "cone_funnel": {
+          "bob-alien": {
+            "real_ms": 5.4438,
+            "peak_rss_kb": 10288
+          },
+          "bob-v1.3": {
+            "real_ms": 3.2461,
+            "peak_rss_kb": 2012
+          }
+        },
+        "crossed_cyls": {
+          "bob-alien": {
+            "real_ms": 1.4512,
+            "peak_rss_kb": 9392
+          },
+          "bob-v1.3": {
+            "real_ms": 0.8743,
+            "peak_rss_kb": 1372
+          }
+        },
+        "cup_holder": {
+          "bob-alien": {
+            "real_ms": 3.2195,
+            "peak_rss_kb": 10160
+          },
+          "bob-v1.3": {
+            "real_ms": 1.8946,
+            "peak_rss_kb": 1692
+          }
+        },
+        "dice": {
+          "bob-alien": {
+            "real_ms": 6.5922,
+            "peak_rss_kb": 14932
+          },
+          "bob-v1.3": {
+            "real_ms": 3.8272,
+            "peak_rss_kb": 3036
+          }
+        },
+        "flange_plate": {
+          "bob-alien": {
+            "real_ms": 3.5986,
+            "peak_rss_kb": 10288
+          },
+          "bob-v1.3": {
+            "real_ms": 2.0959,
+            "peak_rss_kb": 1884
+          }
+        },
+        "gear_blank": {
+          "bob-alien": {
+            "real_ms": 5.9724,
+            "peak_rss_kb": 10288
+          },
+          "bob-v1.3": {
+            "real_ms": 3.5816,
+            "peak_rss_kb": 1884
+          }
+        },
+        "hex_nut": {
+          "bob-alien": {
+            "real_ms": 2.0632,
+            "peak_rss_kb": 9520
+          },
+          "bob-v1.3": {
+            "real_ms": 1.2716,
+            "peak_rss_kb": 1500
+          }
+        },
+        "hollow_cube": {
+          "bob-alien": {
+            "real_ms": 1.6073,
+            "peak_rss_kb": 9392
+          },
+          "bob-v1.3": {
+            "real_ms": 0.8058,
+            "peak_rss_kb": 1308
+          }
+        },
+        "keycap": {
+          "bob-alien": {
+            "real_ms": 2.3921,
+            "peak_rss_kb": 9904
+          },
+          "bob-v1.3": {
+            "real_ms": 1.4231,
+            "peak_rss_kb": 1756
+          }
+        },
+        "knob": {
+          "bob-alien": {
+            "real_ms": 4.9352,
+            "peak_rss_kb": 10672
+          },
+          "bob-v1.3": {
+            "real_ms": 2.6601,
+            "peak_rss_kb": 2204
+          }
+        },
+        "l_bracket": {
+          "bob-alien": {
+            "real_ms": 2.0923,
+            "peak_rss_kb": 9776
+          },
+          "bob-v1.3": {
+            "real_ms": 1.4857,
+            "peak_rss_kb": 1564
+          }
+        },
+        "lens_cap": {
+          "bob-alien": {
+            "real_ms": 5.1776,
+            "peak_rss_kb": 13396
+          },
+          "bob-v1.3": {
+            "real_ms": 2.3115,
+            "peak_rss_kb": 2140
+          }
+        },
+        "mirrored_bracket": {
+          "bob-alien": {
+            "real_ms": 2.9345,
+            "peak_rss_kb": 10032
+          },
+          "bob-v1.3": {
+            "real_ms": 1.2936,
+            "peak_rss_kb": 1564
+          }
+        },
+        "pedestal_bowl": {
+          "bob-alien": {
+            "real_ms": 1.0259,
+            "peak_rss_kb": 9136
+          },
+          "bob-v1.3": {
+            "real_ms": 0.6296,
+            "peak_rss_kb": 1308
+          }
+        },
+        "pegboard": {
+          "bob-alien": {
+            "real_ms": 4.2623,
+            "peak_rss_kb": 10160
+          },
+          "bob-v1.3": {
+            "real_ms": 2.6393,
+            "peak_rss_kb": 2140
+          }
+        },
+        "pipe_elbow": {
+          "bob-alien": {
+            "real_ms": 5.4101,
+            "peak_rss_kb": 14788
+          },
+          "bob-v1.3": {
+            "real_ms": 3.5955,
+            "peak_rss_kb": 2844
+          }
+        },
+        "pipe_tee": {
+          "bob-alien": {
+            "real_ms": 10.509,
+            "peak_rss_kb": 13692
+          },
+          "bob-v1.3": {
+            "real_ms": 5.897,
+            "peak_rss_kb": 2780
+          }
+        },
+        "shelled_box": {
+          "bob-alien": {
+            "real_ms": 1.0517,
+            "peak_rss_kb": 9136
+          },
+          "bob-v1.3": {
+            "real_ms": 0.5464,
+            "peak_rss_kb": 1116
+          }
+        },
+        "slotted_block": {
+          "bob-alien": {
+            "real_ms": 2.0867,
+            "peak_rss_kb": 9520
+          },
+          "bob-v1.3": {
+            "real_ms": 1.1784,
+            "peak_rss_kb": 1436
+          }
+        },
+        "spool": {
+          "bob-alien": {
+            "real_ms": 3.5432,
+            "peak_rss_kb": 10288
+          },
+          "bob-v1.3": {
+            "real_ms": 2.4848,
+            "peak_rss_kb": 1820
+          }
+        },
+        "step_block": {
+          "bob-alien": {
+            "real_ms": 1.0128,
+            "peak_rss_kb": 9136
+          },
+          "bob-v1.3": {
+            "real_ms": 0.7801,
+            "peak_rss_kb": 1372
+          }
+        },
+        "stepped_shaft": {
+          "bob-alien": {
+            "real_ms": 1.0773,
+            "peak_rss_kb": 9136
+          },
+          "bob-v1.3": {
+            "real_ms": 0.7599,
+            "peak_rss_kb": 1244
+          }
+        },
+        "subdiv_blob": {
+          "bob-alien": {
+            "real_ms": 1.1649,
+            "peak_rss_kb": 9136
+          },
+          "bob-v1.3": {
+            "real_ms": 0.6539,
+            "peak_rss_kb": 1244
+          }
+        },
+        "subdiv_mug": {
+          "bob-alien": {
+            "real_ms": 4.3527,
+            "peak_rss_kb": 10160
+          },
+          "bob-v1.3": {
+            "real_ms": 2.8753,
+            "peak_rss_kb": 2140
+          }
+        },
+        "table_frame": {
+          "bob-alien": {
+            "real_ms": 1.1418,
+            "peak_rss_kb": 9136
+          },
+          "bob-v1.3": {
+            "real_ms": 0.7309,
+            "peak_rss_kb": 1372
+          }
+        },
+        "torus_link": {
+          "bob-alien": {
+            "real_ms": 4.3249,
+            "peak_rss_kb": 10544
+          },
+          "bob-v1.3": {
+            "real_ms": 2.9986,
+            "peak_rss_kb": 2332
+          }
+        },
+        "vent_panel": {
+          "bob-alien": {
+            "real_ms": 1.5961,
+            "peak_rss_kb": 9264
+          },
+          "bob-v1.3": {
+            "real_ms": 1.0319,
+            "peak_rss_kb": 1372
+          }
+        },
+        "washer": {
+          "bob-alien": {
+            "real_ms": 2.4922,
+            "peak_rss_kb": 9520
+          },
+          "bob-v1.3": {
+            "real_ms": 1.4354,
+            "peak_rss_kb": 1500
+          }
+        }
+      }
+    },
+    "v8_verify_snapshot": {
+      "source": "v8-verify live verification on build/bob-alien (v0.1.1 -O2) + build/bob-alien-fbx (main-8096f327 -Os)",
+      "step_brep_verified": true,
+      "step_brep_planes": 663,
+      "step_brep_cylinders": 4,
+      "step_brep_spheres": 1,
+      "step_brep_cones": 2,
+      "step_brep_tori": 0,
+      "step_brep_dangling_refs": 0,
+      "step_brep_detail": "9-shape live STEP AP214 sweep, 0 dangling #id refs; torus & sphere_lo cleanly fall back to PLANE: box:5726B(P6C0S0K0T0d0), cyl:3189B(P2C1S0K0T0d0), sphere:1909B(P0C0S1K0T0d0), cone:2709B(P1C0S0K1T0d0), frustum:3197B(P2C0S0K1T0d0), box_hole:6946B(P6C1S0K0T0d0), box_2hole:8341B(P6C2S0K0T0d0), torus:418431B(P512C0S0K0T0d0), sphere_lo:97941B(P128C0S0K0T0d0)",
+      "test_step_passed": 6,
+      "fur_passed": 8,
+      "fur_total": 8,
+      "fbx_verified": true,
+      "fbx_detail": "bench/test_fbx.py 19/19 OK (0.126s) on build/bob-alien-fbx (4,229,744 B, tools/fbx/ pure-Alien overlay)",
+      "blender_addon_verified": true,
+      "glb_helpers_verified": true,
+      "mcp_passed": 138,
+      "mcp_total": 138,
+      "mcp_v8_tools_verified": true,
+      "mcp_schema_chars": 4641,
+      "mcp_detail": "11 tools (spec, grammar, eval, check, diff, checkpoint, rollback, export_step_analytic, render, live_preview, inspect), 4,641 compact / 5,005 default schema chars; test_mcp.py 138/138 PASS",
+      "live_passed": 6,
+      "live_total": 6,
+      "gbnf_verified": true,
+      "spec_json_verified": true,
+      "check_json_verified": true,
+      "diff_json_verified": true,
+      "strict_rollback_verified": true,
+      "v8_suite_detail": "tests/test_v8_agentic_step.py 19/20 PASS (1 minor bug: `bob spec --json core` returns ok:false even though `core` is default/listed topic; `materials` returns ok:true)"
+    },
+    "ecosystem_probe": {
+      "mcp_py": true,
+      "live_py": true,
+      "fbx_ported": true,
+      "fbx_readme_only": false,
+      "blender_addon": true,
+      "glb_helpers": true,
+      "gpu_present": false,
+      "onboarding_docs": true,
+      "small_bin_bytes": 4032792
+    },
+    "parity_probe": {
+      "label": "v8-beyond-all",
+      "weather_ok": true,
+      "deform_more_ok": true,
+      "first_try_ok": true,
+      "fur_ok": true,
+      "suites_passed": 16,
+      "suites_total": 16,
+      "detected_from_src": [
+        "weather",
+        "deform_more",
+        "first_try"
+      ]
+    },
+    "blender_bench_date": "2026-12-25 23:59:55 UTC",
+    "blender_bench_tasks_31_geomean": {
+      "bob_wall_ms": 2.44,
+      "sculta_wall_ms": 4.747,
+      "blender_wall_ms": 630.252,
+      "bob_model_ms": 0.935,
+      "sculta_model_ms": 1.829,
+      "blender_model_ms": 28.97,
+      "bob_rss_mb": 1.757,
+      "sculta_rss_mb": 8.035,
+      "blender_rss_mb": 222.224
+    },
+    "steps_bench_available": true
+  },
+  "ranking": [
+    {
+      "id": "bob-v1.3.1",
+      "name": "Bndrwe/bob v1.3.1",
+      "role": "competitor",
+      "total_score": 86.71,
+      "pillars": {
+        "P1": 90.06,
+        "P2": 96.5,
+        "P3": 76.6,
+        "P4": 91.62,
+        "P5": 79.71,
+        "P6": 86.0
+      },
+      "dimensions": {
+        "D1.1": 94.1,
+        "D1.2": 83.0,
+        "D2.1": 95.0,
+        "D2.2": 99.0,
+        "D3.1": 75.0,
+        "D3.2": 79.0,
+        "D4.1": 95.5,
+        "D4.2": 87.75,
+        "D5.1": 84.0,
+        "D5.2": 74.0,
+        "D6.1": 92.0,
+        "D6.2": 80.0
+      },
+      "evidence_counts": {
+        "DOCS_VERIFIED": 19,
+        "EST_ARCH": 0,
+        "LIVE_MEASURED": 7,
+        "UPSTREAM_BENCH": 4
+      },
+      "rank": 1
+    },
+    {
+      "id": "bob-alien",
+      "name": "bob-alien",
+      "role": "subject",
+      "total_score": 83.17,
+      "pillars": {
+        "P1": 79.71,
+        "P2": 79.86,
+        "P3": 79.57,
+        "P4": 92.5,
+        "P5": 79.71,
+        "P6": 91.5
+      },
+      "dimensions": {
+        "D1.1": 86.04,
+        "D1.2": 68.62,
+        "D2.1": 79.26,
+        "D2.2": 80.87,
+        "D3.1": 81.0,
+        "D3.2": 77.42,
+        "D4.1": 90.0,
+        "D4.2": 95.0,
+        "D5.1": 84.0,
+        "D5.2": 74.0,
+        "D6.1": 97.0,
+        "D6.2": 86.0
+      },
+      "evidence_counts": {
+        "DOCS_VERIFIED": 1,
+        "EST_ARCH": 0,
+        "LIVE_MEASURED": 29,
+        "UPSTREAM_BENCH": 0
+      },
+      "rank": 2
+    },
+    {
+      "id": "sculta-0.5.1",
+      "name": "Sculta 0.5.1",
+      "role": "competitor",
+      "total_score": 73.06,
+      "pillars": {
+        "P1": 66.89,
+        "P2": 78.95,
+        "P3": 65.05,
+        "P4": 74.0,
+        "P5": 73.14,
+        "P6": 88.5
+      },
+      "dimensions": {
+        "D1.1": 73.46,
+        "D1.2": 55.38,
+        "D2.1": 78.68,
+        "D2.2": 79.4,
+        "D3.1": 79.33,
+        "D3.2": 43.62,
+        "D4.1": 65.0,
+        "D4.2": 83.0,
+        "D5.1": 74.0,
+        "D5.2": 72.0,
+        "D6.1": 95.0,
+        "D6.2": 82.0
+      },
+      "evidence_counts": {
+        "DOCS_VERIFIED": 19,
+        "EST_ARCH": 2,
+        "LIVE_MEASURED": 0,
+        "UPSTREAM_BENCH": 9
+      },
+      "rank": 3
+    },
+    {
+      "id": "blender-4.0.2",
+      "name": "Blender 4.0.2 (headless bpy)",
+      "role": "competitor",
+      "total_score": 63.63,
+      "pillars": {
+        "P1": 68.39,
+        "P2": 36.42,
+        "P3": 82.8,
+        "P4": 46.0,
+        "P5": 97.71,
+        "P6": 43.0
+      },
+      "dimensions": {
+        "D1.1": 57.04,
+        "D1.2": 88.25,
+        "D2.1": 37.44,
+        "D2.2": 34.73,
+        "D3.1": 72.0,
+        "D3.2": 99.0,
+        "D4.1": 25.0,
+        "D4.2": 67.0,
+        "D5.1": 96.0,
+        "D5.2": 100.0,
+        "D6.1": 34.0,
+        "D6.2": 52.0
+      },
+      "evidence_counts": {
+        "DOCS_VERIFIED": 18,
+        "EST_ARCH": 3,
+        "LIVE_MEASURED": 0,
+        "UPSTREAM_BENCH": 9
+      },
+      "rank": 4
+    },
+    {
+      "id": "zoo-kcl-3.0",
+      "name": "Zoo KCL 3.0 (KittyCAD)",
+      "role": "competitor",
+      "total_score": 60.79,
+      "pillars": {
+        "P1": 51.27,
+        "P2": 47.38,
+        "P3": 61.75,
+        "P4": 62.38,
+        "P5": 82.57,
+        "P6": 67.0
+      },
+      "dimensions": {
+        "D1.1": 40.21,
+        "D1.2": 70.62,
+        "D2.1": 53.0,
+        "D2.2": 38.0,
+        "D3.1": 78.67,
+        "D3.2": 36.38,
+        "D4.1": 59.0,
+        "D4.2": 65.75,
+        "D5.1": 86.0,
+        "D5.2": 78.0,
+        "D6.1": 72.0,
+        "D6.2": 62.0
+      },
+      "evidence_counts": {
+        "DOCS_VERIFIED": 20,
+        "EST_ARCH": 10,
+        "LIVE_MEASURED": 0,
+        "UPSTREAM_BENCH": 0
+      },
+      "rank": 5
+    },
+    {
+      "id": "manifold-4.0",
+      "name": "Manifold 4.0.0 (manifold3d)",
+      "role": "competitor",
+      "total_score": 59.48,
+      "pillars": {
+        "P1": 72.68,
+        "P2": 76.88,
+        "P3": 38.65,
+        "P4": 69.0,
+        "P5": 47.14,
+        "P6": 48.5
+      },
+      "dimensions": {
+        "D1.1": 70.93,
+        "D1.2": 75.75,
+        "D2.1": 67.4,
+        "D2.2": 92.67,
+        "D3.1": 60.67,
+        "D3.2": 5.62,
+        "D4.1": 51.5,
+        "D4.2": 86.5,
+        "D5.1": 30.0,
+        "D5.2": 70.0,
+        "D6.1": 52.0,
+        "D6.2": 45.0
+      },
+      "evidence_counts": {
+        "DOCS_VERIFIED": 25,
+        "EST_ARCH": 5,
+        "LIVE_MEASURED": 0,
+        "UPSTREAM_BENCH": 0
+      },
+      "rank": 6
+    },
+    {
+      "id": "openscad-2026",
+      "name": "OpenSCAD 2026.11-RC1",
+      "role": "competitor",
+      "total_score": 55.82,
+      "pillars": {
+        "P1": 56.91,
+        "P2": 56.33,
+        "P3": 41.25,
+        "P4": 52.75,
+        "P5": 63.14,
+        "P6": 73.0
+      },
+      "dimensions": {
+        "D1.1": 54.0,
+        "D1.2": 62.0,
+        "D2.1": 54.2,
+        "D2.2": 59.87,
+        "D3.1": 55.75,
+        "D3.2": 19.5,
+        "D4.1": 36.0,
+        "D4.2": 69.5,
+        "D5.1": 52.0,
+        "D5.2": 78.0,
+        "D6.1": 76.0,
+        "D6.2": 70.0
+      },
+      "evidence_counts": {
+        "DOCS_VERIFIED": 25,
+        "EST_ARCH": 5,
+        "LIVE_MEASURED": 0,
+        "UPSTREAM_BENCH": 0
+      },
+      "rank": 7
+    },
+    {
+      "id": "build123d-0.15",
+      "name": "Build123d 0.15.0",
+      "role": "competitor",
+      "total_score": 54.94,
+      "pillars": {
+        "P1": 36.32,
+        "P2": 43.42,
+        "P3": 58.3,
+        "P4": 55.12,
+        "P5": 76.0,
+        "P6": 74.0
+      },
+      "dimensions": {
+        "D1.1": 33.93,
+        "D1.2": 40.5,
+        "D2.1": 40.8,
+        "D2.2": 47.8,
+        "D3.1": 85.83,
+        "D3.2": 17.0,
+        "D4.1": 43.0,
+        "D4.2": 67.25,
+        "D5.1": 76.0,
+        "D5.2": 76.0,
+        "D6.1": 68.0,
+        "D6.2": 80.0
+      },
+      "evidence_counts": {
+        "DOCS_VERIFIED": 17,
+        "EST_ARCH": 12,
+        "LIVE_MEASURED": 0,
+        "UPSTREAM_BENCH": 1
+      },
+      "rank": 8
+    },
+    {
+      "id": "cadquery-2.8",
+      "name": "CadQuery 2.8.0",
+      "role": "competitor",
+      "total_score": 53.6,
+      "pillars": {
+        "P1": 36.32,
+        "P2": 43.17,
+        "P3": 57.3,
+        "P4": 52.25,
+        "P5": 74.0,
+        "P6": 71.0
+      },
+      "dimensions": {
+        "D1.1": 33.93,
+        "D1.2": 40.5,
+        "D2.1": 40.8,
+        "D2.2": 47.13,
+        "D3.1": 85.0,
+        "D3.2": 15.75,
+        "D4.1": 39.0,
+        "D4.2": 65.5,
+        "D5.1": 74.0,
+        "D5.2": 74.0,
+        "D6.1": 64.0,
+        "D6.2": 78.0
+      },
+      "evidence_counts": {
+        "DOCS_VERIFIED": 17,
+        "EST_ARCH": 13,
+        "LIVE_MEASURED": 0,
+        "UPSTREAM_BENCH": 0
+      },
+      "rank": 9
+    },
+    {
+      "id": "freecad-26.3",
+      "name": "FreeCAD 26.3",
+      "role": "competitor",
+      "total_score": 51.1,
+      "pillars": {
+        "P1": 37.64,
+        "P2": 33.33,
+        "P3": 64.75,
+        "P4": 44.12,
+        "P5": 88.0,
+        "P6": 43.0
+      },
+      "dimensions": {
+        "D1.1": 33.43,
+        "D1.2": 45.0,
+        "D2.1": 32.0,
+        "D2.2": 35.53,
+        "D3.1": 86.25,
+        "D3.2": 32.5,
+        "D4.1": 28.0,
+        "D4.2": 60.25,
+        "D5.1": 88.0,
+        "D5.2": 88.0,
+        "D6.1": 32.0,
+        "D6.2": 54.0
+      },
+      "evidence_counts": {
+        "DOCS_VERIFIED": 19,
+        "EST_ARCH": 7,
+        "LIVE_MEASURED": 0,
+        "UPSTREAM_BENCH": 4
+      },
+      "rank": 10
+    },
+    {
+      "id": "jscad-2.13",
+      "name": "JSCAD (@jscad/modeling 2.13)",
+      "role": "competitor",
+      "total_score": 43.54,
+      "pillars": {
+        "P1": 31.73,
+        "P2": 48.27,
+        "P3": 33.2,
+        "P4": 52.5,
+        "P5": 52.29,
+        "P6": 54.0
+      },
+      "dimensions": {
+        "D1.1": 35.57,
+        "D1.2": 25.0,
+        "D2.1": 42.0,
+        "D2.2": 58.73,
+        "D3.1": 43.33,
+        "D3.2": 18.0,
+        "D4.1": 46.5,
+        "D4.2": 58.5,
+        "D5.1": 48.0,
+        "D5.2": 58.0,
+        "D6.1": 60.0,
+        "D6.2": 48.0
+      },
+      "evidence_counts": {
+        "DOCS_VERIFIED": 16,
+        "EST_ARCH": 14,
+        "LIVE_MEASURED": 0,
+        "UPSTREAM_BENCH": 0
+      },
+      "rank": 11
+    }
+  ],
+  "rollups": {
+    "bob-alien": {
+      "id": "bob-alien",
+      "name": "bob-alien",
+      "role": "subject",
+      "total_score": 83.17,
+      "pillars": {
+        "P1": 79.71,
+        "P2": 79.86,
+        "P3": 79.57,
+        "P4": 92.5,
+        "P5": 79.71,
+        "P6": 91.5
+      },
+      "dimensions": {
+        "D1.1": 86.04,
+        "D1.2": 68.62,
+        "D2.1": 79.26,
+        "D2.2": 80.87,
+        "D3.1": 81.0,
+        "D3.2": 77.42,
+        "D4.1": 90.0,
+        "D4.2": 95.0,
+        "D5.1": 84.0,
+        "D5.2": 74.0,
+        "D6.1": 97.0,
+        "D6.2": 86.0
+      },
+      "evidence_counts": {
+        "DOCS_VERIFIED": 1,
+        "EST_ARCH": 0,
+        "LIVE_MEASURED": 29,
+        "UPSTREAM_BENCH": 0
+      },
+      "rank": 2
+    },
+    "bob-v1.3.1": {
+      "id": "bob-v1.3.1",
+      "name": "Bndrwe/bob v1.3.1",
+      "role": "competitor",
+      "total_score": 86.71,
+      "pillars": {
+        "P1": 90.06,
+        "P2": 96.5,
+        "P3": 76.6,
+        "P4": 91.62,
+        "P5": 79.71,
+        "P6": 86.0
+      },
+      "dimensions": {
+        "D1.1": 94.1,
+        "D1.2": 83.0,
+        "D2.1": 95.0,
+        "D2.2": 99.0,
+        "D3.1": 75.0,
+        "D3.2": 79.0,
+        "D4.1": 95.5,
+        "D4.2": 87.75,
+        "D5.1": 84.0,
+        "D5.2": 74.0,
+        "D6.1": 92.0,
+        "D6.2": 80.0
+      },
+      "evidence_counts": {
+        "DOCS_VERIFIED": 19,
+        "EST_ARCH": 0,
+        "LIVE_MEASURED": 7,
+        "UPSTREAM_BENCH": 4
+      },
+      "rank": 1
+    },
+    "sculta-0.5.1": {
+      "id": "sculta-0.5.1",
+      "name": "Sculta 0.5.1",
+      "role": "competitor",
+      "total_score": 73.06,
+      "pillars": {
+        "P1": 66.89,
+        "P2": 78.95,
+        "P3": 65.05,
+        "P4": 74.0,
+        "P5": 73.14,
+        "P6": 88.5
+      },
+      "dimensions": {
+        "D1.1": 73.46,
+        "D1.2": 55.38,
+        "D2.1": 78.68,
+        "D2.2": 79.4,
+        "D3.1": 79.33,
+        "D3.2": 43.62,
+        "D4.1": 65.0,
+        "D4.2": 83.0,
+        "D5.1": 74.0,
+        "D5.2": 72.0,
+        "D6.1": 95.0,
+        "D6.2": 82.0
+      },
+      "evidence_counts": {
+        "DOCS_VERIFIED": 19,
+        "EST_ARCH": 2,
+        "LIVE_MEASURED": 0,
+        "UPSTREAM_BENCH": 9
+      },
+      "rank": 3
+    },
+    "blender-4.0.2": {
+      "id": "blender-4.0.2",
+      "name": "Blender 4.0.2 (headless bpy)",
+      "role": "competitor",
+      "total_score": 63.63,
+      "pillars": {
+        "P1": 68.39,
+        "P2": 36.42,
+        "P3": 82.8,
+        "P4": 46.0,
+        "P5": 97.71,
+        "P6": 43.0
+      },
+      "dimensions": {
+        "D1.1": 57.04,
+        "D1.2": 88.25,
+        "D2.1": 37.44,
+        "D2.2": 34.73,
+        "D3.1": 72.0,
+        "D3.2": 99.0,
+        "D4.1": 25.0,
+        "D4.2": 67.0,
+        "D5.1": 96.0,
+        "D5.2": 100.0,
+        "D6.1": 34.0,
+        "D6.2": 52.0
+      },
+      "evidence_counts": {
+        "DOCS_VERIFIED": 18,
+        "EST_ARCH": 3,
+        "LIVE_MEASURED": 0,
+        "UPSTREAM_BENCH": 9
+      },
+      "rank": 4
+    },
+    "openscad-2026": {
+      "id": "openscad-2026",
+      "name": "OpenSCAD 2026.11-RC1",
+      "role": "competitor",
+      "total_score": 55.82,
+      "pillars": {
+        "P1": 56.91,
+        "P2": 56.33,
+        "P3": 41.25,
+        "P4": 52.75,
+        "P5": 63.14,
+        "P6": 73.0
+      },
+      "dimensions": {
+        "D1.1": 54.0,
+        "D1.2": 62.0,
+        "D2.1": 54.2,
+        "D2.2": 59.87,
+        "D3.1": 55.75,
+        "D3.2": 19.5,
+        "D4.1": 36.0,
+        "D4.2": 69.5,
+        "D5.1": 52.0,
+        "D5.2": 78.0,
+        "D6.1": 76.0,
+        "D6.2": 70.0
+      },
+      "evidence_counts": {
+        "DOCS_VERIFIED": 25,
+        "EST_ARCH": 5,
+        "LIVE_MEASURED": 0,
+        "UPSTREAM_BENCH": 0
+      },
+      "rank": 7
+    },
+    "cadquery-2.8": {
+      "id": "cadquery-2.8",
+      "name": "CadQuery 2.8.0",
+      "role": "competitor",
+      "total_score": 53.6,
+      "pillars": {
+        "P1": 36.32,
+        "P2": 43.17,
+        "P3": 57.3,
+        "P4": 52.25,
+        "P5": 74.0,
+        "P6": 71.0
+      },
+      "dimensions": {
+        "D1.1": 33.93,
+        "D1.2": 40.5,
+        "D2.1": 40.8,
+        "D2.2": 47.13,
+        "D3.1": 85.0,
+        "D3.2": 15.75,
+        "D4.1": 39.0,
+        "D4.2": 65.5,
+        "D5.1": 74.0,
+        "D5.2": 74.0,
+        "D6.1": 64.0,
+        "D6.2": 78.0
+      },
+      "evidence_counts": {
+        "DOCS_VERIFIED": 17,
+        "EST_ARCH": 13,
+        "LIVE_MEASURED": 0,
+        "UPSTREAM_BENCH": 0
+      },
+      "rank": 9
+    },
+    "build123d-0.15": {
+      "id": "build123d-0.15",
+      "name": "Build123d 0.15.0",
+      "role": "competitor",
+      "total_score": 54.94,
+      "pillars": {
+        "P1": 36.32,
+        "P2": 43.42,
+        "P3": 58.3,
+        "P4": 55.12,
+        "P5": 76.0,
+        "P6": 74.0
+      },
+      "dimensions": {
+        "D1.1": 33.93,
+        "D1.2": 40.5,
+        "D2.1": 40.8,
+        "D2.2": 47.8,
+        "D3.1": 85.83,
+        "D3.2": 17.0,
+        "D4.1": 43.0,
+        "D4.2": 67.25,
+        "D5.1": 76.0,
+        "D5.2": 76.0,
+        "D6.1": 68.0,
+        "D6.2": 80.0
+      },
+      "evidence_counts": {
+        "DOCS_VERIFIED": 17,
+        "EST_ARCH": 12,
+        "LIVE_MEASURED": 0,
+        "UPSTREAM_BENCH": 1
+      },
+      "rank": 8
+    },
+    "freecad-26.3": {
+      "id": "freecad-26.3",
+      "name": "FreeCAD 26.3",
+      "role": "competitor",
+      "total_score": 51.1,
+      "pillars": {
+        "P1": 37.64,
+        "P2": 33.33,
+        "P3": 64.75,
+        "P4": 44.12,
+        "P5": 88.0,
+        "P6": 43.0
+      },
+      "dimensions": {
+        "D1.1": 33.43,
+        "D1.2": 45.0,
+        "D2.1": 32.0,
+        "D2.2": 35.53,
+        "D3.1": 86.25,
+        "D3.2": 32.5,
+        "D4.1": 28.0,
+        "D4.2": 60.25,
+        "D5.1": 88.0,
+        "D5.2": 88.0,
+        "D6.1": 32.0,
+        "D6.2": 54.0
+      },
+      "evidence_counts": {
+        "DOCS_VERIFIED": 19,
+        "EST_ARCH": 7,
+        "LIVE_MEASURED": 0,
+        "UPSTREAM_BENCH": 4
+      },
+      "rank": 10
+    },
+    "jscad-2.13": {
+      "id": "jscad-2.13",
+      "name": "JSCAD (@jscad/modeling 2.13)",
+      "role": "competitor",
+      "total_score": 43.54,
+      "pillars": {
+        "P1": 31.73,
+        "P2": 48.27,
+        "P3": 33.2,
+        "P4": 52.5,
+        "P5": 52.29,
+        "P6": 54.0
+      },
+      "dimensions": {
+        "D1.1": 35.57,
+        "D1.2": 25.0,
+        "D2.1": 42.0,
+        "D2.2": 58.73,
+        "D3.1": 43.33,
+        "D3.2": 18.0,
+        "D4.1": 46.5,
+        "D4.2": 58.5,
+        "D5.1": 48.0,
+        "D5.2": 58.0,
+        "D6.1": 60.0,
+        "D6.2": 48.0
+      },
+      "evidence_counts": {
+        "DOCS_VERIFIED": 16,
+        "EST_ARCH": 14,
+        "LIVE_MEASURED": 0,
+        "UPSTREAM_BENCH": 0
+      },
+      "rank": 11
+    },
+    "manifold-4.0": {
+      "id": "manifold-4.0",
+      "name": "Manifold 4.0.0 (manifold3d)",
+      "role": "competitor",
+      "total_score": 59.48,
+      "pillars": {
+        "P1": 72.68,
+        "P2": 76.88,
+        "P3": 38.65,
+        "P4": 69.0,
+        "P5": 47.14,
+        "P6": 48.5
+      },
+      "dimensions": {
+        "D1.1": 70.93,
+        "D1.2": 75.75,
+        "D2.1": 67.4,
+        "D2.2": 92.67,
+        "D3.1": 60.67,
+        "D3.2": 5.62,
+        "D4.1": 51.5,
+        "D4.2": 86.5,
+        "D5.1": 30.0,
+        "D5.2": 70.0,
+        "D6.1": 52.0,
+        "D6.2": 45.0
+      },
+      "evidence_counts": {
+        "DOCS_VERIFIED": 25,
+        "EST_ARCH": 5,
+        "LIVE_MEASURED": 0,
+        "UPSTREAM_BENCH": 0
+      },
+      "rank": 6
+    },
+    "zoo-kcl-3.0": {
+      "id": "zoo-kcl-3.0",
+      "name": "Zoo KCL 3.0 (KittyCAD)",
+      "role": "competitor",
+      "total_score": 60.79,
+      "pillars": {
+        "P1": 51.27,
+        "P2": 47.38,
+        "P3": 61.75,
+        "P4": 62.38,
+        "P5": 82.57,
+        "P6": 67.0
+      },
+      "dimensions": {
+        "D1.1": 40.21,
+        "D1.2": 70.62,
+        "D2.1": 53.0,
+        "D2.2": 38.0,
+        "D3.1": 78.67,
+        "D3.2": 36.38,
+        "D4.1": 59.0,
+        "D4.2": 65.75,
+        "D5.1": 86.0,
+        "D5.2": 78.0,
+        "D6.1": 72.0,
+        "D6.2": 62.0
+      },
+      "evidence_counts": {
+        "DOCS_VERIFIED": 20,
+        "EST_ARCH": 10,
+        "LIVE_MEASURED": 0,
+        "UPSTREAM_BENCH": 0
+      },
+      "rank": 5
+    }
+  },
+  "matrix": {
+    "bob-alien": {
+      "A01": {
+        "score": 95.8,
+        "evidence": "LIVE_MEASURED",
+        "sources": [
+          "vitals/vitals_latest.json"
+        ],
+        "rationale": "Cold start 0.407 ms (vs-v131 vfork; direct 9-rep subprocess 0.258 ms)"
+      },
+      "A02": {
+        "score": 90.0,
+        "evidence": "LIVE_MEASURED",
+        "sources": [
+          "vitals/vitals_latest.json"
+        ],
+        "rationale": "32/32 bench/tasks total 108.30 ms vs ref 66.31 ms (geomean 1.584x)"
+      },
+      "A03": {
+        "score": 84.2,
+        "evidence": "LIVE_MEASURED",
+        "sources": [
+          "vitals/vitals_latest.json"
+        ],
+        "rationale": "mp_16x_eval_only 18.21 ms vs ref 8.83 ms (2.06x); pegboard_4x 17.00 vs 8.87 ms (1.92x)"
+      },
+      "A04": {
+        "score": 81.3,
+        "evidence": "LIVE_MEASURED",
+        "sources": [
+          "vitals/vitals_latest.json"
+        ],
+        "rationale": "shell=8.00/5.10ms (1.57x), decimate=63.89/43.13ms (1.48x), remesh=15.08/9.13ms (1.65x), blend=27.1ms (gm=1.57x vs origin)"
+      },
+      "A05": {
+        "score": 81.2,
+        "evidence": "LIVE_MEASURED",
+        "sources": [
+          "vitals/vitals_latest.json"
+        ],
+        "rationale": "studio 160x120 dn_on 390.5ms (2.46x), 320x240 763.6ms (2.40x)"
+      },
+      "A06": {
+        "score": 92.0,
+        "evidence": "LIVE_MEASURED",
+        "sources": [
+          "vitals/vitals_latest.json"
+        ],
+        "rationale": "4-core pmap-vec path tracer with determinism_failures=0"
+      },
+      "A07": {
+        "score": 83.0,
+        "evidence": "LIVE_MEASURED",
+        "sources": [
+          "vitals/vitals_latest.json"
+        ],
+        "rationale": "examples total 2982ms vs ref 2123ms (geomean 1.68x); 0 vec-append-*"
+      },
+      "A08": {
+        "score": 12.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "vitals/vitals_latest.json"
+        ],
+        "rationale": "CPU-only pure Alien Linux binary; no CUDA/OptiX/HIP/Metal backend yet"
+      },
+      "A09": {
+        "score": 73.6,
+        "evidence": "LIVE_MEASURED",
+        "sources": [
+          "vitals/vitals_latest.json"
+        ],
+        "rationale": "vfork()+wait4() cold start RSS 4.400 MB (ISSUE-02 target <=4.5 MB)"
+      },
+      "A10": {
+        "score": 79.2,
+        "evidence": "LIVE_MEASURED",
+        "sources": [
+          "vitals/vitals_latest.json"
+        ],
+        "rationale": "A2A 31-task gm=10.18/1.68MB (6.04x->73.3); 6-heavy gm=45.2/19.1MB (2.37x->85.1): bicycle=31.5/9.4MB(3.35x), walk_cycle=48.2/18.5MB(2.60x), pond_real=109.6/85.2MB(1.29x), tree_real=204.1/133.0MB(1.53x), mod_decimate_8k_1k=14.8/5.6MB(2.64x), mod_pegboard_4x=17.1/4.4MB(3.91x)"
+      },
+      "A11": {
+        "score": 72.3,
+        "evidence": "LIVE_MEASURED",
+        "sources": [
+          "vitals/vitals_latest.json"
+        ],
+        "rationale": "denoiser_delta_rss_kb=6220 KB; studio_320x240=72.2 MB; studio_product=46.1 MB"
+      },
+      "A12": {
+        "score": 92.0,
+        "evidence": "LIVE_MEASURED",
+        "sources": [
+          "vitals/vitals_latest.json"
+        ],
+        "rationale": "stress 132/134 (0 fail), swaps=0, majflt=0, ALIEN_MAX_HEAP tested"
+      },
+      "A13": {
+        "score": 75.3,
+        "evidence": "LIVE_MEASURED",
+        "sources": [
+          "vitals/vitals_latest.json"
+        ],
+        "rationale": "Static -O2 ELF 9,015,480 B (9.015 MB), 0 shared libs (-Os build-size: 4.033 MB -> 85.4)"
+      },
+      "A14": {
+        "score": 92.0,
+        "evidence": "LIVE_MEASURED",
+        "sources": [
+          "vitals/vitals_latest.json"
+        ],
+        "rationale": "Fully static ELF (`ldd`: not a dynamic executable); zero runtime deps; Linux verified"
+      },
+      "A15": {
+        "score": 93.0,
+        "evidence": "LIVE_MEASURED",
+        "sources": [
+          "vitals/vitals_latest.json"
+        ],
+        "rationale": "32/32 bench/tasks diff, cases 179-181 4/4, redteam csg 62/0 fail"
+      },
+      "A16": {
+        "score": 72.0,
+        "evidence": "LIVE_MEASURED",
+        "sources": [
+          "vitals/vitals_latest.json"
+        ],
+        "rationale": "Verified analytic STEP AP214 lifter (planes=663, cyl=4, sph=1, cone=2, tori=0, dangling=0, res<1e-4)"
+      },
+      "A17": {
+        "score": 84.0,
+        "evidence": "LIVE_MEASURED",
+        "sources": [
+          "vitals/vitals_latest.json"
+        ],
+        "rationale": "All deform_more ops ported & verified (scatter/sweep/vcolor/tangents/decal_anchor; test_deform_more ok)"
+      },
+      "A18": {
+        "score": 66.0,
+        "evidence": "LIVE_MEASURED",
+        "sources": [
+          "vitals/vitals_latest.json"
+        ],
+        "rationale": "rect2d/circle2d/fillet2d/cut2d, extrude/sweep/loft, group() hierarchies & clearance/swing_clear"
+      },
+      "A19": {
+        "score": 77.2,
+        "evidence": "LIVE_MEASURED",
+        "sources": [
+          "vitals/vitals_latest.json"
+        ],
+        "rationale": "--fast 8x MSAA CPU rasterizer; vis_160x120=15.56ms, max_px_diff=0px"
+      },
+      "A20": {
+        "score": 79.0,
+        "evidence": "LIVE_MEASURED",
+        "sources": [
+          "vitals/vitals_latest.json"
+        ],
+        "rationale": "CPU BVH PT + HDRI/SSS/DoF/AgX + 21-tap DN; min_psnr=39.27 dB, max_mae=1.256"
+      },
+      "A21": {
+        "score": 76.0,
+        "evidence": "LIVE_MEASURED",
+        "sources": [
+          "vitals/vitals_latest.json"
+        ],
+        "rationale": "Full PBR/procedural shaders, rigging/IK/clips, GIF/Y4M, snow/rain/wind/fur (weather 11/11, fur 8/8)"
+      },
+      "A22": {
+        "score": 86.0,
+        "evidence": "LIVE_MEASURED",
+        "sources": [
+          "vitals/vitals_latest.json"
+        ],
+        "rationale": "src/bob_kernel.aln formally verified (23 contracts, 2365 VCs, 2025 certs); app --strict-types"
+      },
+      "A23": {
+        "score": 94.0,
+        "evidence": "LIVE_MEASURED",
+        "sources": [
+          "vitals/vitals_latest.json"
+        ],
+        "rationale": "24/24 non-CLI modules --caps none, 0 raw f64->int, 100.0% unique vec-set"
+      },
+      "A24": {
+        "score": 94.0,
+        "evidence": "LIVE_MEASURED",
+        "sources": [
+          "vitals/vitals_latest.json"
+        ],
+        "rationale": "redteam 477/477 (0 P0/P1/P2, 0 crashes/panics) + stress 132/134 (0 fail)"
+      },
+      "A25": {
+        "score": 96.0,
+        "evidence": "LIVE_MEASURED",
+        "sources": [
+          "vitals/vitals_latest.json"
+        ],
+        "rationale": "determinism_failures=0 across geometry & parallel renders"
+      },
+      "A26": {
+        "score": 95.0,
+        "evidence": "LIVE_MEASURED",
+        "sources": [
+          "vitals/vitals_latest.json"
+        ],
+        "rationale": "vitals_tracker.py SLO gates, v1..v8-beyond-all history, unit 136/136, diff 206/206, redteam, stress"
+      },
+      "A27": {
+        "score": 84.0,
+        "evidence": "LIVE_MEASURED",
+        "sources": [
+          "vitals/vitals_latest.json"
+        ],
+        "rationale": "13 3D exports (GLB/STL/OBJ/3MF/STEP/USDZ/USDA/PLY/OFF/AMF/DAE/X3D/WRL)+SVG/PNG/GIF/Y4M; 7 imports; units() GLB metre scale + bob-alien-fbx; analytic STEP AP214 mode (scored in A16)"
+      },
+      "A28": {
+        "score": 74.0,
+        "evidence": "LIVE_MEASURED",
+        "sources": [
+          "vitals/vitals_latest.json"
+        ],
+        "rationale": "Itemized vs origin 74: base(34) + mcp(+15) + live(+11) + fbx(+6) + blender-addon(+3) + glb_*(+1) + mcp-v8(+4) = 74; missing: gpu/metal/optix(-4) (mcp 138/138 (4641 chars), live 6/6, bench/test_fbx.py 19/19 OK (0.126s) on build/bob-alien-fbx (4,229,744 B, tools/fbx/ pure-Alien overlay))"
+      },
+      "A29": {
+        "score": 97.0,
+        "evidence": "LIVE_MEASURED",
+        "sources": [
+          "vitals/vitals_latest.json",
+          "ref/bob-v131/bench/results/blender.json"
+        ],
+        "rationale": "~71.0 tok geomean pipe DSL + verbatim `bob spec` 13/13 byte-exact + index.html/llms.txt/llms-full.txt/AGENTS.md + `bob grammar` GBNF constrained decoding + `bob spec --json`"
+      },
+      "A30": {
+        "score": 86.0,
+        "evidence": "LIVE_MEASURED",
+        "sources": [
+          "vitals/vitals_latest.json"
+        ],
+        "rationale": "Inline WT/g/vol/bbox/near-pair checks, assert clearance(), --preview, batch --variant (test_first_try 21/21); `bob check --json` stability verdict + --perturb-eps, `bob diff --json` drift/regressions, `--strict-rollback` + MCP checkpoint/rollback; small LLM corpus offset by `bob spec`/GBNF"
+      }
+    },
+    "bob-v1.3.1": {
+      "A01": {
+        "score": 98.7,
+        "evidence": "LIVE_MEASURED",
+        "sources": [
+          "ref/bob-v131/bench/results/blender.json",
+          "ref/bob-v131/README.md"
+        ],
+        "rationale": "Cold start 0.291 ms (vs-v131 vfork; blender.json GNU time wrapper: 1.06 ms)"
+      },
+      "A02": {
+        "score": 96.0,
+        "evidence": "LIVE_MEASURED",
+        "sources": [
+          "vitals/vitals_latest.json",
+          "ref/bob-v131/bench/results/blender.json"
+        ],
+        "rationale": "Reference 1.00x baseline (66.31 ms vfork; 2.44 ms geomean in blender.json)"
+      },
+      "A03": {
+        "score": 93.0,
+        "evidence": "LIVE_MEASURED",
+        "sources": [
+          "vitals/vitals_latest.json",
+          "ref/bob-v131/bench/results/blender.json"
+        ],
+        "rationale": "mp_16x ref 8.83 ms; 0.94 ms model geomean on 31 tasks in blender.json"
+      },
+      "A04": {
+        "score": 92.0,
+        "evidence": "LIVE_MEASURED",
+        "sources": [
+          "ref/bob-v131/README.md",
+          "ref/bob-v131/bench/results/blender.json"
+        ],
+        "rationale": "Origin native Rattle baseline: fast bevel (400-pt ~10ms), shell, decimate (~50ms), remesh (~11ms)"
+      },
+      "A05": {
+        "score": 92.0,
+        "evidence": "LIVE_MEASURED",
+        "sources": [
+          "vitals/vitals_latest.json",
+          "ref/bob-v131/README.md"
+        ],
+        "rationale": "Ref CPU BVH PT+DN: 160x120=158.9ms, 320x240=317.8ms"
+      },
+      "A06": {
+        "score": 92.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "ref/bob-v131/README.md"
+        ],
+        "rationale": "Multi-core CPU path tracer & denoiser; byte-exact deterministic builds"
+      },
+      "A07": {
+        "score": 88.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "ref/bob-v131/README.md"
+        ],
+        "rationale": "Local face-subset CSG: 160 cuts in ~0.05s; 384x192 sphere w/ 268 cuts ~1.1s; SAH BVH"
+      },
+      "A08": {
+        "score": 62.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "ref/bob-v131/README.md"
+        ],
+        "rationale": "Separate bob-gpu (NVIDIA + exp AMD), exp Metal (Apple Silicon) & exp OptiX binaries"
+      },
+      "A09": {
+        "score": 100.0,
+        "evidence": "UPSTREAM_BENCH",
+        "sources": [
+          "ref/bob-v131/bench/results/blender.json",
+          "ref/bob-v131/bench/results/BLENDER.md"
+        ],
+        "rationale": "GNU time cold start peak RSS 0.26 MB (vfork floor 0.384 MB)"
+      },
+      "A10": {
+        "score": 96.0,
+        "evidence": "UPSTREAM_BENCH",
+        "sources": [
+          "ref/bob-v131/bench/results/blender.json",
+          "ref/bob-v131/bench/results/BLENDER.md"
+        ],
+        "rationale": "blender.json 31-task gm=1.76 MB; vfork A2A 31-task gm=1.68 MB, 6-heavy gm=19.1 MB (tree_real 133.0 MB)"
+      },
+      "A11": {
+        "score": 95.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "ref/bob-v131/README.md"
+        ],
+        "rationale": "studio_160x120 ~7.4 MB RSS; ultra-compact CPU BVH & denoiser buffers"
+      },
+      "A12": {
+        "score": 88.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "ref/bob-v131/README.md"
+        ],
+        "rationale": "Checked indexing/casts (at.rt/conv.rt), static/arena bounds; 2 BigInt panics found by stress suite"
+      },
+      "A13": {
+        "score": 100.0,
+        "evidence": "LIVE_MEASURED",
+        "sources": [
+          "ref/bob-v131/bench/results/blender.json",
+          "ref/bob-v131/README.md"
+        ],
+        "rationale": "Static ELF 1,273,785 B (1.274 MB), 0 shared libs"
+      },
+      "A14": {
+        "score": 97.0,
+        "evidence": "LIVE_MEASURED",
+        "sources": [
+          "ref/bob-v131/README.md",
+          "ref/bob-v131/bench/results/blender.json"
+        ],
+        "rationale": "Static zero-dep binaries for Linux (x64/noavx), macOS & Windows"
+      },
+      "A15": {
+        "score": 93.0,
+        "evidence": "UPSTREAM_BENCH",
+        "sources": [
+          "ref/bob-v131/bench/results/blender.json",
+          "ref/bob-v131/README.md"
+        ],
+        "rationale": "blender.json watertight 32/32; exact local bool + BSP fallback"
+      },
+      "A16": {
+        "score": 48.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "ref/bob-v131/README.md"
+        ],
+        "rationale": "Mesh-first; STEP writes coplanar-merged faces, curved sides stay facets"
+      },
+      "A17": {
+        "score": 84.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "ref/bob-v131/README.md"
+        ],
+        "rationale": "bevel, shell, solidify, subsurf, offset, decimate, remesh, deform, lattice, smooth_add/cut, scatter, sweep, vcolor"
+      },
+      "A18": {
+        "score": 66.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "ref/bob-v131/README.md"
+        ],
+        "rationale": "2D shapes, sweep/loft, group() hierarchies, clearance/connected/grounded/swing_clear assertions"
+      },
+      "A19": {
+        "score": 82.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "ref/bob-v131/README.md"
+        ],
+        "rationale": "--fast 8x MSAA CPU rasterizer (~8ms at 160x120) w/ shadow mips, env cube, glass, fur"
+      },
+      "A20": {
+        "score": 80.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "ref/bob-v131/README.md"
+        ],
+        "rationale": "CPU BVH path tracer, HDRI/physical sky, Principled BSDF, SSS, DoF, AgX/ACES, 21-tap DN"
+      },
+      "A21": {
+        "score": 76.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "ref/bob-v131/README.md"
+        ],
+        "rationale": "Principled BSDF, procedural/photo textures, fur/snow/rain/fog/wind, skeletons/IK/clips, GIF/Y4M/GLB"
+      },
+      "A22": {
+        "score": 96.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "ref/bob-v131/README.md"
+        ],
+        "rationale": "`bazel build //:bob_proved` formally proves the whole Rattle program + kernel contracts"
+      },
+      "A23": {
+        "score": 95.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "ref/bob-v131/README.md"
+        ],
+        "rationale": "Only cli.rt does IO; all other modules confined in memory-safe Rattle"
+      },
+      "A24": {
+        "score": 86.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "ref/bob-v131/README.md",
+          "vitals/vitals_latest.json"
+        ],
+        "rationale": "Strong --strict & checked casts; aggressive stress caught 2 BigInt panics fixed in bob-alien"
+      },
+      "A25": {
+        "score": 96.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "ref/bob-v131/README.md"
+        ],
+        "rationale": "Release CI requires byte-for-byte identical outputs across Linux/Windows/macOS"
+      },
+      "A26": {
+        "score": 78.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "ref/bob-v131/README.md",
+          "ref/bob-v131/bench/results/BLENDER.md"
+        ],
+        "rationale": "compare.py, blender_bench.py, steps.json & byte-exact cross-OS release gate"
+      },
+      "A27": {
+        "score": 84.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "ref/bob-v131/README.md"
+        ],
+        "rationale": "Same 13 exports + SVG/PNG/GIF/Y4M + bob-fbx (rigs/clips/blendshapes) + 7 imports; faceted STEP"
+      },
+      "A28": {
+        "score": 74.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "ref/bob-v131/README.md"
+        ],
+        "rationale": "bob-mcp, bob-live (+HTML/LAN), Blender addon, bob-fbx, bob-gpu/metal/optix, glb_* helpers, Claude skill"
+      },
+      "A29": {
+        "score": 92.0,
+        "evidence": "UPSTREAM_BENCH",
+        "sources": [
+          "ref/bob-v131/bench/results/blender.json",
+          "ref/bob-v131/README.md"
+        ],
+        "rationale": "71.0 tok geomean (1.96x < bpy body, 10.26x < bpy+header) + `bob spec` (~1.2k tok) + SKILL.md"
+      },
+      "A30": {
+        "score": 80.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "ref/bob-v131/README.md"
+        ],
+        "rationale": "Inline WT/g/vol/bbox/near-pair checks, line/col/fix errors, --preview, batch --variant; small LLM prior"
+      }
+    },
+    "sculta-0.5.1": {
+      "A01": {
+        "score": 83.2,
+        "evidence": "UPSTREAM_BENCH",
+        "sources": [
+          "ref/bob-v131/bench/results/blender.json",
+          "ref/bob-v131/bench/results/BLENDER.md"
+        ],
+        "rationale": "blender.json cold start 1.73 ms (GNU time wrapper)"
+      },
+      "A02": {
+        "score": 87.3,
+        "evidence": "UPSTREAM_BENCH",
+        "sources": [
+          "ref/bob-v131/bench/results/blender.json",
+          "ref/bob-v131/bench/results/BLENDER.md"
+        ],
+        "rationale": "1.95x slower wall geomean vs bob-v1.3.1 across 32 tasks"
+      },
+      "A03": {
+        "score": 84.8,
+        "evidence": "UPSTREAM_BENCH",
+        "sources": [
+          "ref/bob-v131/bench/results/blender.json",
+          "ref/bob-v131/bench/results/BLENDER.md"
+        ],
+        "rationale": "Model-only geomean 1.97x slower than bob-v1.3.1"
+      },
+      "A04": {
+        "score": 78.0,
+        "evidence": "UPSTREAM_BENCH",
+        "sources": [
+          "ref/bob-v131/bench/results/blender.json",
+          "https://github.com/wrong-nebula/sculta"
+        ],
+        "rationale": "Fast Rust bevel/shell/subsurf/remesh; ~1.9x slower than bob-v1.3.1 on full task set"
+      },
+      "A05": {
+        "score": 35.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://github.com/wrong-nebula/sculta/blob/main/AGENTS.md"
+        ],
+        "rationale": "Fast ~2.8 ms studio preview rasterizer only; no CPU path tracer"
+      },
+      "A06": {
+        "score": 55.0,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "https://github.com/wrong-nebula/sculta"
+        ],
+        "rationale": "Compact Rust binary; primarily single-threaded CSG/preview path"
+      },
+      "A07": {
+        "score": 76.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "ref/bob-v131/README.md"
+        ],
+        "rationale": "1.9x slower than bob-v1.3.1 on 100 larger models (up to 30 parts)"
+      },
+      "A08": {
+        "score": 25.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://github.com/wrong-nebula/sculta"
+        ],
+        "rationale": "Zero-GPU CPU engine + WebGL browser viewer; no GPU compute/raytrace"
+      },
+      "A09": {
+        "score": 77.4,
+        "evidence": "UPSTREAM_BENCH",
+        "sources": [
+          "ref/bob-v131/bench/results/blender.json",
+          "ref/bob-v131/bench/results/BLENDER.md"
+        ],
+        "rationale": "GNU time cold start peak RSS 3.20 MB"
+      },
+      "A10": {
+        "score": 78.0,
+        "evidence": "UPSTREAM_BENCH",
+        "sources": [
+          "ref/bob-v131/bench/results/blender.json",
+          "ref/bob-v131/bench/results/BLENDER.md"
+        ],
+        "rationale": "31-task geomean peak RSS 8.04 MB (4.52x bob-v1.3.1)"
+      },
+      "A11": {
+        "score": 82.0,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "https://github.com/wrong-nebula/sculta/blob/main/AGENTS.md"
+        ],
+        "rationale": "Lightweight software preview framebuffer only; no denoiser overhead"
+      },
+      "A12": {
+        "score": 78.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://github.com/wrong-nebula/sculta"
+        ],
+        "rationale": "Rust safe allocations + strict rollback + bounded MCP/WASM runtime"
+      },
+      "A13": {
+        "score": 73.1,
+        "evidence": "UPSTREAM_BENCH",
+        "sources": [
+          "ref/bob-v131/bench/results/blender.json",
+          "https://github.com/wrong-nebula/sculta"
+        ],
+        "rationale": "7,281,360 B bin + 3,501,680 B ldd (4 libs) = 10.78 MB; WASM ~2.96 MB"
+      },
+      "A14": {
+        "score": 92.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://github.com/wrong-nebula/sculta",
+          "ref/bob-v131/bench/results/blender.json"
+        ],
+        "rationale": "4 libc-class libs on Linux + zero-install npx WASM + Cloudflare Workers"
+      },
+      "A15": {
+        "score": 91.0,
+        "evidence": "UPSTREAM_BENCH",
+        "sources": [
+          "ref/bob-v131/bench/results/blender.json",
+          "https://github.com/wrong-nebula/sculta"
+        ],
+        "rationale": "blender.json watertight 32/32; SCULTA_BOOLEAN_APPROXIMATE strict guard"
+      },
+      "A16": {
+        "score": 76.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://github.com/wrong-nebula/sculta/blob/main/AGENTS.md"
+        ],
+        "rationale": "Polyhedral core + analytic B-Rep STEP AP214 lifter (planes/cyls/cones/spheres/tori)"
+      },
+      "A17": {
+        "score": 76.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://github.com/wrong-nebula/sculta",
+          "https://github.com/wrong-nebula/sculta/blob/main/AGENTS.md"
+        ],
+        "rationale": "bevel, shell, subsurf, offset, deform, remesh, semantic edge/face selectors"
+      },
+      "A18": {
+        "score": 66.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://github.com/wrong-nebula/sculta/blob/main/AGENTS.md"
+        ],
+        "rationale": "2D sketches, sweep/loft, multi-part --scene, pairwise contact graph & clearance queries"
+      },
+      "A19": {
+        "score": 80.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://github.com/wrong-nebula/sculta/blob/main/AGENTS.md"
+        ],
+        "rationale": "Zero-GPU studio PNG preview (~2.8 ms reported in AGENTS.md)"
+      },
+      "A20": {
+        "score": 25.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://github.com/wrong-nebula/sculta/blob/main/AGENTS.md"
+        ],
+        "rationale": "Studio preview rasterizer only; no path tracing or denoising"
+      },
+      "A21": {
+        "score": 38.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://github.com/wrong-nebula/sculta/blob/main/AGENTS.md"
+        ],
+        "rationale": "PBR materials, transmission/emissive, LSCM UVs; no rigging, weather, fur, or animation"
+      },
+      "A22": {
+        "score": 42.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://github.com/wrong-nebula/sculta"
+        ],
+        "rationale": "Rust type safety + property tests + runtime strict rollback; no SMT/formal proof"
+      },
+      "A23": {
+        "score": 88.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://github.com/wrong-nebula/sculta"
+        ],
+        "rationale": "Pure safe Rust core + --root path confinement in MCP/CLI"
+      },
+      "A24": {
+        "score": 80.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://github.com/wrong-nebula/sculta"
+        ],
+        "rationale": "Strict transactional rollback, approximation errors, bounded WASM/ZIP checks"
+      },
+      "A25": {
+        "score": 92.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://github.com/wrong-nebula/sculta/blob/main/AGENTS.md"
+        ],
+        "rationale": "Full Native <-> WASM parity with deterministic lint & geometry output"
+      },
+      "A26": {
+        "score": 74.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://github.com/wrong-nebula/sculta",
+          "https://github.com/wrong-nebula/sculta/blob/main/AGENTS.md"
+        ],
+        "rationale": "Published Blender benchmarks, strict lint, MCP conformance"
+      },
+      "A27": {
+        "score": 74.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://github.com/wrong-nebula/sculta/blob/main/AGENTS.md"
+        ],
+        "rationale": "GLB(PBR+LSCM UVs), analytic STEP AP214, 3MF, STL, OBJ, SVG, .blend bridge; no USDZ/FBX/Y4M"
+      },
+      "A28": {
+        "score": 72.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://github.com/wrong-nebula/sculta",
+          "https://github.com/wrong-nebula/sculta/blob/main/AGENTS.md"
+        ],
+        "rationale": "sculta-mcp (4-tool), npx sculta-3d, Cloudflare Workers, sculta.org web UI, GBNF, goal planner"
+      },
+      "A29": {
+        "score": 95.0,
+        "evidence": "UPSTREAM_BENCH",
+        "sources": [
+          "ref/bob-v131/bench/results/blender.json",
+          "https://github.com/wrong-nebula/sculta/blob/main/AGENTS.md"
+        ],
+        "rationale": "Same 71.0-tok pipe DSL + ~1k-tok 4-tool MCP + llms.txt + AGENTS.md + GBNF constrained decoding"
+      },
+      "A30": {
+        "score": 82.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://github.com/wrong-nebula/sculta/blob/main/AGENTS.md"
+        ],
+        "rationale": "strict:true auto-rollback, SCULTA_BOOLEAN_APPROXIMATE, delta observe(), contact-graph lint, GBNF; small LLM prior"
+      }
+    },
+    "blender-4.0.2": {
+      "A01": {
+        "score": 34.9,
+        "evidence": "UPSTREAM_BENCH",
+        "sources": [
+          "ref/bob-v131/bench/results/blender.json",
+          "ref/bob-v131/bench/results/BLENDER.md"
+        ],
+        "rationale": "blender.json `--python-expr pass` cold start 452.0 ms"
+      },
+      "A02": {
+        "score": 24.0,
+        "evidence": "UPSTREAM_BENCH",
+        "sources": [
+          "ref/bob-v131/bench/results/blender.json",
+          "ref/bob-v131/bench/results/BLENDER.md"
+        ],
+        "rationale": "251.4x slower wall geomean vs bob-v1.3.1 (Python glTF exporter dominates)"
+      },
+      "A03": {
+        "score": 52.7,
+        "evidence": "UPSTREAM_BENCH",
+        "sources": [
+          "ref/bob-v131/bench/results/blender.json",
+          "ref/bob-v131/bench/results/BLENDER.md"
+        ],
+        "rationale": "EXACT solver model-only geomean 27.4x slower than bob-v1.3.1 (4.5+/5.x add Manifold)"
+      },
+      "A04": {
+        "score": 88.0,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "ref/bob-v131/bench/results/blender.json"
+        ],
+        "rationale": "In-process C++ bmesh bevel/subsurf/decimate/remesh very fast once loaded"
+      },
+      "A05": {
+        "score": 90.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://www.blender.org/"
+        ],
+        "rationale": "Cycles CPU uses Embree + SIMD + OpenImageDenoise; high steady-state throughput"
+      },
+      "A06": {
+        "score": 86.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://www.blender.org/"
+        ],
+        "rationale": "Cycles/TBB/OpenMP strong multi-core scaling; minor thread-order FP drift"
+      },
+      "A07": {
+        "score": 84.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "ref/bob-v131/bench/results/BLENDER.md"
+        ],
+        "rationale": "Strong Embree BVH / OpenVDB scaling; EXACT boolean slows on dense meshes"
+      },
+      "A08": {
+        "score": 98.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://www.blender.org/"
+        ],
+        "rationale": "Cycles CUDA, OptiX, HIP, Metal, oneAPI + EEVEE GPU rasterizer"
+      },
+      "A09": {
+        "score": 27.2,
+        "evidence": "UPSTREAM_BENCH",
+        "sources": [
+          "ref/bob-v131/bench/results/blender.json",
+          "ref/bob-v131/bench/results/BLENDER.md"
+        ],
+        "rationale": "GNU time cold start peak RSS 198.7 MB"
+      },
+      "A10": {
+        "score": 34.0,
+        "evidence": "UPSTREAM_BENCH",
+        "sources": [
+          "ref/bob-v131/bench/results/blender.json",
+          "ref/bob-v131/bench/results/BLENDER.md"
+        ],
+        "rationale": "31-task geomean peak RSS 222.2 MB (124.2x bob-v1.3.1)"
+      },
+      "A11": {
+        "score": 52.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://www.renderahouse.com/blog/blender-system-requirements"
+        ],
+        "rationale": "Cycles + OIDN heavy (8 GB min / 32 GB rec RAM)"
+      },
+      "A12": {
+        "score": 40.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://www.renderahouse.com/blog/blender-system-requirements"
+        ],
+        "rationale": "Unbounded scene/modifier/Cycles allocations can OOM"
+      },
+      "A13": {
+        "score": 22.1,
+        "evidence": "UPSTREAM_BENCH",
+        "sources": [
+          "ref/bob-v131/bench/results/blender.json",
+          "ref/bob-v131/bench/results/BLENDER.md"
+        ],
+        "rationale": "79.15 MB bin + 70.31 MB data + 466.48 MB ldd (339 libs) = 615.9 MB (+51.5 MB py stdlib); 5.3 win MSI 366 MB"
+      },
+      "A14": {
+        "score": 60.0,
+        "evidence": "UPSTREAM_BENCH",
+        "sources": [
+          "ref/bob-v131/bench/results/blender.json"
+        ],
+        "rationale": "339 shared libs on apt Linux; heavy OS/GPU driver matrix; portable tarballs exist"
+      },
+      "A15": {
+        "score": 76.0,
+        "evidence": "UPSTREAM_BENCH",
+        "sources": [
+          "ref/bob-v131/bench/results/blender.json"
+        ],
+        "rationale": "blender.json watertight 32/32 w/ EXACT solver; free mesh edits allow non-manifold"
+      },
+      "A16": {
+        "score": 42.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://www.blender.org/"
+        ],
+        "rationale": "Polygon/subdiv DCC modeler; NURBS curves exist but no analytic B-Rep CAD kernel"
+      },
+      "A17": {
+        "score": 98.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://www.blender.org/"
+        ],
+        "rationale": "Industry-leading modifier stack, Geometry Nodes, sculpting, decimate, remesh, deform"
+      },
+      "A18": {
+        "score": 70.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://www.blender.org/"
+        ],
+        "rationale": "Rich scene hierarchies/constraints/curves; lacks mechanical 2D constraint solver"
+      },
+      "A19": {
+        "score": 96.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://www.blender.org/"
+        ],
+        "rationale": "EEVEE real-time PBR rasterizer with shadows, volumetrics, reflections"
+      },
+      "A20": {
+        "score": 100.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://www.blender.org/"
+        ],
+        "rationale": "Cycles production path tracer: MIS, volumes, hair, SSS, OIDN, AgX"
+      },
+      "A21": {
+        "score": 100.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://www.blender.org/"
+        ],
+        "rationale": "Full PBR node graphs, rigging/IK/shape keys, physics, fluid/smoke/hair, VSE"
+      },
+      "A22": {
+        "score": 18.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://www.blender.org/"
+        ],
+        "rationale": "Large C/C++/Python codebase; no formal verification proofs"
+      },
+      "A23": {
+        "score": 32.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://www.blender.org/"
+        ],
+        "rationale": "bpy executes arbitrary unsandboxed Python over massive C/C++ surface"
+      },
+      "A24": {
+        "score": 60.0,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "https://www.blender.org/"
+        ],
+        "rationale": "Mature parser/tests, though malformed .blend/Python/modifiers can crash C++"
+      },
+      "A25": {
+        "score": 64.0,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "ref/bob-v131/bench/results/BLENDER.md"
+        ],
+        "rationale": "Minor float/sampling drift across Blender versions and thread schedules"
+      },
+      "A26": {
+        "score": 82.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://www.blender.org/"
+        ],
+        "rationale": "Mature Blender OpenData benchmark & buildbot regression farm"
+      },
+      "A27": {
+        "score": 96.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://www.blender.org/"
+        ],
+        "rationale": "GLB/glTF, USD/USDZ, FBX, Alembic, OBJ, STL, PLY, DAE, X3D, SVG, full UV/PBR/normals; STEP via addon"
+      },
+      "A28": {
+        "score": 100.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://www.blender.org/"
+        ],
+        "rationale": "Unmatched GUI, Extensions/Market, Python addons, render farms, community MCP servers"
+      },
+      "A29": {
+        "score": 34.0,
+        "evidence": "UPSTREAM_BENCH",
+        "sources": [
+          "ref/bob-v131/bench/results/blender.json",
+          "ref/bob-v131/bench/results/BLENDER.md"
+        ],
+        "rationale": "bpy body 139.1 tok (1.96x bob), standalone +header 728.9 tok (10.26x bob)"
+      },
+      "A30": {
+        "score": 52.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "ref/bob-v131/bench/results/BLENDER.md"
+        ],
+        "rationale": "Huge bpy training corpus offset by brittle stateful context API & slow feedback loop"
+      }
+    },
+    "openscad-2026": {
+      "A01": {
+        "score": 55.0,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "https://openscad.org/downloads.html"
+        ],
+        "rationale": "Native C++/Qt CLI startup typically tens of ms; not installed locally"
+      },
+      "A02": {
+        "score": 62.0,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "https://modelrift.com/blog/why-openscad/",
+          "https://lists.openscad.org/empathy/thread/TMJEJCZINIJNYJX2YF7IDNBAPQY66KIF"
+        ],
+        "rationale": "Fast Manifold backend default, but AST eval + CLI overhead slower than pipe binaries"
+      },
+      "A03": {
+        "score": 82.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://lists.openscad.org/empathy/thread/TMJEJCZINIJNYJX2YF7IDNBAPQY66KIF",
+          "https://modelrift.com/blog/why-openscad/"
+        ],
+        "rationale": "Manifold default backend delivers 20x-200x speedup over legacy CGAL"
+      },
+      "A04": {
+        "score": 48.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://modelrift.com/blog/why-openscad/"
+        ],
+        "rationale": "Limited 3D modifiers; Minkowski/offset heavier than native bevel/decimate"
+      },
+      "A05": {
+        "score": 12.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://openscad.org/downloads.html"
+        ],
+        "rationale": "OpenGL/preview PNG only; no raytracer or path tracer"
+      },
+      "A06": {
+        "score": 68.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://modelrift.com/blog/why-openscad/",
+          "https://github.com/elalish/manifold"
+        ],
+        "rationale": "Benefits from Manifold TBB parallelism on desktop; WASM build single-threaded"
+      },
+      "A07": {
+        "score": 76.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://modelrift.com/blog/why-openscad/"
+        ],
+        "rationale": "Manifold backend eliminates most CGAL blowups (540s->27s, 1132s->11s cited)"
+      },
+      "A08": {
+        "score": 32.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://openscad.org/downloads.html"
+        ],
+        "rationale": "OpenCSG OpenGL preview acceleration only; no GPU CSG/raytracing"
+      },
+      "A09": {
+        "score": 50.0,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "https://openscad.org/downloads.html"
+        ],
+        "rationale": "Typical C++/Qt/Manifold CLI startup ~25-50 MB RSS"
+      },
+      "A10": {
+        "score": 62.0,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "https://modelrift.com/blog/why-openscad/"
+        ],
+        "rationale": "Manifold backend drastically lowers peak RAM vs legacy CGAL"
+      },
+      "A11": {
+        "score": 45.0,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "https://openscad.org/downloads.html"
+        ],
+        "rationale": "OpenGL framebuffer preview overhead only"
+      },
+      "A12": {
+        "score": 52.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://openscad.org/downloads.html"
+        ],
+        "rationale": "No hard memory sandbox; WASM has small browser stack limit"
+      },
+      "A13": {
+        "score": 47.8,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://openscad.org/downloads.html"
+        ],
+        "rationale": "Linux x86_64 AppImage 80 MB (Win exe 46 MB, macOS dmg 70 MB, WASM 3-4 MB)"
+      },
+      "A14": {
+        "score": 84.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://openscad.org/downloads.html"
+        ],
+        "rationale": "AppImage/DMG/EXE + official 3-4 MB WebAssembly web & Node packages"
+      },
+      "A15": {
+        "score": 90.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://modelrift.com/blog/why-openscad/",
+          "https://lists.openscad.org/empathy/thread/TMJEJCZINIJNYJX2YF7IDNBAPQY66KIF"
+        ],
+        "rationale": "Manifold default backend guarantees valid watertight output"
+      },
+      "A16": {
+        "score": 35.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://www.forgent3d.com/en/blog/ai-cad-languages"
+        ],
+        "rationale": "Faceted polygon mesh CSG only; no B-Rep or STEP export"
+      },
+      "A17": {
+        "score": 36.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://www.forgent3d.com/en/blog/ai-cad-languages"
+        ],
+        "rationale": "2D offset, hull, minkowski; no native 3D fillet/bevel/shell/decimate without BOSL2"
+      },
+      "A18": {
+        "score": 48.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://openscad.org/downloads.html"
+        ],
+        "rationale": "2D primitives + extrude + lazy-union grouping; no constraint solver or assembly mates"
+      },
+      "A19": {
+        "score": 45.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://openscad.org/downloads.html"
+        ],
+        "rationale": "OpenCSG preview fast but prone to z-fighting unless full Manifold render used"
+      },
+      "A20": {
+        "score": 0.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://openscad.org/downloads.html"
+        ],
+        "rationale": "No path tracer or denoiser"
+      },
+      "A21": {
+        "score": 22.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://openscad.org/downloads.html"
+        ],
+        "rationale": "Basic preview RGB color + $t animation loop; no PBR/rigging/weather"
+      },
+      "A22": {
+        "score": 20.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://openscad.org/downloads.html"
+        ],
+        "rationale": "C++ + untyped functional DSL; no formal proofs"
+      },
+      "A23": {
+        "score": 52.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://openscad.org/downloads.html"
+        ],
+        "rationale": "No shell/IO primitives inside .scad DSL; native C++ memory safety risks"
+      },
+      "A24": {
+        "score": 62.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://openscad.org/downloads.html"
+        ],
+        "rationale": "Hardened parser; deep recursion hits small stack in WASM builds"
+      },
+      "A25": {
+        "score": 86.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://openscad.org/downloads.html"
+        ],
+        "rationale": "Pure functional SCAD evaluation; minor cross-platform float differences"
+      },
+      "A26": {
+        "score": 56.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://openscad.org/downloads.html"
+        ],
+        "rationale": "Extensive image/mesh regression tests; less continuous perf/RSS SLO tracking"
+      },
+      "A27": {
+        "score": 52.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://openscad.org/downloads.html"
+        ],
+        "rationale": "Exports STL/3MF(lazy-union)/AMF/OFF/DXF/SVG/PDF/CSG/PNG; NO GLB/STEP/USDZ/FBX/UVs/normals"
+      },
+      "A28": {
+        "score": 78.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://openscad.org/downloads.html"
+        ],
+        "rationale": "GUI, Customizer, BOSL2/MCAD/NopSCADlib, Thingiverse/Printables, community MCPs (openscad-mcp)"
+      },
+      "A29": {
+        "score": 76.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://www.forgent3d.com/en/blog/ai-cad-languages"
+        ],
+        "rationale": "Compact DSL with few keywords; no built-in progressive CLI `spec` lookup"
+      },
+      "A30": {
+        "score": 70.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://www.forgent3d.com/en/blog/ai-cad-languages"
+        ],
+        "rationale": "10+ yr massive training corpus & stable syntax; silent wrong-geometry risk & no WT JSON checks"
+      }
+    },
+    "cadquery-2.8": {
+      "A01": {
+        "score": 25.0,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "https://pypi.org/project/cadquery-ocp-novtk/",
+          "https://pypi.org/project/cadquery/"
+        ],
+        "rationale": "Python + 66.8 MB OCP/OCCT shared library import adds ~1-2s cold start"
+      },
+      "A02": {
+        "score": 34.0,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "https://www.forgent3d.com/en/blog/ai-cad-languages",
+          "https://pypi.org/project/cadquery/"
+        ],
+        "rationale": "Python + OCCT B-Rep evaluation/tessellation overhead per invocation"
+      },
+      "A03": {
+        "score": 48.0,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "https://pypi.org/project/cadquery/"
+        ],
+        "rationale": "Exact analytic OCCT B-Rep booleans are inherently slower than triangle mesh CSG"
+      },
+      "A04": {
+        "score": 58.0,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "https://pypi.org/project/cadquery/"
+        ],
+        "rationale": "Exact B-Rep fillet/chamfer/shell reliable on clean edges; no mesh decimate/remesh"
+      },
+      "A05": {
+        "score": 5.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://pypi.org/project/cadquery/"
+        ],
+        "rationale": "No built-in renderer/raytracer (relies on VTK/external viewers)"
+      },
+      "A06": {
+        "score": 40.0,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "https://pypi.org/project/cadquery/"
+        ],
+        "rationale": "Python GIL + mostly single-threaded OCCT scripting pipeline"
+      },
+      "A07": {
+        "score": 60.0,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "https://pypi.org/project/cadquery/"
+        ],
+        "rationale": "OCCT scales analytically on smooth faces; degrades on hundreds of boolean cuts"
+      },
+      "A08": {
+        "score": 12.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://pypi.org/project/cadquery/"
+        ],
+        "rationale": "CPU OCCT kernel; optional VTK/OpenGL viewport only"
+      },
+      "A09": {
+        "score": 33.0,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "https://pypi.org/project/cadquery-ocp-novtk/"
+        ],
+        "rationale": "Python interpreter + OCCT shared libs typically ~100-160 MB RSS"
+      },
+      "A10": {
+        "score": 48.0,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "https://pypi.org/project/cadquery/"
+        ],
+        "rationale": "Compact analytic B-Rep representation offset by Python+OCCT heap"
+      },
+      "A11": {
+        "score": 30.0,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "https://pypi.org/project/cadquery/"
+        ],
+        "rationale": "Relies on VTK/external viewers with significant memory overhead"
+      },
+      "A12": {
+        "score": 45.0,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "https://pypi.org/project/cadquery/"
+        ],
+        "rationale": "Unbounded Python + C++ OCCT allocations"
+      },
+      "A13": {
+        "score": 42.7,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://pypi.org/project/cadquery-ocp-novtk/",
+          "https://pypi.org/project/cadquery/"
+        ],
+        "rationale": "cadquery-ocp-novtk cp312 Linux wheel alone is 66.8 MB (+ Python/numpy/deps ~120+ MB)"
+      },
+      "A14": {
+        "score": 56.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://pypi.org/project/cadquery-ocp-novtk/"
+        ],
+        "rationale": "Requires Python + platform-specific OCP native wheel (glibc 2.28+/ABI)"
+      },
+      "A15": {
+        "score": 82.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://pypi.org/project/cadquery/",
+          "https://www.forgent3d.com/en/blog/ai-cad-languages"
+        ],
+        "rationale": "Solid OCCT B-Rep booleans; occasional coplanar/fillet edge failures"
+      },
+      "A16": {
+        "score": 96.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://pypi.org/project/cadquery/",
+          "https://www.forgent3d.com/en/blog/ai-cad-languages"
+        ],
+        "rationale": "True analytic NURBS B-Rep via OpenCASCADE 8 with exact STEP/IGES"
+      },
+      "A17": {
+        "score": 76.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://pypi.org/project/cadquery/"
+        ],
+        "rationale": "OCCT fillet, chamfer, shell, loft, sweep, offset; weak organic deform/decimate"
+      },
+      "A18": {
+        "score": 88.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://pypi.org/project/cadquery/"
+        ],
+        "rationale": "Workplane 2D sketching, constraints, loft/sweep, Assembly constraint solver"
+      },
+      "A19": {
+        "score": 36.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://pypi.org/project/cadquery/"
+        ],
+        "rationale": "No headless built-in rasterizer; relies on VTK/CQ-editor GUI"
+      },
+      "A20": {
+        "score": 0.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://pypi.org/project/cadquery/"
+        ],
+        "rationale": "No path tracer or denoiser"
+      },
+      "A21": {
+        "score": 18.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://pypi.org/project/cadquery/"
+        ],
+        "rationale": "Basic assembly colors; no PBR shaders, rigging, weather, or animation"
+      },
+      "A22": {
+        "score": 30.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://pypi.org/project/cadquery/"
+        ],
+        "rationale": "Dynamic Python + C++ OCCT; no formal verification"
+      },
+      "A23": {
+        "score": 48.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://pypi.org/project/cadquery/"
+        ],
+        "rationale": "Arbitrary Python execution + C++ OCCT memory surface"
+      },
+      "A24": {
+        "score": 58.0,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "https://pypi.org/project/cadquery/"
+        ],
+        "rationale": "OCCT throws exceptions or occasional segfaults on pathological geometry"
+      },
+      "A25": {
+        "score": 78.0,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "https://pypi.org/project/cadquery/"
+        ],
+        "rationale": "Deterministic Python scripts; occasional OCCT minor-version tessellation drift"
+      },
+      "A26": {
+        "score": 58.0,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "https://pypi.org/project/cadquery/"
+        ],
+        "rationale": "Active pytest CI; limited public perf/RSS vitals tracking"
+      },
+      "A27": {
+        "score": 74.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://pypi.org/project/cadquery/"
+        ],
+        "rationale": "Exact STEP/IGES/BREP, STL, 3MF, AMF, DXF, SVG, VRML, glTF/GLB via assembly; no FBX/USDZ/UVs"
+      },
+      "A28": {
+        "score": 74.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://pypi.org/project/cadquery/"
+        ],
+        "rationale": "CQ-editor, cq-warehouse, cq-gears, Jupyter, huge scientific Python ecosystem"
+      },
+      "A29": {
+        "score": 64.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://www.forgent3d.com/en/blog/ai-cad-languages"
+        ],
+        "rationale": "Fluent Python workplanes; more verbose imports & face/edge selectors than pipe DSLs"
+      },
+      "A30": {
+        "score": 78.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://www.forgent3d.com/en/blog/ai-cad-languages"
+        ],
+        "rationale": "1M+ Python training corpus (CAD-Recode), stable API, assertable dims; no built-in auto-lint"
+      }
+    },
+    "build123d-0.15": {
+      "A01": {
+        "score": 25.0,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "https://pypi.org/project/cadquery-ocp-novtk/",
+          "https://pypi.org/project/build123d/"
+        ],
+        "rationale": "Python + 66.8 MB OCP/OCCT shared library import adds ~1-2s cold start"
+      },
+      "A02": {
+        "score": 34.0,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "https://www.forgent3d.com/en/blog/ai-cad-languages",
+          "https://pypi.org/project/build123d/"
+        ],
+        "rationale": "Same Python + OCCT B-Rep overhead as CadQuery"
+      },
+      "A03": {
+        "score": 48.0,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "https://pypi.org/project/build123d/"
+        ],
+        "rationale": "Shares OCCT B-Rep boolean kernel with CadQuery"
+      },
+      "A04": {
+        "score": 58.0,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "https://pypi.org/project/build123d/"
+        ],
+        "rationale": "OCCT B-Rep fillet/chamfer/shell + convex hull; lacks mesh decimate/deform"
+      },
+      "A05": {
+        "score": 5.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://pypi.org/project/build123d/"
+        ],
+        "rationale": "No built-in renderer/raytracer (uses ocp_vscode/external)"
+      },
+      "A06": {
+        "score": 40.0,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "https://pypi.org/project/build123d/"
+        ],
+        "rationale": "Python GIL + mostly single-threaded OCCT pipeline"
+      },
+      "A07": {
+        "score": 60.0,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "https://pypi.org/project/build123d/"
+        ],
+        "rationale": "OCCT B-Rep scaling matches CadQuery"
+      },
+      "A08": {
+        "score": 12.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://pypi.org/project/build123d/"
+        ],
+        "rationale": "CPU OCCT kernel; WebGL viewer only"
+      },
+      "A09": {
+        "score": 33.0,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "https://pypi.org/project/cadquery-ocp-novtk/"
+        ],
+        "rationale": "Python interpreter + OCCT shared libs typically ~100-160 MB RSS"
+      },
+      "A10": {
+        "score": 48.0,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "https://pypi.org/project/build123d/"
+        ],
+        "rationale": "Compact analytic B-Rep representation offset by Python+OCCT heap"
+      },
+      "A11": {
+        "score": 30.0,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "https://pypi.org/project/build123d/"
+        ],
+        "rationale": "Relies on ocp_vscode / external viewer"
+      },
+      "A12": {
+        "score": 45.0,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "https://pypi.org/project/build123d/"
+        ],
+        "rationale": "Unbounded Python + C++ OCCT allocations"
+      },
+      "A13": {
+        "score": 42.7,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://pypi.org/project/cadquery-ocp-novtk/",
+          "https://pypi.org/project/build123d/"
+        ],
+        "rationale": "cadquery-ocp-novtk cp312 Linux wheel alone is 66.8 MB (+ Python/deps ~120+ MB)"
+      },
+      "A14": {
+        "score": 58.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://pypi.org/project/build123d/",
+          "https://pypi.org/project/cadquery-ocp-novtk/"
+        ],
+        "rationale": "Python >=3.12 + OCP wheels (adds linux-aarch64); OCP.wasm emerging"
+      },
+      "A15": {
+        "score": 82.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://pypi.org/project/build123d/",
+          "https://www.forgent3d.com/en/blog/ai-cad-languages"
+        ],
+        "rationale": "OCCT 8 B-Rep kernel; strong validity checks on CADGenBench"
+      },
+      "A16": {
+        "score": 96.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://pypi.org/project/build123d/",
+          "https://www.forgent3d.com/en/blog/ai-cad-languages"
+        ],
+        "rationale": "True analytic NURBS B-Rep via OpenCASCADE 8 with exact STEP/IGES"
+      },
+      "A17": {
+        "score": 78.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://pypi.org/project/build123d/"
+        ],
+        "rationale": "OCCT mods + ConvexPolyhedron, BSpline, algebra selectors"
+      },
+      "A18": {
+        "score": 90.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://pypi.org/project/build123d/"
+        ],
+        "rationale": "1D/2D/3D algebra, ConstrainedArcs/Lines, joints, loft/sweep, assemblies"
+      },
+      "A19": {
+        "score": 38.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://pypi.org/project/build123d/"
+        ],
+        "rationale": "Preview via ocp_vscode / WebGL viewers; no standalone CLI rasterizer"
+      },
+      "A20": {
+        "score": 0.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://pypi.org/project/build123d/"
+        ],
+        "rationale": "No path tracer or denoiser"
+      },
+      "A21": {
+        "score": 20.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://pypi.org/project/build123d/"
+        ],
+        "rationale": "Basic color/material tags; no rigging, weather, or animation"
+      },
+      "A22": {
+        "score": 38.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://pypi.org/project/build123d/"
+        ],
+        "rationale": "PEP 8 / mypy / pylance static typing; untyped C++ OCCT underneath"
+      },
+      "A23": {
+        "score": 48.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://pypi.org/project/build123d/"
+        ],
+        "rationale": "Arbitrary Python execution + C++ OCCT memory surface"
+      },
+      "A24": {
+        "score": 60.0,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "https://pypi.org/project/build123d/",
+          "https://github.com/pzfreo/build123d-mcp/blob/main/CHANGELOG.md"
+        ],
+        "rationale": "Active test suite; build123d-mcp adds bounded ZIP checks"
+      },
+      "A25": {
+        "score": 78.0,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "https://pypi.org/project/build123d/",
+          "https://www.forgent3d.com/en/blog/ai-cad-languages"
+        ],
+        "rationale": "Deterministic per version; 0.x API churn affects long-term replay"
+      },
+      "A26": {
+        "score": 62.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://pypi.org/project/build123d/"
+        ],
+        "rationale": "pytest + mypy + pylint + coverage CI"
+      },
+      "A27": {
+        "score": 76.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://pypi.org/project/build123d/"
+        ],
+        "rationale": "Exact STEP/IGES/BREP, STL, 3MF, SVG, DXF, glTF/OBJ via export modules; no FBX/USDZ/UVs"
+      },
+      "A28": {
+        "score": 76.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://pypi.org/project/build123d/",
+          "https://github.com/pzfreo/build123d-mcp/blob/main/CHANGELOG.md"
+        ],
+        "rationale": "ocp_vscode, build123d-mcp, BuildCAD AI MCP, cad viewer, Python ecosystem"
+      },
+      "A29": {
+        "score": 68.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://pypi.org/project/build123d/",
+          "https://www.forgent3d.com/en/blog/ai-cad-languages"
+        ],
+        "rationale": "Algebraic operators concise; rich type hints help IDE/agents; imports add tokens"
+      },
+      "A30": {
+        "score": 80.0,
+        "evidence": "UPSTREAM_BENCH",
+        "sources": [
+          "https://www.forgent3d.com/en/blog/ai-cad-languages",
+          "https://github.com/pzfreo/build123d-mcp/blob/main/CHANGELOG.md"
+        ],
+        "rationale": "#1 on CADGenBench (Oct 2026: top-10 all build123d, 0.830 w/ MCP); 0.x API churn & CQ mixups"
+      }
+    },
+    "freecad-26.3": {
+      "A01": {
+        "score": 38.0,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "https://github.com/iamahsanmehmood/freecad-openskp"
+        ],
+        "rationale": "freecadcmd headless load of 100 defs measured 0.15-0.21s; GUI much slower"
+      },
+      "A02": {
+        "score": 28.0,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "https://github.com/iamahsanmehmood/freecad-openskp"
+        ],
+        "rationale": "Document recompute + OCCT feature pipeline heavier than standalone scripting libs"
+      },
+      "A03": {
+        "score": 42.0,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "https://solidboris.com/our-blog/tpost/solidworks-vs-freecad"
+        ],
+        "rationale": "OCCT 8 B-Rep booleans + document/toponaming bookkeeping"
+      },
+      "A04": {
+        "score": 55.0,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "https://solidboris.com/our-blog/tpost/solidworks-vs-freecad"
+        ],
+        "rationale": "OCCT PartDesign + Mesh workbench tools; slower recompute pipeline"
+      },
+      "A05": {
+        "score": 10.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://solidboris.com/our-blog/tpost/solidworks-vs-freecad"
+        ],
+        "rationale": "No native raytracer (external Render workbench delegates to Cycles/LuxCore)"
+      },
+      "A06": {
+        "score": 52.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://solidboris.com/our-blog/tpost/solidworks-vs-freecad"
+        ],
+        "rationale": "FreeCAD 26.3 adds background recompute; core feature tree still mostly serial"
+      },
+      "A07": {
+        "score": 48.0,
+        "evidence": "UPSTREAM_BENCH",
+        "sources": [
+          "https://github.com/iamahsanmehmood/freecad-openskp"
+        ],
+        "rationale": "freecad-openskp: 5k defs hierarchy takes 14.3s headless / 168.4s GUI"
+      },
+      "A08": {
+        "score": 30.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://solidboris.com/our-blog/tpost/solidworks-vs-freecad"
+        ],
+        "rationale": "Coin3D OpenGL viewport; CPU OCCT compute"
+      },
+      "A09": {
+        "score": 36.0,
+        "evidence": "UPSTREAM_BENCH",
+        "sources": [
+          "https://github.com/iamahsanmehmood/freecad-openskp"
+        ],
+        "rationale": "freecadcmd ~99 MB inferred baseline (133 MB peak w/ +34 MB for 100 defs)"
+      },
+      "A10": {
+        "score": 24.0,
+        "evidence": "UPSTREAM_BENCH",
+        "sources": [
+          "https://github.com/iamahsanmehmood/freecad-openskp"
+        ],
+        "rationale": "freecadcmd: 302-309 MB (1k defs), 1,051-1,088 MB (5k defs); GUI 7,808 MB"
+      },
+      "A11": {
+        "score": 38.0,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "https://github.com/iamahsanmehmood/freecad-openskp"
+        ],
+        "rationale": "Coin3D scenegraph pushes GUI RSS to 602-7,808 MB"
+      },
+      "A12": {
+        "score": 38.0,
+        "evidence": "UPSTREAM_BENCH",
+        "sources": [
+          "https://github.com/iamahsanmehmood/freecad-openskp"
+        ],
+        "rationale": "GUI reached 7.8 GB peak RSS on 5k-def import"
+      },
+      "A13": {
+        "score": 19.3,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://sourceforge.net/projects/free-cad/files/26.3/"
+        ],
+        "rationale": "Linux x86_64 AppImage 767.3 MB (aarch64 697 MB, macOS dmg 606 MB, Win 431 MB)"
+      },
+      "A14": {
+        "score": 68.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://sourceforge.net/projects/free-cad/files/26.3/",
+          "https://solidboris.com/our-blog/tpost/solidworks-vs-freecad"
+        ],
+        "rationale": "Offline AppImage/DMG/portable 7z on x64+ARM64; no account, large download"
+      },
+      "A15": {
+        "score": 78.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://solidboris.com/our-blog/tpost/solidworks-vs-freecad"
+        ],
+        "rationale": "OCCT 8 + TNP fixes (1.0/1.1/26.3); complex feature chains still break sometimes"
+      },
+      "A16": {
+        "score": 95.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://solidboris.com/our-blog/tpost/solidworks-vs-freecad"
+        ],
+        "rationale": "True analytic B-Rep via OpenCASCADE 8"
+      },
+      "A17": {
+        "score": 82.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://solidboris.com/our-blog/tpost/solidworks-vs-freecad"
+        ],
+        "rationale": "Fillet, chamfer, thickness, draft, SheetMetal, loft, sweep, Mesh workbench"
+      },
+      "A18": {
+        "score": 96.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://solidboris.com/our-blog/tpost/solidworks-vs-freecad"
+        ],
+        "rationale": "Full Sketcher constraint solver, PartDesign, Assembly joints, datum planes, TechDraw"
+      },
+      "A19": {
+        "score": 58.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://github.com/iamahsanmehmood/freecad-openskp"
+        ],
+        "rationale": "Coin3D OpenGL shaded CAD viewport (GUI only, unavailable in freecadcmd)"
+      },
+      "A20": {
+        "score": 20.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://solidboris.com/our-blog/tpost/solidworks-vs-freecad"
+        ],
+        "rationale": "No built-in PT; Render workbench exports to Cycles/LuxCore"
+      },
+      "A21": {
+        "score": 28.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://solidboris.com/our-blog/tpost/solidworks-vs-freecad"
+        ],
+        "rationale": "Appearance metadata + addon kinematics; no PBR/weather/fur"
+      },
+      "A22": {
+        "score": 18.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://solidboris.com/our-blog/tpost/solidworks-vs-freecad"
+        ],
+        "rationale": "Large legacy C++/Python codebase; no formal verification"
+      },
+      "A23": {
+        "score": 38.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://solidboris.com/our-blog/tpost/solidworks-vs-freecad"
+        ],
+        "rationale": "Arbitrary Python macros/addons + large C++/OCCT surface"
+      },
+      "A24": {
+        "score": 54.0,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "https://solidboris.com/our-blog/tpost/solidworks-vs-freecad"
+        ],
+        "rationale": "Historically crash-prone on degenerate fillets/sketches; improved in 1.1/26.3"
+      },
+      "A25": {
+        "score": 68.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://solidboris.com/our-blog/tpost/solidworks-vs-freecad"
+        ],
+        "rationale": "OCCT upgrades and TNP limits can shift references across major releases"
+      },
+      "A26": {
+        "score": 58.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://sourceforge.net/projects/free-cad/files/26.3/"
+        ],
+        "rationale": "CI builds & test suite; limited continuous RSS/perf SLO dashboard"
+      },
+      "A27": {
+        "score": 88.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://solidboris.com/our-blog/tpost/solidworks-vs-freecad"
+        ],
+        "rationale": "STEP/IGES/BREP, STL, OBJ, 3MF, glTF/GLB, DXF, SVG, IFC, PDF, native units; weak UV/PBR"
+      },
+      "A28": {
+        "score": 88.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://sourceforge.net/projects/free-cad/files/26.3/"
+        ],
+        "rationale": "Full GUI + Addon Manager (SheetMetal/FEM/CAM/BIM/Assembly) + FreeCAD AI / AnkusDrive MCP"
+      },
+      "A29": {
+        "score": 32.0,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "https://github.com/iamahsanmehmood/freecad-openskp"
+        ],
+        "rationale": "Heavy stateful document/App::Part/Sketcher Python API; verbose for LLMs"
+      },
+      "A30": {
+        "score": 54.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://www.forgent3d.com/en/blog/ai-cad-languages"
+        ],
+        "rationale": "Large community corpus; stateful GUI/doc model harder for LLMs than text DSL"
+      }
+    },
+    "jscad-2.13": {
+      "A01": {
+        "score": 48.0,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "https://www.npmjs.com/package/@jscad/modeling"
+        ],
+        "rationale": "Node.js V8 startup + CommonJS/ESM module load typically ~80-150 ms"
+      },
+      "A02": {
+        "score": 48.0,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "https://www.npmjs.com/package/@jscad/modeling"
+        ],
+        "rationale": "Node V8 JIT + pure-JS CSG objects slower than native C++/Rust/Rattle"
+      },
+      "A03": {
+        "score": 38.0,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "https://www.npmjs.com/package/@jscad/modeling"
+        ],
+        "rationale": "Single-threaded JS BSP-tree CSG lags native mesh/exact kernels"
+      },
+      "A04": {
+        "score": 38.0,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "https://www.npmjs.com/package/@jscad/modeling"
+        ],
+        "rationale": "Basic expand/offset/hull in pure JS; lacks bevel/decimate/subsurf"
+      },
+      "A05": {
+        "score": 10.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://www.npmjs.com/package/@jscad/modeling"
+        ],
+        "rationale": "WebGL regl-renderer preview only; no CPU raytracer"
+      },
+      "A06": {
+        "score": 20.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://www.npmjs.com/package/@jscad/modeling"
+        ],
+        "rationale": "Single-threaded JS/Node execution without built-in parallel CSG"
+      },
+      "A07": {
+        "score": 28.0,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "https://www.npmjs.com/package/@jscad/modeling"
+        ],
+        "rationale": "BSP-tree CSG exhibits severe superlinear blowup on high-poly curved meshes"
+      },
+      "A08": {
+        "score": 28.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://www.npmjs.com/package/@jscad/modeling"
+        ],
+        "rationale": "WebGL regl-renderer display only; CPU JS geometry"
+      },
+      "A09": {
+        "score": 44.0,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "https://www.npmjs.com/package/@jscad/modeling"
+        ],
+        "rationale": "Node.js V8 runtime + modules typically ~40-65 MB RSS"
+      },
+      "A10": {
+        "score": 38.0,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "https://www.npmjs.com/package/@jscad/modeling"
+        ],
+        "rationale": "JS polygon object graphs & V8 GC overhead inflate large-assembly RSS"
+      },
+      "A11": {
+        "score": 45.0,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "https://www.npmjs.com/package/@jscad/modeling"
+        ],
+        "rationale": "Lightweight WebGL regl-renderer buffer"
+      },
+      "A12": {
+        "score": 45.0,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "https://www.npmjs.com/package/@jscad/modeling"
+        ],
+        "rationale": "V8 heap cap prevents infinite RAM, but GC/OOM crashes hit big meshes"
+      },
+      "A13": {
+        "score": 47.1,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "https://www.npmjs.com/package/@jscad/modeling"
+        ],
+        "rationale": "Tiny npm JS packages (~1-3 MB) require ~80-100 MB Node.js runtime or browser"
+      },
+      "A14": {
+        "score": 82.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://www.npmjs.com/package/@jscad/modeling"
+        ],
+        "rationale": "Pure JS/TS runs in any browser or Node.js with zero native compilation"
+      },
+      "A15": {
+        "score": 55.0,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "https://www.npmjs.com/package/@jscad/modeling"
+        ],
+        "rationale": "Floating-point BSP booleans susceptible to slivers & coplanar precision issues"
+      },
+      "A16": {
+        "score": 32.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://www.npmjs.com/package/@jscad/modeling"
+        ],
+        "rationale": "Faceted polygon CSG only; no B-Rep or STEP"
+      },
+      "A17": {
+        "score": 40.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://www.npmjs.com/package/@jscad/modeling"
+        ],
+        "rationale": "expand/offset/hull/extrude; lacks bevel, decimate, subsurf, organic deform"
+      },
+      "A18": {
+        "score": 42.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://www.npmjs.com/package/@jscad/modeling"
+        ],
+        "rationale": "geom2 + extrudeLinear/Rotate/FromSlices; no constraints or assembly solver"
+      },
+      "A19": {
+        "score": 45.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://www.npmjs.com/package/@jscad/modeling"
+        ],
+        "rationale": "regl-renderer WebGL previewer"
+      },
+      "A20": {
+        "score": 0.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://www.npmjs.com/package/@jscad/modeling"
+        ],
+        "rationale": "No path tracer or denoiser"
+      },
+      "A21": {
+        "score": 18.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://www.npmjs.com/package/@jscad/modeling"
+        ],
+        "rationale": "RGB colors only; no PBR, rigging, weather, or video"
+      },
+      "A22": {
+        "score": 28.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://www.npmjs.com/package/@jscad/modeling"
+        ],
+        "rationale": "TypeScript definitions over dynamic JS runtime; no proofs"
+      },
+      "A23": {
+        "score": 65.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://www.npmjs.com/package/@jscad/modeling"
+        ],
+        "rationale": "Memory-safe JS/V8; browser-sandboxable, CLI allows Node fs"
+      },
+      "A24": {
+        "score": 48.0,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "https://www.npmjs.com/package/@jscad/modeling"
+        ],
+        "rationale": "JS exceptions or silent NaN polygons on degenerate inputs; limited fuzzing"
+      },
+      "A25": {
+        "score": 80.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://www.npmjs.com/package/@jscad/modeling"
+        ],
+        "rationale": "Pure deterministic JS CSG math (IEEE 754)"
+      },
+      "A26": {
+        "score": 42.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://github.com/jscad-community/jscad-performance"
+        ],
+        "rationale": "Separate community performance suite; slower release cadence"
+      },
+      "A27": {
+        "score": 48.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://www.npmjs.com/package/@jscad/io"
+        ],
+        "rationale": "@jscad/io: STL/OBJ/3MF(out)/AMF/DXF/SVG/X3D/JSON; NO GLB/STEP/USDZ/FBX/UVs"
+      },
+      "A28": {
+        "score": 58.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://www.npmjs.com/package/@jscad/modeling"
+        ],
+        "rationale": "Web editor, modular npm packages, CLI, regl-renderer; modest MCP ecosystem"
+      },
+      "A29": {
+        "score": 60.0,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "https://www.npmjs.com/package/@jscad/modeling"
+        ],
+        "rationale": "JS imports & boilerplate more verbose than dedicated CAD pipe DSLs"
+      },
+      "A30": {
+        "score": 48.0,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "https://www.npmjs.com/package/@jscad/modeling"
+        ],
+        "rationale": "Good JS/TS corpus; lacks built-in WT/clearance/lint feedback loop"
+      }
+    },
+    "manifold-4.0": {
+      "A01": {
+        "score": 86.0,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "https://github.com/elalish/manifold"
+        ],
+        "rationale": "In-process C++ library (sub-ms init); Python/WASM bindings add host startup"
+      },
+      "A02": {
+        "score": 95.0,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "https://github.com/elalish/manifold"
+        ],
+        "rationale": "Direct C++ API skips DSL parsing & standalone CLI overhead"
+      },
+      "A03": {
+        "score": 98.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://github.com/elalish/manifold",
+          "https://modelrift.com/blog/why-openscad/"
+        ],
+        "rationale": "Leading open-source C++ TBB parallel mesh CSG; Boolean3 plane-skipping +1.2-1.7x"
+      },
+      "A04": {
+        "score": 72.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://github.com/elalish/manifold"
+        ],
+        "rationale": "Fast smooth-refine, SDF level-set, convex decomposition; no bevel/decimate"
+      },
+      "A05": {
+        "score": 0.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://github.com/elalish/manifold"
+        ],
+        "rationale": "Geometry CSG kernel library only; no built-in renderer"
+      },
+      "A06": {
+        "score": 94.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://github.com/elalish/manifold",
+          "https://pypi.org/project/manifold3d/"
+        ],
+        "rationale": "TBB parallel CSG/collider + free-threaded Python 3.14t support; serial WASM fallback"
+      },
+      "A07": {
+        "score": 96.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://github.com/elalish/manifold",
+          "https://modelrift.com/blog/why-openscad/"
+        ],
+        "rationale": "Morton-code spatial sorting, parallel broad-phase & Boolean3 plane pruning"
+      },
+      "A08": {
+        "score": 18.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://github.com/elalish/manifold"
+        ],
+        "rationale": "Active releases optimize CPU TBB / SIMD rather than GPU kernels"
+      },
+      "A09": {
+        "score": 82.0,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "https://github.com/elalish/manifold"
+        ],
+        "rationale": "Zero-dep C++ library adds minimal host RSS (~2-5 MB)"
+      },
+      "A10": {
+        "score": 90.0,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "https://github.com/elalish/manifold"
+        ],
+        "rationale": "Flat C++ typed arrays and std::pmr pooling keep RSS compact"
+      },
+      "A11": {
+        "score": 0.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://github.com/elalish/manifold"
+        ],
+        "rationale": "No renderer or denoiser"
+      },
+      "A12": {
+        "score": 75.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://github.com/elalish/manifold"
+        ],
+        "rationale": "Zero-GC C++ pool (std::pmr) predictable; no built-in cap"
+      },
+      "A13": {
+        "score": 95.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://pypi.org/project/manifold3d/",
+          "https://github.com/elalish/manifold"
+        ],
+        "rationale": "413 kB v4.0 sdist / ~1.1 MB wheel (v2.2); library only, requires host runtime"
+      },
+      "A14": {
+        "score": 88.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://github.com/elalish/manifold"
+        ],
+        "rationale": "Zero required C++ deps; freestanding/no-iostream build + 12 language/WASM bindings"
+      },
+      "A15": {
+        "score": 98.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://github.com/elalish/manifold"
+        ],
+        "rationale": "Gold-standard guaranteed-manifold triangle CSG with zero edge-case caveats goal"
+      },
+      "A16": {
+        "score": 40.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://github.com/elalish/manifold"
+        ],
+        "rationale": "Triangle mesh CSG only (double-precision coordinates/properties)"
+      },
+      "A17": {
+        "score": 52.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://github.com/elalish/manifold"
+        ],
+        "rationale": "Smooth refinement, convex decomposition, SDF level-set, warp; no bevel/decimate/shell"
+      },
+      "A18": {
+        "score": 30.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://github.com/elalish/manifold"
+        ],
+        "rationale": "CrossSection 2D booleans + extrude/revolve; no sketching or assemblies"
+      },
+      "A19": {
+        "score": 0.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://github.com/elalish/manifold"
+        ],
+        "rationale": "Kernel library only; no built-in rasterizer"
+      },
+      "A20": {
+        "score": 0.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://github.com/elalish/manifold"
+        ],
+        "rationale": "No path tracer or denoiser"
+      },
+      "A21": {
+        "score": 15.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://github.com/elalish/manifold"
+        ],
+        "rationale": "Arbitrary vertex properties & material IDs; no rendering/rigging/weather"
+      },
+      "A22": {
+        "score": 45.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://github.com/elalish/manifold"
+        ],
+        "rationale": "Fuzzing + ASan/UBSan + algorithmic topology guarantees; no machine-checked proof"
+      },
+      "A23": {
+        "score": 58.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://github.com/elalish/manifold"
+        ],
+        "rationale": "C++ manual memory (freestanding/no-iostream option, ASan/UBSan); native Rust port exists"
+      },
+      "A24": {
+        "score": 88.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://github.com/elalish/manifold"
+        ],
+        "rationale": "Continuous fuzzing CI + degenerate triangle cleanup + sanitizer suite"
+      },
+      "A25": {
+        "score": 86.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://github.com/elalish/manifold"
+        ],
+        "rationale": "Topologically deterministic outputs; slight TBB reduction variance possible"
+      },
+      "A26": {
+        "score": 85.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://github.com/elalish/manifold"
+        ],
+        "rationale": "Weekly benchmarks, wasm size dashboard, sanitizer CI, OSS-Fuzz/fuzzing CI"
+      },
+      "A27": {
+        "score": 30.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://github.com/elalish/manifold"
+        ],
+        "rationale": "Minimal OBJ in C++; gltf-io (EXT_mesh_manifold) in TS; delegates 3MF/STL to trimesh/Assimp; NO STEP/USDZ/FBX"
+      },
+      "A28": {
+        "score": 70.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://github.com/elalish/manifold"
+        ],
+        "rationale": "Embedded in OpenSCAD, Blender, Godot, Babylon.js, trimesh, BRL-CAD; 12+ bindings; no GUI/MCP"
+      },
+      "A29": {
+        "score": 52.0,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "https://github.com/elalish/manifold"
+        ],
+        "rationale": "Low-level geometry API requires host language scaffolding & I/O glue"
+      },
+      "A30": {
+        "score": 45.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://github.com/elalish/manifold"
+        ],
+        "rationale": "Explicit non-manifold error status; no standalone DSL or agentic diagnostic harness"
+      }
+    },
+    "zoo-kcl-3.0": {
+      "A01": {
+        "score": 18.0,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "https://zoo.dev/blog/kcl-3"
+        ],
+        "rationale": "Cloud-backed CAD engine requires network/WebSocket round-trip"
+      },
+      "A02": {
+        "score": 22.0,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "https://zoo.dev/blog/kcl-3"
+        ],
+        "rationale": "Cloud engine round-trip dominates latency for small single-part scripts"
+      },
+      "A03": {
+        "score": 64.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://zoo.dev/blog/zoo-design-studio-v1",
+          "https://zoo.dev/blog/kcl-3"
+        ],
+        "rationale": "GPU-accelerated cloud B-Rep booleans; network latency offsets small-op gains"
+      },
+      "A04": {
+        "score": 65.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://zoo.dev/blog/kcl-3"
+        ],
+        "rationale": "KCL 3.0 GPU-backed tangent-chaining fillets/chamfers/shell; no mesh decimate"
+      },
+      "A05": {
+        "score": 25.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://zoo.dev/blog/zoo-design-studio-v1"
+        ],
+        "rationale": "Real-time cloud shaded viewport stream; no CPU path tracer"
+      },
+      "A06": {
+        "score": 62.0,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "https://zoo.dev/blog/zoo-design-studio-v1"
+        ],
+        "rationale": "Cloud GPU server parallelism; client single-session"
+      },
+      "A07": {
+        "score": 65.0,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "https://zoo.dev/blog/zoo-design-studio-v1"
+        ],
+        "rationale": "GPU cloud engine handles complex solids; network payload adds overhead"
+      },
+      "A08": {
+        "score": 92.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://zoo.dev/blog/zoo-design-studio-v1"
+        ],
+        "rationale": "Proprietary GPU-accelerated CAD engine hosted in Zoo cloud"
+      },
+      "A09": {
+        "score": 30.0,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "https://zoo.dev/blog/zoo-design-studio-v1"
+        ],
+        "rationale": "Desktop web-tech client ~150-300 MB RSS (headless API client much lighter)"
+      },
+      "A10": {
+        "score": 55.0,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "https://zoo.dev/blog/zoo-design-studio-v1"
+        ],
+        "rationale": "Cloud GPU server bears heavy geometry RAM; local client stays bounded"
+      },
+      "A11": {
+        "score": 60.0,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "https://zoo.dev/blog/zoo-design-studio-v1"
+        ],
+        "rationale": "Server-side rendering streamed to client"
+      },
+      "A12": {
+        "score": 65.0,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "https://zoo.dev/blog/zoo-design-studio-v1"
+        ],
+        "rationale": "Cloud engine isolates per-user compute/timeout quotas"
+      },
+      "A13": {
+        "score": 36.0,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "https://zoo.dev/blog/zoo-design-studio-v1"
+        ],
+        "rationale": "Desktop app bundle ~150-250 MB est + cloud engine backend"
+      },
+      "A14": {
+        "score": 42.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://www.forgent3d.com/en/blog/ai-cad-languages",
+          "https://zoo.dev/blog/kcl-3"
+        ],
+        "rationale": "Cross-OS client + web, but geometry engine requires cloud/account (enterprise self-host only)"
+      },
+      "A15": {
+        "score": 74.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://zoo.dev/blog/kcl-3"
+        ],
+        "rationale": "KCL 3.0 improved booleans; blog explicitly notes remaining subtract failures until KCL 4"
+      },
+      "A16": {
+        "score": 88.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://zoo.dev/blog/zoo-design-studio-v1",
+          "https://www.forgent3d.com/en/blog/ai-cad-languages"
+        ],
+        "rationale": "Custom analytic B-Rep geometry engine with exact STEP export"
+      },
+      "A17": {
+        "score": 72.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://zoo.dev/blog/kcl-3",
+          "https://zoo.dev/blog/zoo-design-studio-v1"
+        ],
+        "rationale": "KCL 3.0 tangent-chaining fillets, chamfer, shell, helix, patterns, surface modeling"
+      },
+      "A18": {
+        "score": 84.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://zoo.dev/blog/kcl-3",
+          "https://www.forgent3d.com/en/blog/ai-cad-languages"
+        ],
+        "rationale": "KCL 3.0 constraint-solved sketch blocks; full constrained assemblies slated for KCL 4"
+      },
+      "A19": {
+        "score": 78.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://zoo.dev/blog/zoo-design-studio-v1"
+        ],
+        "rationale": "Interactive cloud GPU shaded CAD viewport stream"
+      },
+      "A20": {
+        "score": 20.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://zoo.dev/blog/zoo-design-studio-v1"
+        ],
+        "rationale": "Shaded CAD viewport; no photoreal path tracer"
+      },
+      "A21": {
+        "score": 25.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://zoo.dev/blog/zoo-design-studio-v1"
+        ],
+        "rationale": "Basic material appearances; no rigging, weather, or animation"
+      },
+      "A22": {
+        "score": 40.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://zoo.dev/blog/kcl-3",
+          "https://www.forgent3d.com/en/blog/ai-cad-languages"
+        ],
+        "rationale": "Rust client + typed KCL 3.0 enums; closed cloud kernel unverifiable externally"
+      },
+      "A23": {
+        "score": 78.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://zoo.dev/blog/whats-new-november"
+        ],
+        "rationale": "Pure KCL DSL, SOC 2 Type II, cloud-isolated execution"
+      },
+      "A24": {
+        "score": 56.0,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "https://zoo.dev/blog/kcl-3"
+        ],
+        "rationale": "Typed error handling + cloud isolation; closed kernel cannot be fuzzed externally"
+      },
+      "A25": {
+        "score": 76.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://zoo.dev/blog/kcl-3"
+        ],
+        "rationale": "KCL 3.0 pins file format versions so old models stay identical; cloud kernel opaque"
+      },
+      "A26": {
+        "score": 65.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://zoo.dev/blog/kcl-3",
+          "https://zoo.dev/blog/whats-new-november"
+        ],
+        "rationale": "Internal KCL version-stability regression testing + SOC 2 Type II"
+      },
+      "A27": {
+        "score": 86.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://zoo.dev/blog/zoo-design-studio-v1",
+          "https://zoo.dev/docs/zoo-design-studio/features/data-management/import"
+        ],
+        "rationale": "Exports STEP/glTF/FBX/STL/PLY/OBJ; imports SolidWorks/ACIS/CATIA/Creo/NX/Inventor/Parasolid; docs warn STEP unit non-rescale"
+      },
+      "A28": {
+        "score": 78.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://zoo.dev/blog/kcl-3",
+          "https://zoo.dev/blog/zoo-design-studio-v1"
+        ],
+        "rationale": "Zoo Design Studio GUI, official Zoo MCP server, Zookeeper AI agent, Image-to-CAD, APIs"
+      },
+      "A29": {
+        "score": 72.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://zoo.dev/blog/kcl-3",
+          "https://zoo.dev/blog/whats-new-november"
+        ],
+        "rationale": "Purpose-built DSL + KCL cheat sheet + Zoo MCP docs; verbose constraint sketch blocks"
+      },
+      "A30": {
+        "score": 62.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://www.forgent3d.com/en/blog/ai-cad-languages",
+          "https://zoo.dev/blog/kcl-3"
+        ],
+        "rationale": "AI-native Zookeeper + version pinning, but tiny LLM corpus & KCL 1->2->3 breaking churn"
+      }
+    }
+  }
+}
