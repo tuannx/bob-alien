@@ -1,0 +1,637 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>bob-dwg — Offline rul-sqlite Tile-Culled CAD Viewer</title>
+<style>
+  :root { --bg:#0d1117; --panel:#161b22; --line:#30363d; --ink:#e6edf3; --dim:#8b949e; --acc:#58a6ff; }
+  * { box-sizing: border-box; margin: 0; }
+  html, body { height: 100%; overflow: hidden; background: var(--bg); color: var(--ink); font: 13px/1.4 system-ui, -apple-system, sans-serif; }
+  body { display: grid; grid-template-columns: 280px 1fr; }
+  aside { background: var(--panel); border-right: 1px solid var(--line); display: flex; flex-direction: column; overflow: hidden; }
+  header { padding: 12px; border-bottom: 1px solid var(--line); display: flex; flex-direction: column; gap: 8px; }
+  header h1 { font-size: 14px; font-weight: 650; letter-spacing: .01em; }
+  .btn { background: #21262d; color: var(--ink); border: 1px solid var(--line); border-radius: 6px; padding: 6px 10px; cursor: pointer; font: inherit; text-align: center; }
+  .btn:hover { border-color: var(--acc); }
+  .btn-primary { background: #1f6feb; border-color: #1f6feb; }
+  input[type=text] { width: 100%; background: var(--bg); color: var(--ink); border: 1px solid var(--line); border-radius: 6px; padding: 5px 8px; font: inherit; }
+  .stats { padding: 8px 12px; font-size: 12px; color: var(--dim); border-bottom: 1px solid var(--line); font-variant-numeric: tabular-nums; }
+  .stats b { color: var(--ink); }
+  .tabs { display: flex; border-bottom: 1px solid var(--line); }
+  .tabs button { flex: 1; background: none; border: 0; border-bottom: 2px solid transparent; color: var(--dim); padding: 7px; cursor: pointer; font: inherit; }
+  .tabs button.active { color: var(--ink); border-bottom-color: var(--acc); }
+  .list { flex: 1; overflow: auto; padding: 6px 8px; }
+  .row { display: flex; align-items: center; gap: 6px; padding: 3px 4px; border-radius: 4px; font-size: 12px; }
+  .row:hover { background: #21262d; }
+  .row span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+  .txt-item { padding: 4px 6px; border-radius: 4px; cursor: pointer; font-size: 12px; color: var(--ink); border-bottom: 1px solid #21262d; }
+  .txt-item:hover { background: #21262d; }
+  main { position: relative; overflow: hidden; }
+  canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; cursor: grab; touch-action: none; }
+  canvas:active { cursor: grabbing; }
+  .hud { position: absolute; right: 12px; bottom: 12px; background: rgba(22,27,34,.9); border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; font-size: 12px; color: var(--dim); font-variant-numeric: tabular-nums; pointer-events: none; }
+  .toolbar { position: absolute; top: 12px; right: 12px; display: flex; gap: 6px; }
+  .empty { position: absolute; inset: 0; display: grid; place-items: center; text-align: center; color: var(--dim); pointer-events: none; padding: 24px; }
+</style>
+</head>
+<body>
+<aside>
+  <header>
+    <h1>bob-dwg · rul-sqlite Viewer</h1>
+    <label class="btn btn-primary">
+      Mở file .dwg (WASM + Fix TCVN3)
+      <input id="dwg-picker" type="file" accept=".dwg" hidden>
+    </label>
+    <label class="btn">
+      Mở thư mục rul-sqlite (.ccol / tiles.idx)
+      <input id="picker" type="file" webkitdirectory multiple hidden>
+    </label>
+    <input id="search" type="text" placeholder="Tìm chữ tiếng Việt (UTF-8)...">
+  </header>
+  <div id="stats" class="stats">Chưa mở store nào.</div>
+  <div class="tabs">
+    <button id="tab-layers" class="active">Layers</button>
+    <button id="tab-texts">Texts</button>
+  </div>
+  <div id="list-layers" class="list"></div>
+  <div id="list-texts" class="list" hidden></div>
+</aside>
+<main>
+  <canvas id="cv"></canvas>
+  <div id="empty" class="empty">
+    <div>
+      <p style="font-size:15px;color:#e6edf3;margin-bottom:6px">Mở file .dwg trực tiếp hoặc thư mục rul-sqlite đã migrate</p>
+      <p>100% client-side (không upload file lên server) · Tự giải mã tiếng Việt TCVN3 → UTF-8 · Cắt vùng bằng <code>tiles.idx</code> zone map.</p>
+    </div>
+  </div>
+  <div class="toolbar">
+    <button id="fit" class="btn">Zoom Extents (F)</button>
+    <button id="toggle-text" class="btn">Ẩn/Hiện Text</button>
+  </div>
+  <div id="hud" class="hud">tiles: —</div>
+</main>
+<script>
+'use strict';
+
+// Minimal AutoCAD ACI palette (1..9 + fallback)
+const ACI = {
+  1:'#ff5555', 2:'#ffff55', 3:'#55ff55', 4:'#55ffff',
+  5:'#5588ff', 6:'#ff55ff', 7:'#e6edf3', 8:'#7d8590', 9:'#adbac7'
+};
+const aciColor = c => ACI[Math.round(c)] || '#93c5fd';
+
+function readDict(buf) {
+  const dv = new DataView(buf);
+  const n = dv.getUint32(0, true);
+  const dec = new TextDecoder('utf-8');
+  const out = new Array(n);
+  let off = 4;
+  for (let i = 0; i < n; i++) {
+    const len = dv.getUint32(off, true); off += 4;
+    out[i] = dec.decode(new Uint8Array(buf, off, len));
+    off += len;
+  }
+  return out;
+}
+
+// Fast JS RULC1 (.ccol) decoder matching rulite-columns::codec
+function decodeCcol(buf) {
+  const u8 = new Uint8Array(buf);
+  const dv = new DataView(buf);
+  if (u8.length < 21 || String.fromCharCode(...u8.subarray(0, 5)) !== 'RULC1') {
+    const rows = Number(dv.getBigUint64(0, true));
+    const out = new Float64Array(rows);
+    for (let i = 0; i < rows; i++) out[i] = dv.getFloat64(8 + i * 8, true);
+    return out;
+  }
+  const rows = Number(dv.getBigUint64(5, true));
+  const tileSize = dv.getUint32(13, true);
+  const nTiles = dv.getUint32(17, true);
+  const out = new Float64Array(rows);
+  let off = 21, dst = 0;
+  const f64Tmp = new ArrayBuffer(8), f64Dv = new DataView(f64Tmp);
+
+  for (let ti = 0; ti < nTiles; ti++) {
+    const codec = u8[off];
+    const plen = dv.getUint32(off + 1, true);
+    off += 5;
+    const cnt = Math.min(tileSize, rows - dst);
+    const end = off + plen;
+    if (codec === 0) {
+      for (let i = 0; i < cnt; i++) out[dst + i] = dv.getFloat64(off + i * 8, true);
+    } else if (codec === 1) {
+      let cur = dv.getBigInt64(off, true);
+      out[dst] = Number(cur);
+      if (cnt > 1) {
+        const min = dv.getBigInt64(off + 8, true);
+        const lane = u8[off + 16];
+        let p = off + 17;
+        for (let i = 1; i < cnt; i++) {
+          let u = 0n;
+          for (let j = 0; j < lane; j++) u |= BigInt(u8[p++]) << BigInt(j * 8);
+          cur += min + u;
+          out[dst + i] = Number(cur);
+        }
+      }
+    } else if (codec === 2) {
+      let cur = dv.getBigInt64(off, true);
+      let d = dv.getBigInt64(off + 8, true);
+      out[dst] = Number(cur);
+      if (cnt > 1) {
+        cur += d;
+        out[dst + 1] = Number(cur);
+        const min = dv.getBigInt64(off + 16, true);
+        const lane = u8[off + 24];
+        let p = off + 25;
+        for (let i = 2; i < cnt; i++) {
+          let u = 0n;
+          for (let j = 0; j < lane; j++) u |= BigInt(u8[p++]) << BigInt(j * 8);
+          d += min + u;
+          cur += d;
+          out[dst + i] = Number(cur);
+        }
+      }
+    } else if (codec === 3) {
+      let bitPos = off * 8;
+      const readBits = (n) => {
+        let v = 0n;
+        for (let i = 0; i < n; i++) {
+          const byte = u8[bitPos >> 3];
+          const bit = (byte >> (7 - (bitPos & 7))) & 1;
+          bitPos++;
+          v = (v << 1n) | BigInt(bit);
+        }
+        return v;
+      };
+      let prev = readBits(64);
+      let prevLead = 0, prevTrail = 0;
+      f64Dv.setBigUint64(0, prev, true);
+      out[dst] = f64Dv.getFloat64(0, true);
+      for (let i = 1; i < cnt; i++) {
+        if (readBits(1) === 0n) {
+          out[dst + i] = out[dst + i - 1];
+          continue;
+        }
+        let xor;
+        if (readBits(1) === 0n) {
+          const m = 64 - prevLead - prevTrail;
+          xor = readBits(m) << BigInt(prevTrail);
+        } else {
+          const lead = Number(readBits(5));
+          const m = Number(readBits(6)) + 1;
+          const trail = 64 - lead - m;
+          prevLead = lead;
+          prevTrail = trail;
+          xor = readBits(m) << BigInt(trail);
+        }
+        prev ^= xor;
+        f64Dv.setBigUint64(0, prev, true);
+        out[dst + i] = f64Dv.getFloat64(0, true);
+      }
+    }
+    dst += cnt;
+    off = end;
+  }
+  return out;
+}
+
+const state = {
+  loaded: false,
+  showText: true,
+  kind: null, layer: null, color: null, x0: null, y0: null, x1: null, y1: null,
+  tLayer: null, tX: null, tY: null, tH: null, tCode: null,
+  layers: [], layerVis: [], texts: [],
+  tiles: [], bbox: [0,0,1,1],
+  cam: { x: 0, y: 0, zoom: 1 },
+};
+
+const cv = document.getElementById('cv');
+const ctx = cv.getContext('2d');
+const hud = document.getElementById('hud');
+const stats = document.getElementById('stats');
+const emptyEl = document.getElementById('empty');
+
+function resize() {
+  const r = cv.parentElement.getBoundingClientRect();
+  const dpr = window.devicePixelRatio || 1;
+  cv.width = Math.max(1, Math.floor(r.width * dpr));
+  cv.height = Math.max(1, Math.floor(r.height * dpr));
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  draw();
+}
+window.addEventListener('resize', resize);
+
+function zoomExtents() {
+  const r = cv.parentElement.getBoundingClientRect();
+  const [x0, y0, x1, y1] = state.bbox;
+  const w = Math.max(1, x1 - x0), h = Math.max(1, y1 - y0);
+  state.cam.zoom = 0.92 * Math.min(r.width / w, r.height / h);
+  state.cam.x = (x0 + x1) * 0.5;
+  state.cam.y = (y0 + y1) * 0.5;
+  draw();
+}
+
+function draw() {
+  const r = cv.parentElement.getBoundingClientRect();
+  const W = r.width, H = r.height;
+  ctx.fillStyle = '#0d1117';
+  ctx.fillRect(0, 0, W, H);
+  if (!state.loaded) return;
+
+  const t0 = performance.now();
+  const z = state.cam.zoom, cx = state.cam.x, cy = state.cam.y;
+  const vx0 = cx - W / (2 * z), vx1 = cx + W / (2 * z);
+  const vy0 = cy - H / (2 * z), vy1 = cy + H / (2 * z);
+  const sx = x => (x - cx) * z + W * 0.5;
+  const sy = y => (cy - y) * z + H * 0.5;
+
+  let tilesHit = 0, segsDrawn = 0;
+  ctx.lineWidth = 1;
+  const byColor = new Map();
+  const addLine = (col, ax, ay, bx, by) => {
+    let arr = byColor.get(col);
+    if (!arr) { arr = []; byColor.set(col, arr); }
+    arr.push(ax, ay, bx, by);
+  };
+
+  const MAX_DRAW = 120000;
+  for (let ti = 0; ti < state.tiles.length; ti++) {
+    const t = state.tiles[ti];
+    if (t.x1 < vx0 || t.x0 > vx1 || t.y1 < vy0 || t.y0 > vy1) continue;
+    tilesHit++;
+    const end = t.start + t.count;
+    for (let i = t.start; i < end; i++) {
+      if (!state.layerVis[state.layer[i]]) continue;
+      const k = state.kind[i];
+      const ax = state.x0[i], ay = state.y0[i], bx = state.x1[i], by = state.y1[i];
+      if (k === 3) {
+        const px = sx(ax), py = sy(ay), pr = bx * z;
+        if (pr >= 0.8) {
+          ctx.strokeStyle = aciColor(state.color[i]);
+          ctx.beginPath(); ctx.arc(px, py, pr, 0, Math.PI * 2); ctx.stroke();
+          segsDrawn++;
+        }
+      } else {
+        const s0x = sx(ax), s0y = sy(ay), s1x = sx(bx), s1y = sy(by);
+        if ((s0x < 0 && s1x < 0) || (s0x > W && s1x > W) || (s0y < 0 && s1y < 0) || (s0y > H && s1y > H)) continue;
+        if (Math.abs(s1x - s0x) + Math.abs(s1y - s0y) < 0.6) continue;
+        addLine(aciColor(state.color[i]), s0x, s0y, s1x, s1y);
+        segsDrawn++;
+      }
+      if (segsDrawn >= MAX_DRAW) break;
+    }
+    if (segsDrawn >= MAX_DRAW) break;
+  }
+
+  for (const [col, pts] of byColor) {
+    ctx.strokeStyle = col;
+    ctx.beginPath();
+    for (let i = 0; i < pts.length; i += 4) {
+      ctx.moveTo(pts[i], pts[i + 1]);
+      ctx.lineTo(pts[i + 2], pts[i + 3]);
+    }
+    ctx.stroke();
+  }
+
+  if (state.showText && state.tX) {
+    ctx.fillStyle = '#e6edf3';
+    for (let i = 0; i < state.tX.length; i++) {
+      if (!state.layerVis[state.tLayer[i]]) continue;
+      const px = state.tX[i], py = state.tY[i];
+      if (px < vx0 || px > vx1 || py < vy0 || py > vy1) continue;
+      const fs = state.tH[i] * z;
+      if (fs < 6 || fs > 72) continue;
+      ctx.font = `${Math.round(fs)}px system-ui, sans-serif`;
+      ctx.fillText(state.texts[state.tCode[i]], sx(px), sy(py));
+    }
+  }
+
+  const dt = (performance.now() - t0).toFixed(1);
+  const skipPct = state.tiles.length ? (((state.tiles.length - tilesHit) * 100) / state.tiles.length).toFixed(1) : '0.0';
+  hud.textContent = `tiles ${tilesHit}/${state.tiles.length} (skipped ${skipPct}%) · drawn ${segsDrawn.toLocaleString()} · ${dt} ms`;
+}
+
+// Pan & zoom
+let dragging = false, lx = 0, ly = 0;
+cv.addEventListener('pointerdown', e => { dragging = true; lx = e.clientX; ly = e.clientY; cv.setPointerCapture(e.pointerId); });
+cv.addEventListener('pointermove', e => {
+  if (!dragging) return;
+  state.cam.x -= (e.clientX - lx) / state.cam.zoom;
+  state.cam.y += (e.clientY - ly) / state.cam.zoom;
+  lx = e.clientX; ly = e.clientY;
+  draw();
+});
+cv.addEventListener('pointerup', () => dragging = false);
+cv.addEventListener('wheel', e => {
+  e.preventDefault();
+  const r = cv.getBoundingClientRect();
+  const mx = e.clientX - r.left, my = e.clientY - r.top;
+  const wx = (mx - r.width * 0.5) / state.cam.zoom + state.cam.x;
+  const wy = state.cam.y - (my - r.height * 0.5) / state.cam.zoom;
+  const factor = e.deltaY < 0 ? 1.18 : 1 / 1.18;
+  state.cam.zoom *= factor;
+  state.cam.x = wx - (mx - r.width * 0.5) / state.cam.zoom;
+  state.cam.y = wy + (my - r.height * 0.5) / state.cam.zoom;
+  draw();
+}, { passive: false });
+
+document.getElementById('fit').onclick = zoomExtents;
+document.getElementById('toggle-text').onclick = () => { state.showText = !state.showText; draw(); };
+window.addEventListener('keydown', e => { if (e.key === 'f' || e.key === 'F') zoomExtents(); });
+
+const listLayers = document.getElementById('list-layers');
+const listTexts = document.getElementById('list-texts');
+document.getElementById('tab-layers').onclick = () => {
+  listLayers.hidden = false; listTexts.hidden = true;
+  document.getElementById('tab-layers').classList.add('active');
+  document.getElementById('tab-texts').classList.remove('active');
+};
+document.getElementById('tab-texts').onclick = () => {
+  listLayers.hidden = true; listTexts.hidden = false;
+  document.getElementById('tab-texts').classList.add('active');
+  document.getElementById('tab-layers').classList.remove('active');
+};
+
+function renderTextsList(q) {
+  listTexts.innerHTML = '';
+  if (!state.texts.length) return;
+  const ql = (q || '').trim().toLowerCase();
+  const frag = document.createDocumentFragment();
+  let shown = 0;
+  for (let i = 0; i < state.tCode.length && shown < 200; i++) {
+    const s = state.texts[state.tCode[i]];
+    if (ql && !s.toLowerCase().includes(ql)) continue;
+    const div = document.createElement('div');
+    div.className = 'txt-item';
+    div.textContent = s;
+    div.onclick = () => {
+      state.cam.x = state.tX[i];
+      state.cam.y = state.tY[i];
+      const r = cv.parentElement.getBoundingClientRect();
+      state.cam.zoom = Math.max(state.cam.zoom, r.width / Math.max(1000, state.tH[i] * 80));
+      draw();
+    };
+    frag.appendChild(div);
+    shown++;
+  }
+  listTexts.appendChild(frag);
+}
+document.getElementById('search').oninput = e => renderTextsList(e.target.value);
+
+document.getElementById('picker').addEventListener('change', async e => {
+  const files = new Map();
+  for (const f of e.target.files) files.set(f.name, f);
+  const mf = files.get('MANIFEST'), idxF = files.get('tiles.idx');
+  if (!mf || !idxF) { stats.textContent = 'Không tìm thấy MANIFEST / tiles.idx trong thư mục.'; return; }
+
+  stats.textContent = 'Đang decode RULC1 (.ccol)...';
+  const t0 = performance.now();
+  const mText = await mf.text();
+  const cols = new Map();
+  for (const line of mText.split(/\r?\n/)) {
+    const p = line.trim().split(/\s+/);
+    if (p[0] === 'col') cols.set(`${p[1]}:${p[2]}`, { file: p[4], dict: p[5] });
+  }
+  const loadCol = async (k) => decodeCcol(await files.get(cols.get(k).file).arrayBuffer());
+  const [kind, layer, color, x0, y0, x1, y1, tLayer, tX, tY, tH, tCode] = await Promise.all([
+    loadCol('0:2'), loadCol('0:3'), loadCol('0:4'), loadCol('0:5'), loadCol('0:6'), loadCol('0:7'), loadCol('0:8'),
+    loadCol('1:2'), loadCol('1:3'), loadCol('1:4'), loadCol('1:5'), loadCol('1:6'),
+  ]);
+  const layers = readDict(await files.get(cols.get('0:3').dict).arrayBuffer());
+  const texts = readDict(await files.get(cols.get('1:6').dict).arrayBuffer());
+
+  const idxBuf = await idxF.arrayBuffer();
+  const idv = new DataView(idxBuf);
+  const nTiles = idv.getUint32(8, true);
+  const bbox = [idv.getFloat64(12, true), idv.getFloat64(20, true), idv.getFloat64(28, true), idv.getFloat64(36, true)];
+  const tiles = new Array(nTiles);
+  for (let ti = 0; ti < nTiles; ti++) {
+    const o = 44 + ti * 40;
+    tiles[ti] = {
+      x0: idv.getFloat64(o, true), y0: idv.getFloat64(o + 8, true),
+      x1: idv.getFloat64(o + 16, true), y1: idv.getFloat64(o + 24, true),
+      start: idv.getUint32(o + 32, true), count: idv.getUint32(o + 36, true),
+    };
+  }
+
+  applyLoaded({ kind, layer, color, x0, y0, x1, y1, tLayer, tX, tY, tH, tCode, layers, texts, tiles, bbox }, performance.now() - t0, 'rul-sqlite');
+});
+
+function applyLoaded(data, ms, mode) {
+  Object.assign(state, data, { loaded: true, layerVis: data.layers.map(() => true) });
+  emptyEl.hidden = true;
+  stats.innerHTML = `<b>${data.kind.length.toLocaleString()}</b> primitives · <b>${data.tCode.length.toLocaleString()}</b> texts · <b>${data.layers.length}</b> layers · <b>${data.tiles.length}</b> tiles · ${mode} <b>${Math.round(ms)} ms</b>`;
+  listLayers.innerHTML = '';
+  data.layers.forEach((name, idx) => {
+    const row = document.createElement('label');
+    row.className = 'row';
+    const cb = document.createElement('input');
+    cb.type = 'checkbox'; cb.checked = true;
+    cb.onchange = () => { state.layerVis[idx] = cb.checked; draw(); };
+    const sp = document.createElement('span'); sp.textContent = name;
+    row.append(cb, sp);
+    listLayers.appendChild(row);
+  });
+  renderTextsList('');
+  zoomExtents();
+}
+
+// Inline TCVN3 (ABC / .VnTime / VH*) -> Unicode UTF-8 Vietnamese decoder (works offline & on GitHub Pages)
+const TCVN3_MAP = {
+  0xA1:'Ă',0xA2:'Â',0xA3:'Ê',0xA4:'Ô',0xA5:'Ơ',0xA6:'Ư',0xA7:'Đ',
+  0xA8:'ă',0xA9:'â',0xAA:'ê',0xAB:'ô',0xAC:'ơ',0xAD:'ư',0xAE:'đ',
+  0xB5:'à',0xB6:'ả',0xB7:'ã',0xB8:'á',0xB9:'ạ',0xBB:'ằ',0xBC:'ẳ',0xBD:'ẵ',0xBE:'ắ',0xC6:'ặ',
+  0xC7:'ầ',0xC8:'ẩ',0xC9:'ẫ',0xCA:'ấ',0xCB:'ậ',0xCC:'è',0xCE:'ẻ',0xCF:'ẽ',0xD0:'é',0xD1:'ẹ',
+  0xD2:'ề',0xD3:'ể',0xD4:'ễ',0xD5:'ế',0xD6:'ệ',0xD7:'ì',0xD8:'ỉ',0xDC:'ĩ',0xDD:'í',0xDE:'ị',
+  0xDF:'ò',0xE1:'ỏ',0xE2:'õ',0xE3:'ó',0xE4:'ọ',0xE5:'ồ',0xE6:'ổ',0xE7:'ỗ',0xE8:'ố',0xE9:'ộ',
+  0xEA:'ờ',0xEB:'ở',0xEC:'ỡ',0xED:'ớ',0xEE:'ợ',0xEF:'ù',0xF1:'ủ',0xF2:'ũ',0xF3:'ú',0xF4:'ụ',
+  0xF5:'ừ',0xF6:'ử',0xF7:'ữ',0xF8:'ứ',0xF9:'ự',0xFA:'ỳ',0xFB:'ỷ',0xFC:'ỹ',0xFD:'ý',0xFE:'ỵ'
+};
+const UNICODE_VIET_RE = /[\u0100-\u1EFF]/;
+function decodeCadText(raw, fontHint = '') {
+  let s = String(raw ?? '').replace(/%%[uUoO]/g,'').replace(/%%[cC]/g,'Ø').replace(/%%[dD]/g,'°').replace(/%%[pP]/g,'±')
+    .replace(/\\P/gi,' ').replace(/\\~/g,' ').replace(/\\[A-Za-z][^;]*;/g,'').replace(/[{}]/g,'').replace(/\s+/g,' ').trim();
+  if (!s || UNICODE_VIET_RE.test(s)) return s;
+  const fh = String(fontHint || '').toLowerCase();
+  const force = fh.includes('.vn') || fh.includes('vntime') || fh.includes('tcvn') || fh.includes('abc') || /^vh(arial|time|avan|black|romanu|helv)/.test(fh);
+  let hi = 0, mapped = 0;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c >= 0x80 && c <= 0xFF) { hi++; if (TCVN3_MAP[c]) mapped++; }
+    else if (c > 0xFF) return s;
+  }
+  if (!force && !(hi > 0 && mapped === hi)) return s;
+  let out = '';
+  for (let i = 0; i < s.length; i++) { const c = s.charCodeAt(i); out += TCVN3_MAP[c] || s[i]; }
+  return out;
+}
+
+let _libredwgPromise = null;
+const LIBREDWG_BASE = 'https://cdn.jsdelivr.net/npm/@mlightcad/libredwg-web@0.10.4';
+async function getLibreDwg() {
+  if (!_libredwgPromise) {
+    _libredwgPromise = (async () => {
+      const mod = await import(`${LIBREDWG_BASE}/dist/libredwg-web.js`);
+      const LibreDwg = mod.LibreDwg || mod.default?.LibreDwg;
+      const Dwg_File_Type = mod.Dwg_File_Type || mod.default?.Dwg_File_Type;
+      const instance = await LibreDwg.create(`${LIBREDWG_BASE}/wasm`);
+      return { instance, Dwg_File_Type };
+    })();
+  }
+  return _libredwgPromise;
+}
+
+document.getElementById('dwg-picker').addEventListener('change', async e => {
+  const file = e.target.files?.[0];
+  if (!file) return;
+  stats.textContent = 'Đang tải LibreDWG WASM & phân tích .dwg...';
+  const t0 = performance.now();
+  try {
+    const { instance, Dwg_File_Type } = await getLibreDwg();
+    const ab = await file.arrayBuffer();
+    const ptr = instance.dwg_read_data(ab, Dwg_File_Type.DWG);
+    const db = instance.convert(ptr);
+    instance.dwg_free(ptr);
+
+    stats.textContent = 'Đang bung block & tạo spatial zone map...';
+    await new Promise(r => setTimeout(r, 0));
+
+    const blockMap = new Map();
+    for (const b of db.tables?.BLOCK_RECORD?.entries || []) if (b.name) blockMap.set(b.name, b);
+    const styleFont = new Map();
+    for (const st of db.tables?.STYLE?.entries || []) if (st.name) styleFont.set(st.name, st.font || st.bigFont || '');
+    const layerColors = new Map();
+    const layerIdx = new Map();
+    const layers = [];
+    const internLayer = name => {
+      const k = decodeCadText(name || '0');
+      let id = layerIdx.get(k);
+      if (id === undefined) { id = layers.length; layers.push(k); layerIdx.set(k, id); }
+      return id;
+    };
+    for (const l of db.tables?.LAYER?.entries || []) {
+      if (l.name) { layerColors.set(l.name, Number.isFinite(l.colorIndex) ? l.colorIndex : 7); internLayer(l.name); }
+    }
+    const textIdx = new Map(), texts = [];
+    const internText = s => { let id = textIdx.get(s); if (id === undefined) { id = texts.length; texts.push(s); textIdx.set(s, id); } return id; };
+
+    const MAX_SEGS = 1500000, MAX_DEPTH = 8;
+    const pKind = [], pLayer = [], pColor = [], pX0 = [], pY0 = [], pX1 = [], pY1 = [];
+    const tLayer = [], tX = [], tY = [], tH = [], tCode = [];
+    const matMul = (a, b) => [a[0]*b[0]+a[2]*b[1], a[1]*b[0]+a[3]*b[1], a[0]*b[2]+a[2]*b[3], a[1]*b[2]+a[3]*b[3], a[0]*b[4]+a[2]*b[5]+a[4], a[1]*b[4]+a[3]*b[5]+a[5]];
+    const apply = (m, x, y) => [m[0]*x + m[2]*y + m[4], m[1]*x + m[3]*y + m[5]];
+    const push = (k, lc, col, x0, y0, x1, y1) => {
+      if (pKind.length >= MAX_SEGS || !Number.isFinite(x0+y0+x1+y1)) return;
+      pKind.push(k); pLayer.push(lc); pColor.push(col); pX0.push(x0); pY0.push(y0); pX1.push(x1); pY1.push(y1);
+    };
+    const visit = (ent, m, depth, pl, pc) => {
+      if (!ent || pKind.length >= MAX_SEGS) return;
+      const ln = (ent.layer && ent.layer !== '0') ? ent.layer : pl;
+      const lc = internLayer(ln);
+      const col = (ent.colorIndex === undefined || ent.colorIndex === 256) ? (layerColors.get(ent.layer) ?? pc) : (ent.colorIndex === 0 ? pc : ent.colorIndex);
+      if (ent.type === 'LINE' && ent.startPoint && ent.endPoint) {
+        const a = apply(m, ent.startPoint.x, ent.startPoint.y), b = apply(m, ent.endPoint.x, ent.endPoint.y);
+        push(1, lc, col, a[0], a[1], b[0], b[1]);
+      } else if ((ent.type === 'LWPOLYLINE' || ent.type === 'POLYLINE2D') && ent.vertices?.length >= 2) {
+        const vs = ent.vertices, closed = Boolean(ent.flag & 1) || Boolean(ent.closed);
+        const cnt = closed ? vs.length : vs.length - 1;
+        for (let i = 0; i < cnt; i++) {
+          const v0 = vs[i], v1 = vs[(i + 1) % vs.length];
+          if (!v0 || !v1) continue;
+          const a = apply(m, v0.x, v0.y), b = apply(m, v1.x, v1.y);
+          push(1, lc, col, a[0], a[1], b[0], b[1]);
+        }
+      } else if (ent.type === 'CIRCLE' && ent.center && ent.radius > 0) {
+        const c = apply(m, ent.center.x, ent.center.y);
+        push(3, lc, col, c[0], c[1], ent.radius * Math.hypot(m[0], m[1]), 0);
+      } else if (ent.type === 'ARC' && ent.center && ent.radius > 0) {
+        let a0 = ent.startAngle ?? 0, a1 = ent.endAngle ?? Math.PI * 2;
+        if (a1 < a0) a1 += Math.PI * 2;
+        const steps = Math.max(4, Math.min(16, Math.ceil((a1 - a0) / (Math.PI / 8))));
+        let prev = apply(m, ent.center.x + ent.radius * Math.cos(a0), ent.center.y + ent.radius * Math.sin(a0));
+        for (let i = 1; i <= steps; i++) {
+          const ang = a0 + (a1 - a0) * i / steps;
+          const cur = apply(m, ent.center.x + ent.radius * Math.cos(ang), ent.center.y + ent.radius * Math.sin(ang));
+          push(2, lc, col, prev[0], prev[1], cur[0], cur[1]); prev = cur;
+        }
+      } else if ((ent.type === 'TEXT' || ent.type === 'MTEXT' || ent.type === 'ATTRIB') && (ent.text || ent.textString)) {
+        const decoded = decodeCadText(ent.text ?? ent.textString, styleFont.get(ent.styleName || '') || '');
+        if (decoded) {
+          const pt = ent.startPoint || ent.insertionPoint || ent.position || { x: 0, y: 0 };
+          const p = apply(m, pt.x, pt.y);
+          tLayer.push(lc); tX.push(p[0]); tY.push(p[1]); tH.push((ent.textHeight ?? ent.height ?? 100) * Math.hypot(m[0], m[1])); tCode.push(internText(decoded));
+        }
+      } else if (ent.type === 'INSERT' && depth < MAX_DEPTH) {
+        const blk = blockMap.get(ent.name);
+        if (!blk?.entities) return;
+        const bp = blk.basePoint || { x: 0, y: 0 };
+        const px = ent.insertionPoint?.x ?? 0, py = ent.insertionPoint?.y ?? 0;
+        const sx = ent.xScale ?? 1, sy = ent.yScale ?? 1, rot = ent.rotation ?? 0;
+        const cs = Math.cos(rot), sn = Math.sin(rot);
+        const mi = matMul(m, matMul([cs*sx, sn*sx, -sn*sy, cs*sy, px, py], [1,0,0,1,-bp.x,-bp.y]));
+        for (const ch of blk.entities) visit(ch, mi, depth + 1, ln, col);
+      } else if (ent.type === 'DIMENSION' && ent.name && depth < MAX_DEPTH) {
+        const blk = blockMap.get(ent.name);
+        if (blk?.entities) for (const ch of blk.entities) visit(ch, m, depth + 1, ln, col);
+      }
+    };
+    for (const ent of db.entities || []) visit(ent, [1,0,0,1,0,0], 0, '0', 7);
+
+    const n = pKind.length;
+    let bx0 = Infinity, by0 = Infinity, bx1 = -Infinity, by1 = -Infinity;
+    for (let i = 0; i < n; i++) {
+      const r = pKind[i] === 3 ? pX1[i] : 0;
+      const ax = pKind[i] === 3 ? pX0[i] - r : Math.min(pX0[i], pX1[i]);
+      const cx = pKind[i] === 3 ? pX0[i] + r : Math.max(pX0[i], pX1[i]);
+      const ay = pKind[i] === 3 ? pY0[i] - r : Math.min(pY0[i], pY1[i]);
+      const cy = pKind[i] === 3 ? pY0[i] + r : Math.max(pY0[i], pY1[i]);
+      if (ax < bx0) bx0 = ax; if (ay < by0) by0 = ay; if (cx > bx1) bx1 = cx; if (cy > by1) by1 = cy;
+    }
+    if (!Number.isFinite(bx0)) { bx0 = 0; by0 = 0; bx1 = 1; by1 = 1; }
+    const G = 64, spanX = Math.max(1e-6, bx1 - bx0), spanY = Math.max(1e-6, by1 - by0);
+    const tileIds = new Int32Array(n), order = new Int32Array(n);
+    for (let i = 0; i < n; i++) {
+      const mx = pKind[i] === 3 ? pX0[i] : (pX0[i] + pX1[i]) * 0.5;
+      const my = pKind[i] === 3 ? pY0[i] : (pY0[i] + pY1[i]) * 0.5;
+      const tx = Math.max(0, Math.min(G - 1, Math.floor((mx - bx0) / spanX * G)));
+      const ty = Math.max(0, Math.min(G - 1, Math.floor((my - by0) / spanY * G)));
+      tileIds[i] = ty * G + tx; order[i] = i;
+    }
+    order.sort((a, b) => (tileIds[a] - tileIds[b]) || (pLayer[a] - pLayer[b]));
+    const kind = new Float64Array(n), layer = new Float64Array(n), color = new Float64Array(n);
+    const x0 = new Float64Array(n), y0 = new Float64Array(n), x1 = new Float64Array(n), y1 = new Float64Array(n);
+    for (let i = 0; i < n; i++) {
+      const s = order[i];
+      kind[i] = pKind[s]; layer[i] = pLayer[s]; color[i] = pColor[s];
+      x0[i] = pX0[s]; y0[i] = pY0[s]; x1[i] = pX1[s]; y1[i] = pY1[s];
+    }
+    const TILE = 1024, nTiles = Math.ceil(n / TILE), tiles = new Array(nTiles);
+    for (let ti = 0; ti < nTiles; ti++) {
+      const st = ti * TILE, en = Math.min(n, st + TILE);
+      let tx0 = Infinity, ty0 = Infinity, tx1 = -Infinity, ty1 = -Infinity;
+      for (let i = st; i < en; i++) {
+        const r = kind[i] === 3 ? x1[i] : 0;
+        const ax = kind[i] === 3 ? x0[i] - r : Math.min(x0[i], x1[i]);
+        const cx = kind[i] === 3 ? x0[i] + r : Math.max(x0[i], x1[i]);
+        const ay = kind[i] === 3 ? y0[i] - r : Math.min(y0[i], y1[i]);
+        const cy = kind[i] === 3 ? y0[i] + r : Math.max(y0[i], y1[i]);
+        if (ax < tx0) tx0 = ax; if (ay < ty0) ty0 = ay; if (cx > tx1) tx1 = cx; if (cy > ty1) ty1 = cy;
+      }
+      tiles[ti] = { x0: tx0, y0: ty0, x1: tx1, y1: ty1, start: st, count: en - st };
+    }
+    applyLoaded({
+      kind, layer, color, x0, y0, x1, y1,
+      tLayer: Float64Array.from(tLayer), tX: Float64Array.from(tX), tY: Float64Array.from(tY),
+      tH: Float64Array.from(tH), tCode: Float64Array.from(tCode),
+      layers, texts, tiles, bbox: [bx0, by0, bx1, by1]
+    }, performance.now() - t0, 'dwg-wasm');
+  } catch (err) {
+    stats.textContent = 'Lỗi đọc DWG: ' + (err?.message || err);
+  }
+});
+
+resize();
+</script>
+</body>
+</html>

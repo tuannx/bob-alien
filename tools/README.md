@@ -6,6 +6,7 @@
 |---|---|
 | [`mcp/`](mcp/) | Pure-Alien static MCP server (`bob_mcp.aln` → `build/bob-mcp`, 11 compact tools, `4,641` schema chars): `spec`, `grammar`, `eval`, `check`, `diff`, `checkpoint`, `rollback`, `export_step_analytic`, `render`, `live_preview`, `inspect`. |
 | [`live/`](live/) | Pure-Alien live offline WebGL2 preview (`bob_live.aln` → `build/bob-live` + CSP-locked `bob-live.html`) with compact stability verdict badge. |
+| [`dwg/`](dwg/) | DWG/CAD plugin with `rul-sqlite` (`RULITE-MANIFEST 4` / `RULC1` `.ccol`) backend (`bob_dwg.aln` → `build/bob-dwg`), TCVN3→UTF-8 decoder, and [live GitHub Pages viewer](https://tuannx.github.io/bob-alien/tools/dwg/bob-dwg-viewer.html). |
 | [`fbx/`](fbx/) | Pure-Alien **FBX 7.4** overlay (`bob_fbx_*.aln` + `build_fbx.aln` → `build/bob-fbx-build`) staging in `/tmp/bob_fbx_build/` to compile `build/bob-alien-fbx` without touching `src/`. |
 | [`blender/`](blender/) | Blender 4.0+ scene importer add-on (`bob_import.py`, auto-detects `build/bob-alien`) + standalone helpers (`test_standalone.py`). Retained in Python because Blender embeds `bpy`. |
 | `glb_merge.aln`, `glb_shapes.aln`, `glb_uv.aln` | Pure-Alien GLB material merge, morph/blend-shape injection, and dominant-axis box UV projection (`build/bob-glb-{merge,shapes,uv}` + `test_glb_*.aln`). |
