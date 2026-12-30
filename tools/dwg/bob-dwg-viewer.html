@@ -101,7 +101,10 @@
     body { grid-template-columns: 1fr; grid-template-rows: 1fr 44%; }
     aside { order: 2; border-right: 0; border-top: 1px solid var(--line); }
   }
-</style>
+
+    :focus-visible { outline: 2px solid #8ab4ff; outline-offset: 2px; }
+    @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; scroll-behavior: auto !important; } }
+  </style>
 </head>
 <body>
 <aside>
