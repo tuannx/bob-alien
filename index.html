@@ -1181,6 +1181,7 @@
             <li><a href="#datasets" data-en="Datasets" data-vi="Dữ liệu 3D">Datasets</a></li>
             <li><a href="#labs" data-en="Proof Labs" data-vi="Thí nghiệm">Proof Labs</a></li>
             <li><a href="#mcp">MCP</a></li>
+            <li><a href="#plugins" data-en="Plugins" data-vi="Plugins">Plugins</a></li>
             <li><a href="#onboard" data-en="Agent Onboard" data-vi="Onboard Agent">Agent Onboard</a></li>
             <li><a href="llms.txt">llms.txt</a></li>
           </ul>
@@ -1982,6 +1983,51 @@
       </div>
     </section>
 
+    <!-- Plugins & Live Web Tools -->
+    <section id="plugins" aria-labelledby="plugins-heading">
+      <div class="section-head">
+        <div>
+          <h2 id="plugins-heading" data-en="Plugins &amp; Live Web Tools" data-vi="Plugins &amp; Công cụ Web trực tiếp">Plugins &amp; Live Web Tools</h2>
+          <p class="section-intro" data-en="Modular extensions living under tools/ — leaving src/bob_kernel.aln untouched." data-vi="Các plugin mở rộng nằm gọn trong tools/ — không đụng vào lõi src/bob_kernel.aln.">
+            Modular extensions living under <a href="tools/README.md" style="color:var(--accent-ink);font-weight:600;">tools/</a> &mdash; leaving <code>src/bob_kernel.aln</code> untouched.
+          </p>
+        </div>
+        <a class="mini-btn" href="tools/dwg/bob-dwg-viewer.html" style="text-decoration:none;" data-en="Open DWG Viewer" data-vi="Mở DWG Viewer">Open DWG Viewer</a>
+      </div>
+
+      <div class="labs-grid">
+        <article class="lab-card" aria-labelledby="plg-dwg-title">
+          <div class="app-card-top">
+            <span class="app-tag" data-en="DWG + rul-sqlite Plugin" data-vi="Plugin DWG + rul-sqlite">DWG + rul-sqlite Plugin</span>
+            <span class="pill">WASM &middot; RULC1</span>
+          </div>
+          <h3 id="plg-dwg-title" data-en="Browser DWG Viewer &amp; Columnar Zone-Map Backend" data-vi="Xem .dwg trên trình duyệt &amp; Backend cột rul-sqlite">Browser DWG Viewer &amp; Columnar Zone-Map Backend</h3>
+          <p class="app-desc" data-en="Opens local .dwg files client-side via LibreDWG WASM or migrated rul-sqlite (RULITE-MANIFEST 4 / .ccol) folders, decodes legacy Vietnamese TCVN3 to UTF-8, and skips 87–99% of tiles via tiles.idx zone maps. CLI: build/bob-dwg (196 KB)." data-vi="Mở file .dwg trực tiếp bằng LibreDWG WASM hoặc thư mục rul-sqlite (RULITE-MANIFEST 4 / .ccol), tự sửa lỗi tiếng Việt TCVN3 → UTF-8 và cắt 87–99% tile bằng zone map tiles.idx. CLI: build/bob-dwg (196 KB).">
+            Opens local <code>.dwg</code> files client-side via LibreDWG WASM or migrated <code>rul-sqlite</code> (<code>RULITE-MANIFEST 4</code> / <code>.ccol</code>) folders, decodes legacy Vietnamese TCVN3 &rarr; UTF-8, and skips 87&ndash;99% of tiles via <code>tiles.idx</code> zone maps. CLI: <code>build/bob-dwg</code> (<code>196 KB</code>).
+          </p>
+          <ul class="clean-list">
+            <li><a href="tools/dwg/bob-dwg-viewer.html" data-en="Live Web Viewer (tools/dwg/bob-dwg-viewer.html)" data-vi="Mở Web Viewer trực tiếp (tools/dwg/bob-dwg-viewer.html)">Live Web Viewer (tools/dwg/bob-dwg-viewer.html)</a></li>
+            <li><a href="tools/dwg/README.md" data-en="Plugin Docs &amp; Benchmarks (tools/dwg/README.md)" data-vi="Tài liệu &amp; Benchmark (tools/dwg/README.md)">Plugin Docs &amp; Benchmarks (tools/dwg/README.md)</a></li>
+          </ul>
+        </article>
+
+        <article class="lab-card" aria-labelledby="plg-eco-title">
+          <div class="app-card-top">
+            <span class="app-tag" data-en="Ecosystem &amp; Overlays" data-vi="Hệ sinh thái &amp; Overlay">Ecosystem &amp; Overlays</span>
+            <span class="pill">tools/</span>
+          </div>
+          <h3 id="plg-eco-title" data-en="Pure-Alien Tools, Overlays &amp; Blender Add-on" data-vi="Bộ công cụ thuần Alien, Overlay &amp; Blender Add-on">Pure-Alien Tools, Overlays &amp; Blender Add-on</h3>
+          <ul class="clean-list">
+            <li><a href="tools/mcp/README.md"><code>tools/mcp/</code></a> &mdash; 11-tool stdio MCP server (<code>build/bob-mcp</code>)</li>
+            <li><a href="tools/live/README.md"><code>tools/live/</code></a> &mdash; offline WebGL2 live preview (<code>build/bob-live</code>)</li>
+            <li><a href="tools/fbx/README.md"><code>tools/fbx/</code></a> &mdash; pure-Alien FBX 7.4 overlay (<code>build/bob-alien-fbx</code>)</li>
+            <li><a href="tools/blender/README.md"><code>tools/blender/</code></a> &mdash; Blender 4.0+ <code>bpy</code> importer add-on</li>
+            <li><a href="tools/README.md"><code>tools/README.md</code></a> &mdash; <code>bob-cad</code>, <code>glb-*</code>, <code>srgb-convert</code>, <code>totex</code>, vitals</li>
+          </ul>
+        </article>
+      </div>
+    </section>
+
     <!-- Role-Tailored Agent Onboarding Tabs -->
     <section id="onboard" aria-labelledby="onboard-heading">
       <div class="section-head">
@@ -2023,6 +2069,7 @@
                 <li><a href="llms.txt">llms.txt</a> &mdash; concise CLI contract &amp; routes</li>
                 <li><a href="tools/mcp/README.md">tools/mcp/README.md</a> &mdash; pure-Alien 11-tool MCP</li>
                 <li><a href="tools/fbx/README.md">tools/fbx/README.md</a> &mdash; FBX 7.4 overlay build</li>
+                <li><a href="tools/dwg/bob-dwg-viewer.html">tools/dwg/</a> &mdash; DWG WASM + <code>rul-sqlite</code> viewer</li>
               </ul>
             </div>
             <div>

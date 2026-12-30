@@ -37,6 +37,7 @@ If a developer feeds you `https://tuannx.github.io/bob-alien/llms.txt` or `https
 - [Test Suites](tests/README.md): Pure-Alien unit, diff, `test_v8_agentic_step.aln`, red-team (`477`), stress (`134`), `audit_bench.aln` + external `18/18` upstream
 - [Tools & MCP](https://tuannx.github.io/bob-alien/tools/README.md): Pure-Alien `build/bob-mcp`, `build/bob-live`, `build/bob-fbx-build`, `build/bob-cad`, `build/bob-glb-*`, `build/bob-vitals`, `build/bob-matrix` (+ `tools/blender/*.py` for `bpy`)
 - [MCP Connection Guide & Playbook](https://tuannx.github.io/bob-alien/tools/mcp/README.md): `mcpServers` JSON configs, `BOB_FBX=1`, verified stdio smoke tests, 11-tool parameter table, zero-trust agent loop
+- [DWG + rul-sqlite Plugin & Viewer](https://tuannx.github.io/bob-alien/tools/dwg/README.md): Client-side LibreDWG WASM + `rul-sqlite` (`RULITE-MANIFEST 4` / `RULC1` `.ccol`) CAD store, TCVN3→UTF-8 decoder, `build/bob-dwg` CLI, and live viewer at `https://tuannx.github.io/bob-alien/tools/dwg/bob-dwg-viewer.html`
 - [Vitals & Scorecard](https://tuannx.github.io/bob-alien/vitals/README.md): `VITALS.md`, `ISSUES_PLAN.md`, `COMPETITOR_BENCHMARK_30_AXES.md`, `competitor_matrix_30_axes.json`
 
 ## Latest Verified Snapshot (`v8-beyond-all` + pure-Alien `v0.1.1` toolchain)

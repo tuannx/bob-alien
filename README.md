@@ -39,6 +39,17 @@ make build-fbx           # Pure-Alien FBX 7.4 overlay via build/bob-fbx-build
 ./build/bob-alien eval --step-mode analytic --json -o part.step part.pipe
 ```
 
+## Plugins & Live Web Tools
+
+| Plugin / Module | Live / Docs | What It Adds |
+|---|---|---|
+| **`tools/dwg/`** | [Live DWG Viewer](https://tuannx.github.io/bob-alien/tools/dwg/bob-dwg-viewer.html) · [`tools/dwg/README.md`](tools/dwg/README.md) | Client-side `.dwg` (LibreDWG WASM) + `rul-sqlite` (`RULITE-MANIFEST 4` / `RULC1` `.ccol`) store, TCVN3→UTF-8 Vietnamese decoder, zone-map culling (`build/bob-dwg`, `196 KB`) |
+| **`tools/mcp/`** | [`tools/mcp/README.md`](tools/mcp/README.md) | 11-tool pure-Alien stdio MCP server (`build/bob-mcp`) |
+| **`tools/live/`** | [`tools/live/README.md`](tools/live/README.md) | Offline WebGL2 live preview with stability verdict (`build/bob-live`) |
+| **`tools/fbx/`** | [`tools/fbx/README.md`](tools/fbx/README.md) | Pure-Alien FBX 7.4 overlay (`build/bob-alien-fbx`) |
+| **`tools/blender/`** | [`tools/blender/README.md`](tools/blender/README.md) | Blender 4.0+ `bpy` scene importer add-on |
+| **`tools/` (all)** | [`tools/README.md`](tools/README.md) | `bob-cad` (STEP), `bob-glb-{uv,shapes,merge}`, `bob-srgb-convert`, `bob-totex`, `bob-vitals`, `bob-matrix` |
+
 ## Documentation Map (for Agents)
 
 - **Onboarding Home:** [`index.html`](index.html) (human + headless-agent bootstrap)
