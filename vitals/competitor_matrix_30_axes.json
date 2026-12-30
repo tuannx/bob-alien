@@ -1,7 +1,7 @@
 {
   "schema_version": "1.1.0",
   "generated_date": "2026-12-27",
-  "generated_at_utc": "2026-12-30T05:20:31Z",
+  "generated_at_utc": "2026-12-30T08:39:30Z",
   "pillars": [
     {
       "id": "P1",
@@ -460,11 +460,21 @@
       "kernel": "Proprietary cloud GPU B-Rep engine",
       "license": "MIT (client/lang) + Closed (engine)",
       "url": "https://zoo.dev/blog/kcl-3"
+    },
+    {
+      "id": "kiri-moto-4.2",
+      "name": "Kiri:Moto 4.2 (GridSpace)",
+      "role": "competitor",
+      "version": "4.2 series (Dec 2026)",
+      "language": "JS / WebGL / Web Workers / manifold.wasm",
+      "kernel": "Manifold WASM + FDM/Laser/CNC/SLA slicer",
+      "license": "MIT",
+      "url": "https://grid.space/kiri/"
     }
   ],
   "evidence_totals": {
-    "DOCS_VERIFIED": 196,
-    "EST_ARCH": 71,
+    "DOCS_VERIFIED": 217,
+    "EST_ARCH": 80,
     "LIVE_MEASURED": 36,
     "UPSTREAM_BENCH": 27
   },
@@ -1340,6 +1350,41 @@
       "rank": 6
     },
     {
+      "id": "kiri-moto-4.2",
+      "name": "Kiri:Moto 4.2 (GridSpace)",
+      "role": "competitor",
+      "total_score": 56.62,
+      "pillars": {
+        "P1": 51.27,
+        "P2": 55.0,
+        "P3": 45.0,
+        "P4": 57.62,
+        "P5": 87.14,
+        "P6": 51.0
+      },
+      "dimensions": {
+        "D1.1": 45.29,
+        "D1.2": 61.75,
+        "D2.1": 51.6,
+        "D2.2": 60.67,
+        "D3.1": 58.5,
+        "D3.2": 24.75,
+        "D4.1": 49.0,
+        "D4.2": 66.25,
+        "D5.1": 88.0,
+        "D5.2": 86.0,
+        "D6.1": 42.0,
+        "D6.2": 60.0
+      },
+      "evidence_counts": {
+        "DOCS_VERIFIED": 21,
+        "EST_ARCH": 9,
+        "LIVE_MEASURED": 0,
+        "UPSTREAM_BENCH": 0
+      },
+      "rank": 7
+    },
+    {
       "id": "openscad-2026",
       "name": "OpenSCAD 2026.11-RC1",
       "role": "competitor",
@@ -1372,7 +1417,7 @@
         "LIVE_MEASURED": 0,
         "UPSTREAM_BENCH": 0
       },
-      "rank": 7
+      "rank": 8
     },
     {
       "id": "build123d-0.15",
@@ -1407,7 +1452,7 @@
         "LIVE_MEASURED": 0,
         "UPSTREAM_BENCH": 1
       },
-      "rank": 8
+      "rank": 9
     },
     {
       "id": "cadquery-2.8",
@@ -1442,7 +1487,7 @@
         "LIVE_MEASURED": 0,
         "UPSTREAM_BENCH": 0
       },
-      "rank": 9
+      "rank": 10
     },
     {
       "id": "freecad-26.3",
@@ -1477,7 +1522,7 @@
         "LIVE_MEASURED": 0,
         "UPSTREAM_BENCH": 4
       },
-      "rank": 10
+      "rank": 11
     },
     {
       "id": "jscad-2.13",
@@ -1512,7 +1557,7 @@
         "LIVE_MEASURED": 0,
         "UPSTREAM_BENCH": 0
       },
-      "rank": 11
+      "rank": 12
     }
   ],
   "rollups": {
@@ -1689,7 +1734,7 @@
         "LIVE_MEASURED": 0,
         "UPSTREAM_BENCH": 0
       },
-      "rank": 7
+      "rank": 8
     },
     "cadquery-2.8": {
       "id": "cadquery-2.8",
@@ -1724,7 +1769,7 @@
         "LIVE_MEASURED": 0,
         "UPSTREAM_BENCH": 0
       },
-      "rank": 9
+      "rank": 10
     },
     "build123d-0.15": {
       "id": "build123d-0.15",
@@ -1759,7 +1804,7 @@
         "LIVE_MEASURED": 0,
         "UPSTREAM_BENCH": 1
       },
-      "rank": 8
+      "rank": 9
     },
     "freecad-26.3": {
       "id": "freecad-26.3",
@@ -1794,7 +1839,7 @@
         "LIVE_MEASURED": 0,
         "UPSTREAM_BENCH": 4
       },
-      "rank": 10
+      "rank": 11
     },
     "jscad-2.13": {
       "id": "jscad-2.13",
@@ -1829,7 +1874,7 @@
         "LIVE_MEASURED": 0,
         "UPSTREAM_BENCH": 0
       },
-      "rank": 11
+      "rank": 12
     },
     "manifold-4.0": {
       "id": "manifold-4.0",
@@ -1900,6 +1945,41 @@
         "UPSTREAM_BENCH": 0
       },
       "rank": 5
+    },
+    "kiri-moto-4.2": {
+      "id": "kiri-moto-4.2",
+      "name": "Kiri:Moto 4.2 (GridSpace)",
+      "role": "competitor",
+      "total_score": 56.62,
+      "pillars": {
+        "P1": 51.27,
+        "P2": 55.0,
+        "P3": 45.0,
+        "P4": 57.62,
+        "P5": 87.14,
+        "P6": 51.0
+      },
+      "dimensions": {
+        "D1.1": 45.29,
+        "D1.2": 61.75,
+        "D2.1": 51.6,
+        "D2.2": 60.67,
+        "D3.1": 58.5,
+        "D3.2": 24.75,
+        "D4.1": 49.0,
+        "D4.2": 66.25,
+        "D5.1": 88.0,
+        "D5.2": 86.0,
+        "D6.1": 42.0,
+        "D6.2": 60.0
+      },
+      "evidence_counts": {
+        "DOCS_VERIFIED": 21,
+        "EST_ARCH": 9,
+        "LIVE_MEASURED": 0,
+        "UPSTREAM_BENCH": 0
+      },
+      "rank": 7
     }
   },
   "matrix": {
@@ -2014,7 +2094,7 @@
         "sources": [
           "vitals/vitals_latest.json"
         ],
-        "rationale": "Fully static ELF (`ldd`: not a dynamic executable, Linux verified) + macOS arm64 tools/dwg/bob-dwg (234,040 B) & bob_cad3d.wasm (36,617 B / 14,343 B gzip-9, 0 imports, 27 exports / 10 ag_cad3d_*); core bob-alien not yet WASM"
+        "rationale": "Fully static ELF (`ldd`: not a dynamic executable, Linux verified) + macOS arm64 tools/dwg/bob-dwg (234,040 B) & bob_cad3d.wasm (46,971 B / 18,323 B gzip-9, 0 imports, 30 exports / 13 ag_cad3d_*); core bob-alien not yet WASM"
       },
       "A15": {
         "score": 93.0,
@@ -2086,7 +2166,7 @@
         "sources": [
           "vitals/vitals_latest.json"
         ],
-        "rationale": "25/25 non-CLI src modules --caps none, 0 raw f64->int, 100.0% unique vec-set + 4/4 tools/dwg pure --caps none leaves (rulc1_codec, zone_map, cad3d_math, studio_templates; macOS arm64)"
+        "rationale": "25/25 non-CLI src modules --caps none, 0 raw f64->int, 100.0% unique vec-set + 5/5 tools/dwg pure --caps none leaves (rulc1_codec, zone_map, cad3d_math, studio_templates, kiri_slice; macOS arm64)"
       },
       "A24": {
         "score": 94.0,
@@ -2094,7 +2174,7 @@
         "sources": [
           "vitals/vitals_latest.json"
         ],
-        "rationale": "redteam 477/477 (0 P0/P1/P2, 0 crashes/panics) + stress 132/134 (0 fail) + DWG leaves 504/504 & alien-pit v2.0.0 9412 bps (2020k+15t/2162; macOS arm64)"
+        "rationale": "redteam 477/477 (0 P0/P1/P2, 0 crashes/panics) + stress 132/134 (0 fail) + DWG leaves 655/655 & alien-pit v2.0.0 9268 bps (2607k+17t/2831; macOS arm64)"
       },
       "A25": {
         "score": 96.0,
@@ -2110,7 +2190,7 @@
         "sources": [
           "vitals/vitals_latest.json"
         ],
-        "rationale": "bob-vitals (tools/vitals_tracker.aln) SLO gates, v1..v9-wave2 history, unit 136/136, diff 206/206, verify-ir/verify-ir-tools, verify-kernel, verify-geom, redteam, stress; alien-pit v2.0.0 mutation gate on 4/4 tools/dwg leaves (94.12% / 9412 bps, tests/pit/; macOS arm64)"
+        "rationale": "bob-vitals (tools/vitals_tracker.aln) SLO gates, v1..v9-wave2 history, unit 136/136, diff 206/206, verify-ir/verify-ir-tools, verify-kernel, verify-geom, redteam, stress; alien-pit v2.0.0 mutation gate on 5/5 tools/dwg leaves (92.68% / 9268 bps, tests/pit/; macOS arm64)"
       },
       "A27": {
         "score": 84.0,
@@ -2118,7 +2198,7 @@
         "sources": [
           "vitals/vitals_latest.json"
         ],
-        "rationale": "13 3D exports (GLB/STL/OBJ/3MF/STEP/USDZ/USDA/PLY/OFF/AMF/DAE/X3D/WRL)+SVG/PNG/GIF/Y4M; 7 imports; units() GLB metre scale + bob-alien-fbx; analytic STEP AP214 mode (scored in A16); tools/dwg plugin adds local AC1021 .dwg->rul-sqlite(RULC1)->SVG/stats JSON + viewer 6-format export (GLB/OBJ/binary STL/UTF-8 DXF/PIPE/bobproj; LibreDWG WASM decodes .dwg)"
+        "rationale": "13 3D exports (GLB/STL/OBJ/3MF/STEP/USDZ/USDA/PLY/OFF/AMF/DAE/X3D/WRL)+SVG/PNG/GIF/Y4M; 7 imports; units() GLB metre scale + bob-alien-fbx; analytic STEP AP214 mode (scored in A16); tools/dwg adds local AC1021 .dwg->rul-sqlite(RULC1)->SVG/stats JSON + viewer 6-format CAD + Kiri FDM/Laser/CNC .gcode & Laser .svg cut-sheet (LibreDWG WASM decodes .dwg)"
       },
       "A28": {
         "score": 74.0,
@@ -2126,7 +2206,7 @@
         "sources": [
           "vitals/vitals_latest.json"
         ],
-        "rationale": "Itemized vs origin 74: base(34) + mcp(+15) + live(+11) + fbx(+6) + blender-addon(+3) + glb_*(+1) + mcp-v8(+4) = 74; missing: gpu/metal/optix(-4) (mcp 111/111 (4641 chars); strict root confinement + deferred strict_rollback, live 8/8, bench/test_fbx.py 19/19 OK (0.093s) on build/bob-alien-fbx (9,190,680 B, v0.1.1 -O2 pure-Alien overlay)) + tools/dwg v11 Studio (bob-dwg 234,040 B w/ stats --json, bob_cad3d.wasm 36,617 B 0-import/10 ag_cad3d_*, 6 templates, Outliner, Draw Room B, Measure M, Ctrl+K, .pipe drawer, 6-format export, TCVN3->UTF-8; score capped at origin 74)"
+        "rationale": "Itemized vs origin 74: base(34) + mcp(+15) + live(+11) + fbx(+6) + blender-addon(+3) + glb_*(+1) + mcp-v8(+4) = 74; missing: gpu/metal/optix(-4) (mcp 111/111 (4641 chars); strict root confinement + deferred strict_rollback, live 8/8, bench/test_fbx.py 19/19 OK (0.093s) on build/bob-alien-fbx (9,190,680 B, v0.1.1 -O2 pure-Alien overlay)) + tools/dwg v12 (bob-dwg 234,040 B w/ stats --json, bob_cad3d.wasm 46,971 B 0-import/13 ag_cad3d_*, 6 templates, Outliner, .pipe drawer, Tab 3 Kiri FDM/Laser/CNC + Arrange + .gcode/.svg, TCVN3->UTF-8; score capped at origin 74)"
       },
       "A29": {
         "score": 97.0,
@@ -4633,6 +4713,252 @@
           "https://zoo.dev/blog/kcl-3"
         ],
         "rationale": "AI-native Zookeeper + version pinning, but tiny LLM corpus & KCL 1->2->3 breaking churn"
+      }
+    },
+    "kiri-moto-4.2": {
+      "A01": {
+        "score": 40.0,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "https://grid.space/kiri/"
+        ],
+        "rationale": "Browser app cold start + WebGL/WASM/module load; not installed locally"
+      },
+      "A02": {
+        "score": 42.0,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "https://grid.space/kiri/",
+          "https://github.com/GridSpace/grid-apps"
+        ],
+        "rationale": "Interactive browser JS mesh prep & slicing; no native CLI script eval"
+      },
+      "A03": {
+        "score": 76.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://github.com/GridSpace/grid-apps"
+        ],
+        "rationale": "Bundles manifold.wasm for fast mesh CSG booleans (single-threaded WASM vs native TBB)"
+      },
+      "A04": {
+        "score": 62.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://github.com/GridSpace/grid-apps"
+        ],
+        "rationale": "Mesh:Tool repair/simplify/split/arrange ops in browser JS/WASM"
+      },
+      "A05": {
+        "score": 0.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://grid.space/kiri/"
+        ],
+        "rationale": "No CPU raytracer or path tracer"
+      },
+      "A06": {
+        "score": 72.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://github.com/GridSpace/grid-apps"
+        ],
+        "rationale": "Web Worker pool parallelizes slicing, infill, and CAM toolpath generation"
+      },
+      "A07": {
+        "score": 78.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://github.com/GridSpace/grid-apps"
+        ],
+        "rationale": "v3/v4 WASM pipeline significantly lowers memory & speeds large-mesh slicing"
+      },
+      "A08": {
+        "score": 22.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://grid.space/kiri/"
+        ],
+        "rationale": "WebGL preview rendering only; no CUDA/OptiX/HIP/Metal compute kernels"
+      },
+      "A09": {
+        "score": 38.0,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "https://grid.space/kiri/"
+        ],
+        "rationale": "Browser tab + WebGL + WebWorker WASM heap typically ~100-200 MB RSS"
+      },
+      "A10": {
+        "score": 54.0,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "https://github.com/GridSpace/grid-apps"
+        ],
+        "rationale": "v3/v4 WASM memory reductions help multi-part beds within browser tab limits"
+      },
+      "A11": {
+        "score": 48.0,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "https://grid.space/kiri/"
+        ],
+        "rationale": "Lightweight WebGL slicer/toolpath preview; no denoiser overhead"
+      },
+      "A12": {
+        "score": 64.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://github.com/GridSpace/grid-apps"
+        ],
+        "rationale": "Browser/WASM heap cap + Web Worker isolation bounds crash blast radius"
+      },
+      "A13": {
+        "score": 46.0,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "https://github.com/GridSpace/grid-apps"
+        ],
+        "rationale": "Compact web bundle (~few MB) requires browser or Electron/Node host runtime"
+      },
+      "A14": {
+        "score": 90.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://grid.space/kiri/",
+          "https://github.com/GridSpace/grid-apps"
+        ],
+        "rationale": "Zero-install browser app + Electron/Docker/Engine API across OSes"
+      },
+      "A15": {
+        "score": 90.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://github.com/GridSpace/grid-apps"
+        ],
+        "rationale": "Manifold WASM backend ensures valid watertight boolean geometry"
+      },
+      "A16": {
+        "score": 34.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://github.com/GridSpace/grid-apps"
+        ],
+        "rationale": "Mesh-based slicer/CAM engine; no analytic B-Rep or STEP kernel"
+      },
+      "A17": {
+        "score": 56.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://github.com/GridSpace/grid-apps"
+        ],
+        "rationale": "Mesh:Tool repair/boolean/split/supports/holding tabs; no CAD bevel/subsurf"
+      },
+      "A18": {
+        "score": 36.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://grid.space/kiri/"
+        ],
+        "rationale": "Bed arrange & slicing/CAM focus, not 2D parametric constraint sketch CAD"
+      },
+      "A19": {
+        "score": 84.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://grid.space/kiri/"
+        ],
+        "rationale": "Interactive real-time WebGL layer & toolpath preview with animation scrubber"
+      },
+      "A20": {
+        "score": 0.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://grid.space/kiri/"
+        ],
+        "rationale": "No path tracer or denoiser"
+      },
+      "A21": {
+        "score": 10.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://grid.space/kiri/"
+        ],
+        "rationale": "Layer/toolpath playback animation only; no PBR shaders, weather, or rigging"
+      },
+      "A22": {
+        "score": 22.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://github.com/GridSpace/grid-apps"
+        ],
+        "rationale": "JavaScript codebase with manifold.wasm; no machine-checked formal proofs"
+      },
+      "A23": {
+        "score": 76.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://grid.space/kiri/",
+          "https://github.com/GridSpace/grid-apps"
+        ],
+        "rationale": "Memory-safe JS + browser/WebWorker sandbox confinement"
+      },
+      "A24": {
+        "score": 64.0,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "https://github.com/GridSpace/grid-apps"
+        ],
+        "rationale": "Mesh:Tool repair & Manifold hardening; limited public fuzzing benchmarks"
+      },
+      "A25": {
+        "score": 78.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://github.com/GridSpace/grid-apps"
+        ],
+        "rationale": "Deterministic JS/WASM slicing with pinned machine/material profiles"
+      },
+      "A26": {
+        "score": 52.0,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "https://github.com/GridSpace/grid-apps"
+        ],
+        "rationale": "Active GitHub releases/CI; no public continuous perf/RSS SLO dashboard"
+      },
+      "A27": {
+        "score": 88.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://grid.space/kiri/",
+          "https://github.com/GridSpace/grid-apps"
+        ],
+        "rationale": "STL/OBJ/3MF/SVG/PNG in -> G-code/SVG/DXF/3MF out (FDM/Laser/CNC/SLA)"
+      },
+      "A28": {
+        "score": 86.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://github.com/GridSpace/grid-apps"
+        ],
+        "rationale": "Mesh:Tool, Void:Form, Onshape integration, Electron, Docker, Engine API"
+      },
+      "A29": {
+        "score": 42.0,
+        "evidence": "EST_ARCH",
+        "sources": [
+          "https://grid.space/kiri/"
+        ],
+        "rationale": "GUI-first browser workflow; not a token-minimal agent DSL"
+      },
+      "A30": {
+        "score": 60.0,
+        "evidence": "DOCS_VERIFIED",
+        "sources": [
+          "https://github.com/GridSpace/grid-apps"
+        ],
+        "rationale": "Stable v4 profile/G-code output & live toolpath preview; small LLM DSL corpus"
       }
     }
   }

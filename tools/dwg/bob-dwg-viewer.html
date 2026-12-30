@@ -283,6 +283,113 @@
       <div id="stats-3d" style="font-size:11.5px;color:var(--dim);font-variant-numeric:tabular-nums;">—</div>
     </div>
   </div>
+
+  <!-- Kiri:Moto Slice / CAM Sidebar (Tab 3) -->
+  <div id="side-kiri" style="display:flex;flex-direction:column;flex:1;overflow:auto;" hidden>
+    <div class="panel-sec">
+      <h2>Chế độ gia công (Kiri:Moto)</h2>
+      <div class="field">
+        <label for="kiri-mode">Chế độ</label>
+        <select id="kiri-mode">
+          <option value="fdm" selected>FDM 3D Print</option>
+          <option value="laser">Laser Stack (Cut Sheet)</option>
+          <option value="cnc">CNC Router</option>
+        </select>
+      </div>
+      <div class="chip-row" id="kiri-mode-chips">
+        <button class="chip active" data-kmode="fdm">FDM Print</button>
+        <button class="chip" data-kmode="laser">Laser Stack</button>
+        <button class="chip" data-kmode="cnc">CNC Router</button>
+      </div>
+    </div>
+
+    <div class="panel-sec">
+      <h2>Bố trí bàn máy (Arrange)</h2>
+      <div class="field-grid">
+        <button id="kiri-arr-center" class="btn btn-xs">Auto-Center</button>
+        <button id="kiri-arr-drop" class="btn btn-xs">Drop Z=0</button>
+        <button id="kiri-arr-rot90" class="btn btn-xs">Rotate 90°</button>
+        <button id="kiri-arr-fit" class="btn btn-xs btn-primary">Scale to Bed</button>
+      </div>
+    </div>
+
+    <div class="panel-sec">
+      <h2>Tham số cắt lớp</h2>
+      <div class="field-grid">
+        <div class="field">
+          <label for="kiri-scale">Tỷ lệ (1:N)</label>
+          <select id="kiri-scale">
+            <option value="1000">1:1 (m→mm)</option>
+            <option value="50">1:20</option>
+            <option value="20" selected>1:50</option>
+            <option value="10">1:100</option>
+            <option value="5">1:200</option>
+          </select>
+        </div>
+        <div class="field"><label for="kiri-layer-h">Layer H (mm)</label><input id="kiri-layer-h" type="number" step="0.2" min="0.1" max="50" value="4.0"></div>
+      </div>
+
+      <div id="kiri-sec-fdm" style="display:flex;flex-direction:column;gap:6px;">
+        <div class="field">
+          <div class="range-lbl"><label for="kiri-infill">Infill (%)</label><b id="kiri-infill-val">20%</b></div>
+          <input id="kiri-infill" type="range" min="0" max="60" step="5" value="20">
+        </div>
+        <div class="field-grid">
+          <div class="field"><label for="kiri-feed">Feed (mm/min)</label><input id="kiri-feed" type="number" step="100" min="100" max="12000" value="1800"></div>
+          <div class="field"><label for="kiri-nozzle">Nozzle (°C)</label><input id="kiri-nozzle" type="number" step="5" min="160" max="300" value="210"></div>
+          <div class="field"><label for="kiri-bed">Bed (°C)</label><input id="kiri-bed" type="number" step="5" min="0" max="120" value="60"></div>
+        </div>
+      </div>
+
+      <div id="kiri-sec-laser" hidden style="display:flex;flex-direction:column;gap:6px;">
+        <div class="field-grid">
+          <div class="field"><label for="kiri-sheet">Sheet (mm)</label><input id="kiri-sheet" type="number" step="1" min="1" max="20" value="3"></div>
+          <div class="field"><label for="kiri-kerf">Kerf (mm)</label><input id="kiri-kerf" type="number" step="0.05" min="0" max="2" value="0.15"></div>
+          <div class="field"><label for="kiri-laser-speed">Speed (mm/min)</label><input id="kiri-laser-speed" type="number" step="50" min="50" max="6000" value="600"></div>
+          <div class="field"><label for="kiri-laser-power">Power (%)</label><input id="kiri-laser-power" type="number" step="5" min="5" max="100" value="85"></div>
+        </div>
+      </div>
+
+      <div id="kiri-sec-cnc" hidden style="display:flex;flex-direction:column;gap:6px;">
+        <div class="field-grid">
+          <div class="field"><label for="kiri-bit">Bit Ø (mm)</label><input id="kiri-bit" type="number" step="0.5" min="0.5" max="25" value="3"></div>
+          <div class="field"><label for="kiri-stepdown">Step-down (mm)</label><input id="kiri-stepdown" type="number" step="0.5" min="0.2" max="20" value="2"></div>
+          <div class="field"><label for="kiri-rpm">Spindle (RPM)</label><input id="kiri-rpm" type="number" step="500" min="1000" max="30000" value="12000"></div>
+          <div class="field"><label for="kiri-tabs">Holding Tabs</label><input id="kiri-tabs" type="number" step="1" min="0" max="8" value="4"></div>
+        </div>
+      </div>
+
+      <button id="kiri-btn-reslice" class="btn btn-primary btn-xs">Cắt lớp lại (Slice)</button>
+    </div>
+
+    <div class="panel-sec">
+      <h2>Xem trước lớp cắt</h2>
+      <div class="field">
+        <div class="range-lbl"><label for="kiri-layer-slider">Lớp đang xem</label><b id="kiri-layer-readout">0 / 0</b></div>
+        <input id="kiri-layer-slider" type="range" min="1" max="1" step="1" value="1">
+      </div>
+      <div class="btn-row">
+        <button id="kiri-play" class="btn btn-xs">▶ Play</button>
+        <label class="row" style="font-size:11px;padding:2px 4px;cursor:pointer;" for="kiri-only-cur">
+          <input id="kiri-only-cur" type="checkbox">
+          <span>Chỉ lớp này</span>
+        </label>
+      </div>
+    </div>
+
+    <div class="panel-sec">
+      <h2>Ước tính WASM (Live Estimates)</h2>
+      <div id="kiri-stats" style="font-size:11.5px;color:var(--dim);font-variant-numeric:tabular-nums;">—</div>
+    </div>
+
+    <div class="panel-sec">
+      <h2>Xuất máy (CAM / Fab)</h2>
+      <div class="btn-row">
+        <button id="btn-exp-gcode" class="btn btn-primary btn-xs">Tải .gcode</button>
+        <button id="btn-exp-laser-svg" class="btn btn-xs">Tải Laser .svg</button>
+      </div>
+    </div>
+  </div>
 </aside>
 
 <main>
@@ -290,6 +397,7 @@
     <div class="mode-tabs">
       <button id="mode-2d" class="mode-tab active">2D CAD</button>
       <button id="mode-3d" class="mode-tab">3D Studio (Alien WASM)</button>
+      <button id="mode-kiri" class="mode-tab">Slice / CAM (Kiri)</button>
     </div>
     <div id="tools-2d" class="stage-tools">
       <button id="fit" class="btn btn-xs">Zoom Extents (F)</button>
@@ -323,6 +431,15 @@
       <button id="btn-pipe-drawer" class="btn btn-xs" title="Mở/Đóng code .pipe">.pipe</button>
       <button id="btn-cmd-palette" class="btn btn-xs" title="Bảng lệnh (Ctrl+K)">⌘K</button>
       <button id="btn-cheatsheet" class="btn btn-xs" title="Phím tắt &amp; cú pháp .pipe" aria-label="Trợ giúp phím tắt">?</button>
+    </div>
+    <div id="tools-kiri" class="stage-tools" hidden>
+      <button id="kiri-bar-slice" class="btn btn-xs btn-primary">Slice</button>
+      <button id="kiri-bar-play" class="btn btn-xs">▶ Play</button>
+      <button id="kiri-bar-center" class="btn btn-xs">Auto-Center</button>
+      <button id="kiri-bar-gcode" class="btn btn-xs">.gcode</button>
+      <button id="kiri-bar-svg" class="btn btn-xs">Laser .svg</button>
+      <button id="kiri-bar-cmd" class="btn btn-xs" title="Bảng lệnh (Ctrl+K)">⌘K</button>
+      <button id="kiri-bar-cheat" class="btn btn-xs" title="Phím tắt" aria-label="Trợ giúp">?</button>
     </div>
   </div>
 
@@ -378,6 +495,7 @@
         <code>Shift</code><span>Khóa trục Ortho (X/Y) khi vẽ hoặc đo</span>
         <code>G / S + ↑↓←→</code><span>Dời khối đang chọn / đổi chiều cao H ±0.2m</span>
         <code>1 / 3 / 7 / R</code><span>Mặt trước · Phải · Trên · Góc Iso</span>
+        <code>Slice / CAM (Kiri)</code><span>FDM 3D Print · Laser Stack · CNC Router · .gcode / .svg</span>
         <code>Ctrl+K / /</code><span>Mở bảng lệnh nhanh (Command Palette)</span>
         <code>Ctrl+Z / Ctrl+Y</code><span>Hoàn tác / Làm lại</span>
         <code>Del / Esc</code><span>Xóa khối đang chọn / Hủy thao tác</span>
@@ -407,26 +525,35 @@ const wasmBadge = document.getElementById('wasm-badge');
 
 function setMode(m) {
   activeMode = m;
+  const is2d = m === '2d';
   const is3d = m === '3d';
-  document.getElementById('mode-2d').classList.toggle('active', !is3d);
+  const isKiri = m === 'kiri';
+  document.getElementById('mode-2d').classList.toggle('active', is2d);
   document.getElementById('mode-3d').classList.toggle('active', is3d);
-  document.getElementById('side-2d').hidden = is3d;
+  document.getElementById('mode-kiri').classList.toggle('active', isKiri);
+  document.getElementById('side-2d').hidden = !is2d;
   document.getElementById('side-3d').hidden = !is3d;
-  document.getElementById('tools-2d').hidden = is3d;
+  document.getElementById('side-kiri').hidden = !isKiri;
+  document.getElementById('tools-2d').hidden = !is2d;
   document.getElementById('tools-3d').hidden = !is3d;
-  cv2d.hidden = is3d;
-  cv3d.hidden = !is3d;
-  hint.hidden = !is3d;
-  if (is3d) {
+  document.getElementById('tools-kiri').hidden = !isKiri;
+  cv2d.hidden = is3d || isKiri;
+  cv3d.hidden = is2d;
+  hint.hidden = is2d;
+  if (!isKiri && typeof stopKiriPlay === 'function') stopKiriPlay();
+  if (is3d || isKiri) {
     emptyEl.hidden = true;
     resize3D();
     if (boxes.length === 0) {
       if (state.loaded) extrudeFrom2D();
       else loadTemplate(0, true);
-    } else {
+    }
+    if (is3d) {
       syncLevelUI();
       renderOutliner();
       render3D();
+    } else if (typeof runKiriSlice === 'function') {
+      runKiriSlice();
     }
   } else {
     emptyEl.hidden = state.loaded;
@@ -435,6 +562,7 @@ function setMode(m) {
 }
 document.getElementById('mode-2d').onclick = () => setMode('2d');
 document.getElementById('mode-3d').onclick = () => setMode('3d');
+document.getElementById('mode-kiri').onclick = () => setMode('kiri');
 
 // ============================================================================
 // 1. Alien game.math3d WASM loader (`bob_cad3d.wasm`, zero imports, 25 KB)
@@ -1465,7 +1593,7 @@ function updateOverlayBuffer() {
 }
 
 function render3D() {
-  if (!gl || activeMode !== '3d') return;
+  if (!gl || (activeMode !== '3d' && activeMode !== 'kiri')) return;
   gl.clearColor(0.055, 0.075, 0.105, 1.0);
   gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
   gl.enable(gl.DEPTH_TEST);
@@ -1479,6 +1607,26 @@ function render3D() {
   gl.uniformMatrix4fv(locGridMvp, false, mvp);
   gl.bindVertexArray(gridVao);
   gl.drawArrays(gl.LINES, 0, gridCount);
+
+  if (activeMode === 'kiri') {
+    // Dim translucent ghost of 3D model
+    if (meshVerts > 0) {
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      gl.depthMask(false);
+      gl.useProgram(prog);
+      gl.uniformMatrix4fv(locMvp, false, mvp);
+      gl.uniform1f(locSelMode, 0.0);
+      gl.uniform1i(locShading, 0);
+      gl.uniform1f(locAlpha, 0.14);
+      gl.bindVertexArray(vao);
+      gl.drawArrays(gl.TRIANGLES, 0, meshVerts);
+      gl.depthMask(true);
+      gl.disable(gl.BLEND);
+    }
+    if (typeof drawKiriOverlay === 'function') drawKiriOverlay(mvp);
+    return;
+  }
 
   // Draw scene geometry according to Shading Mode
   if (shadingMode === 'solid' || shadingMode === 'normals') {
@@ -2440,6 +2588,14 @@ const COMMANDS = [
   { name: 'Xuất Bob DSL (.pipe)', kbd: '.pipe', fn: () => document.getElementById('btn-exp-pipe').click() },
   { name: 'Xuất Wavefront OBJ', kbd: '.obj', fn: () => document.getElementById('btn-exp-obj').click() },
   { name: 'Lưu dự án (.bobproj.json)', kbd: 'JSON', fn: () => document.getElementById('btn-proj-save').click() },
+  { name: 'Kiri: Mở tab Slice / CAM', kbd: 'CAM', fn: () => setMode('kiri') },
+  { name: 'Kiri: Chế độ FDM 3D Print', kbd: 'FDM', fn: () => { setMode('kiri'); setKiriMode('fdm'); } },
+  { name: 'Kiri: Chế độ Laser Stack', kbd: 'LSR', fn: () => { setMode('kiri'); setKiriMode('laser'); } },
+  { name: 'Kiri: Chế độ CNC Router', kbd: 'CNC', fn: () => { setMode('kiri'); setKiriMode('cnc'); } },
+  { name: 'Kiri: Auto-Center trên bàn máy', kbd: 'ARR', fn: () => { setMode('kiri'); kiriAutoCenter(); } },
+  { name: 'Kiri: Play / Pause xem trước lớp', kbd: 'PLAY', fn: () => { setMode('kiri'); toggleKiriPlay(); } },
+  { name: 'Kiri: Xuất G-code (.gcode)', kbd: '.gcode', fn: () => document.getElementById('btn-exp-gcode').click() },
+  { name: 'Kiri: Xuất Laser Cut-Sheet (.svg)', kbd: '.svg', fn: () => document.getElementById('btn-exp-laser-svg').click() },
 ];
 function renderCommands(q) {
   const ql = (q || '').trim().toLowerCase();
@@ -2561,6 +2717,476 @@ window.addEventListener('keydown', e => {
   else if (e.key === 'Delete' || e.key === 'Backspace') deleteSelected();
   else if (e.key === 'Escape') { wallStart = null; ghostPt = null; ghostSnap = false; measuring = false; measureStart = null; measureEnd = null; xformMode = null; selIdx = -1; setTool3D('select'); syncInspector(); rebuild3DMesh(); }
 });
+
+// ============================================================================
+// 4. Kiri:Moto Slice / CAM / Laser / Arrange Engine (Wave v12)
+// ============================================================================
+let kiriMode = 'fdm'; // 'fdm' | 'laser' | 'cnc'
+let kiriState = {
+  layers: 0, layerHMm: 4.0, scaleMm: 20, minZ: 0, maxZ: 0,
+  totalSegs: 0, cutMm: 0, travelMm: 0, filamentM: 0, timeS: 0,
+  curLayer: 1, engine: 'JS fallback',
+  slices: [], // per layer: { z, contour: Float32Array (4*k), infill: Float32Array (4*m) }
+};
+let kiriVao = null, kiriVboPos = null, kiriVboCol = null, kiriCapFloats = 0, kiriVerts = 0;
+let kiriPos = new Float32Array(0), kiriCol = new Float32Array(0);
+let kiriWasm = { statsPtr: 0, segPtr: 0, maxSegs: 4096 };
+let kiriPlayTimer = null;
+
+if (gl) {
+  kiriVao = gl.createVertexArray(); gl.bindVertexArray(kiriVao);
+  kiriVboPos = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, kiriVboPos);
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+  kiriVboCol = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, kiriVboCol);
+  gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 0, 0);
+}
+
+function ensureKiriCap(floats) {
+  if (floats <= kiriCapFloats) return;
+  const cap = Math.max(4096 * 3, Math.ceil(floats * 1.5));
+  kiriPos = new Float32Array(cap);
+  kiriCol = new Float32Array(cap);
+  kiriCapFloats = cap;
+  if (gl && kiriVao) {
+    gl.bindVertexArray(kiriVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, kiriVboPos); gl.bufferData(gl.ARRAY_BUFFER, cap * 4, gl.DYNAMIC_DRAW);
+    gl.bindBuffer(gl.ARRAY_BUFFER, kiriVboCol); gl.bufferData(gl.ARRAY_BUFFER, cap * 4, gl.DYNAMIC_DRAW);
+  }
+}
+
+function ensureKiriWasmBufs() {
+  if (!wasm3d) return false;
+  if (!kiriWasm.statsPtr) kiriWasm.statsPtr = wasm3d.alien_wasm_alloc(64);
+  if (!kiriWasm.segPtr) kiriWasm.segPtr = wasm3d.alien_wasm_alloc(kiriWasm.maxSegs * 16);
+  return true;
+}
+
+function jsSliceBoxContour(b, z, out) {
+  if (z < b.z0 || z > b.z0 + b.h || b.h <= 0 || b.t <= 0) return;
+  const dx = b.x1 - b.x0, dy = b.y1 - b.y0, len = Math.hypot(dx, dy);
+  const isCol = len < 1e-4, ht = Math.min(50, Math.max(0.005, b.t * 0.5));
+  const ux = isCol ? 1 : dx / len, uy = isCol ? 0 : dy / len;
+  const px = -uy, py = ux;
+  const ax = isCol ? b.x0 - ht : b.x0, ay = b.y0;
+  const bx = isCol ? b.x0 + ht : b.x1, by = b.y1;
+  const c0x = ax - px * ht, c0y = ay - py * ht;
+  const c1x = bx - px * ht, c1y = by - py * ht;
+  const c2x = bx + px * ht, c2y = by + py * ht;
+  const c3x = ax + px * ht, c3y = ay + py * ht;
+  out.push(c0x, c0y, c1x, c1y, c1x, c1y, c2x, c2y, c2x, c2y, c3x, c3y, c3x, c3y, c0x, c0y);
+}
+
+function jsSliceBoxInfill(b, z, sp, out) {
+  if (sp <= 0 || z < b.z0 || z > b.z0 + b.h || b.h <= 0 || b.t <= 0) return;
+  const dx = b.x1 - b.x0, dy = b.y1 - b.y0, len = Math.hypot(dx, dy);
+  const isCol = len < 1e-4, ht = Math.min(50, Math.max(0.005, b.t * 0.5));
+  const hl = isCol ? ht : len * 0.5;
+  const ux = isCol ? 1 : dx / len, uy = isCol ? 0 : dy / len;
+  const px = -uy, py = ux;
+  const cx = (b.x0 + b.x1) * 0.5, cy = (b.y0 + b.y1) * 0.5;
+  const toW = (u, v) => [cx + ux * u + px * v, cy + uy * u + py * v];
+  const maxLines = 64;
+  let cnt = 0;
+  for (let u = -hl + sp; u < hl - 1e-4 && cnt < maxLines; u += sp, cnt++) {
+    const a = toW(u, -ht), c = toW(u, ht);
+    out.push(a[0], a[1], c[0], c[1]);
+  }
+  for (let v = -ht + sp; v < ht - 1e-4 && cnt < maxLines; v += sp, cnt++) {
+    const a = toW(-hl, v), c = toW(hl, v);
+    out.push(a[0], a[1], c[0], c[1]);
+  }
+}
+
+function setKiriMode(m) {
+  kiriMode = m;
+  document.getElementById('kiri-mode').value = m;
+  document.querySelectorAll('#kiri-mode-chips .chip').forEach(c => c.classList.toggle('active', c.dataset.kmode === m));
+  document.getElementById('kiri-sec-fdm').hidden = m !== 'fdm';
+  document.getElementById('kiri-sec-laser').hidden = m !== 'laser';
+  document.getElementById('kiri-sec-cnc').hidden = m !== 'cnc';
+  runKiriSlice();
+}
+document.getElementById('kiri-mode').onchange = e => setKiriMode(e.target.value);
+document.querySelectorAll('#kiri-mode-chips .chip').forEach(btn => { btn.onclick = () => setKiriMode(btn.dataset.kmode); });
+document.getElementById('kiri-infill').addEventListener('input', e => {
+  document.getElementById('kiri-infill-val').textContent = `${e.target.value}%`;
+});
+document.getElementById('kiri-infill').addEventListener('change', runKiriSlice);
+
+function sceneBoundsCAD() {
+  let x0 = Infinity, y0 = Infinity, z0 = Infinity, x1 = -Infinity, y1 = -Infinity, z1 = -Infinity;
+  for (const b of boxes) {
+    if (!isBoxVisible(b)) continue;
+    const ht = b.t * 0.5;
+    x0 = Math.min(x0, b.x0 - ht, b.x1 - ht); x1 = Math.max(x1, b.x0 + ht, b.x1 + ht);
+    y0 = Math.min(y0, b.y0 - ht, b.y1 - ht); y1 = Math.max(y1, b.y0 + ht, b.y1 + ht);
+    z0 = Math.min(z0, b.z0); z1 = Math.max(z1, b.z0 + b.h);
+  }
+  return Number.isFinite(x0) ? { x0, y0, z0, x1, y1, z1 } : { x0: 0, y0: 0, z0: 0, x1: 1, y1: 1, z1: 1 };
+}
+
+function kiriAutoCenter() {
+  if (!boxes.length) return;
+  pushUndo();
+  const bb = sceneBoundsCAD();
+  const cx = (bb.x0 + bb.x1) * 0.5, cy = (bb.y0 + bb.y1) * 0.5;
+  for (const b of boxes) {
+    b.x0 = +(b.x0 - cx).toFixed(3); b.x1 = +(b.x1 - cx).toFixed(3);
+    b.y0 = +(b.y0 - cy).toFixed(3); b.y1 = +(b.y1 - cy).toFixed(3);
+    b.z0 = +(b.z0 - bb.z0).toFixed(3);
+  }
+  syncInspector(); rebuild3DMesh(); fitCamera3D();
+  if (activeMode === 'kiri') runKiriSlice();
+  hint.textContent = `Auto-Center: đặt tâm XY tại (0,0), đáy Z=0.`;
+}
+function kiriDropZ0() {
+  if (!boxes.length) return;
+  pushUndo();
+  const bb = sceneBoundsCAD();
+  for (const b of boxes) b.z0 = +(b.z0 - bb.z0).toFixed(3);
+  syncInspector(); rebuild3DMesh();
+  if (activeMode === 'kiri') runKiriSlice();
+  hint.textContent = `Drop Z=0: hạ mô hình sát mặt bàn.`;
+}
+function kiriRotate90() {
+  if (!boxes.length) return;
+  pushUndo();
+  for (const b of boxes) {
+    const nx0 = -b.y0, ny0 = b.x0, nx1 = -b.y1, ny1 = b.x1;
+    b.x0 = +nx0.toFixed(3); b.y0 = +ny0.toFixed(3);
+    b.x1 = +nx1.toFixed(3); b.y1 = +ny1.toFixed(3);
+  }
+  syncInspector(); rebuild3DMesh(); fitCamera3D();
+  if (activeMode === 'kiri') runKiriSlice();
+  hint.textContent = `Rotate 90°: xoay quanh trục đứng Z.`;
+}
+function kiriScaleToBed() {
+  const bb = sceneBoundsCAD();
+  const span = Math.max(0.01, bb.x1 - bb.x0, bb.y1 - bb.y0);
+  const fitScale = (250 * 0.85) / span; // fit inside 250mm bed with 15% margin
+  const sel = document.getElementById('kiri-scale');
+  let bestOpt = null, bestDiff = Infinity;
+  for (const opt of sel.options) {
+    const v = parseFloat(opt.value);
+    if (v <= fitScale && fitScale - v < bestDiff) { bestDiff = fitScale - v; bestOpt = opt.value; }
+  }
+  if (!bestOpt) {
+    const custom = document.createElement('option');
+    custom.value = fitScale.toFixed(2);
+    custom.textContent = `Auto 1:${Math.max(1, Math.round(1000 / fitScale))}`;
+    sel.appendChild(custom);
+    bestOpt = custom.value;
+  }
+  sel.value = bestOpt;
+  kiriAutoCenter();
+  hint.textContent = `Scale to Bed: khớp bàn 250×250 mm (tỷ lệ ${parseFloat(bestOpt).toFixed(1)} mm/m).`;
+}
+
+document.getElementById('kiri-arr-center').onclick = kiriAutoCenter;
+document.getElementById('kiri-arr-drop').onclick = kiriDropZ0;
+document.getElementById('kiri-arr-rot90').onclick = kiriRotate90;
+document.getElementById('kiri-arr-fit').onclick = kiriScaleToBed;
+document.getElementById('kiri-bar-center').onclick = kiriAutoCenter;
+
+function runKiriSlice() {
+  const visBoxes = boxes.filter(isBoxVisible);
+  if (!visBoxes.length) {
+    kiriState.layers = 0; kiriState.slices = []; kiriVerts = 0;
+    document.getElementById('kiri-stats').textContent = 'Chưa có khối hiển thị để cắt lớp.';
+    render3D();
+    return;
+  }
+  const bb = sceneBoundsCAD();
+  const scaleMm = Math.max(0.1, parseFloat(document.getElementById('kiri-scale').value) || 20);
+  const rawStepMm = kiriMode === 'laser' ? (parseFloat(document.getElementById('kiri-sheet').value) || 3)
+    : kiriMode === 'cnc' ? (parseFloat(document.getElementById('kiri-stepdown').value) || 2)
+    : (parseFloat(document.getElementById('kiri-layer-h').value) || 4.0);
+  const layerHMm = Math.max(0.1, rawStepMm);
+  const feedMmMin = Math.max(50, kiriMode === 'laser'
+    ? (parseFloat(document.getElementById('kiri-laser-speed').value) || 600)
+    : (parseFloat(document.getElementById('kiri-feed').value) || 1800));
+  const infillPct = kiriMode === 'fdm' ? (parseFloat(document.getElementById('kiri-infill').value) || 0) : 0;
+  const dzUnit = layerHMm / scaleMm;
+  const totalH = Math.max(dzUnit, bb.z1 - bb.z0);
+  const maxPreviewLayers = 80;
+  const estLayers = Math.max(1, Math.min(maxPreviewLayers, Math.ceil(totalH / dzUnit)));
+  const useWasmSlice = wasm3d && typeof wasm3d.ag_cad3d_slice_stats === 'function' && typeof wasm3d.ag_cad3d_slice_layer === 'function';
+
+  let statsObj = { layers: estLayers, totalSegs: 0, cutMm: 0, travelMm: 0, filamentM: 0, timeS: 0 };
+  const slices = [];
+  if (useWasmSlice) {
+    ensureWasmCap(visBoxes.length);
+    ensureKiriWasmBufs();
+    const f32in = new Float32Array(wasm3d.memory.buffer, wasmMem.inPtr, visBoxes.length * 8);
+    for (let i = 0; i < visBoxes.length; i++) {
+      const b = visBoxes[i], o = i * 8;
+      f32in[o] = b.x0; f32in[o+1] = b.y0; f32in[o+2] = b.x1; f32in[o+3] = b.y1;
+      f32in[o+4] = b.z0; f32in[o+5] = b.h; f32in[o+6] = b.t; f32in[o+7] = b.kind ?? 0;
+    }
+    const rLayers = wasm3d.ag_cad3d_slice_stats(wasmMem.inPtr, visBoxes.length, layerHMm, scaleMm, feedMmMin, kiriWasm.statsPtr);
+    if (rLayers > 0) {
+      const s64 = new Float64Array(wasm3d.memory.buffer, kiriWasm.statsPtr, 6);
+      statsObj = {
+        layers: Math.max(1, Math.round(s64[0])),
+        totalSegs: Math.round(s64[1]),
+        cutMm: s64[2], travelMm: s64[3], filamentM: s64[4], timeS: s64[5],
+      };
+    }
+    const spacingUnit = infillPct > 0 ? Math.max(0.08, (100 / infillPct) * 0.12) : 0;
+    const previewLayers = Math.max(1, Math.min(maxPreviewLayers, statsObj.layers));
+    const stepIdx = Math.max(1, Math.ceil(statsObj.layers / maxPreviewLayers));
+    for (let li = 0; li < previewLayers; li++) {
+      const z = bb.z0 + (li + 0.5) * (totalH / previewLayers);
+      const nc = wasm3d.ag_cad3d_slice_layer(wasmMem.inPtr, visBoxes.length, z, kiriWasm.segPtr, kiriWasm.maxSegs);
+      const contour = nc > 0 ? new Float32Array(wasm3d.memory.buffer, kiriWasm.segPtr, nc * 4).slice() : new Float32Array(0);
+      let infill = new Float32Array(0);
+      if (spacingUnit > 0 && typeof wasm3d.ag_cad3d_slice_infill === 'function') {
+        const ni = wasm3d.ag_cad3d_slice_infill(wasmMem.inPtr, visBoxes.length, z, spacingUnit, kiriWasm.segPtr, kiriWasm.maxSegs);
+        if (ni > 0) infill = new Float32Array(wasm3d.memory.buffer, kiriWasm.segPtr, ni * 4).slice();
+      }
+      slices.push({ z, contour, infill, srcLayer: li * stepIdx + 1 });
+    }
+  } else {
+    const spacingUnit = infillPct > 0 ? Math.max(0.08, (100 / infillPct) * 0.12) : 0;
+    let totalSegs = 0, cutMm = 0;
+    for (let li = 0; li < estLayers; li++) {
+      const z = bb.z0 + (li + 0.5) * (totalH / estLayers);
+      const cArr = [], iArr = [];
+      for (const b of visBoxes) {
+        jsSliceBoxContour(b, z, cArr);
+        if (spacingUnit > 0) jsSliceBoxInfill(b, z, spacingUnit, iArr);
+      }
+      const contour = Float32Array.from(cArr);
+      const infill = Float32Array.from(iArr);
+      for (let k = 0; k < contour.length; k += 4) cutMm += Math.hypot(contour[k+2]-contour[k], contour[k+3]-contour[k+1]) * scaleMm;
+      for (let k = 0; k < infill.length; k += 4) cutMm += Math.hypot(infill[k+2]-infill[k], infill[k+3]-infill[k+1]) * scaleMm;
+      totalSegs += (contour.length + infill.length) / 4;
+      slices.push({ z, contour, infill, srcLayer: li + 1 });
+    }
+    const travelMm = cutMm * 0.35;
+    const filamentM = (cutMm * 0.04) / 1000;
+    const timeS = ((cutMm + travelMm) / feedMmMin) * 60;
+    statsObj = { layers: estLayers, totalSegs, cutMm, travelMm, filamentM, timeS };
+  }
+
+  kiriState = {
+    ...statsObj,
+    layerHMm, scaleMm, minZ: bb.z0, maxZ: bb.z1,
+    curLayer: Math.min(Math.max(1, kiriState.curLayer), slices.length || 1),
+    engine: useWasmSlice ? 'Kiri WASM' : 'JS fallback',
+    slices,
+  };
+  const sl = document.getElementById('kiri-layer-slider');
+  sl.min = '1'; sl.max = String(Math.max(1, slices.length)); sl.value = String(kiriState.curLayer);
+  updateKiriReadout();
+  rebuildKiriGpuBuffer();
+  render3D();
+}
+
+function updateKiriReadout() {
+  const s = kiriState;
+  const curSlice = s.slices[s.curLayer - 1];
+  const zTxt = curSlice ? curSlice.z.toFixed(2) : '0.00';
+  document.getElementById('kiri-layer-readout').textContent = `${s.curLayer} / ${s.slices.length} · Z=${zTxt}m`;
+  const modeTag = kiriMode === 'fdm' ? 'Filament' : (kiriMode === 'laser' ? 'Kerf' : 'Path');
+  const matVal = kiriMode === 'fdm' ? `${s.filamentM.toFixed(2)} m` : (kiriMode === 'laser' ? `${document.getElementById('kiri-sheet').value} mm` : `${document.getElementById('kiri-bit').value} mm`);
+  document.getElementById('kiri-stats').innerHTML =
+    `Lớp: <b>${s.layers}</b> · Đoạn: <b>${s.totalSegs.toLocaleString()}</b> · <b>${s.engine}</b><br>` +
+    `Cut: <b>${(s.cutMm / 1000).toFixed(2)} m</b> · Travel: <b>${(s.travelMm / 1000).toFixed(2)} m</b><br>` +
+    `${modeTag}: <b>${matVal}</b> · Time: <b>${(s.timeS / 60).toFixed(1)} min</b>`;
+  if (activeMode === 'kiri') {
+    hud.textContent = `Kiri ${kiriMode.toUpperCase()} · L${s.curLayer}/${s.slices.length} · ${(s.cutMm/1000).toFixed(1)}m · ${(s.timeS/60).toFixed(1)} min`;
+  }
+}
+
+function rebuildKiriGpuBuffer() {
+  const s = kiriState;
+  if (!s.slices.length) { kiriVerts = 0; return; }
+  const onlyCur = document.getElementById('kiri-only-cur').checked;
+  const start = onlyCur ? s.curLayer - 1 : 0;
+  const end = Math.min(s.curLayer, s.slices.length);
+  let segCount = kiriMode === 'cnc' ? 16 : 4; // 4 bed edges (+12 CNC stock bbox edges)
+  for (let i = start; i < end; i++) {
+    segCount += (s.slices[i].contour.length + s.slices[i].infill.length) / 4;
+  }
+  const needed = segCount * 2 * 3;
+  ensureKiriCap(needed);
+  let o = 0;
+  const pushSeg = (ax, ay, az, bx, by, bz, r, g, bl) => {
+    kiriPos[o] = ax; kiriPos[o+1] = ay; kiriPos[o+2] = az;
+    kiriCol[o] = r;  kiriCol[o+1] = g;  kiriCol[o+2] = bl; o += 3;
+    kiriPos[o] = bx; kiriPos[o+1] = by; kiriPos[o+2] = bz;
+    kiriCol[o] = r;  kiriCol[o+1] = g;  kiriCol[o+2] = bl; o += 3;
+  };
+  // Print bed 250x250mm wireframe
+  const bh = (125 / Math.max(0.1, s.scaleMm));
+  const bedCol = kiriMode === 'laser' ? [0.94, 0.27, 0.27] : (kiriMode === 'cnc' ? [0.65, 0.55, 0.98] : [0.25, 0.72, 1.0]);
+  pushSeg(-bh, 0.01, -bh,  bh, 0.01, -bh, ...bedCol);
+  pushSeg( bh, 0.01, -bh,  bh, 0.01,  bh, ...bedCol);
+  pushSeg( bh, 0.01,  bh, -bh, 0.01,  bh, ...bedCol);
+  pushSeg(-bh, 0.01,  bh, -bh, 0.01, -bh, ...bedCol);
+  // CNC Stock bounding box wireframe
+  if (kiriMode === 'cnc') {
+    const bb = sceneBoundsCAD();
+    const x0 = bb.x0, x1 = bb.x1, z0 = -bb.y0, z1 = -bb.y1, y0 = bb.z0, y1 = bb.z1;
+    const sc = [0.65, 0.55, 0.98];
+    pushSeg(x0,y0,z0, x1,y0,z0, ...sc); pushSeg(x1,y0,z0, x1,y0,z1, ...sc);
+    pushSeg(x1,y0,z1, x0,y0,z1, ...sc); pushSeg(x0,y0,z1, x0,y0,z0, ...sc);
+    pushSeg(x0,y1,z0, x1,y1,z0, ...sc); pushSeg(x1,y1,z0, x1,y1,z1, ...sc);
+    pushSeg(x1,y1,z1, x0,y1,z1, ...sc); pushSeg(x0,y1,z1, x0,y1,z0, ...sc);
+    pushSeg(x0,y0,z0, x0,y1,z0, ...sc); pushSeg(x1,y0,z0, x1,y1,z0, ...sc);
+    pushSeg(x1,y0,z1, x1,y1,z1, ...sc); pushSeg(x0,y0,z1, x0,y1,z1, ...sc);
+  }
+
+  for (let i = start; i < end; i++) {
+    const sl = s.slices[i];
+    const isTop = i === end - 1;
+    const cCol = isTop ? [0.98, 0.75, 0.14] : (kiriMode === 'laser' ? [0.94, 0.35, 0.35] : [0.22, 0.74, 0.97]);
+    const iCol = isTop ? [0.20, 0.90, 0.55] : [0.15, 0.52, 0.36];
+    const c = sl.contour;
+    for (let k = 0; k < c.length; k += 4) {
+      pushSeg(c[k], sl.z, -c[k+1], c[k+2], sl.z, -c[k+3], ...cCol);
+    }
+    const inf = sl.infill;
+    for (let k = 0; k < inf.length; k += 4) {
+      pushSeg(inf[k], sl.z, -inf[k+1], inf[k+2], sl.z, -inf[k+3], ...iCol);
+    }
+  }
+  kiriVerts = o / 3;
+  if (gl && kiriVao && o > 0) {
+    gl.bindVertexArray(kiriVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, kiriVboPos); gl.bufferSubData(gl.ARRAY_BUFFER, 0, kiriPos.subarray(0, o));
+    gl.bindBuffer(gl.ARRAY_BUFFER, kiriVboCol); gl.bufferSubData(gl.ARRAY_BUFFER, 0, kiriCol.subarray(0, o));
+  }
+}
+
+function drawKiriOverlay(mvp) {
+  if (!gl || !kiriVao || kiriVerts <= 0) return;
+  gl.useProgram(gridProg);
+  gl.uniformMatrix4fv(locGridMvp, false, mvp);
+  gl.bindVertexArray(kiriVao);
+  gl.drawArrays(gl.LINES, 0, kiriVerts);
+}
+
+function stopKiriPlay() {
+  if (kiriPlayTimer) { clearInterval(kiriPlayTimer); kiriPlayTimer = null; }
+  document.getElementById('kiri-play').textContent = '▶ Play';
+  document.getElementById('kiri-bar-play').textContent = '▶ Play';
+}
+function toggleKiriPlay() {
+  if (kiriPlayTimer) { stopKiriPlay(); return; }
+  if (!kiriState.slices.length) runKiriSlice();
+  document.getElementById('kiri-play').textContent = '⏸ Pause';
+  document.getElementById('kiri-bar-play').textContent = '⏸ Pause';
+  kiriPlayTimer = setInterval(() => {
+    if (!kiriState.slices.length) { stopKiriPlay(); return; }
+    kiriState.curLayer = (kiriState.curLayer % kiriState.slices.length) + 1;
+    document.getElementById('kiri-layer-slider').value = String(kiriState.curLayer);
+    updateKiriReadout(); rebuildKiriGpuBuffer(); render3D();
+  }, 140);
+}
+
+document.getElementById('kiri-layer-slider').addEventListener('input', e => {
+  kiriState.curLayer = Math.max(1, parseInt(e.target.value, 10) || 1);
+  updateKiriReadout(); rebuildKiriGpuBuffer(); render3D();
+});
+document.getElementById('kiri-only-cur').onchange = () => { rebuildKiriGpuBuffer(); render3D(); };
+document.getElementById('kiri-play').onclick = toggleKiriPlay;
+document.getElementById('kiri-bar-play').onclick = toggleKiriPlay;
+document.getElementById('kiri-btn-reslice').onclick = runKiriSlice;
+document.getElementById('kiri-bar-slice').onclick = runKiriSlice;
+document.getElementById('kiri-scale').onchange = runKiriSlice;
+document.getElementById('kiri-layer-h').onchange = runKiriSlice;
+document.getElementById('kiri-bar-cmd').onclick = openCmdPalette;
+document.getElementById('kiri-bar-cheat').onclick = () => { cheatModal.hidden = false; };
+
+function buildGcodeText() {
+  if (!kiriState.slices.length) runKiriSlice();
+  const s = kiriState;
+  const sc = s.scaleMm;
+  const feed = Math.max(50, parseFloat(kiriMode === 'laser' ? document.getElementById('kiri-laser-speed').value : document.getElementById('kiri-feed').value) || 1800);
+  const noz = parseInt(document.getElementById('kiri-nozzle').value, 10) || 210;
+  const bed = parseInt(document.getElementById('kiri-bed').value, 10) || 60;
+  const pwr = Math.round(((parseFloat(document.getElementById('kiri-laser-power').value) || 85) / 100) * 1000);
+  const rpm = parseInt(document.getElementById('kiri-rpm').value, 10) || 12000;
+  const lines = [
+    `; Generated by bob-dwg Slice / CAM (Kiri:Moto style) + Alien ${s.engine}`,
+    `; Mode: ${kiriMode.toUpperCase()} | Scale: ${sc} mm/unit | LayerH: ${s.layerHMm} mm | Layers: ${s.slices.length}`,
+    'G21 ; millimeters',
+    'G90 ; absolute positioning',
+    'G28 ; home axes',
+  ];
+  if (kiriMode === 'fdm') {
+    lines.push(`M140 S${bed}`, `M104 S${noz}`, `M109 S${noz}`, 'G92 E0');
+  } else if (kiriMode === 'laser') {
+    lines.push('M5 ; laser off');
+  } else {
+    lines.push(`M3 S${rpm} ; spindle on`);
+  }
+  let ePos = 0;
+  s.slices.forEach((sl, idx) => {
+    const zMm = (sl.z - s.minZ) * sc;
+    lines.push(`; LAYER: ${idx + 1} Z=${zMm.toFixed(2)}`);
+    if (kiriMode !== 'laser') lines.push(`G0 Z${zMm.toFixed(2)} F600`);
+    const emitSegs = (arr, isInfill) => {
+      for (let k = 0; k < arr.length; k += 4) {
+        const x0 = arr[k] * sc, y0 = arr[k+1] * sc, x1 = arr[k+2] * sc, y1 = arr[k+3] * sc;
+        const d = Math.hypot(x1 - x0, y1 - y0);
+        if (kiriMode === 'laser') {
+          lines.push(`M5`, `G0 X${x0.toFixed(2)} Y${y0.toFixed(2)}`, `M3 S${pwr}`, `G1 X${x1.toFixed(2)} Y${y1.toFixed(2)} F${feed}`);
+        } else if (kiriMode === 'cnc') {
+          lines.push(`G0 X${x0.toFixed(2)} Y${y0.toFixed(2)}`, `G1 X${x1.toFixed(2)} Y${y1.toFixed(2)} F${feed}`);
+        } else {
+          ePos += d * (isInfill ? 0.032 : 0.042);
+          lines.push(`G0 X${x0.toFixed(2)} Y${y0.toFixed(2)}`, `G1 X${x1.toFixed(2)} Y${y1.toFixed(2)} E${ePos.toFixed(4)} F${feed}`);
+        }
+      }
+    };
+    emitSegs(sl.contour, false);
+    if (kiriMode === 'fdm') emitSegs(sl.infill, true);
+  });
+  if (kiriMode === 'fdm') lines.push('M104 S0', 'M140 S0');
+  lines.push('M5', 'G28 X Y', 'M84 ; disable steppers');
+  return lines.join('\n') + '\n';
+}
+
+function buildLaserSvgText() {
+  if (!kiriState.slices.length) runKiriSlice();
+  const s = kiriState;
+  const bb = sceneBoundsCAD();
+  const wMm = Math.max(10, (bb.x1 - bb.x0) * s.scaleMm);
+  const hMm = Math.max(10, (bb.y1 - bb.y0) * s.scaleMm);
+  const pad = 12, labelH = 10;
+  const cols = Math.max(1, Math.min(6, Math.ceil(Math.sqrt(s.slices.length))));
+  const rows = Math.max(1, Math.ceil(s.slices.length / cols));
+  const cellW = wMm + pad, cellH = hMm + pad + labelH;
+  const sheetW = cols * cellW + pad, sheetH = rows * cellH + pad;
+  const parts = [
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${sheetW.toFixed(1)}mm" height="${sheetH.toFixed(1)}mm" viewBox="0 0 ${sheetW.toFixed(1)} ${sheetH.toFixed(1)}">`,
+    `<rect width="100%" height="100%" fill="#0d1117"/>`,
+  ];
+  s.slices.forEach((sl, idx) => {
+    const col = idx % cols, row = Math.floor(idx / cols);
+    const ox = pad + col * cellW, oy = pad + row * cellH + labelH;
+    parts.push(`<g transform="translate(${ox.toFixed(2)},${oy.toFixed(2)})">`);
+    parts.push(`<text x="0" y="-2" font-size="6" fill="#38bdf8" font-family="sans-serif">Layer ${idx + 1} (Z=${sl.z.toFixed(2)}m)</text>`);
+    parts.push(`<rect width="${wMm.toFixed(2)}" height="${hMm.toFixed(2)}" fill="none" stroke="#30363d" stroke-width="0.3"/>`);
+    const c = sl.contour;
+    for (let k = 0; k < c.length; k += 4) {
+      const x0 = (c[k] - bb.x0) * s.scaleMm, y0 = (bb.y1 - c[k+1]) * s.scaleMm;
+      const x1 = (c[k+2] - bb.x0) * s.scaleMm, y1 = (bb.y1 - c[k+3]) * s.scaleMm;
+      parts.push(`<line x1="${x0.toFixed(2)}" y1="${y0.toFixed(2)}" x2="${x1.toFixed(2)}" y2="${y1.toFixed(2)}" stroke="#ef4444" stroke-width="0.45"/>`);
+    }
+    parts.push('</g>');
+  });
+  parts.push('</svg>\n');
+  return parts.join('\n');
+}
+
+document.getElementById('btn-exp-gcode').onclick = () => downloadBlob(new Blob([buildGcodeText()], { type: 'text/plain;charset=utf-8' }), `bob_dwg_${kiriMode}.gcode`);
+document.getElementById('kiri-bar-gcode').onclick = () => document.getElementById('btn-exp-gcode').click();
+document.getElementById('btn-exp-laser-svg').onclick = () => downloadBlob(new Blob([buildLaserSvgText()], { type: 'image/svg+xml;charset=utf-8' }), 'bob_dwg_laser_layers.svg');
+document.getElementById('kiri-bar-svg').onclick = () => document.getElementById('btn-exp-laser-svg').click();
 
 resize2D();
 </script>

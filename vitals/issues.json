@@ -1,8 +1,8 @@
 {
   "schema_version": "1.0.0",
   "project": "bob-alien",
-  "updated_at": "2026-12-30T05:20:00Z",
-  "latest_snapshot_label": "v11-studio-wave",
+  "updated_at": "2026-12-30T08:38:00Z",
+  "latest_snapshot_label": "v12-kiri-wave",
   "issues": [
     {
       "id": "ISSUE-01",
@@ -601,7 +601,7 @@
       "remediation_plan": "Capture baseline JSON (bench_before.json) using bench_dwg.mjs (WASM size, linear memory, extrude 100/1k/10k, 100k ray-OBB picks, median >=7 runs) and bench_dwg.sh (/usr/bin/time -l Peak RSS & wall time on real rul-sqlite stores plus build/bob-alien audit). Re-run after leaf extraction + scratch reuse + --wasm-compact --wasm-strip (bench_after.json) and record honest deltas including any regressions.",
       "audit_notes": [
         "macOS 27.2.1 arm64 M1 Max, Node v24.19.0: bob_cad3d.wasm 25,378 -> 24,602 B (-3.06%), gzip-9 11,342 -> 10,827 B (-4.54%), base mem -21.47% (10.68 -> 8.39 MB), mem@10k -49.83% (19.33 -> 9.70 MB), init 9.31x, extrude10k 1.62x, vol10k 5.03x, ray-OBB 100k 1.24x.",
-        "bob-dwg dense query_time_us 116,880 -> 38,505 us (3.04x), sparse nha_hieu_bo 2,302 -> 512 us (4.50x), export-svg dense 145.20 -> 70.63 ms (2.06x) & MaxRSS 41.94 -> 36.80 MB (-5.14 MB).",
+        "bob-dwg dense query_time_us 116,880 -> 38,505 us (3.04x), sparse Set A 2,302 -> 512 us (4.50x), export-svg dense 145.20 -> 70.63 ms (2.06x) & MaxRSS 41.94 -> 36.80 MB (-5.14 MB).",
         "Honest regressions disclosed: build/bob-dwg 200,776 -> 217,512 B (+16,736 B, +8.34%), small CLI commands +0.03-0.17 MB MaxRSS from leaf-module code pages; <30 ms CLI wall fluctuations within macOS spawn jitter (unmodified bob-alien control moved 31.055 -> 12.286 ms).",
         "macOS arm64 build/bob-alien Mach-O (6,178,424 B, cold RSS 2.609 MB) is NOT directly comparable to Linux x86_64 v9-wave2 ELF (8,379,304 B, 2.404 MB)."
       ],
@@ -902,7 +902,7 @@
       ],
       "remaining_score_upside_pts": 0.0,
       "audit_notes": [
-        "build/bob-dwg stats --json verified on nha_hieu_bo (13.94 ms, 7.14 MB RSS, ratio 3.22, 483 B) & nha_dan (14.06 ms, 9.84 MB RSS, ratio 3.15, 481 B); 6 deterministic WASM templates 0.0014-0.0024 ms; Rebuild 0.40 ms (#20, #21, #24)."
+        "build/bob-dwg stats --json verified on Set A (13.94 ms, 7.14 MB RSS, ratio 3.22, 483 B) & Set B (14.06 ms, 9.84 MB RSS, ratio 3.15, 481 B); 6 deterministic WASM templates 0.0014-0.0024 ms; Rebuild 0.40 ms (#20, #21, #24)."
       ]
     },
     {
@@ -1339,6 +1339,160 @@
       "remaining_score_upside_pts": 0.0,
       "audit_notes": [
         "studio_templates.aln pure leaf (0 imports, 6 templates all 0 self-overlaps, alien-pit v2.0.0 99.06% / 9906 bps, 100.00% on all 6 gen-* funcs), full-window .dwg/.bobproj.json drag-and-drop, Ctrl+K / Command Palette verified (#20, #21, #25)."
+      ]
+    },
+    {
+      "id": "ISSUE-23",
+      "severity": "P2",
+      "pillar": "CI",
+      "title": "Add Kiri:Moto 4.2 (GridSpace) as 11th competitor (12 engines, 360 cells) in 30-axis matrix",
+      "owners": [
+        "matrix-issues"
+      ],
+      "status": "CLOSED",
+      "linked_slo_metrics": [],
+      "files_in_scope": [
+        "tools/competitor_matrix.aln",
+        "vitals/competitor_matrix_30_axes.json",
+        "vitals/COMPETITOR_BENCHMARK_30_AXES.md"
+      ],
+      "root_cause": "Benchmark matrix tracked 10 competitors (11 engines, 330 cells) without a browser-native FDM/Laser/CNC slicing & CAM engine reference.",
+      "remediation_plan": "Add kiri-moto-4.2 (MIT, JS/WebGL/Web Workers/manifold.wasm, https://grid.space/kiri/) with honest DOCS_VERIFIED/EST_ARCH tags only, update validation checks to 12 entities / 360 cells (sum=100.0000%), and run build/bob-matrix --refresh + make matrix-check.",
+      "repro_cmd": "make matrix-check ALIEN_HOME=$HOME/.alien/toolchains/v0.1.1.WJlVP7",
+      "acceptance_criteria": [
+        {
+          "id": "v12_kiri_entity",
+          "label": "kiri-moto-4.2 added with 30 honestly scored D/E axes (0 fabricated LIVE_MEASURED)",
+          "metric": "v12.kiri_entity_added",
+          "op": "==",
+          "target": true,
+          "unit": "bool",
+          "current": true,
+          "passed": true
+        },
+        {
+          "id": "v12_matrix_360",
+          "label": "build/bob-matrix --refresh and --check PASS (12 engines, 360 cells, sum=100.0000%)",
+          "metric": "v12.matrix_360_verified",
+          "op": "==",
+          "target": true,
+          "unit": "bool",
+          "current": true,
+          "passed": true
+        }
+      ],
+      "remaining_score_upside_pts": 0.0,
+      "audit_notes": [
+        "Added kiri-moto-4.2 (Kiri:Moto 4.2 GridSpace, MIT, JS/WebGL/Web Workers/manifold.wasm) as 11th competitor (12 engines, 360 cells, sum=100.0000%). Scored #7 at 56.62 with 21 DOCS_VERIFIED / 9 EST_ARCH / 0 LIVE_MEASURED / 0 UPSTREAM_BENCH (zero fabricated timings).",
+        "bob-alien remains #2 (84.03) vs bob-v1.3.1 #1 (86.71); delta=0.00 on all pre-existing engines."
+      ]
+    },
+    {
+      "id": "ISSUE-24",
+      "severity": "P1",
+      "pillar": "DWG",
+      "title": "Pure leaf tools/dwg/kiri_slice.aln + 3 WASM slicing/infill/stats C-ABI exports + alien-pit v2.0.0 gate",
+      "owners": [
+        "leaf-codec",
+        "pit-qa",
+        "perf-mem"
+      ],
+      "status": "CLOSED",
+      "linked_slo_metrics": [],
+      "files_in_scope": [
+        "tools/dwg/kiri_slice.aln",
+        "tools/dwg/bob_cad3d_wasm.aln",
+        "tools/dwg/bob_cad3d.wasm",
+        "tools/dwg/test_dwg_leaves.aln",
+        "tools/dwg/pit_dwg.sh",
+        "tests/pit/",
+        "tools/dwg/bench_dwg.mjs",
+        "Makefile"
+      ],
+      "root_cause": "bob_cad3d.wasm lacked exact Z-plane contour slicing, clipped grid infill generation, and FDM/Laser/CNC slice stats estimation in pure Alien.",
+      "remediation_plan": "Create pure --caps none --strict-types --warn=all leaf tools/dwg/kiri_slice.aln (0 imports), expose ag_cad3d_slice_stats, ag_cad3d_slice_layer, and ag_cad3d_slice_infill (0 imports, 13 ag_cad3d_* exports), expand test_dwg_leaves.aln, wire kiri_slice.aln into Makefile and pit_dwg.sh, and benchmark via bench_dwg.mjs.",
+      "repro_cmd": "make test-dwg ALIEN_HOME=$HOME/.alien/toolchains/v0.1.1.WJlVP7 && bash tools/dwg/pit_dwg.sh",
+      "acceptance_criteria": [
+        {
+          "id": "v12_kiri_leaf_pure",
+          "label": "kiri_slice.aln passes --caps none --strict-types --warn=all & alien-fmt --check",
+          "metric": "v12.kiri_leaf_pure",
+          "op": "==",
+          "target": true,
+          "unit": "bool",
+          "current": true,
+          "passed": true
+        },
+        {
+          "id": "v12_kiri_wasm_13",
+          "label": "bob_cad3d.wasm has 0 imports and all 13 ag_cad3d_* exports verified in Node",
+          "metric": "v12.kiri_wasm_13",
+          "op": "==",
+          "target": true,
+          "unit": "bool",
+          "current": true,
+          "passed": true
+        },
+        {
+          "id": "v12_kiri_pit_bench",
+          "label": "alien-pit v2.0.0 runs across all 5 leaves and bench_dwg.mjs benchmarks slice APIs",
+          "metric": "v12.kiri_pit_bench",
+          "op": "==",
+          "target": true,
+          "unit": "bool",
+          "current": true,
+          "passed": true
+        }
+      ],
+      "remaining_score_upside_pts": 0.0,
+      "audit_notes": [
+        "kiri_slice.aln pure --caps none --strict-types --warn=all (0 imports, alien-fmt --check PASS, f32-roundoff calc-layer-count guard); bob_cad3d.wasm 46,971 B (18,323 B gzip-9, 0 imports, 30 exports, 13 ag_cad3d_*); 0 B base & 0 B @10k linear memory growth vs v11.",
+        "Slicing medians (11 runs, macOS arm64 M1 Max): house_1f stats=0.0033 ms / layer=0.0048 ms / infill=0.0065 ms (32 layers@h=3.0; 18/24/36@h=3.4); house_2f 0.0046/0.0047/0.0064 ms (66 layers); stress_1000 0.1205/0.1044/0.1454 ms (97 layers). Honest delta vs v11: WASM +10,354 B (+28.28%).",
+        "test_dwg_leaves.aln 655/655 PASS; alien-pit v2.0.0 5-leaf total 2,831 gen | 2,607 killed + 17 timeout = 2,624 caught | 207 survived | 0 unviable | 92.68% (9268 bps); kiri_slice.aln 88.04% (8804 bps, +801 bps total), cad3d_math.aln 87.56%."
+      ]
+    },
+    {
+      "id": "ISSUE-25",
+      "severity": "P2",
+      "pillar": "DWG",
+      "title": "Tab 3 Slice / CAM (Kiri) in bob-dwg-viewer.html: FDM/Laser/CNC, layer scrubber, Arrange, .gcode & Laser .svg exports",
+      "owners": [
+        "viewer-polish"
+      ],
+      "status": "CLOSED",
+      "linked_slo_metrics": [],
+      "files_in_scope": [
+        "tools/dwg/bob-dwg-viewer.html"
+      ],
+      "root_cause": "Browser CAD studio lacked fabrication slicing, print-bed arrangement, layer playback, and G-code/Laser cut-sheet exports.",
+      "remediation_plan": "Add top tab Slice / CAM (Kiri) with FDM/Laser Stack/CNC Router modes, interactive Layer scrubber + Play/Pause, Arrange tools (Auto-Center, Drop Z=0, Rotate 90, Scale to Bed), live ag_cad3d_slice_stats estimates, real Marlin/GRBL .gcode and multi-layer Laser .svg cut-sheet exports, plus Ctrl+K/cheatsheet entries.",
+      "repro_cmd": "Headless Chrome CDP E2E on tools/dwg/bob-dwg-viewer.html",
+      "acceptance_criteria": [
+        {
+          "id": "v12_kiri_modes_scrubber",
+          "label": "FDM/Laser/CNC modes, layer scrubber + Play/Pause, and Arrange tools verified with 0 GL/console errors",
+          "metric": "v12.kiri_modes_scrubber",
+          "op": "==",
+          "target": true,
+          "unit": "bool",
+          "current": true,
+          "passed": true
+        },
+        {
+          "id": "v12_kiri_exports",
+          "label": "Valid .gcode (G21/G90/G28/; LAYER:/G1) and multi-layer Laser .svg cut-sheet exports verified",
+          "metric": "v12.kiri_exports",
+          "op": "==",
+          "target": true,
+          "unit": "bool",
+          "current": true,
+          "passed": true
+        }
+      ],
+      "remaining_score_upside_pts": 0.0,
+      "audit_notes": [
+        "Tab 3 Slice / CAM (Kiri) landed in tools/dwg/bob-dwg-viewer.html (3,191 lines, 164,354 B): FDM/Laser Stack/CNC Router modes, interactive Layer scrubber + Play/Pause, Arrange (Auto-Center, Drop Z=0, Rotate 90, Scale to Bed), live WASM estimates, Marlin/GRBL .gcode, multi-layer Laser .svg cut-sheet, 8 Ctrl+K commands.",
+        "Post-fix headless Chrome CDP verified (house_1f, 1:50): FDM 18===18===18, Laser 24===24===24, CNC 36===36===36 (agree=true); 39/39 labels linked, 45/45 controls labeled, 0 dup IDs, 0 console/404/GL errors."
       ]
     }
   ]

@@ -13,6 +13,7 @@
 
 (import cad3d_math :as cm)
 (import studio_templates :as st)
+(import kiri_slice :as ks)
 
 ;; Read float32 from linear memory byte offset.
 (def- rd-f32 ((p int) (off i64)) -> f64 !ffi
@@ -224,3 +225,181 @@
 (export-c "ag_cad3d_overlap_count" w-overlap-count ((in_ptr c-ptr) (count i32)) -> i32)
 (export-c "ag_cad3d_template_count" w-template-count () -> i32)
 (export-c "ag_cad3d_gen_template" w-gen-template ((tmpl_id i32) (h f64) (t f64) (out_ptr c-ptr) (max_boxes i32)) -> i32)
+
+;; ============================================================================
+;; Wave v12: Kiri:Moto horizontal Z-plane slicing, grid infill & stats exports
+;; ============================================================================
+
+(def- wr-f64 ((out int) (off i64) (v f64)) -> i64 !ffi
+  (progn
+    (ffi-write-u64 out off (f64->bits v))
+    (fx+ off 8)))
+
+;; Find [min-z, max-z] across valid boxes in `in-ptr`. Returns (min-z . max-z).
+(def- z-bounds-loop ((in-ptr int) (i i64) (cnt i64) (has bool) (lo f64) (hi f64)) -> (pair bool (pair f64 f64)) !ffi
+  (if (fx>= i cnt)
+    (cons has (cons lo hi))
+    (let* ((off (fx* i 32))
+           (x0 (rd-f32 in-ptr off))
+           (y0 (rd-f32 in-ptr (fx+ off 4)))
+           (x1 (rd-f32 in-ptr (fx+ off 8)))
+           (y1 (rd-f32 in-ptr (fx+ off 12)))
+           (z0 (rd-f32 in-ptr (fx+ off 16)))
+           (h (rd-f32 in-ptr (fx+ off 20)))
+           (t0 (rd-f32 in-ptr (fx+ off 24))))
+      (if (not (ks/box-valid-for-slice-p x0 y0 x1 y1 z0 h t0))
+        (z-bounds-loop in-ptr (fx+ i 1) cnt has lo hi)
+        (let* ((hh
+                 (cond
+                   ((f64< h 0.01) 0.01)
+                   ((f64> h 500.0) 500.0)
+                   (t h)))
+               (z1 (f64+ z0 hh))
+               (nlo (if (or (not has) (f64< z0 lo)) z0 lo))
+               (nhi (if (or (not has) (f64> z1 hi)) z1 hi)))
+          (z-bounds-loop in-ptr (fx+ i 1) cnt t nlo nhi))))))
+
+;; Accumulate (total-segs, cut-units, travel-units) across all valid boxes using O(1) layer hits.
+(def- stats-loop ((in-ptr int) (i i64) (cnt i64) (min-z f64) (lh-mm f64) (sc-mm f64) (nl i64)
+                  (has-prev bool) (px f64) (py f64)
+                  (segs f64) (cut-u f64) (trav-u f64)) -> (pair f64 (pair f64 f64)) !ffi
+  (if (fx>= i cnt)
+    (cons segs (cons cut-u trav-u))
+    (let* ((off (fx* i 32))
+           (x0 (rd-f32 in-ptr off))
+           (y0 (rd-f32 in-ptr (fx+ off 4)))
+           (x1 (rd-f32 in-ptr (fx+ off 8)))
+           (y1 (rd-f32 in-ptr (fx+ off 12)))
+           (z0 (rd-f32 in-ptr (fx+ off 16)))
+           (h (rd-f32 in-ptr (fx+ off 20)))
+           (t0 (rd-f32 in-ptr (fx+ off 24))))
+      (if (not (ks/box-valid-for-slice-p x0 y0 x1 y1 z0 h t0))
+        (stats-loop in-ptr (fx+ i 1) cnt min-z lh-mm sc-mm nl has-prev px py segs cut-u trav-u)
+        (let* ((hits (ks/box-layer-hits z0 h min-z lh-mm sc-mm nl))
+               (hf (f64 hits))
+               (perim (ks/box-perim-units x0 y0 x1 y1 t0))
+               (hop (if (and has-prev (fx> hits 0)) (ks/dist-2d px py x0 y0) 0.0)))
+          (stats-loop in-ptr (fx+ i 1) cnt min-z lh-mm sc-mm nl
+                      (if (fx> hits 0) t has-prev)
+                      (if (fx> hits 0) x0 px)
+                      (if (fx> hits 0) y0 py)
+                      (f64+ segs (f64* hf 4.0))
+                      (f64+ cut-u (f64* hf perim))
+                      (f64+ trav-u (f64* hf hop))))))))
+
+;; Write 6 f64 LE stats to `out-ptr` (48 B): [layers, total_segs, cut_mm, travel_mm, est_filament_m, est_time_s].
+(def- w-slice-stats ((in-ptr int) (count i64) (lh-mm f64) (sc-mm f64) (feed f64) (out-ptr int)) -> i64 !ffi
+  (cond
+    ((or (ffi-ptr-null? in-ptr) (ffi-ptr-null? out-ptr) (not (ks/slice-args-ok-p count lh-mm sc-mm feed)))
+     -1)
+    ((fx= count 0)
+     (progn
+       (wr-f64 out-ptr 0 0.0)
+       (wr-f64 out-ptr 8 0.0)
+       (wr-f64 out-ptr 16 0.0)
+       (wr-f64 out-ptr 24 0.0)
+       (wr-f64 out-ptr 32 0.0)
+       (wr-f64 out-ptr 40 0.0)
+       0))
+    (t
+     (let* ((zb (z-bounds-loop in-ptr 0 count nil 0.0 0.0))
+            (has (car zb))
+            (min-z (car (cdr zb)))
+            (max-z (cdr (cdr zb))))
+       (if (not has)
+         (progn
+           (wr-f64 out-ptr 0 0.0)
+           (wr-f64 out-ptr 8 0.0)
+           (wr-f64 out-ptr 16 0.0)
+           (wr-f64 out-ptr 24 0.0)
+           (wr-f64 out-ptr 32 0.0)
+           (wr-f64 out-ptr 40 0.0)
+           0)
+         (let* ((nl (ks/calc-layer-count min-z max-z lh-mm sc-mm))
+                (st (stats-loop in-ptr 0 count min-z lh-mm sc-mm nl nil 0.0 0.0 0.0 0.0 0.0))
+                (tot-segs (car st))
+                (cut-mm (f64* (car (cdr st)) sc-mm))
+                (trav-mm (f64* (cdr (cdr st)) sc-mm))
+                (fil-m (ks/calc-filament-m cut-mm lh-mm))
+                (time-s (ks/calc-time-s cut-mm trav-mm feed)))
+           (progn
+             (wr-f64 out-ptr 0 (f64 nl))
+             (wr-f64 out-ptr 8 tot-segs)
+             (wr-f64 out-ptr 16 cut-mm)
+             (wr-f64 out-ptr 24 trav-mm)
+             (wr-f64 out-ptr 32 fil-m)
+             (wr-f64 out-ptr 40 time-s)
+             nl)))))))
+
+;; Copy `n-segs` (4 floats each) from `!f64-vec` into `out-ptr` as 16-byte f32 LE segments.
+(def- copy-segs-to-f32 ((src &f64-vec) (out-ptr int) (base-seg i64) (i i64) (n-segs i64)) -> i64 !ffi
+  (if (fx>= i n-segs)
+    n-segs
+    (let ((sf (fxshl i 2))
+          (ob (fxshl (fx+ base-seg i) 4)))
+      (progn
+        (ffi-write-f32 out-ptr ob (f64-vec-ref src sf))
+        (ffi-write-f32 out-ptr (fx+ ob 4) (f64-vec-ref src (fx+ sf 1)))
+        (ffi-write-f32 out-ptr (fx+ ob 8) (f64-vec-ref src (fx+ sf 2)))
+        (ffi-write-f32 out-ptr (fx+ ob 12) (f64-vec-ref src (fx+ sf 3)))
+        (copy-segs-to-f32 src out-ptr base-seg (fx+ i 1) n-segs)))))
+
+(def- slice-layer-loop ((in-ptr int) (i i64) (cnt i64) (z-plane f64)
+                        (out-ptr int) (seg-idx i64) (max-segs i64)) -> i64 !ffi
+  (if (or (fx>= i cnt) (fx>= seg-idx max-segs))
+    seg-idx
+    (let* ((off (fx* i 32))
+           (x0 (rd-f32 in-ptr off))
+           (y0 (rd-f32 in-ptr (fx+ off 4)))
+           (x1 (rd-f32 in-ptr (fx+ off 8)))
+           (y1 (rd-f32 in-ptr (fx+ off 12)))
+           (z0 (rd-f32 in-ptr (fx+ off 16)))
+           (h (rd-f32 in-ptr (fx+ off 20)))
+           (t0 (rd-f32 in-ptr (fx+ off 24)))
+           (add (ks/slice-box-contour-count x0 y0 x1 y1 z0 h t0 z-plane seg-idx max-segs)))
+      (if (fx<= add 0)
+        (slice-layer-loop in-ptr (fx+ i 1) cnt z-plane out-ptr seg-idx max-segs)
+        (let* (((buf !f64-vec) (ks/slice-box-contour-into x0 y0 x1 y1 z0 h t0 z-plane (f64-vec-make 16 0.0) 0 add))
+               (_ (copy-segs-to-f32 buf out-ptr seg-idx 0 add)))
+          (slice-layer-loop in-ptr (fx+ i 1) cnt z-plane out-ptr (fx+ seg-idx add) max-segs))))))
+
+(def- w-slice-layer ((in-ptr int) (count i64) (z-plane f64) (out-ptr int) (max-segs i64)) -> i64 !ffi
+  (cond
+    ((or (ffi-ptr-null? in-ptr) (ffi-ptr-null? out-ptr)
+         (fx< count 0) (fx< max-segs 0) (not (ks/f64-finite-p z-plane)))
+     -1)
+    ((or (fx= count 0) (fx= max-segs 0)) 0)
+    (t (slice-layer-loop in-ptr 0 count z-plane out-ptr 0 max-segs))))
+
+(def- slice-infill-loop ((in-ptr int) (i i64) (cnt i64) (z-plane f64) (sp f64)
+                         (out-ptr int) (seg-idx i64) (max-segs i64)) -> i64 !ffi
+  (if (or (fx>= i cnt) (fx>= seg-idx max-segs))
+    seg-idx
+    (let* ((off (fx* i 32))
+           (x0 (rd-f32 in-ptr off))
+           (y0 (rd-f32 in-ptr (fx+ off 4)))
+           (x1 (rd-f32 in-ptr (fx+ off 8)))
+           (y1 (rd-f32 in-ptr (fx+ off 12)))
+           (z0 (rd-f32 in-ptr (fx+ off 16)))
+           (h (rd-f32 in-ptr (fx+ off 20)))
+           (t0 (rd-f32 in-ptr (fx+ off 24)))
+           (room (fx- max-segs seg-idx))
+           (add (ks/slice-box-infill-count x0 y0 x1 y1 z0 h t0 z-plane sp room)))
+      (if (fx<= add 0)
+        (slice-infill-loop in-ptr (fx+ i 1) cnt z-plane sp out-ptr seg-idx max-segs)
+        (let* (((buf !f64-vec) (ks/slice-box-infill-into x0 y0 x1 y1 z0 h t0 z-plane sp (f64-vec-make (fxshl add 2) 0.0) 0 add))
+               (_ (copy-segs-to-f32 buf out-ptr seg-idx 0 add)))
+          (slice-infill-loop in-ptr (fx+ i 1) cnt z-plane sp out-ptr (fx+ seg-idx add) max-segs))))))
+
+(def- w-slice-infill ((in-ptr int) (count i64) (z-plane f64) (sp f64) (out-ptr int) (max-segs i64)) -> i64 !ffi
+  (cond
+    ((or (ffi-ptr-null? in-ptr) (ffi-ptr-null? out-ptr)
+         (fx< count 0) (fx< max-segs 0)
+         (not (ks/f64-finite-p z-plane)) (not (ks/f64-finite-p sp)) (not (f64> sp 0.0)))
+     -1)
+    ((or (fx= count 0) (fx= max-segs 0)) 0)
+    (t (slice-infill-loop in-ptr 0 count z-plane sp out-ptr 0 max-segs))))
+
+(export-c "ag_cad3d_slice_stats" w-slice-stats ((in_ptr c-ptr) (count i32) (layer_h_mm f64) (scale_mm_per_unit f64) (feed_mm_min f64) (out_ptr c-ptr)) -> i32)
+(export-c "ag_cad3d_slice_layer" w-slice-layer ((in_ptr c-ptr) (count i32) (z_plane_unit f64) (out_segs_ptr c-ptr) (max_segs i32)) -> i32)
+(export-c "ag_cad3d_slice_infill" w-slice-infill ((in_ptr c-ptr) (count i32) (z_plane_unit f64) (spacing_unit f64) (out_segs_ptr c-ptr) (max_segs i32)) -> i32)

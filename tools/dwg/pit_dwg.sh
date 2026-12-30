@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Reproducible, fail-closed alien-pit v2.0.0 mutation testing runner
-# for the 4 pure --caps none --strict-types leaf libraries in tools/dwg/.
+# for the 5 pure --caps none --strict-types leaf libraries in tools/dwg/.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -22,7 +22,7 @@ SKIP_RUN="${SKIP_RUN:-0}"
 if [[ -n "${TARGETS_CSV:-}" ]]; then
   IFS=',' read -r -a TARGETS <<< "$TARGETS_CSV"
 else
-  TARGETS=(rulc1_codec.aln zone_map.aln cad3d_math.aln studio_templates.aln)
+  TARGETS=(rulc1_codec.aln zone_map.aln cad3d_math.aln studio_templates.aln kiri_slice.aln)
 fi
 
 # Fail-closed preconditions
@@ -118,7 +118,7 @@ const fs = require("fs");
 const path = require("path");
 const outDir = process.argv[1];
 const kinds = process.argv[2];
-const targets = ["rulc1_codec", "zone_map", "cad3d_math", "studio_templates"];
+const targets = ["rulc1_codec", "zone_map", "cad3d_math", "studio_templates", "kiri_slice"];
 const rows = [];
 let totGen = 0, totEq = 0, totKilled = 0, totTimeout = 0, totSurvived = 0, totUnv = 0, totNoCov = 0;
 for (const stem of targets) {
