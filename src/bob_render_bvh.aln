@@ -50,13 +50,13 @@
   ;; tri-geom:  9 f32 per tri [(p0 - origin), e1, e2]    (36 B/tri, 2x smaller L1d!)
   ;; tri-nrm:   9 f32 per tri [n0, n1, n2]               (36 B/tri)
   ;; tri-meta:  3 i32 per tri [mat edge orig-idx]        (12 B/tri, edge = -1 for none)
-  ;; node-box:  6 f32 per node [(lo - origin), (hi - origin)] (24 B/node, conservatively padded)
-  ;; node-info: 1 i32 per node [(start << 5) | count]    (4 B/node -> 28 B/node total, 1 load/node)
+  ;; node-box:  6 f64 per node [(lo - origin), (hi - origin)] (48 B/node, conservatively padded, zero fcvt in traversal!)
+  ;; node-info: 1 i32 per node [(start << 5) | count]    (4 B/node -> 52 B/node total, 1 load/node)
   (struct Bvh
     (tri-geom f32-vec)
     (tri-nrm f32-vec)
     (tri-meta i32-vec)
-    (node-box f32-vec)
+    (node-box f64-vec)
     (node-info i32-vec)
     (ntris i64)
     (nnodes i64)
@@ -536,7 +536,7 @@
 
   (def bvh-empty () -> Bvh
     (make-bvh (f32-vec-make 0 0.0) (f32-vec-make 0 0.0) (i32-vec-make 0 0)
-      (f32-vec-make 0 0.0) (i32-vec-make 0 0) 0 0 0.0 0.0 0.0))
+      (f64-vec-make 0 0.0) (i32-vec-make 0 0) 0 0 0.0 0.0 0.0))
 
   (def bvh-tri-p0 ((b Bvh) (k i64)) -> bm/V3
     (let ((g (bvh-tri-geom b))
@@ -863,7 +863,7 @@
              ((d3 !i32-vec) (i32-vec-set d2 (fx+ do 2) orig)))
         (bvh-reorder-meta-i32 src idx (fx+ k 1) n d3))))
 
-  ;; Conservative outward-padded origin-relative f64 -> f32 box packer so f32 AABBs strictly enclose f32 triangles.
+  ;; Conservative outward-padded origin-relative f64 box packer so f64 AABBs strictly enclose f32-rounded triangles.
   (def- pad-lo-f32 ((v f64)) -> f64
     (let ((a (if (f64< v 0.0) (f64- 0.0 v) v)))
       (f64- v (f64+ (f64* a 5.0e-7) 1.0e-6))))
@@ -872,18 +872,18 @@
     (let ((a (if (f64< v 0.0) (f64- 0.0 v) v)))
       (f64+ v (f64+ (f64* a 5.0e-7) 1.0e-6))))
 
-  (def- pack-nbox-f32-rel ((src &f64-vec) (ni i64) (nnodes i64)
-                           (ox f64) (oy f64) (oz f64) (dst !f32-vec)) -> !f32-vec
+  (def- pack-nbox-f64-rel ((src &f64-vec) (ni i64) (nnodes i64)
+                           (ox f64) (oy f64) (oz f64) (dst !f64-vec)) -> !f64-vec
     (if (fx>= ni nnodes)
       dst
       (let* ((o (fx* ni 6))
-             ((d1 !f32-vec) (f32-vec-set dst o (pad-lo-f32 (f64- (f64-vec-ref src o) ox))))
-             ((d2 !f32-vec) (f32-vec-set d1 (fx+ o 1) (pad-lo-f32 (f64- (f64-vec-ref src (fx+ o 1)) oy))))
-             ((d3 !f32-vec) (f32-vec-set d2 (fx+ o 2) (pad-lo-f32 (f64- (f64-vec-ref src (fx+ o 2)) oz))))
-             ((d4 !f32-vec) (f32-vec-set d3 (fx+ o 3) (pad-hi-f32 (f64- (f64-vec-ref src (fx+ o 3)) ox))))
-             ((d5 !f32-vec) (f32-vec-set d4 (fx+ o 4) (pad-hi-f32 (f64- (f64-vec-ref src (fx+ o 4)) oy))))
-             ((d6 !f32-vec) (f32-vec-set d5 (fx+ o 5) (pad-hi-f32 (f64- (f64-vec-ref src (fx+ o 5)) oz)))))
-        (pack-nbox-f32-rel src (fx+ ni 1) nnodes ox oy oz d6))))
+             ((d1 !f64-vec) (f64-vec-set dst o (pad-lo-f32 (f64- (f64-vec-ref src o) ox))))
+             ((d2 !f64-vec) (f64-vec-set d1 (fx+ o 1) (pad-lo-f32 (f64- (f64-vec-ref src (fx+ o 1)) oy))))
+             ((d3 !f64-vec) (f64-vec-set d2 (fx+ o 2) (pad-lo-f32 (f64- (f64-vec-ref src (fx+ o 2)) oz))))
+             ((d4 !f64-vec) (f64-vec-set d3 (fx+ o 3) (pad-hi-f32 (f64- (f64-vec-ref src (fx+ o 3)) ox))))
+             ((d5 !f64-vec) (f64-vec-set d4 (fx+ o 4) (pad-hi-f32 (f64- (f64-vec-ref src (fx+ o 4)) oy))))
+             ((d6 !f64-vec) (f64-vec-set d5 (fx+ o 5) (pad-hi-f32 (f64- (f64-vec-ref src (fx+ o 5)) oz)))))
+        (pack-nbox-f64-rel src (fx+ ni 1) nnodes ox oy oz d6))))
 
   (def- copy-i32-prefix ((src &i32-vec) (i i64) (n i64) (dst !i32-vec)) -> !i32-vec
     (if (fx>= i n) dst (copy-i32-prefix src (fx+ i 1) n (i32-vec-set dst i (i32-vec-ref src i)))))
@@ -902,7 +902,7 @@
              (rg (bvh-reorder-geom-f32 geom idx 0 valid ox oy oz (f32-vec-make (fx* valid 9) 0.0)))
              (rn (bvh-reorder-nrm-f32 nrm idx 0 valid (f32-vec-make (fx* valid 9) 0.0)))
              (rm (bvh-reorder-meta-i32 meta idx 0 valid (i32-vec-make (fx* valid 3) 0)))
-             (fb (pack-nbox-f32-rel nbox 0 nnodes ox oy oz (f32-vec-make (fx* nnodes 6) 0.0)))
+             (fb (pack-nbox-f64-rel nbox 0 nnodes ox oy oz (f64-vec-make (fx* nnodes 6) 0.0)))
              (fi (copy-i32-prefix ninfo 0 nnodes (i32-vec-make nnodes 0))))
         (make-bvh rg rn rm fb fi valid nnodes ox oy oz))))
 
@@ -1042,23 +1042,23 @@
     (if (fx>= i n) dst (copy-i64-into (i64-vec-set dst i (i64-vec-ref src i)) src (fx+ i 1) n)))
 
   ;; Safe inline f32 AABB slab test with sequential x->y->z fold (low XMM pressure).
-  (def ray-box-hit ((nbox &f32-vec) (ni i64) (ox f64) (oy f64) (oz f64)
+  (def ray-box-hit ((nbox &f64-vec) (ni i64) (ox f64) (oy f64) (oz f64)
                     (ix f64) (iy f64) (iz f64) (tbest f64)) -> f64
     (let* ((o (fx* ni 6))
-           (tx0 (f64* (f64- (f32-vec-ref nbox o) ox) ix))
-           (tx1 (f64* (f64- (f32-vec-ref nbox (fx+ o 3)) ox) ix))
+           (tx0 (f64* (f64- (f64-vec-ref nbox o) ox) ix))
+           (tx1 (f64* (f64- (f64-vec-ref nbox (fx+ o 3)) ox) ix))
            (tn0 (if (f64< tx0 tx1) tx0 tx1))
            (tf0 (if (f64> tx0 tx1) tx0 tx1))
            (tn1 (if (f64> tn0 0.0) tn0 0.0))
            (tf1 (if (f64< tf0 tbest) tf0 tbest))
-           (ty0 (f64* (f64- (f32-vec-ref nbox (fx+ o 1)) oy) iy))
-           (ty1 (f64* (f64- (f32-vec-ref nbox (fx+ o 4)) oy) iy))
+           (ty0 (f64* (f64- (f64-vec-ref nbox (fx+ o 1)) oy) iy))
+           (ty1 (f64* (f64- (f64-vec-ref nbox (fx+ o 4)) oy) iy))
            (tny (if (f64< ty0 ty1) ty0 ty1))
            (tfy (if (f64> ty0 ty1) ty0 ty1))
            (tn2 (if (f64> tny tn1) tny tn1))
            (tf2 (if (f64< tfy tf1) tfy tf1))
-           (tz0 (f64* (f64- (f32-vec-ref nbox (fx+ o 2)) oz) iz))
-           (tz1 (f64* (f64- (f32-vec-ref nbox (fx+ o 5)) oz) iz))
+           (tz0 (f64* (f64- (f64-vec-ref nbox (fx+ o 2)) oz) iz))
+           (tz1 (f64* (f64- (f64-vec-ref nbox (fx+ o 5)) oz) iz))
            (tnz (if (f64< tz0 tz1) tz0 tz1))
            (tfz (if (f64> tz0 tz1) tz0 tz1))
            (tmin (if (f64> tnz tn2) tnz tn2))
@@ -1183,7 +1183,7 @@
   ;; - 1 i32 load/bounds-check per node via packed (start << 5) | count
   ;; - 1 bounds-check for BOTH child boxes via o..o+11 with sequential x->y->z fold (ZERO ox spill!)
   ;; - Direct boolean hl/hr with near-before-far child ordering and pop pruning (nt > tbest).
-  (def- trav-closest-inner ((nbox &f32-vec) (ninfo &i32-vec) (ni i64) (sp i64) (stk !f64-vec)
+  (def- trav-closest-inner ((nbox &f64-vec) (ninfo &i32-vec) (ni i64) (sp i64) (stk !f64-vec)
                             (tbest f64) (ox f64) (oy f64) (oz f64) (ix f64) (iy f64) (iz f64)) -> !f64-vec
     (if (fx< ni 0)
       (if (fx<= sp 0)
@@ -1205,40 +1205,40 @@
                  (r (fx+ start 1))
                  (o (fx* l 6))
                  ;; Left child [o..o+5], fold x -> y -> z immediately
-                 (ltx0 (f64* (f64- (f32-vec-ref nbox o) ox) ix))
-                 (ltx1 (f64* (f64- (f32-vec-ref nbox (fx+ o 3)) ox) ix))
+                 (ltx0 (f64* (f64- (f64-vec-ref nbox o) ox) ix))
+                 (ltx1 (f64* (f64- (f64-vec-ref nbox (fx+ o 3)) ox) ix))
                  (ltn0 (if (f64< ltx0 ltx1) ltx0 ltx1))
                  (ltf0 (if (f64> ltx0 ltx1) ltx0 ltx1))
                  (ltn1 (if (f64> ltn0 0.0) ltn0 0.0))
                  (ltf1 (if (f64< ltf0 tbest) ltf0 tbest))
-                 (lty0 (f64* (f64- (f32-vec-ref nbox (fx+ o 1)) oy) iy))
-                 (lty1 (f64* (f64- (f32-vec-ref nbox (fx+ o 4)) oy) iy))
+                 (lty0 (f64* (f64- (f64-vec-ref nbox (fx+ o 1)) oy) iy))
+                 (lty1 (f64* (f64- (f64-vec-ref nbox (fx+ o 4)) oy) iy))
                  (ltny (if (f64< lty0 lty1) lty0 lty1))
                  (ltfy (if (f64> lty0 lty1) lty0 lty1))
                  (ltn2 (if (f64> ltny ltn1) ltny ltn1))
                  (ltf2 (if (f64< ltfy ltf1) ltfy ltf1))
-                 (ltz0 (f64* (f64- (f32-vec-ref nbox (fx+ o 2)) oz) iz))
-                 (ltz1 (f64* (f64- (f32-vec-ref nbox (fx+ o 5)) oz) iz))
+                 (ltz0 (f64* (f64- (f64-vec-ref nbox (fx+ o 2)) oz) iz))
+                 (ltz1 (f64* (f64- (f64-vec-ref nbox (fx+ o 5)) oz) iz))
                  (ltnz (if (f64< ltz0 ltz1) ltz0 ltz1))
                  (ltfz (if (f64> ltz0 ltz1) ltz0 ltz1))
                  (tl (if (f64> ltnz ltn2) ltnz ltn2))
                  (tfl (if (f64< ltfz ltf2) ltfz ltf2))
                  (hl (not (f64> tl tfl)))
                  ;; Right child [o+6..o+11] (shares base o -> single bounds check!)
-                 (rtx0 (f64* (f64- (f32-vec-ref nbox (fx+ o 6)) ox) ix))
-                 (rtx1 (f64* (f64- (f32-vec-ref nbox (fx+ o 9)) ox) ix))
+                 (rtx0 (f64* (f64- (f64-vec-ref nbox (fx+ o 6)) ox) ix))
+                 (rtx1 (f64* (f64- (f64-vec-ref nbox (fx+ o 9)) ox) ix))
                  (rtn0 (if (f64< rtx0 rtx1) rtx0 rtx1))
                  (rtf0 (if (f64> rtx0 rtx1) rtx0 rtx1))
                  (rtn1 (if (f64> rtn0 0.0) rtn0 0.0))
                  (rtf1 (if (f64< rtf0 tbest) rtf0 tbest))
-                 (rty0 (f64* (f64- (f32-vec-ref nbox (fx+ o 7)) oy) iy))
-                 (rty1 (f64* (f64- (f32-vec-ref nbox (fx+ o 10)) oy) iy))
+                 (rty0 (f64* (f64- (f64-vec-ref nbox (fx+ o 7)) oy) iy))
+                 (rty1 (f64* (f64- (f64-vec-ref nbox (fx+ o 10)) oy) iy))
                  (rtny (if (f64< rty0 rty1) rty0 rty1))
                  (rtfy (if (f64> rty0 rty1) rty0 rty1))
                  (rtn2 (if (f64> rtny rtn1) rtny rtn1))
                  (rtf2 (if (f64< rtfy rtf1) rtfy rtf1))
-                 (rtz0 (f64* (f64- (f32-vec-ref nbox (fx+ o 8)) oz) iz))
-                 (rtz1 (f64* (f64- (f32-vec-ref nbox (fx+ o 11)) oz) iz))
+                 (rtz0 (f64* (f64- (f64-vec-ref nbox (fx+ o 8)) oz) iz))
+                 (rtz1 (f64* (f64- (f64-vec-ref nbox (fx+ o 11)) oz) iz))
                  (rtnz (if (f64< rtz0 rtz1) rtz0 rtz1))
                  (rtfz (if (f64> rtz0 rtz1) rtz0 rtz1))
                  (tr (if (f64> rtnz rtn2) rtnz rtn2))
@@ -1261,7 +1261,7 @@
               (t
                (trav-closest-inner nbox ninfo -1 sp stk tbest ox oy oz ix iy iz))))))))
 
-  (def- trav-closest-driver ((geom &f32-vec) (meta &i32-vec) (nbox &f32-vec) (ninfo &i32-vec)
+  (def- trav-closest-driver ((geom &f32-vec) (meta &i32-vec) (nbox &f64-vec) (ninfo &i32-vec)
                              (ni i64) (sp i64) (stk !f64-vec)
                              (tbest f64) (ox f64) (oy f64) (oz f64) (ix f64) (iy f64) (iz f64)) -> !f64-vec
     (let* (((s1 !f64-vec) (trav-closest-inner nbox ninfo ni sp stk tbest ox oy oz ix iy iz))
@@ -1455,7 +1455,7 @@
 
   ;; Call-free self-tail-recursive shadow BVH descent/pop loop:
   ;; packed 1-i32 node-info + paired child box test (single bounds check, zero ox spill!).
-  (def- trav-shadow-inner ((nbox &f32-vec) (ninfo &i32-vec) (ni i64) (sp i64) (stk !f64-vec)
+  (def- trav-shadow-inner ((nbox &f64-vec) (ninfo &i32-vec) (ni i64) (sp i64) (stk !f64-vec)
                            (tmax f64) (ox f64) (oy f64) (oz f64) (ix f64) (iy f64) (iz f64)) -> !f64-vec
     (if (fx< ni 0)
       (if (fx<= sp 0)
@@ -1473,39 +1473,39 @@
           (let* ((l start)
                  (r (fx+ start 1))
                  (o (fx* l 6))
-                 (ltx0 (f64* (f64- (f32-vec-ref nbox o) ox) ix))
-                 (ltx1 (f64* (f64- (f32-vec-ref nbox (fx+ o 3)) ox) ix))
+                 (ltx0 (f64* (f64- (f64-vec-ref nbox o) ox) ix))
+                 (ltx1 (f64* (f64- (f64-vec-ref nbox (fx+ o 3)) ox) ix))
                  (ltn0 (if (f64< ltx0 ltx1) ltx0 ltx1))
                  (ltf0 (if (f64> ltx0 ltx1) ltx0 ltx1))
                  (ltn1 (if (f64> ltn0 0.0) ltn0 0.0))
                  (ltf1 (if (f64< ltf0 tmax) ltf0 tmax))
-                 (lty0 (f64* (f64- (f32-vec-ref nbox (fx+ o 1)) oy) iy))
-                 (lty1 (f64* (f64- (f32-vec-ref nbox (fx+ o 4)) oy) iy))
+                 (lty0 (f64* (f64- (f64-vec-ref nbox (fx+ o 1)) oy) iy))
+                 (lty1 (f64* (f64- (f64-vec-ref nbox (fx+ o 4)) oy) iy))
                  (ltny (if (f64< lty0 lty1) lty0 lty1))
                  (ltfy (if (f64> lty0 lty1) lty0 lty1))
                  (ltn2 (if (f64> ltny ltn1) ltny ltn1))
                  (ltf2 (if (f64< ltfy ltf1) ltfy ltf1))
-                 (ltz0 (f64* (f64- (f32-vec-ref nbox (fx+ o 2)) oz) iz))
-                 (ltz1 (f64* (f64- (f32-vec-ref nbox (fx+ o 5)) oz) iz))
+                 (ltz0 (f64* (f64- (f64-vec-ref nbox (fx+ o 2)) oz) iz))
+                 (ltz1 (f64* (f64- (f64-vec-ref nbox (fx+ o 5)) oz) iz))
                  (ltnz (if (f64< ltz0 ltz1) ltz0 ltz1))
                  (ltfz (if (f64> ltz0 ltz1) ltz0 ltz1))
                  (tl (if (f64> ltnz ltn2) ltnz ltn2))
                  (tfl (if (f64< ltfz ltf2) ltfz ltf2))
                  (hl (not (f64> tl tfl)))
-                 (rtx0 (f64* (f64- (f32-vec-ref nbox (fx+ o 6)) ox) ix))
-                 (rtx1 (f64* (f64- (f32-vec-ref nbox (fx+ o 9)) ox) ix))
+                 (rtx0 (f64* (f64- (f64-vec-ref nbox (fx+ o 6)) ox) ix))
+                 (rtx1 (f64* (f64- (f64-vec-ref nbox (fx+ o 9)) ox) ix))
                  (rtn0 (if (f64< rtx0 rtx1) rtx0 rtx1))
                  (rtf0 (if (f64> rtx0 rtx1) rtx0 rtx1))
                  (rtn1 (if (f64> rtn0 0.0) rtn0 0.0))
                  (rtf1 (if (f64< rtf0 tmax) rtf0 tmax))
-                 (rty0 (f64* (f64- (f32-vec-ref nbox (fx+ o 7)) oy) iy))
-                 (rty1 (f64* (f64- (f32-vec-ref nbox (fx+ o 10)) oy) iy))
+                 (rty0 (f64* (f64- (f64-vec-ref nbox (fx+ o 7)) oy) iy))
+                 (rty1 (f64* (f64- (f64-vec-ref nbox (fx+ o 10)) oy) iy))
                  (rtny (if (f64< rty0 rty1) rty0 rty1))
                  (rtfy (if (f64> rty0 rty1) rty0 rty1))
                  (rtn2 (if (f64> rtny rtn1) rtny rtn1))
                  (rtf2 (if (f64< rtfy rtf1) rtfy rtf1))
-                 (rtz0 (f64* (f64- (f32-vec-ref nbox (fx+ o 8)) oz) iz))
-                 (rtz1 (f64* (f64- (f32-vec-ref nbox (fx+ o 11)) oz) iz))
+                 (rtz0 (f64* (f64- (f64-vec-ref nbox (fx+ o 8)) oz) iz))
+                 (rtz1 (f64* (f64- (f64-vec-ref nbox (fx+ o 11)) oz) iz))
                  (rtnz (if (f64< rtz0 rtz1) rtz0 rtz1))
                  (rtfz (if (f64> rtz0 rtz1) rtz0 rtz1))
                  (tr (if (f64> rtnz rtn2) rtnz rtn2))
@@ -1527,7 +1527,7 @@
                (trav-shadow-inner nbox ninfo -1 sp stk tmax ox oy oz ix iy iz))))))))
 
   (def- trav-shadow-driver ((b Bvh) (opaque &u8-vec) (mats (&vec bms/Material))
-                            (nbox &f32-vec) (ninfo &i32-vec) (ni i64) (sp i64) (stk !f64-vec)
+                            (nbox &f64-vec) (ninfo &i32-vec) (ni i64) (sp i64) (stk !f64-vec)
                             (tmax f64) (ox f64) (oy f64) (oz f64) (ix f64) (iy f64) (iz f64)) -> !f64-vec
     (let* (((s1 !f64-vec) (trav-shadow-inner nbox ninfo ni sp stk tmax ox oy oz ix iy iz))
            (end (stk-dec-i64 (f64-vec-ref s1 268))))
@@ -1635,7 +1635,7 @@
                      ((u5 !f64-vec) (f64-vec-set u4 271 (stk-enc-i64 k))))
                 (leaf-strand-closest-loop geom (fx+ k 1) end u5 ox oy oz dx dy dz tt))))))))
 
-  (def- trav-strand-closest-driver ((geom &f32-vec) (nbox &f32-vec) (ninfo &i32-vec)
+  (def- trav-strand-closest-driver ((geom &f32-vec) (nbox &f64-vec) (ninfo &i32-vec)
                                     (ni i64) (sp i64) (stk !f64-vec)
                                     (tbest f64) (ox f64) (oy f64) (oz f64) (ix f64) (iy f64) (iz f64)) -> !f64-vec
     (let* (((s1 !f64-vec) (trav-closest-inner nbox ninfo ni sp stk tbest ox oy oz ix iy iz))
@@ -1719,7 +1719,7 @@
                   (leaf-strand-shadow-loop geom meta (fx+ k 1) end
                     (write-tr-stk stk nx ny nz) ox oy oz dx dy dz tmax)))))))))
 
-  (def- trav-strand-shadow-driver ((b Bvh) (nbox &f32-vec) (ninfo &i32-vec)
+  (def- trav-strand-shadow-driver ((b Bvh) (nbox &f64-vec) (ninfo &i32-vec)
                                    (ni i64) (sp i64) (stk !f64-vec)
                                    (tmax f64) (ox f64) (oy f64) (oz f64) (ix f64) (iy f64) (iz f64)) -> !f64-vec
     (let* (((s1 !f64-vec) (trav-shadow-inner nbox ninfo ni sp stk tmax ox oy oz ix iy iz))
@@ -2242,47 +2242,30 @@
                     (fx<= (vec-ref ti 2) 0) (fx<= (vec-ref ti 3) 0)
                     (fx<= (vec-ref ti 4) 0))))))
 
-  ;; Fast 2-multiply 61-bit fixnum splitmix64 finalizer (bit-exact to bob_math/hash3, ~3x fewer instructions!).
+  ;; Native u64 MurmurHash3/splitmix64 finalizer (bit-exact to bob_math/hash3; 112 B / 28 insns vs 252 B / 63 insns).
   (def- hash3-mix-i64 ((h0 i64)) -> f64
     (if (fx= h0 -576460752303423487)
       (hash3-mix-i64 h0)
-      (let* ((h0lo (fxand h0 4294967295))
-             (h0hi (fxand (fxshr h0 32) 4294967295))
-             (x1 (fxxor h0lo (fxshr h0hi 1)))
-             (a0 (fxand x1 65535)) (a1 (fxshr x1 16))
-             (p0 (fx* a0 3981806797)) (p1 (fx* a1 3981806797))
-             (t1 (fx+ p0 (fxshl (fxand p1 65535) 16)))
-             (h2lo (fxand t1 4294967295))
-             (c1 (fx+ (fxshr t1 32) (fxshr p1 16)))
-             (h2hi (fxand (fx+ (fx+ c1 (fx* x1 4283543511)) (fx* h0hi 3981806797)) 4294967295))
-             (x3 (fxxor h2lo (fxshr h2hi 1)))
-             (b0 (fxand x3 65535)) (b1 (fxshr x3 16))
-             (q0 (fx* b0 444984403)) (q1 (fx* b1 444984403))
-             (t2 (fx+ q0 (fxshl (fxand q1 65535) 16)))
-             (h4lo (fxand t2 4294967295))
-             (c2 (fx+ (fxshr t2 32) (fxshr q1 16)))
-             (h4hi (fxand (fx+ (fx+ c2 (fx* x3 3301882366)) (fx* h2hi 444984403)) 4294967295))
-             (h5lo (fxxor h4lo (fxshr h4hi 1))))
-        (f64* (f64 (fxand h5lo 16777215)) 5.960464477539063e-8))))
+      (let* ((h1 (u64-xor h0 (u64-shr h0 33)))
+             (h2 (u64* h1 18397679294719823053))
+             (h3 (u64-xor h2 (u64-shr h2 33)))
+             (h4 (u64* h3 14181476777654086739))
+             (h5 (u64-xor h4 (u64-shr h4 33)))
+             (lo (u64-and h5 16777215)))
+        (f64* (f64 (if (fixnump lo) lo 0)) 5.960464477539063e-8))))
 
-  ;; Zero-alloc 2-arg 3-octave value-noise + gradient matching bm/fbm-d(q, 3) bit-for-bit!
-  ;; Reads/updates (qx,qy,qz, s, gx,gy,gz, a, f) in stk[295..303]; writes (val, gx, gy, gz) to stk[288..291].
-  (def- fbm-d3-loop ((i i64) (stk !f64-vec)) -> !f64-vec
+  ;; Zero-alloc register-carried 3-octave value-noise + gradient matching bm/fbm-d(q, 3) bit-for-bit!
+  ;; Uses 7 unboxed f64 args (d0..d6 / xmm0..xmm6, zero vec traffic inside the loop); writes stk[288..291] once.
+  (def- fbm-d3-reg ((i i64) (qx f64) (qy f64) (qz f64) (s f64) (gx f64) (gy f64) (gz f64)
+                    (stk !f64-vec)) -> !f64-vec
     (if (fx>= i 3)
-      (let* ((a (f64-vec-ref stk 302))
-             (k (f64/ 1.0 (f64- 1.0 (f64* 2.0 a))))
-             (sv (f64-vec-ref stk 298))
-             (gx (f64-vec-ref stk 299))
-             (gy (f64-vec-ref stk 300))
-             (gz (f64-vec-ref stk 301))
-             ((s1 !f64-vec) (f64-vec-set stk 288 (f64* sv k)))
+      (let* ((k (f64/ 1.0 (f64- 1.0 (f64* 2.0 0.0625))))
+             ((s1 !f64-vec) (f64-vec-set stk 288 (f64* s k)))
              ((s2 !f64-vec) (f64-vec-set s1 289 (f64* gx k)))
              ((s3 !f64-vec) (f64-vec-set s2 290 (f64* gy k))))
         (f64-vec-set s3 291 (f64* gz k)))
-      (let* ((qx (f64-vec-ref stk 295)) (qy (f64-vec-ref stk 296)) (qz (f64-vec-ref stk 297))
-             (s (f64-vec-ref stk 298))
-             (gx (f64-vec-ref stk 299)) (gy (f64-vec-ref stk 300)) (gz (f64-vec-ref stk 301))
-             (a (f64-vec-ref stk 302)) (f (f64-vec-ref stk 303))
+      (let* ((a (cond ((fx= i 0) 0.5) ((fx= i 1) 0.25) (t 0.125)))
+             (f (cond ((fx= i 0) 1.0) ((fx= i 1) 2.03) (t (f64* 2.03 2.03))))
              (xi (f64-floor qx)) (yi (f64-floor qy)) (zi (f64-floor qz))
              (tx (f64- qx xi)) (ty (f64- qy yi)) (tz (f64- qz zi))
              (fx (f64* (f64* tx tx) (f64- 3.0 (f64* 2.0 tx))))
@@ -2318,17 +2301,12 @@
                         (f64+ (f64+ k2 (f64* k4 fx)) (f64+ (f64* k5 fz) (f64* (f64* k7 fx) fz)))))
              (dvz (f64* (f64* (f64* 6.0 tz) (f64- 1.0 tz))
                         (f64+ (f64+ k3 (f64* k5 fy)) (f64+ (f64* k6 fx) (f64* (f64* k7 fx) fy)))))
-             (af (f64* a f))
-             ((u1 !f64-vec) (f64-vec-set stk 295 (f64+ (f64* qx 2.03) 1.7)))
-             ((u2 !f64-vec) (f64-vec-set u1 296 (f64+ (f64* qy 2.03) 9.2)))
-             ((u3 !f64-vec) (f64-vec-set u2 297 (f64+ (f64* qz 2.03) 3.1)))
-             ((u4 !f64-vec) (f64-vec-set u3 298 (f64+ s (f64* a v))))
-             ((u5 !f64-vec) (f64-vec-set u4 299 (f64+ gx (f64* dvx af))))
-             ((u6 !f64-vec) (f64-vec-set u5 300 (f64+ gy (f64* dvy af))))
-             ((u7 !f64-vec) (f64-vec-set u6 301 (f64+ gz (f64* dvz af))))
-             ((u8 !f64-vec) (f64-vec-set u7 302 (f64* a 0.5)))
-             ((u9 !f64-vec) (f64-vec-set u8 303 (f64* f 2.03))))
-        (fbm-d3-loop (fx+ i 1) u9))))
+             (af (f64* a f)))
+        (fbm-d3-reg (fx+ i 1)
+          (f64+ (f64* qx 2.03) 1.7) (f64+ (f64* qy 2.03) 9.2) (f64+ (f64* qz 2.03) 3.1)
+          (f64+ s (f64* a v))
+          (f64+ gx (f64* dvx af)) (f64+ gy (f64* dvy af)) (f64+ gz (f64* dvz af))
+          stk))))
 
   ;; Pack a Mat struct into 22 flat f64 slots at dst[o..o+21]:
   ;; +0..2=base, +3=met, +4=rough, +5=trans, +6=ior, +7=f0, +8=cc, +9=sheen,
@@ -2364,16 +2342,11 @@
       (bm/v3 (f64-vec-ref stk 566) (f64-vec-ref stk 567) (f64-vec-ref stk 568))
       (bb/safe-f64->i64 (f64-vec-ref stk 569))))
 
-  ;; Zero-alloc 5-octave value-only fbm in stk[295..298, 302] -> stk[288] (matches bm/fbm oct=5).
-  (def- fbm-v5-loop ((i i64) (stk !f64-vec)) -> !f64-vec
+  ;; Zero-alloc register-carried 5-octave value-only fbm (4 unboxed f64 args; matches bm/fbm oct=5).
+  (def- fbm-v5-reg ((i i64) (qx f64) (qy f64) (qz f64) (s f64) (a f64) (stk !f64-vec)) -> !f64-vec
     (if (fx>= i 5)
-      (let* ((a (f64-vec-ref stk 302))
-             (s (f64-vec-ref stk 298)))
-        (f64-vec-set stk 288 (f64/ s (f64- 1.0 (f64* 2.0 a)))))
-      (let* ((qx (f64-vec-ref stk 295)) (qy (f64-vec-ref stk 296)) (qz (f64-vec-ref stk 297))
-             (s (f64-vec-ref stk 298))
-             (a (f64-vec-ref stk 302))
-             (xi (f64-floor qx)) (yi (f64-floor qy)) (zi (f64-floor qz))
+      (f64-vec-set stk 288 (f64/ s (f64- 1.0 (f64* 2.0 a))))
+      (let* ((xi (f64-floor qx)) (yi (f64-floor qy)) (zi (f64-floor qz))
              (tx (f64- qx xi)) (ty (f64- qy yi)) (tz (f64- qz zi))
              (fx (f64* (f64* tx tx) (f64- 3.0 (f64* 2.0 tx))))
              (fy (f64* (f64* ty ty) (f64- 3.0 (f64* 2.0 ty))))
@@ -2396,13 +2369,10 @@
              (x11 (f64+ c011 (f64* (f64- c111 c011) fx)))
              (y0 (f64+ x00 (f64* (f64- x10 x00) fy)))
              (y1 (f64+ x01 (f64* (f64- x11 x01) fy)))
-             (v (f64+ y0 (f64* (f64- y1 y0) fz)))
-             ((u1 !f64-vec) (f64-vec-set stk 295 (f64+ (f64* qx 2.03) 1.7)))
-             ((u2 !f64-vec) (f64-vec-set u1 296 (f64+ (f64* qy 2.03) 9.2)))
-             ((u3 !f64-vec) (f64-vec-set u2 297 (f64+ (f64* qz 2.03) 3.1)))
-             ((u4 !f64-vec) (f64-vec-set u3 298 (f64+ s (f64* a v))))
-             ((u5 !f64-vec) (f64-vec-set u4 302 (f64* a 0.5))))
-        (fbm-v5-loop (fx+ i 1) u5))))
+             (v (f64+ y0 (f64* (f64- y1 y0) fz))))
+        (fbm-v5-reg (fx+ i 1)
+          (f64+ (f64* qx 2.03) 1.7) (f64+ (f64* qy 2.03) 9.2) (f64+ (f64* qz 2.03) 3.1)
+          (f64+ s (f64* a v)) (f64* a 0.5) stk))))
 
   ;; Zero-alloc 1-arg solid-finish + rough-var material evaluation (e.g. ceramic, red_plastic; ZERO bm/V3 boxes!).
   ;; Reads base(548..550), fk(570; 0 if fn-none), tc(571..573), raw-rough(574), rough-var(575), fp(288),
@@ -2427,16 +2397,7 @@
                 (let* ((qx (f64* rqx fk)) (qy (f64* rqy fk)) (qz (f64* rqz fk))
                        ((st1 !f64-vec)
                         (if (and (f64< (fabs1 qx) 1.0e8) (f64< (fabs1 qy) 1.0e8) (f64< (fabs1 qz) 1.0e8))
-                          (let* (((u1 !f64-vec) (f64-vec-set stk 295 qx))
-                                 ((u2 !f64-vec) (f64-vec-set u1 296 qy))
-                                 ((u3 !f64-vec) (f64-vec-set u2 297 qz))
-                                 ((u4 !f64-vec) (f64-vec-set u3 298 0.0))
-                                 ((u5 !f64-vec) (f64-vec-set u4 299 0.0))
-                                 ((u6 !f64-vec) (f64-vec-set u5 300 0.0))
-                                 ((u7 !f64-vec) (f64-vec-set u6 301 0.0))
-                                 ((u8 !f64-vec) (f64-vec-set u7 302 0.5))
-                                 ((u9 !f64-vec) (f64-vec-set u8 303 1.0)))
-                            (fbm-d3-loop 0 u9))
+                          (fbm-d3-reg 0 qx qy qz 0.0 0.0 0.0 0.0 stk)
                           (let* ((ns (fbm-d (bm/v3 qx qy qz) 3))
                                  (gg (bm/noisesample-grad ns))
                                  (nv (bm/noisesample-val ns))
@@ -2480,12 +2441,7 @@
                   (cond
                     ((f64> fp 0.1) (f64-vec-set stf 288 0.515))
                     ((and (f64< (fabs1 sqx) 1.0e8) (f64< (fabs1 sqy) 1.0e8) (f64< (fabs1 sqz) 1.0e8))
-                     (let* (((u1 !f64-vec) (f64-vec-set stf 295 sqx))
-                            ((u2 !f64-vec) (f64-vec-set u1 296 sqy))
-                            ((u3 !f64-vec) (f64-vec-set u2 297 sqz))
-                            ((u4 !f64-vec) (f64-vec-set u3 298 0.0))
-                            ((u5 !f64-vec) (f64-vec-set u4 302 0.5)))
-                       (fbm-v5-loop 0 u5)))
+                     (fbm-v5-reg 0 sqx sqy sqz 0.0 0.5 stf))
                     (t (f64-vec-set stf 288 (fbm (bm/v3 sqx sqy sqz) 5)))))
                  (nv (f64-vec-ref stv 288))
                  (st (fclamp3 (f64/ (f64- nv 0.3) 0.55) 0.0 1.0))
@@ -2872,13 +2828,12 @@
               ((s2 !f64-vec) (f64-vec-set s1 293 ps)))
          (f64-vec-set s2 294 pc)))))
 
-  ;; Zero-alloc 2-arg 3-channel metallic Gulbrandsen Fresnel (ZERO f64 args, ZERO $0x10d8 boxes!).
-  ;; Reads vh(363), base(548+i), edge(562+i); writes results into stk[288+i] for i=0..2.
-  (def- fresnel-metal-rgb-loop ((i i64) (stk !f64-vec)) -> !f64-vec
+  ;; Zero-alloc 3-channel metallic Gulbrandsen Fresnel (takes vh in c, ZERO $0x10d8 boxes!).
+  ;; Reads base(548+i), edge(562+i); writes results into stk[288+i] for i=0..2.
+  (def- fresnel-metal-rgb-loop ((i i64) (c f64) (stk !f64-vec)) -> !f64-vec
     (if (fx>= i 3)
       stk
-      (let* ((c (f64-vec-ref stk 363))
-             (r0 (f64-vec-ref stk (fx+ 548 i)))
+      (let* ((r0 (f64-vec-ref stk (fx+ 548 i)))
              (g (f64-vec-ref stk (fx+ 562 i)))
              (r (fclamp3 r0 0.0 0.99))
              (sr (f64sqrt r))
@@ -2896,17 +2851,15 @@
              (t3 (f64+ (f64* c2 ab) (f64* s2 s2)))
              (t4 (f64* t2 s2))
              (fv (f64* (f64* 0.5 rs) (f64+ 1.0 (f64/ (f64- t3 t4) (f64+ t3 t4))))))
-        (fresnel-metal-rgb-loop (fx+ i 1) (f64-vec-set stk (fx+ 288 i) fv)))))
+        (fresnel-metal-rgb-loop (fx+ i 1) c (f64-vec-set stk (fx+ 288 i) fv)))))
 
-  ;; Zero-alloc 1-arg general metallic/sheen/clearcoat BSDF evaluator (ZERO Mat/bm/V3 accesses, ZERO $0x10d8 boxes!).
-  ;; Reads active material from stk[548..569], (nl, nv, nh, vh, dv, gi, go) from stk[360..366], (pd, ps, pc) from stk[292..294].
-  (def- eval-opaque-pdf-general ((stk !f64-vec)) -> !f64-vec
+  ;; Zero-alloc general metallic/sheen/clearcoat BSDF evaluator with 7 unboxed f64 args (d0..d6 / xmm0..xmm6).
+  ;; Reads active material from stk[548..569], (pd, ps, pc) from stk[292..294].
+  (def- eval-opaque-pdf-general ((nl f64) (nv f64) (nh f64) (vh f64)
+                                 (dv f64) (gi f64) (go f64) (stk !f64-vec)) -> !f64-vec
     (if (fx< (f64-vec-len stk) 0)
-      (eval-opaque-pdf-general stk)
-      (let* ((nl (f64-vec-ref stk 360)) (nv (f64-vec-ref stk 361))
-             (nh (f64-vec-ref stk 362)) (vh (f64-vec-ref stk 363))
-             (dv (f64-vec-ref stk 364)) (gi (f64-vec-ref stk 365)) (go (f64-vec-ref stk 366))
-             (pd (f64-vec-ref stk 292)) (ps (f64-vec-ref stk 293)) (pc (f64-vec-ref stk 294))
+      (eval-opaque-pdf-general nl nv nh vh dv gi go stk)
+      (let* ((pd (f64-vec-ref stk 292)) (ps (f64-vec-ref stk 293)) (pc (f64-vec-ref stk 294))
              (bx (f64-vec-ref stk 548)) (by (f64-vec-ref stk 549)) (bz (f64-vec-ref stk 550))
              (met (f64-vec-ref stk 551))
              (r (f64-vec-ref stk 552))
@@ -2922,7 +2875,7 @@
              (kv (pow5 (f64- 1.0 (fclamp3 vh 0.0 1.0))))
              (top (fmin2 (f64+ (f64* 50.0 (fmax2 (fmax2 f0x f0y) f0z)) met) 1.0))
              (use-em (and (f64> met 0.0) (f64> (fmax2 (fmax2 ex ey) ez) 0.0)))
-             ((st0 !f64-vec) (if use-em (fresnel-metal-rgb-loop 0 stk) stk))
+             ((st0 !f64-vec) (if use-em (fresnel-metal-rgb-loop 0 vh stk) stk))
              (d-f (if use-em (f64+ mf0 (f64* (f64- (fmin2 (f64+ (f64* 50.0 mf0) met) 1.0) mf0) kv)) 0.0))
              (fx-c (if use-em (f64+ d-f (f64* (f64- (f64-vec-ref st0 288) d-f) met)) (f64+ f0x (f64* (f64- top f0x) kv))))
              (fy-c (if use-em (f64+ d-f (f64* (f64- (f64-vec-ref st0 289) d-f) met)) (f64+ f0y (f64* (f64- top f0y) kv))))
@@ -3170,15 +3123,8 @@
                (let* ((nv3 (bm/v3 nx ny nz)) (hv3 (bm/v3 hx hy hz))
                       (bt (bm/v3 (f64-vec-ref stk 566) (f64-vec-ref stk 567) (f64-vec-ref stk 568)))
                       (dgo (aniso-dg nv3 hv3 (bm/v3 wox woy woz) a asp bt))
-                      (dgi (aniso-dg nv3 hv3 (bm/v3 wix wiy wiz) a asp bt))
-                      ((u1 !f64-vec) (f64-vec-set stk 360 nl))
-                      ((u2 !f64-vec) (f64-vec-set u1 361 nv))
-                      ((u3 !f64-vec) (f64-vec-set u2 362 nh))
-                      ((u4 !f64-vec) (f64-vec-set u3 363 vh))
-                      ((u5 !f64-vec) (f64-vec-set u4 364 (car dgo)))
-                      ((u6 !f64-vec) (f64-vec-set u5 365 (cdr dgi)))
-                      ((u7 !f64-vec) (f64-vec-set u6 366 (cdr dgo))))
-                 (eval-opaque-pdf-general u7))
+                      (dgi (aniso-dg nv3 hv3 (bm/v3 wix wiy wiz) a asp bt)))
+                 (eval-opaque-pdf-general nl nv nh vh (car dgo) (cdr dgi) (cdr dgo) stk))
                (let* ((a2 (f64* a a))
                       (om-a2 (f64- 1.0 a2))
                       (dd (f64+ (f64* (f64* nh nh) (f64- a2 1.0)) 1.0))
@@ -3202,14 +3148,7 @@
                           ((s2 !f64-vec) (f64-vec-set s1 289 (f64+ (f64* by dk) spec)))
                           ((s3 !f64-vec) (f64-vec-set s2 290 (f64+ (f64* bz dk) spec))))
                      (f64-vec-set s3 291 pdf))
-                   (let* (((u1 !f64-vec) (f64-vec-set stk 360 nl))
-                          ((u2 !f64-vec) (f64-vec-set u1 361 nv))
-                          ((u3 !f64-vec) (f64-vec-set u2 362 nh))
-                          ((u4 !f64-vec) (f64-vec-set u3 363 vh))
-                          ((u5 !f64-vec) (f64-vec-set u4 364 dv))
-                          ((u6 !f64-vec) (f64-vec-set u5 365 gi))
-                          ((u7 !f64-vec) (f64-vec-set u6 366 go)))
-                     (eval-opaque-pdf-general u7)))))))))))))
+                   (eval-opaque-pdf-general nl nv nh vh dv gi go stk))))))))))))
 
   ;; Legacy scalarized eval-opaque preserving exact backwards-compatible signature.
   (def- eval-opaque-scalar ((m Mat) (n bm/V3) (h bm/V3) (nl f64) (nv f64) (nh f64) (vh f64)
@@ -3217,14 +3156,7 @@
     (with-arena
       (let* (((u0 !f64-vec) (mat-pack-into m 548 (f64-vec-make 576 0.0)))
              ((u1 !f64-vec) (f64-vec-set u0 293 1.0))
-             ((u2 !f64-vec) (f64-vec-set u1 360 nl))
-             ((u3 !f64-vec) (f64-vec-set u2 361 nv))
-             ((u4 !f64-vec) (f64-vec-set u3 362 nh))
-             ((u5 !f64-vec) (f64-vec-set u4 363 vh))
-             ((u6 !f64-vec) (f64-vec-set u5 364 dv))
-             ((u7 !f64-vec) (f64-vec-set u6 365 gi))
-             ((u8 !f64-vec) (f64-vec-set u7 366 go))
-             (stk (eval-opaque-pdf-general u8))
+             (stk (eval-opaque-pdf-general nl nv nh vh dv gi go u1))
              (f (bm/v3 (f64-vec-ref stk 288) (f64-vec-ref stk 289) (f64-vec-ref stk 290)))
              (spdf (f64/ (f64* dv go) (f64* 4.0 (fmax2 nv 1.0e-6)))))
         (vec f h spdf))))

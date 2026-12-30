@@ -1256,6 +1256,13 @@
            ((s2 !f64-vec) (f64-vec-set s1 (fx+ dst 1) y)))
       (f64-vec-set s2 (fx+ dst 2) z)))
 
+  ;; Constant-span NEON copy for trace-ray-buf's 25-slot ray-init template [680..704] -> [324..348].
+  ;; Kept as a single call site so Alien constant-folds doff/soff/n straight into ldp/stp q0, q1!
+  (def- copy-ray-tpl-loop ((stk !f64-vec) (i i64)) -> !f64-vec
+    (if (fx>= i 25)
+      stk
+      (copy-ray-tpl-loop (f64-vec-set stk (fx+ 324 i) (f64-vec-ref stk (fx+ 680 i))) (fx+ i 1))))
+
   (def- stk-ray-from ((o-off i64) (d-off i64) (tmax f64) (stk !f64-vec)) -> !f64-vec
     (let* (((s1 !f64-vec) (stk-copy-3 350 o-off stk))
            ((s2 !f64-vec) (stk-copy-3 353 d-off s1)))
@@ -2842,31 +2849,17 @@
     (let* ((bmax (if (f64> (f64-vec-ref stk 596) 0.5)
                    (if (fx< (ctx-bounces c) 1) (ctx-bounces c) 1)
                    (ctx-bounces c)))
-           ((s1 !f64-vec) (stk-set-3 stk 324 1.0 1.0 1.0))
-           ((s2 !f64-vec) (stk-set-3 s1 327 0.0 0.0 0.0))
-           ((s3 !f64-vec) (stk-set-3 s2 330 0.0 0.0 0.0))
-           ((s4 !f64-vec) (stk-set-3 s3 333 0.0 0.0 0.0))
-           ((s5 !f64-vec) (stk-set-3 s4 336 1.0 1.0 1.0))
-           ((s6 !f64-vec) (f64-vec-set s5 339 0.0))
-           ((s7 !f64-vec) (f64-vec-set s6 340 0.0))
-           ((s8 !f64-vec) (f64-vec-set s7 341 0.0))
-           ((s9 !f64-vec) (f64-vec-set s8 342 0.0))
-           ((s10 !f64-vec) (f64-vec-set s9 343 -1.0))
-           ((s11 !f64-vec) (f64-vec-set s10 344 (rb/stk-enc-i64 0)))
-           ((s12 !f64-vec) (f64-vec-set s11 345 (rb/stk-enc-i64 0)))
-           ((s13 !f64-vec) (f64-vec-set s12 346 0.0))
-           ((s14 !f64-vec) (f64-vec-set s13 347 1.0))
-           ((s15 !f64-vec) (f64-vec-set s14 348 (rb/stk-enc-i64 0)))
-           ((s16 !f64-vec) (f64-vec-set s15 598 0.0))
-           ((s17 !f64-vec) (f64-vec-set s16 599 (rb/stk-enc-i64 bmax)))
-           ((s18 !f64-vec) (f64-vec-set s17 600 0.0))
-           ((s19 !f64-vec) (f64-vec-set s18 607 0.0))
-           ((s20 !f64-vec) (f64-vec-set s19 608 (rb/stk-enc-i64 0))))
-      (trace-step c s20)))
+           ((s1 !f64-vec) (copy-ray-tpl-loop stk 0))
+           ((s2 !f64-vec) (f64-vec-set s1 598 0.0))
+           ((s3 !f64-vec) (f64-vec-set s2 599 (rb/stk-enc-i64 bmax)))
+           ((s4 !f64-vec) (f64-vec-set s3 600 0.0))
+           ((s5 !f64-vec) (f64-vec-set s4 607 0.0))
+           ((s6 !f64-vec) (f64-vec-set s5 608 (rb/stk-enc-i64 0))))
+      (trace-step c s6)))
 
   ;; --------------------------------------------------------------------------
   ;; 4-core parallel zero-alloc adaptive block sampling into 13-plane f32 buffer
-  ;; Uses 680-slot stk !f64-vec reused per stripe:
+  ;; Uses 705-slot stk !f64-vec reused per stripe:
   ;;   [370..379] = aspect, inv-w, inv-h, final-goal, temps(374..376), x_f(377), y_f(378), bo_p(379)
   ;;   [380..539] = 8 pixels x 20 f64 slots
   ;;   [540..547] = block adaptive state
@@ -2877,7 +2870,19 @@
   ;;   [608]      = split branch stack pointer (0..4, stk-enc-i64)
   ;;   [609..664] = 4 x 14-slot split branch stack (o, d, beta, sig, bounce)
   ;;   [665..679] = scalarized walk-loop scratch (sig-t, sig-s, o, d, w)
+  ;;   [680..704] = read-only ray-init template copied to [324..348] per camera ray
   ;; --------------------------------------------------------------------------
+
+  ;; Populate read-only ray-init template [680..704] (copied to [324..348] per camera ray).
+  (def- init-ray-tpl ((stk !f64-vec)) -> !f64-vec
+    (let* ((zenc (rb/stk-enc-i64 0))
+           ((t1 !f64-vec) (stk-set-3 stk 680 1.0 1.0 1.0))
+           ((t2 !f64-vec) (stk-set-3 t1 692 1.0 1.0 1.0))
+           ((t3 !f64-vec) (f64-vec-set t2 699 -1.0))
+           ((t4 !f64-vec) (f64-vec-set t3 700 zenc))
+           ((t5 !f64-vec) (f64-vec-set t4 701 zenc))
+           ((t6 !f64-vec) (f64-vec-set t5 703 1.0)))
+      (f64-vec-set t6 704 zenc)))
 
   (def- row-stk-make ((cam Cam) (w i64) (h i64) (spp i64) (aspect f64) (y i64)) -> !f64-vec
     (if (fx< y -1)
@@ -2889,7 +2894,7 @@
              (cux (bm/v3-x cu)) (cuy (bm/v3-y cu)) (cuz (bm/v3-z cu))
              (cth (cam-tan-half cam)) (coh (cam-ortho-h cam)) (cap (cam-aperture cam))
              (cfoc (cam-focus cam)) (corth (if (cam-ortho cam) 1.0 0.0))
-             ((s0 !f64-vec) (f64-vec-make 680 0.0))
+             ((s0 !f64-vec) (f64-vec-make 705 0.0))
              ((s1 !f64-vec) (f64-vec-set s0 370 aspect))
              ((s2 !f64-vec) (f64-vec-set s1 371 (f64/ 1.0 (f64 w))))
              ((s3 !f64-vec) (f64-vec-set s2 372 (f64/ 1.0 (f64 h))))
@@ -2903,7 +2908,7 @@
              ((c6 !f64-vec) (f64-vec-set c5 589 coh))
              ((c7 !f64-vec) (f64-vec-set c6 590 cap))
              ((c8 !f64-vec) (f64-vec-set c7 591 cfoc)))
-        (f64-vec-set c8 592 corth))))
+        (init-ray-tpl (f64-vec-set c8 592 corth)))))
 
   ;; Load pixel i's RNG state from stk[bo..bo+6] into active RNG slots stk[275..282].
   (def- stk-load-pix-rng ((stk !f64-vec) (bo i64)) -> !f64-vec
@@ -3314,7 +3319,7 @@
                             (vec cp (if (f64> dl 1.0e-300) (bm/v3-scale dv (f64/ 1.0 dl)) cf) dl))))
                  (ro (at o-d-f 0)) (rd (at o-d-f 1)) (far-off (at o-d-f 2))
                  (small (f64< far 3.0))
-                 ((sh0 !f64-vec) (f64-vec-make 680 0.0))
+                 ((sh0 !f64-vec) (init-ray-tpl (f64-vec-make 705 0.0)))
                  ((sh1 !f64-vec) (if small (rb/bvh-hit-closest-stk (ctx-bvh c) ro rd far-off sh0) sh0))
                  (occluded (and small (f64> (f64-vec-ref sh1 0) 0.5))))
             (if occluded
@@ -3406,7 +3411,7 @@
   (def- drift-chunk-raw ((c Ctx) (cam Cam) (a RenderAir) (unit f64) (moment i64) (fspp i64)
                          (open f64) (w i64) (h i64) (lo i64) (hi i64)) -> f32-vec
     (let* ((rev (drift-range-loop c cam a unit moment fspp open (f64* (f64 w) 0.5) (f64* (f64 h) 0.5)
-                  lo hi nil (f64-vec-make 680 0.0)))
+                  lo hi nil (init-ray-tpl (f64-vec-make 705 0.0))))
            (xs (reverse rev))
            (n (length xs)))
       (if (fx<= n 0) (f32-vec-make 0 0.0) (list-to-f32-fill xs 0 (f32-vec-make n 0.0)))))
