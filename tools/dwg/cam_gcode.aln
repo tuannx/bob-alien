@@ -1,0 +1,231 @@
+;;; tools/dwg/cam_gcode.aln -- Pure --caps none --strict-types CAM/Arrange/Cut-Sheet/G-code
+;;; geometry leaf library (0 imports):
+;;;   - Arrange: model AABB3, auto-center, drop Z=0, rotate 90 deg Z, scale-to-bed
+;;;   - Laser cut-sheet 2D grid packing (cols, rows, slot_x, slot_y, sheet_w, sheet_h)
+;;;   - CNC holding tabs (0..8 evenly spaced), signed kerf half-offset, G-code E delta
+
+(module cam_gcode
+  (export AABB3
+          make-aabb3
+          aabb3-ok
+          aabb3-min-x
+          aabb3-min-y
+          aabb3-min-z
+          aabb3-max-x
+          aabb3-max-y
+          aabb3-max-z
+          SheetSlot
+          make-sheetslot
+          sheetslot-ok
+          sheetslot-cols
+          sheetslot-rows
+          sheetslot-slot-x
+          sheetslot-slot-y
+          sheetslot-sheet-w
+          sheetslot-sheet-h
+          aabb-empty
+          aabb-include-seg
+          auto-center-dx
+          auto-center-dy
+          drop-z0-dz
+          rotate-90-z-x
+          rotate-90-z-y
+          scale-to-bed
+          pack-grid-cols
+          pack-sheet-dims
+          pack-slot-at
+          tab-count-clamp
+          tab-center-at
+          tab-width-clamp
+          tab-height-clamp
+          kerf-half-offset
+          calc-e-mm)
+
+  (struct AABB3
+    (ok bool)
+    (min-x f64) (min-y f64) (min-z f64)
+    (max-x f64) (max-y f64) (max-z f64))
+
+  (struct SheetSlot
+    (ok bool)
+    (cols i64) (rows i64)
+    (slot-x f64) (slot-y f64)
+    (sheet-w f64) (sheet-h f64))
+
+  (def- finite-p ((x f64)) -> bool
+    (f64= (f64- x x) 0.0))
+
+  (def- clamp-f64 ((x f64) (lo f64) (hi f64)) -> f64
+    (cond
+      ((or (not (finite-p x)) (f64< x lo)) lo)
+      ((f64> x hi) hi)
+      (t x)))
+
+  (def- fmin ((a f64) (b f64)) -> f64 (if (f64< a b) a b))
+  (def- fmax ((a f64) (b f64)) -> f64 (if (f64> a b) a b))
+
+  (def- ceil-pos ((x f64)) -> i64
+    (if (or (not (finite-p x)) (not (f64> x 0.0)))
+      0
+      (let ((k (f64->int x)))
+        (if (f64> x (f64 k)) (fx+ k 1) k))))
+
+  (def- i64-quot ((a i64) (b i64)) -> i64
+    (if (fx= b 0) 0 (let ((q (/ a b))) (if (fixnump q) q 0))))
+
+  (def- i64-rem ((a i64) (b i64)) -> i64
+    (fx- a (fx* (i64-quot a b) b)))
+
+  ;; Empty 3D bounding box.
+  (def aabb-empty () -> AABB3
+    (make-aabb3 nil 0.0 0.0 0.0 0.0 0.0 0.0))
+
+  ;; Merge one rotated wall/column/slab box footprint into `b`.
+  ;; Ignores degenerate boxes with non-finite fields or non-positive h/t0.
+  (def aabb-include-seg ((b AABB3)
+                         (x0 f64) (y0 f64) (x1 f64) (y1 f64)
+                         (z0 f64) (h f64) (t0 f64)) -> AABB3
+    (if (or (not (finite-p x0)) (not (finite-p y0))
+            (not (finite-p x1)) (not (finite-p y1))
+            (not (finite-p z0)) (not (finite-p h)) (not (finite-p t0))
+            (not (f64> h 0.0)) (not (f64> t0 0.0)))
+      b
+      (let* ((dx (f64- x1 x0))
+             (dy (f64- y1 y0))
+             (len2 (f64+ (f64* dx dx) (f64* dy dy)))
+             (seg-len (if (f64> len2 0.0) (f64sqrt len2) 0.0))
+             (is-col (f64< seg-len 0.0001))
+             (ht (clamp-f64 (f64* t0 0.5) 0.005 50.0))
+             (hh (clamp-f64 h 0.01 500.0))
+             (ux (if is-col 1.0 (f64/ dx seg-len)))
+             (uy (if is-col 0.0 (f64/ dy seg-len)))
+             (px (f64* uy -1.0))
+             (py ux)
+             (ax (if is-col (f64- x0 ht) x0))
+             (bx (if is-col (f64+ x0 ht) x1))
+             (c0x (f64- ax (f64* px ht))) (c0y (f64- y0 (f64* py ht)))
+             (c1x (f64- bx (f64* px ht))) (c1y (f64- y1 (f64* py ht)))
+             (c2x (f64+ bx (f64* px ht))) (c2y (f64+ y1 (f64* py ht)))
+             (c3x (f64+ ax (f64* px ht))) (c3y (f64+ y0 (f64* py ht)))
+             (xlo (fmin (fmin c0x c1x) (fmin c2x c3x)))
+             (xhi (fmax (fmax c0x c1x) (fmax c2x c3x)))
+             (ylo (fmin (fmin c0y c1y) (fmin c2y c3y)))
+             (yhi (fmax (fmax c0y c1y) (fmax c2y c3y)))
+             (zhi (f64+ z0 hh)))
+        (if (aabb3-ok b)
+          (make-aabb3 t
+                      (fmin (aabb3-min-x b) xlo)
+                      (fmin (aabb3-min-y b) ylo)
+                      (fmin (aabb3-min-z b) z0)
+                      (fmax (aabb3-max-x b) xhi)
+                      (fmax (aabb3-max-y b) yhi)
+                      (fmax (aabb3-max-z b) zhi))
+          (make-aabb3 t xlo ylo z0 xhi yhi zhi)))))
+
+  ;; Auto-center X translation bringing bbox XY midpoint to 0.
+  (def auto-center-dx ((b AABB3)) -> f64
+    (if (aabb3-ok b) (f64* (f64+ (aabb3-min-x b) (aabb3-max-x b)) -0.5) 0.0))
+
+  ;; Auto-center Y translation bringing bbox XY midpoint to 0.
+  (def auto-center-dy ((b AABB3)) -> f64
+    (if (aabb3-ok b) (f64* (f64+ (aabb3-min-y b) (aabb3-max-y b)) -0.5) 0.0))
+
+  ;; Drop Z=0 translation bringing bbox bottom face flush to Z=0.
+  (def drop-z0-dz ((b AABB3)) -> f64
+    (if (aabb3-ok b) (f64* (aabb3-min-z b) -1.0) 0.0))
+
+  ;; Rotate 2D point (x, y) by +90 degrees CCW around Z origin: x' = -y, y' = x.
+  (def rotate-90-z-x ((x f64) (y f64)) -> f64
+    (let ((_x x)) (f64* y -1.0)))
+
+  (def rotate-90-z-y ((x f64) (y f64)) -> f64
+    (let ((_y y)) x))
+
+  ;; Uniform scale factor (mm per CAD unit) fitting XY bbox inside square `bed-mm` with `margin-mm`.
+  (def scale-to-bed ((b AABB3) (bed-mm f64) (margin-mm f64)) -> f64
+    (if (or (not (aabb3-ok b)) (not (finite-p bed-mm)) (not (finite-p margin-mm))
+            (not (f64> bed-mm 0.0)))
+      0.0
+      (let* ((m (if (f64> margin-mm 0.0) margin-mm 0.0))
+             (usable (f64- bed-mm (f64* m 2.0)))
+             (sx (f64- (aabb3-max-x b) (aabb3-min-x b)))
+             (sy (f64- (aabb3-max-y b) (aabb3-min-y b)))
+             (span (fmax sx sy)))
+        (if (or (not (f64> usable 0.0)) (not (f64> span 0.0)))
+          0.0
+          (f64/ usable span)))))
+
+  ;; Choose column count for packing `n` cut-sheet layers (clamps `req-cols` when > 0, else ceil(sqrt(n))).
+  (def pack-grid-cols ((n i64) (req-cols i64)) -> i64
+    (cond
+      ((fx<= n 0) 0)
+      ((fx> req-cols 0) (if (fx< req-cols n) req-cols n))
+      (t (let ((c (ceil-pos (f64sqrt (f64 n)))))
+           (if (fx<= c 0) 1 c)))))
+
+  ;; Compute Laser cut-sheet grid dimensions for `n` layers of size `cell-w x cell-h` with spacing `gap`.
+  (def pack-sheet-dims ((n i64) (cell-w f64) (cell-h f64) (gap f64) (req-cols i64)) -> SheetSlot
+    (if (or (fx<= n 0) (not (finite-p cell-w)) (not (finite-p cell-h)) (not (finite-p gap))
+            (not (f64> cell-w 0.0)) (not (f64> cell-h 0.0)) (f64< gap 0.0))
+      (make-sheetslot nil 0 0 0.0 0.0 0.0 0.0)
+      (let* ((cols (pack-grid-cols n req-cols))
+             (rows (i64-quot (fx+ n (fx- cols 1)) cols))
+             (sw (f64+ (f64* (f64 cols) cell-w) (f64* (f64 (fx+ cols 1)) gap)))
+             (sh (f64+ (f64* (f64 rows) cell-h) (f64* (f64 (fx+ rows 1)) gap))))
+        (make-sheetslot t cols rows 0.0 0.0 sw sh))))
+
+  ;; Compute 2D sheet slot origin `(slot-x, slot-y)` for 0-based layer `idx` in `0..n-1`.
+  (def pack-slot-at ((idx i64) (n i64) (cell-w f64) (cell-h f64) (gap f64) (req-cols i64)) -> SheetSlot
+    (let ((d (pack-sheet-dims n cell-w cell-h gap req-cols)))
+      (if (or (not (sheetslot-ok d)) (fx< idx 0) (fx>= idx n))
+        (make-sheetslot nil 0 0 0.0 0.0 0.0 0.0)
+        (let* ((cols (sheetslot-cols d))
+               (col (i64-rem idx cols))
+               (row (i64-quot idx cols))
+               (sx (f64+ gap (f64* (f64 col) (f64+ cell-w gap))))
+               (sy (f64+ gap (f64* (f64 row) (f64+ cell-h gap)))))
+          (make-sheetslot t cols (sheetslot-rows d) sx sy
+                          (sheetslot-sheet-w d) (sheetslot-sheet-h d))))))
+
+  ;; Clamp CNC holding tab count to [0, 8].
+  (def tab-count-clamp ((count i64)) -> i64
+    (cond
+      ((fx< count 0) 0)
+      ((fx> count 8) 8)
+      (t count)))
+
+  ;; Center offset along segment `[0, seg-len]` for evenly spaced tab `idx` of `count` (clamped 0..8).
+  (def tab-center-at ((seg-len f64) (idx i64) (count i64)) -> f64
+    (let ((n (tab-count-clamp count)))
+      (if (or (fx<= n 0) (fx< idx 0) (fx>= idx n)
+              (not (finite-p seg-len)) (not (f64> seg-len 0.0)))
+        0.0
+        (f64* seg-len (f64/ (f64+ (f64 idx) 0.5) (f64 n))))))
+
+  ;; Clamp CNC holding tab width (mm) to [1.0, 25.0].
+  (def tab-width-clamp ((w f64)) -> f64
+    (clamp-f64 w 1.0 25.0))
+
+  ;; Clamp CNC holding tab height (mm) to [0.5, 10.0].
+  (def tab-height-clamp ((h f64)) -> f64
+    (clamp-f64 h 0.5 10.0))
+
+  ;; Signed Laser/CNC kerf half-offset: `+kerf/2` for outside cut, `-kerf/2` for inside cut.
+  (def kerf-half-offset ((kerf-mm f64) (outside bool)) -> f64
+    (if (or (not (finite-p kerf-mm)) (not (f64> kerf-mm 0.0)))
+      0.0
+      (let ((hw (f64* kerf-mm 0.5)))
+        (if outside hw (f64* hw -1.0)))))
+
+  ;; Volumetric FDM G-code extrusion delta E (mm) for move `dist-mm`, bead `layer-h-mm x nozzle-w-mm`,
+  ;; and filament diameter `fil-diam-mm` (area = pi * (d/2)^2).
+  (def calc-e-mm ((dist-mm f64) (layer-h-mm f64) (nozzle-w-mm f64) (fil-diam-mm f64)) -> f64
+    (if (or (not (finite-p dist-mm)) (not (finite-p layer-h-mm))
+            (not (finite-p nozzle-w-mm)) (not (finite-p fil-diam-mm))
+            (not (f64> dist-mm 0.0)) (not (f64> layer-h-mm 0.0))
+            (not (f64> nozzle-w-mm 0.0)) (not (f64> fil-diam-mm 0.0)))
+      0.0
+      (let* ((r (f64* fil-diam-mm 0.5))
+             (area (f64* 3.141592653589793 (f64* r r)))
+             (vol (f64* dist-mm (f64* layer-h-mm nozzle-w-mm))))
+        (f64/ vol area)))))
