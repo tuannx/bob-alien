@@ -1,0 +1,151 @@
+;;; tools/dwg/zone_map.aln -- Pure --caps none --strict-types spatial zone map,
+;;; tiles.idx reader, hit/skip accumulator, and SVG coordinate projection leaf library.
+
+(module zone_map
+  (import rulc1_codec :as rc)
+  (export TileHeader
+          make-tileheader
+          tileheader-ok
+          tileheader-tile-rows
+          tileheader-ntiles
+          tileheader-gx0
+          tileheader-gy0
+          tileheader-gx1
+          tileheader-gy1
+          TileEntry
+          make-tileentry
+          tileentry-tx0
+          tileentry-ty0
+          tileentry-tx1
+          tileentry-ty1
+          tileentry-row-start
+          tileentry-row-count
+          ZoneStats
+          make-zonestats
+          zonestats-tiles-hit
+          zonestats-tiles-skip
+          zonestats-rows-scan
+          zonestats-prims-hit
+          SvgProj
+          make-svgproj
+          svgproj-vx0
+          svgproj-vy0
+          svgproj-svg-h
+          svgproj-scale
+          f64-min
+          f64-max
+          f64<=
+          f64>=
+          bbox-overlap-p
+          prim-bbox-hit-p
+          read-tiles-header
+          read-tile-entry
+          zone-stats-empty
+          zone-stats-hit
+          zone-stats-skip
+          zone-skip-pct
+          svg-proj-make
+          svg-proj-x
+          svg-proj-y
+          svg-proj-r)
+
+  (struct TileHeader (ok bool) (tile-rows i64) (ntiles i64) (gx0 f64) (gy0 f64) (gx1 f64) (gy1 f64))
+
+  (struct TileEntry (tx0 f64) (ty0 f64) (tx1 f64) (ty1 f64) (row-start i64) (row-count i64))
+
+  (struct ZoneStats (tiles-hit i64) (tiles-skip i64) (rows-scan i64) (prims-hit i64))
+
+  (struct SvgProj (vx0 f64) (vy0 f64) (svg-h f64) (scale f64))
+
+  (def f64-min ((a f64) (b f64)) -> f64 (if (f64< a b) a b))
+
+  (def f64-max ((a f64) (b f64)) -> f64 (if (f64> a b) a b))
+
+  (def f64<= ((a f64) (b f64)) -> bool (or (f64< a b) (f64= a b)))
+
+  (def f64>= ((a f64) (b f64)) -> bool (or (f64> a b) (f64= a b)))
+
+  ;; Closed-interval 2D AABB overlap test.
+  (def bbox-overlap-p ((ax0 f64) (ay0 f64) (ax1 f64) (ay1 f64)
+                       (bx0 f64) (by0 f64) (bx1 f64) (by1 f64)) -> bool
+    (and (f64<= ax0 bx1) (f64>= ax1 bx0) (f64<= ay0 by1) (f64>= ay1 by0)))
+
+  ;; Test whether a CAD primitive (kind 3 = circle centered at (px0, py0) with radius px1;
+  ;; otherwise segment from (px0, py0) to (px1, py1)) overlaps viewport [vx0, vy0]..[vx1, vy1].
+  (def prim-bbox-hit-p ((kind i64) (px0 f64) (py0 f64) (px1 f64) (py1 f64)
+                        (vx0 f64) (vy0 f64) (vx1 f64) (vy1 f64)) -> bool
+    (if (fx= kind 3)
+      (bbox-overlap-p (f64- px0 px1) (f64- py0 px1) (f64+ px0 px1) (f64+ py0 px1) vx0 vy0 vx1 vy1)
+      (bbox-overlap-p (f64-min px0 px1) (f64-min py0 py1) (f64-max px0 px1) (f64-max py0 py1) vx0 vy0 vx1 vy1)))
+
+  ;; Read 44-byte tiles.idx header: u64 tile_rows, u32 n_tiles, 4x f64 global bbox.
+  (def read-tiles-header ((ibuf str)) -> TileHeader
+    (if (fx< (len ibuf) 44)
+      (make-tileheader nil 0 0 0.0 0.0 0.0 0.0)
+      (let ((trows (rc/i56-le ibuf 0))
+            (nt (rc/u32-le ibuf 8))
+            (gx0 (rc/f64-le ibuf 12))
+            (gy0 (rc/f64-le ibuf 20))
+            (gx1 (rc/f64-le ibuf 28))
+            (gy1 (rc/f64-le ibuf 36)))
+        (if (and (fx> trows 0) (fx>= nt 0) (fx>= (len ibuf) (fx+ 44 (fx* nt 40))))
+          (make-tileheader t trows nt gx0 gy0 gx1 gy1)
+          (make-tileheader nil 0 0 0.0 0.0 0.0 0.0)))))
+
+  ;; Read 40-byte tile entry `ti` from tiles.idx (valid when 44 + (ti + 1) * 40 <= len).
+  (def read-tile-entry ((ibuf str) (ti i64)) -> TileEntry
+    (let ((off (fx+ 44 (fx* ti 40))))
+      (if (or (fx< ti 0) (fx> (fx+ off 40) (len ibuf)))
+        (make-tileentry 0.0 0.0 0.0 0.0 0 0)
+        (make-tileentry (rc/f64-le ibuf off)
+                        (rc/f64-le ibuf (fx+ off 8))
+                        (rc/f64-le ibuf (fx+ off 16))
+                        (rc/f64-le ibuf (fx+ off 24))
+                        (rc/u32-le ibuf (fx+ off 32))
+                        (rc/u32-le ibuf (fx+ off 36))))))
+
+  ;; Empty hit/skip accumulator.
+  (def zone-stats-empty () -> ZoneStats
+    (make-zonestats 0 0 0 0))
+
+  ;; Record one hit tile with `rows` scanned and `hits` matching primitives.
+  (def zone-stats-hit ((st ZoneStats) (rows i64) (hits i64)) -> ZoneStats
+    (make-zonestats (fx+ (zonestats-tiles-hit st) 1)
+                    (zonestats-tiles-skip st)
+                    (fx+ (zonestats-rows-scan st) rows)
+                    (fx+ (zonestats-prims-hit st) hits)))
+
+  ;; Record one skipped tile.
+  (def zone-stats-skip ((st ZoneStats)) -> ZoneStats
+    (make-zonestats (zonestats-tiles-hit st)
+                    (fx+ (zonestats-tiles-skip st) 1)
+                    (zonestats-rows-scan st)
+                    (zonestats-prims-hit st)))
+
+  ;; Percentage of tiles skipped (0.0 when no tiles were processed).
+  (def zone-skip-pct ((st ZoneStats)) -> f64
+    (let ((total (fx+ (zonestats-tiles-hit st) (zonestats-tiles-skip st))))
+      (if (fx> total 0)
+        (f64/ (f64 (fx* (zonestats-tiles-skip st) 100)) (f64 total))
+        0.0)))
+
+  ;; Build SVG Y-flipped coordinate projection fitting viewport [vx0, vy0]..[vx1, vy1] to `target-w`.
+  (def svg-proj-make ((vx0 f64) (vy0 f64) (vx1 f64) (vy1 f64) (target-w f64)) -> SvgProj
+    (let* ((w (f64-max 1.0 (f64- vx1 vx0)))
+           (h (f64-max 1.0 (f64- vy1 vy0)))
+           (tw (f64-max 1.0 target-w))
+           (scale (f64/ tw w))
+           (svg-h (f64* h scale)))
+      (make-svgproj vx0 vy0 svg-h scale)))
+
+  ;; Project CAD X coordinate into SVG X space.
+  (def svg-proj-x ((p SvgProj) (x f64)) -> f64
+    (f64* (f64- x (svgproj-vx0 p)) (svgproj-scale p)))
+
+  ;; Project CAD Y coordinate into flipped SVG Y space.
+  (def svg-proj-y ((p SvgProj) (y f64)) -> f64
+    (f64- (svgproj-svg-h p) (f64* (f64- y (svgproj-vy0 p)) (svgproj-scale p))))
+
+  ;; Scale CAD radius or length into SVG units.
+  (def svg-proj-r ((p SvgProj) (r f64)) -> f64
+    (f64* r (svgproj-scale p))))

@@ -1,20 +1,35 @@
 # bob-alien Comprehensive Issues Plan
 
-- **Synced Snapshot**: `v9-wave2` (`2026-12-28T15:11:42Z`)
+- **Synced Snapshot**: `v11-studio-wave` (`2026-12-30T05:20:00Z`; core Linux x86_64 vitals remain `v9-wave2` `2026-12-28T15:11:42Z`)
 - **Current Vitals Score**: **`96.24 / 100.0`** (closing all open issues recovers **`+3.36 pts`** -> **`99.60 / 100.0`**)
-- **Ticket Status**: `2` **OPEN**, `5` **CLOSED** (total `7`)
+- **Ticket Status**: `2` **OPEN**, `20` **CLOSED** (total `22`)
 
 ## 1. Executive Ticket Tracker
 
 | Ticket | Sev | Pillar | Status | Owners | Criteria | Score Upside | Summary |
 |---|---|---|---|---|---:|---:|---|
 | **ISSUE-01** | `P0` | `P2` | **CLOSED** | `fix-sphere-mesh` | 3/3 | 0.00 pts | eval/prim_huge_segs_sphere 8.39M-face sphere >8s timeout & 1,764 MB RSS |
-| **ISSUE-02** | `P1` | `P6` | **OPEN** | `fix-binary-eval`, `fix-sphere-mesh`, `fix-render-speed` | 2/3 | +3.36 pts | Binary size 8.02 MB -> <= 5.5-6.0 MB & Cold-Start RSS 6.46 MB -> <= 4.5 MB |
+| **ISSUE-02** | `P1` | `P6` | **OPEN** | `fix-binary-eval`, `fix-sphere-mesh`, `fix-render-speed` | 2/3 | +3.36 pts | Binary size 8.02 MB -> <= 5.5-6.0 MB & Cold-Start RSS 6.46 MB -> <= 4.5 MB (macOS arm64 Mach-O audit: 6.178 MB / 2.609 MB RSS, not comparable to Linux ELF) |
 | **ISSUE-03** | `P1` | `P4` | **CLOSED** | `fix-sphere-mesh`, `fix-binary-eval`, `fix-render-speed` | 4/4 | 0.00 pts | Remaining High-RSS Outliers (bicycle 278 MB, pond_real 202-355 MB, sketch_hinge 119 MB, render_studio_product 135 MB) |
 | **ISSUE-04** | `P1` | `P3` | **OPEN** | `fix-render-speed` | 2/3 | +0.00 pts | Path Tracer single-core gap (160x120 spp16 413 ms -> <= 300 ms, 320x240 spp8 868 ms -> <= 650 ms, user_ms <= 2.0x) |
 | **ISSUE-05** | `P2` | `P3` | **CLOSED** | `fix-sphere-mesh` | 3/3 | 0.00 pts | mp_16x_eval-only (42.3 ms -> <= 24 ms, 2.1x slower than eval+glb) & 32/32 bench/tasks (181.7 ms -> <= 140 ms) |
 | **ISSUE-06** | `P2` | `CI` | **CLOSED** | `vitals-eng` | 1/1 | 0.00 pts | Unified Vitals CI Gate (tools/vitals_tracker.py, vitals/*, make vitals / vitals-check / redteam / perf-full / qa) |
 | **ISSUE-07** | `P2` | `v1.3.1` | **CLOSED** | `tbd-v131-wave` | 7/7 | 0.00 pts | Upstream Bob v1.3 -> v1.3.1 Upgrade & Parity (--fast rasterizer, even flat faces, bob spec <name>, GLB metres, render/CSG/bevel fixes) |
+| **ISSUE-08** | `P1` | `DWG` | **CLOSED** | `leaf-codec` | 3/3 | 0.00 pts | Pure `--caps none --strict-types` leaf extraction (`rulc1_codec`, `zone_map`, `cad3d_math`), `279/279` tests, `0`-import `bob_cad3d.wasm` |
+| **ISSUE-09** | `P1` | `DWG` | **CLOSED** | `perf-mem`, `leaf-codec` | 3/3 | 0.00 pts | DWG CLI & WASM perf/RSS/size harness (`macOS arm64`): WASM `24,602 B` (-3.06%), mem10k `-49.83%`, dense query `3.04x`, SVG `2.06x` / `-5.14 MB` RSS |
+| **ISSUE-10** | `P1` | `P4` | **CLOSED** | `pit-qa`, `leaf-codec` | 2/2 | 0.00 pts | `alien-pit v2.0.0` mutation gate on 3/3 DWG leaves (`1,049` gen, `948k+15t/86s`, `7940 -> 9180 bps` / `91.80%`) |
+| **ISSUE-11** | `P2` | `DWG` | **CLOSED** | `viewer-polish` | 2/2 | 0.00 pts | `bob-dwg-viewer.html` polish: inline SVG favicon (`0` 404), `15/15` labels, reusable `Float32Array`, live WASM mem/ms, live Draw Wall preview |
+| **ISSUE-12** | `P2` | `CI` | **CLOSED** | `matrix-issues` | 2/2 | 0.00 pts | 10-competitor × 30-axis weighted matrix refresh (`build/bob-matrix --refresh` / `--check` PASS, honest macOS vs Linux disclosure) |
+| **ISSUE-13** | `P2` | `v11-DX` | **CLOSED** | `viewer-polish`, `leaf-codec` | 3/3 | 0.00 pts | Bndrwe/bob v1.3.1: zero-dep ergonomics, inline cheatsheet (`?`), exact metres GLB |
+| **ISSUE-14** | `P2` | `v11-DX` | **CLOSED** | `leaf-codec`, `viewer-polish` | 3/3 | 0.00 pts | Sculta 0.5.1: `bob-dwg stats --json`, parametric single-line primitives, fast deterministic preview |
+| **ISSUE-15** | `P2` | `v11-UX` | **CLOSED** | `viewer-polish` | 3/3 | 0.00 pts | Blender 4.0.2: `G`/`S` transforms, Scene Outliner tree w/ eye-toggle, Shading modes + presets `1`/`3`/`7`/`R` |
+| **ISSUE-16** | `P2` | `v11-UX` | **CLOSED** | `viewer-polish` | 3/3 | 0.00 pts | Zoo KCL 3.0: live bidirectional `.pipe` drawer, Draw Room (`B`) w/ floor slab + `m²`, unit-first dims |
+| **ISSUE-17** | `P1` | `v11-WASM` | **CLOSED** | `leaf-codec`, `viewer-polish` | 3/3 | 0.00 pts | Manifold 4.0.0: `ag_cad3d_validate_batch`, zero-copy typed arrays, binary watertight `.stl` export |
+| **ISSUE-18** | `P2` | `v11-UX` | **CLOSED** | `viewer-polish` | 3/3 | 0.00 pts | OpenSCAD 2026.11-RC1: Global Customizer sliders (H/T), instant auto-rebuild, UTF-8 R2010 `.dxf` export |
+| **ISSUE-19** | `P1` | `v11-WASM` | **CLOSED** | `leaf-codec`, `viewer-polish` | 3/3 | 0.00 pts | Build123d 0.15.0: endpoint magnet snap + `Shift` ortho, semantic part presets, `ag_cad3d_overlap_count` badge |
+| **ISSUE-20** | `P2` | `v11-UX` | **CLOSED** | `viewer-polish` | 3/3 | 0.00 pts | CadQuery 2.8.0: Level Selector + `+ Nhân bản tầng`, Linear Array repeat, commented `.pipe` by level |
+| **ISSUE-21** | `P2` | `v11-UX` | **CLOSED** | `viewer-polish` | 3/3 | 0.00 pts | FreeCAD 26.3: 3D Measure tool (`M`), `.bobproj.json` Save/Open + `localStorage` autosave, 6-format export hub |
+| **ISSUE-22** | `P1` | `v11-WASM` | **CLOSED** | `leaf-codec`, `viewer-polish` | 3/3 | 0.00 pts | JSCAD 2.13: 6 Alien WASM templates (`studio_templates.aln`), full-window drag-and-drop, `Ctrl+K` Command Palette |
 
 ## 2. Detailed Issue Dossiers & Measurable Acceptance Criteria
 
@@ -127,3 +142,83 @@
 | CSG regression cases/179..181 (all parts watertight=True, rc=0) | FAIL | FAIL | **PASS** | == PASS | **PASS** |
 | tests/stress_aggressive.py hard gates (0 failures) | — | — | **0** | == 0 | **PASS** |
 | GLB metres (#195), bob spec <name>, even_faces/film/179..181/stress & v1.3.1 diff parity | FAIL | FAIL | **PASS** | == PASS | **PASS** |
+
+### ISSUE-08 [P1] — Pure `--caps none --strict-types` leaf-library extraction for `tools/dwg/`
+
+- **Status**: **CLOSED** | **Pillar**: `DWG` | **Owners**: `leaf-codec` | **Remaining Score Upside**: `+0.00 pts`
+- **Files in Scope**: `tools/dwg/rulc1_codec.aln`, `tools/dwg/zone_map.aln`, `tools/dwg/cad3d_math.aln`, `tools/dwg/bob_dwg.aln`, `tools/dwg/bob_cad3d_wasm.aln`, `tools/dwg/bob_cad3d.wasm`, `tools/dwg/test_dwg_leaves.aln`
+- **Summary**: Extracted 3 pure `--caps none --strict-types --warn=all` leaf libs (`alien-fmt --check` PASS, 0 warnings), refactored `bob_dwg.aln` to reuse caller-owned `!f64-vec` scratch buffers across tiles (`217,512 B`, `--verify-ir --warn=all` clean), refactored `bob_cad3d_wasm.aln` → `bob_cad3d.wasm` (`24,602 B`, `0` imports, `23` exports incl. all 6 `ag_cad3d_*`), and built `build/test-dwg-leaves` (`216,856 B`, `279/279` PASS after pit kill pass).
+- **Repro / Measure**: `make test-dwg ALIEN_HOME=$HOME/.alien/toolchains/v0.1.1.WJlVP7`
+
+| Criterion | Before | Current | Target | State |
+|---|---:|---:|---:|---|
+| 3 leaf libs `--check-only --caps none --strict-types --warn=all` & `alien-fmt --check` | FAIL | **PASS** | == PASS | **PASS** |
+| `build/test-dwg-leaves` unit suite failures (`279/279` passed) | — | **0** | == 0 | **PASS** |
+| `bob_cad3d.wasm` `0` imports and all 6 `ag_cad3d_*` exports verified in Node | PASS | **PASS** | == PASS | **PASS** |
+
+### ISSUE-09 [P1] — DWG CLI & WASM performance, Peak RSS, and WASM binary-size optimization (`macOS arm64`)
+
+- **Status**: **CLOSED** | **Pillar**: `DWG` | **Owners**: `perf-mem`, `leaf-codec` | **Remaining Score Upside**: `+0.00 pts`
+- **Files in Scope**: `tools/dwg/bench_dwg.mjs`, `tools/dwg/bench_dwg.sh`, `tools/dwg/bob_dwg.aln`, `tools/dwg/bob_cad3d_wasm.aln`, `tools/dwg/bob_cad3d.wasm`
+- **Summary**: Reproducible BEFORE/AFTER benchmarks on `macOS 27.2.1 arm64 M1 Max` (`Node v24.19.0`, `9` WASM / `7` CLI medians): `bob_cad3d.wasm` `25,378 → 24,602 B` (`-3.06%`), gzip-9 `11,342 → 10,827 B` (`-4.54%`), base mem `10.68 → 8.39 MB` (`-21.47%`), mem@10k `19.33 → 9.70 MB` (`-49.83%`), `init 9.31×`, `extrude10k 1.62×`, `vol10k 5.03×`, `ray-OBB 100k 1.24×`; `bob-dwg` dense `query_time_us` `116,880 → 38,505 us` (`3.04×`), sparse `nha_hieu_bo` `2,302 → 512 us` (`4.50×`), `export-svg` dense `145.20 → 70.63 ms` (`2.06×`) and MaxRSS `41.94 → 36.80 MB` (`-5.14 MB`). All parity checksums match 100%.
+- **Honest Regressions / Notes**: `build/bob-dwg` grew `200,776 → 217,512 B` (`+16,736 B`, `+8.34%`) and small CLI commands rose `+0.03–0.17 MB` MaxRSS from leaf-module code pages. `<30 ms` CLI wall fluctuations (`layers nha_dan` `0.74×`, `search nha_hieu_bo` `0.54×`) fall within macOS spawn jitter (unmodified `bob-alien` control moved `31.055 → 12.286 ms`). macOS arm64 `build/bob-alien` Mach-O (`6,178,424 B`, cold RSS `2.609 MB`) is **not** directly comparable to Linux x86_64 `v9-wave2` ELF (`8,379,304 B`, `2.404 MB`).
+- **Repro / Measure**: `node tools/dwg/bench_dwg.mjs && bash tools/dwg/bench_dwg.sh`
+
+| Criterion | Before | Current | Target | State |
+|---|---:|---:|---:|---|
+| `bench_before.json` and `bench_after.json` captured (`macOS arm64`) | FAIL | **PASS** | == PASS | **PASS** |
+| `bob_cad3d.wasm` byte size | 25,378 B | **24,602 B** | <= 25,378 B | **PASS** |
+| Exact parity checksums & honest regression disclosure | FAIL | **PASS** | == PASS | **PASS** |
+
+### ISSUE-10 [P1] — `alien-pit v2.0.0` mutation testing gate for `tools/dwg/` pure leaf libraries
+
+- **Status**: **CLOSED** | **Pillar**: `P4` | **Owners**: `pit-qa`, `leaf-codec` | **Remaining Score Upside**: `+0.00 pts`
+- **Files in Scope**: `tools/dwg/pit_dwg.sh`, `tests/pit/`
+- **Summary**: Built `alien-pit v2.0.0` on `macOS arm64` (`1,145,144 B`, `34/34` self-test PASS) and wired fail-closed `tools/dwg/pit_dwg.sh`. Final verified scores (`--kinds all`, `0` eq pruned, `0` unviable, `177 → 279/279` tests): **`1,049` generated | `948` killed + `15` timeout = `963` caught | `86` survived | `7940 → 9180 bps` (`79.40% → 91.80%`, `+1,240 bps`)** — `rulc1_codec` `9237 bps` (`+832`), `zone_map` `9704 bps` (`+1894`), `cad3d_math` `8778 bps` (`+1650`). Concise Report v3 JSON/MD/HTML archived in `tests/pit/`.
+- **Repro / Measure**: `bash tools/dwg/pit_dwg.sh`
+
+| Criterion | Before | Current | Target | State |
+|---|---:|---:|---:|---|
+| `alien-pit v2.0.0` built & `tools/dwg/pit_dwg.sh` verified across 3/3 leaves | FAIL | **PASS** | == PASS | **PASS** |
+| Report v3 JSON/MD/HTML reports archived in `tests/pit/` (`9180 bps` real measured) | FAIL | **PASS** | == PASS | **PASS** |
+
+### ISSUE-11 [P2] — `bob-dwg-viewer.html` polish (zero 404 favicon, 13 a11y fixes, reusable buffers, telemetry, live wall preview)
+
+- **Status**: **CLOSED** | **Pillar**: `DWG` | **Owners**: `viewer-polish` | **Remaining Score Upside**: `+0.00 pts`
+- **Files in Scope**: `tools/dwg/bob-dwg-viewer.html`, `tools/dwg/tcvn3.mjs`
+- **Summary**: `1,371 → 1,481` lines (`+110` net; `+149/-39`), `69,347 → 75,178 B` (`+5,831 B`), `tcvn3.mjs` untouched (`74/74` parity). Headless Chrome CDP (`SwiftShader WebGL2`) with rebuilt `24,602 B` `bob_cad3d.wasm`: inline SVG favicon (`0` 404), `15/15` labels linked (`0` missing target, `0` audit issues), `0` `.slice()` in `rebuild3DMesh()` (reusable geometric-growth `Float32Array` + fixed `313 KB` GLB BIN leak → `18,144 B`), `Rebuild: 0.70 ms · WASM mem: 8192.0 KB` (down from `1.70 ms` / `10432.0 KB`), and live WebGL2 rubber-band preview in `Draw Wall (W)` mode.
+- **Repro / Measure**: `node --check <extracted script>` + headless Chrome CDP static server check
+
+| Criterion | Before | Current | Target | State |
+|---|---:|---:|---:|---|
+| Inline SVG favicon (`0` 404) & `15/15` labels linked (`0` a11y warnings) | FAIL | **PASS** | == PASS | **PASS** |
+| Reusable `Float32Array` buffers, live WASM mem/ms readout & Draw Wall preview verified | FAIL | **PASS** | == PASS | **PASS** |
+
+### ISSUE-12 [P2] — 10-competitor × 30-axis weighted matrix refresh with verified DWG/WASM/`rul-sqlite`/`alien-pit` evidence
+
+- **Status**: **CLOSED** | **Pillar**: `CI` | **Owners**: `matrix-issues` | **Remaining Score Upside**: `+0.00 pts`
+- **Files in Scope**: `tools/competitor_matrix.aln`, `vitals/competitor_matrix_30_axes.json`, `vitals/COMPETITOR_BENCHMARK_30_AXES.md`, `tools/dwg/README.md`, `Makefile`
+- **Summary**: Added `build/bob-dwg`, `build/test-dwg-leaves`, `build/bob-cad3d-wasm`, and `test-dwg` targets to `Makefile`, added `dwg_*`/`pit_reports` probes and honest saved-snapshot fallback to `tools/competitor_matrix.aln` (preserving Linux `v9-wave2` & `blender.json` cells verbatim while recording macOS arm64 live evidence with zero score inflation), rebuilt `build/bob-matrix` with `v0.1.1`, and verified `--refresh` + `--check` PASS (`bob-alien=84.03`, `bob-v1.3.1=86.71`).
+- **Repro / Measure**: `make matrix-check ALIEN_HOME=$HOME/.alien/toolchains/v0.1.1.WJlVP7`
+
+| Criterion | Before | Current | Target | State |
+|---|---:|---:|---:|---|
+| `build/bob-matrix` compiled with `v0.1.1`, `--refresh` and `--check` PASS | FAIL | **PASS** | == PASS | **PASS** |
+| Honest evidence tags & macOS arm64 vs Linux disclosure (zero score inflation) | FAIL | **PASS** | == PASS | **PASS** |
+
+## 3. Wave v11 — 10 Competitors × 3 Best Practices (30 Content-Creation Learnings)
+
+| Ticket | Competitor | Status | 3 Concrete Learnings (Criteria) |
+|---|---|---|---|
+| **ISSUE-13** | Bndrwe/bob v1.3.1 | **CLOSED** | (1) Zero-dep offline start w/ 0-import WASM (`36,617 B`); (2) inline cheatsheet (`?`); (3) exact metres GLB w/ tight `3 * meshVerts * 12` BIN chunk (`POSITION`/`NORMAL`/`COLOR_0`, zero spare capacity) |
+| **ISSUE-14** | Sculta 0.5.1 | **CLOSED** | (1) `bob-dwg stats --json` (`13.94/14.06 ms`, ratio `3.22/3.15`); (2) parametric single-line primitives; (3) fast deterministic preview (`0.40 ms`) |
+| **ISSUE-15** | Blender 4.0.2 | **CLOSED** | (1) `G`/`S` quick transforms; (2) Scene Outliner tree w/ eye-toggle (`42→38→42`); (3) Shading modes + camera presets `1`/`3`/`7`/`R` |
+| **ISSUE-16** | Zoo KCL 3.0 | **CLOSED** | (1) Bidirectional live `.pipe` drawer (`15→15, 0 ov`); (2) Draw Room (`B`) w/ floor slab + `m²` (`5, 0 ov`); (3) unit-first dimensions (`m`/`m²`/`m³`) |
+| **ISSUE-17** | Manifold 4.0.0 | **CLOSED** | (1) `ag_cad3d_validate_batch` (`10k=0.1905 ms`); (2) zero-copy typed arrays; (3) binary `.stl` export (`84+50*tris B`) |
+| **ISSUE-18** | OpenSCAD 2026.11-RC1 | **CLOSED** | (1) Global Customizer sliders (H/T); (2) instant auto-rebuild; (3) UTF-8 R2010 `.dxf` export (`HEADER`/`$INSUNITS 6`/`ENTITIES`/`EOF`) |
+| **ISSUE-19** | Build123d 0.15.0 | **CLOSED** | (1) Endpoint magnet snap (`0.35m`) + `Shift` ortho; (2) semantic part presets (0..4); (3) `ag_cad3d_overlap_count` badge (`cad3d_math` `87.56%` pit) |
+| **ISSUE-20** | CadQuery 2.8.0 | **CLOSED** | (1) Level Selector + `+ Nhân bản tầng` (`15→30, 0 ov`); (2) Linear Array/Mirror repeat; (3) commented `.pipe` grouped by level |
+| **ISSUE-21** | FreeCAD 26.3 | **CLOSED** | (1) 3D Measure tool (`M`) ΔX/ΔY/ΔZ/dist/angle; (2) `.bobproj.json` Save/Open + `localStorage` autosave; (3) 6-format export hub |
+| **ISSUE-22** | JSCAD 2.13 | **CLOSED** | (1) 6 Alien WASM templates (`studio_templates.aln`, `0` ov, `99.06%` pit); (2) full-window drag-and-drop; (3) `Ctrl+K` / `/` Command Palette |
+
+> **Wave v11 Honest Notes**: `bob_cad3d.wasm` grew `24,602 → 36,617 B (+48.84%)` for 6 templates + SAT + validate; `build/bob-dwg` grew `217,512 → 234,040 B (+7.60%)` for `stats --json` (`+0.00 MB` MaxRSS across all existing commands). Existing WASM API timings regressed vs idle v10 (`extrude10k` `2.86 → 5.07 ms`, `vol10k` `0.042 → 0.169 ms`, `ray-OBB 100k` `8.95 → 11.52 ms`; host load avg 71 settling after `alien-pit`). `alien-pit v2.0.0` total across 4 leaves: **`2,162` gen | `2,020k+15t/127s` | `94.12%` (`9412 bps`, `+2,845 bps`)**; `cad3d_math.aln` sits honestly at `87.56%`. Matrix totals unchanged (`bob-alien=84.03`, `bob-v1.3.1=86.71`, `Δ=0.00`).

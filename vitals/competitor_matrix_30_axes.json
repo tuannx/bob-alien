@@ -1,7 +1,7 @@
 {
   "schema_version": "1.1.0",
   "generated_date": "2026-12-27",
-  "generated_at_utc": "2026-12-28T15:17:33Z",
+  "generated_at_utc": "2026-12-30T05:20:31Z",
   "pillars": [
     {
       "id": "P1",
@@ -473,7 +473,7 @@
     "bob_alien_vitals_timestamp": "2026-12-28T15:11:42Z",
     "bob_alien_vitals_score": 96.24,
     "bob_alien_binary_bytes": 8379304,
-    "bob_alien_small_bytes": 3897576,
+    "bob_alien_small_bytes": null,
     "bob_v131_binary_bytes": 1273785,
     "bob_alien_assy_gm_mb": 38.9,
     "bob_alien_assy_count": 7,
@@ -1083,17 +1083,22 @@
     "ecosystem_probe": {
       "mcp_bin": true,
       "live_bin": true,
-      "fbx_ported": true,
-      "fbx_build": true,
-      "fbx_readme_only": false,
+      "fbx_ported": false,
+      "fbx_build": false,
+      "fbx_readme_only": true,
       "blender_addon": true,
-      "glb_helpers": true,
-      "srgb_convert": true,
-      "totex": true,
-      "bob_cad": true,
+      "glb_helpers": false,
+      "srgb_convert": false,
+      "totex": false,
+      "bob_cad": false,
       "gpu_present": false,
       "onboarding_docs": true,
-      "small_bin_bytes": 3897576
+      "small_bin_bytes": null,
+      "dwg_cli": true,
+      "dwg_leaves": true,
+      "dwg_wasm": true,
+      "dwg_viewer": true,
+      "pit_reports": true
     },
     "parity_probe": {
       "label": "v9-wave2",
@@ -2001,7 +2006,7 @@
         "sources": [
           "vitals/vitals_latest.json"
         ],
-        "rationale": "Static -O2 ELF 8,379,304 B (8.379 MB), 0 shared libs (-Os build-size: 3.898 MB -> 85.9)"
+        "rationale": "Static -O2 ELF 8,379,304 B (8.379 MB), 0 shared libs"
       },
       "A14": {
         "score": 92.0,
@@ -2009,7 +2014,7 @@
         "sources": [
           "vitals/vitals_latest.json"
         ],
-        "rationale": "Fully static ELF (`ldd`: not a dynamic executable); zero runtime deps; Linux verified"
+        "rationale": "Fully static ELF (`ldd`: not a dynamic executable, Linux verified) + macOS arm64 tools/dwg/bob-dwg (234,040 B) & bob_cad3d.wasm (36,617 B / 14,343 B gzip-9, 0 imports, 27 exports / 10 ag_cad3d_*); core bob-alien not yet WASM"
       },
       "A15": {
         "score": 93.0,
@@ -2081,7 +2086,7 @@
         "sources": [
           "vitals/vitals_latest.json"
         ],
-        "rationale": "25/25 non-CLI modules --caps none, 0 raw f64->int, 100.0% unique vec-set"
+        "rationale": "25/25 non-CLI src modules --caps none, 0 raw f64->int, 100.0% unique vec-set + 4/4 tools/dwg pure --caps none leaves (rulc1_codec, zone_map, cad3d_math, studio_templates; macOS arm64)"
       },
       "A24": {
         "score": 94.0,
@@ -2089,7 +2094,7 @@
         "sources": [
           "vitals/vitals_latest.json"
         ],
-        "rationale": "redteam 477/477 (0 P0/P1/P2, 0 crashes/panics) + stress 132/134 (0 fail) + redteam_v9_independent 114 pass, 1 info, 0 fail"
+        "rationale": "redteam 477/477 (0 P0/P1/P2, 0 crashes/panics) + stress 132/134 (0 fail) + DWG leaves 504/504 & alien-pit v2.0.0 9412 bps (2020k+15t/2162; macOS arm64)"
       },
       "A25": {
         "score": 96.0,
@@ -2105,7 +2110,7 @@
         "sources": [
           "vitals/vitals_latest.json"
         ],
-        "rationale": "bob-vitals (tools/vitals_tracker.aln) SLO gates, v1..v9-wave2 history, unit 136/136, diff 206/206, verify-ir/verify-ir-tools, verify-kernel, verify-geom, redteam, stress"
+        "rationale": "bob-vitals (tools/vitals_tracker.aln) SLO gates, v1..v9-wave2 history, unit 136/136, diff 206/206, verify-ir/verify-ir-tools, verify-kernel, verify-geom, redteam, stress; alien-pit v2.0.0 mutation gate on 4/4 tools/dwg leaves (94.12% / 9412 bps, tests/pit/; macOS arm64)"
       },
       "A27": {
         "score": 84.0,
@@ -2113,7 +2118,7 @@
         "sources": [
           "vitals/vitals_latest.json"
         ],
-        "rationale": "13 3D exports (GLB/STL/OBJ/3MF/STEP/USDZ/USDA/PLY/OFF/AMF/DAE/X3D/WRL)+SVG/PNG/GIF/Y4M; 7 imports; units() GLB metre scale + bob-alien-fbx; analytic STEP AP214 mode (scored in A16)"
+        "rationale": "13 3D exports (GLB/STL/OBJ/3MF/STEP/USDZ/USDA/PLY/OFF/AMF/DAE/X3D/WRL)+SVG/PNG/GIF/Y4M; 7 imports; units() GLB metre scale + bob-alien-fbx; analytic STEP AP214 mode (scored in A16); tools/dwg plugin adds local AC1021 .dwg->rul-sqlite(RULC1)->SVG/stats JSON + viewer 6-format export (GLB/OBJ/binary STL/UTF-8 DXF/PIPE/bobproj; LibreDWG WASM decodes .dwg)"
       },
       "A28": {
         "score": 74.0,
@@ -2121,7 +2126,7 @@
         "sources": [
           "vitals/vitals_latest.json"
         ],
-        "rationale": "Itemized vs origin 74: base(34) + mcp(+15) + live(+11) + fbx(+6) + blender-addon(+3) + glb_*(+1) + mcp-v8(+4) = 74; missing: gpu/metal/optix(-4) (mcp 111/111 (4641 chars); strict root confinement + deferred strict_rollback, live 8/8, bench/test_fbx.py 19/19 OK (0.093s) on build/bob-alien-fbx (9,190,680 B, v0.1.1 -O2 pure-Alien overlay))"
+        "rationale": "Itemized vs origin 74: base(34) + mcp(+15) + live(+11) + fbx(+6) + blender-addon(+3) + glb_*(+1) + mcp-v8(+4) = 74; missing: gpu/metal/optix(-4) (mcp 111/111 (4641 chars); strict root confinement + deferred strict_rollback, live 8/8, bench/test_fbx.py 19/19 OK (0.093s) on build/bob-alien-fbx (9,190,680 B, v0.1.1 -O2 pure-Alien overlay)) + tools/dwg v11 Studio (bob-dwg 234,040 B w/ stats --json, bob_cad3d.wasm 36,617 B 0-import/10 ag_cad3d_*, 6 templates, Outliner, Draw Room B, Measure M, Ctrl+K, .pipe drawer, 6-format export, TCVN3->UTF-8; score capped at origin 74)"
       },
       "A29": {
         "score": 97.0,
@@ -2270,7 +2275,7 @@
           "ref/bob-v131/bench/results/blender.json",
           "ref/bob-v131/README.md"
         ],
-        "rationale": "blender.json watertight 32/32; exact local bool + BSP fallback"
+        "rationale": "blender.json watertight null/32; exact local bool + BSP fallback"
       },
       "A16": {
         "score": 48.0,
@@ -2524,7 +2529,7 @@
           "ref/bob-v131/bench/results/blender.json",
           "https://github.com/wrong-nebula/sculta"
         ],
-        "rationale": "blender.json watertight 32/32; SCULTA_BOOLEAN_APPROXIMATE strict guard"
+        "rationale": "blender.json watertight null/32; SCULTA_BOOLEAN_APPROXIMATE strict guard"
       },
       "A16": {
         "score": 76.0,
@@ -2776,7 +2781,7 @@
         "sources": [
           "ref/bob-v131/bench/results/blender.json"
         ],
-        "rationale": "blender.json watertight 32/32 w/ EXACT solver; free mesh edits allow non-manifold"
+        "rationale": "blender.json watertight null/32 w/ EXACT solver; free mesh edits allow non-manifold"
       },
       "A16": {
         "score": 42.0,

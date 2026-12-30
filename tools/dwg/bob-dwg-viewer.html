@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>bob-dwg — 2D CAD &amp; Alien WASM 3D Editor</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230d1117'/%3E%3Cpath d='M16 5l10 5.5v11L16 27 6 21.5v-11z' fill='none' stroke='%2358a6ff' stroke-width='2.2' stroke-linejoin='round'/%3E%3Cpath d='M16 5v22M6 10.5L16 16l10-5.5' fill='none' stroke='%233fb950' stroke-width='1.8' stroke-linejoin='round'/%3E%3C/svg%3E">
 <style>
   :root {
     --bg:#0d1117; --panel:#161b22; --panel2:#1c2128; --line:#30363d;
@@ -55,8 +56,46 @@
   canvas.crosshair { cursor: crosshair; }
   canvas:active { cursor: grabbing; }
   .hud { position: absolute; right: 12px; bottom: 12px; background: rgba(22,27,34,.92); border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; font-size: 11.5px; color: var(--dim); font-variant-numeric: tabular-nums; pointer-events: none; }
-  .hint { position: absolute; left: 12px; bottom: 12px; background: rgba(22,27,34,.88); border: 1px solid var(--line); border-radius: 8px; padding: 5px 10px; font-size: 11.5px; color: var(--dim); pointer-events: none; }
+  .hint { position: absolute; left: 12px; bottom: 12px; background: rgba(22,27,34,.88); border: 1px solid var(--line); border-radius: 8px; padding: 5px 10px; font-size: 11.5px; color: var(--dim); pointer-events: none; max-width: 62%; }
   .empty { position: absolute; inset: 0; display: grid; place-items: center; text-align: center; color: var(--dim); pointer-events: none; padding: 24px; }
+  .badge.warn { background: #2d2614; color: var(--warn); border-color: #d2992266; }
+  .stage-bar { height: auto; min-height: 40px; flex-wrap: wrap; padding: 4px 10px; }
+  .stage-tools { flex-wrap: wrap; }
+  .btn-xs { padding: 3px 6px; font-size: 11px; }
+  .chip-row { display: flex; flex-wrap: wrap; gap: 4px; }
+  .chip { background: var(--bg); color: var(--dim); border: 1px solid var(--line); border-radius: 999px; padding: 2px 8px; font-size: 11px; cursor: pointer; font-family: inherit; }
+  .chip:hover { border-color: var(--acc); color: var(--ink); }
+  .chip.active { background: #1f6feb33; border-color: var(--acc); color: #fff; }
+  input[type=range] { width: 100%; accent-color: var(--acc); cursor: pointer; }
+  .range-lbl { display: flex; justify-content: space-between; font-size: 10.5px; color: var(--dim); margin-bottom: 1px; font-variant-numeric: tabular-nums; }
+  .range-lbl b { color: var(--ink); }
+  .draft-bar { padding: 6px 10px; background: #1f3326; border-bottom: 1px solid #2ea04366; font-size: 11px; display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .outliner-grp { border-bottom: 1px solid #21262d; margin-bottom: 2px; }
+  .outliner-hdr { display: flex; align-items: center; justify-content: space-between; gap: 4px; padding: 4px 6px; background: var(--panel2); font-size: 11px; font-weight: 600; color: var(--dim); }
+  .outliner-item { display: flex; align-items: center; gap: 4px; padding: 2px 6px 2px 14px; font-size: 11.5px; cursor: pointer; border-radius: 3px; }
+  .outliner-item:hover { background: #21262d; }
+  .outliner-item.sel { background: #1f6feb33; color: #fff; }
+  .outliner-item span { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .eye-btn { background: none; border: 0; color: var(--dim); cursor: pointer; font-size: 12px; padding: 0 3px; line-height: 1; }
+  .eye-btn:hover { color: var(--ink); }
+  .eye-btn.off { opacity: .35; }
+  .measure-pill { position: absolute; left: 12px; top: 12px; background: rgba(22,27,34,.94); border: 1px solid var(--warn); color: var(--ink); border-radius: 8px; padding: 5px 10px; font-size: 11.5px; font-variant-numeric: tabular-nums; pointer-events: none; }
+  .pipe-drawer { height: 190px; flex: none; background: var(--panel); border-top: 1px solid var(--line); display: flex; flex-direction: column; }
+  .pipe-hdr { display: flex; align-items: center; justify-content: space-between; padding: 5px 10px; border-bottom: 1px solid var(--line); gap: 6px; font-size: 11.5px; }
+  .pipe-hdr b { color: var(--ink); }
+  #pipe-code { flex: 1; width: 100%; resize: none; background: var(--bg); color: #a5d6ff; border: 0; padding: 8px 10px; font: 11.5px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; outline: none; }
+  .drop-overlay { position: fixed; inset: 0; background: rgba(13,17,23,.86); border: 3px dashed var(--acc); z-index: 90; display: grid; place-items: center; color: #fff; font-size: 18px; font-weight: 600; pointer-events: none; }
+  .modal-bg { position: fixed; inset: 0; background: rgba(0,0,0,.62); z-index: 100; display: grid; place-items: start center; padding-top: 9vh; }
+  .modal { width: min(540px, 92vw); background: var(--panel); border: 1px solid var(--line); border-radius: 10px; box-shadow: 0 20px 60px rgba(0,0,0,.55); overflow: hidden; display: flex; flex-direction: column; max-height: 78vh; }
+  .modal-hdr { padding: 10px 12px; border-bottom: 1px solid var(--line); display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .modal-hdr input { border-color: var(--acc); }
+  .cmd-list { overflow: auto; max-height: 55vh; padding: 4px; }
+  .cmd-item { display: flex; align-items: center; justify-content: space-between; width: 100%; text-align: left; background: none; border: 0; color: var(--ink); padding: 7px 10px; border-radius: 6px; cursor: pointer; font: inherit; font-size: 12.5px; }
+  .cmd-item:hover, .cmd-item.active { background: #1f6feb33; }
+  .cmd-item kbd { font-size: 10.5px; color: var(--dim); background: var(--bg); border: 1px solid var(--line); border-radius: 4px; padding: 1px 5px; font-family: ui-monospace, monospace; }
+  .cheat-body { padding: 12px 14px; overflow: auto; font-size: 12px; display: flex; flex-direction: column; gap: 8px; }
+  .cheat-body code { background: var(--bg); border: 1px solid var(--line); border-radius: 4px; padding: 1px 5px; color: #a5d6ff; font-size: 11px; }
+  .cheat-grid { display: grid; grid-template-columns: auto 1fr; gap: 4px 10px; }
   [hidden] { display: none !important; }
   @media (max-width: 780px) {
     body { grid-template-columns: 1fr; grid-template-rows: 1fr 44%; }
@@ -71,17 +110,24 @@
       <span>bob-dwg · CAD Studio</span>
       <span id="wasm-badge" class="badge loading">WASM…</span>
     </h1>
-    <label class="btn btn-primary">
+    <label class="btn btn-primary" for="dwg-picker">
       Mở file .dwg (WASM + Fix TCVN3)
       <input id="dwg-picker" type="file" accept=".dwg" hidden>
     </label>
-    <label class="btn">
+    <label class="btn" for="picker">
       Mở thư mục rul-sqlite (.ccol / tiles.idx)
       <input id="picker" type="file" webkitdirectory multiple hidden>
     </label>
-    <input id="search" type="text" placeholder="Tìm chữ tiếng Việt (UTF-8)...">
+    <input id="search" type="text" placeholder="Tìm chữ tiếng Việt (UTF-8)..." aria-label="Tìm chữ tiếng Việt (UTF-8)">
   </header>
   <div id="stats" class="stats">Chưa mở bản vẽ — tab <b>3D</b> đã nạp mặt bằng mẫu để dựng/sửa ngay.</div>
+  <div id="draft-banner" class="draft-bar" hidden>
+    <span>Có bản nháp tự lưu</span>
+    <span style="display:flex;gap:4px;">
+      <button id="btn-draft-restore" class="btn btn-xs btn-primary">Khôi phục</button>
+      <button id="btn-draft-discard" class="btn btn-xs">Bỏ</button>
+    </span>
+  </div>
 
   <!-- 2D Sidebar -->
   <div id="side-2d" style="display:flex;flex-direction:column;flex:1;overflow:hidden;">
@@ -96,21 +142,68 @@
   <!-- 3D Sidebar -->
   <div id="side-3d" style="display:flex;flex-direction:column;flex:1;overflow:auto;" hidden>
     <div class="panel-sec">
-      <h2>Dựng 3D từ 2D Layers (Alien WASM)</h2>
-      <div class="field-grid">
-        <div class="field"><label>Cao tầng H (m)</label><input id="ext-h" type="number" step="0.1" min="0.2" max="50" value="3.4"></div>
-        <div class="field"><label>Dày tường T (mm)</label><input id="ext-t" type="number" step="10" min="20" max="2000" value="200"></div>
+      <h2>Mẫu 3D (Alien WASM)</h2>
+      <div style="display:flex;gap:4px;">
+        <select id="tmpl-select" aria-label="Mẫu kiến trúc 3D">
+          <option value="0">0 · Nhà 1 tầng (house_1f)</option>
+          <option value="1">1 · Nhà 2 tầng (house_2f)</option>
+          <option value="2">2 · Biệt thự chữ L (l_shape)</option>
+          <option value="3">3 · Lưới cột văn phòng (office_grid)</option>
+          <option value="4">4 · Phòng studio (studio_room)</option>
+          <option value="5">5 · Hành lang 4 khoang (corridor_bays)</option>
+        </select>
+        <button id="btn-load-tmpl" class="btn btn-primary btn-xs" style="white-space:nowrap;">Nạp</button>
+      </div>
+      <div class="chip-row" id="tmpl-chips">
+        <button class="chip" data-tmpl="0">house_1f</button>
+        <button class="chip" data-tmpl="1">house_2f</button>
+        <button class="chip" data-tmpl="2">l_shape</button>
+        <button class="chip" data-tmpl="3">office_grid</button>
+        <button class="chip" data-tmpl="4">studio</button>
+        <button class="chip" data-tmpl="5">corridor</button>
+      </div>
+    </div>
+
+    <div class="panel-sec">
+      <h2>Tầng &amp; Tham số toàn cục</h2>
+      <div style="display:flex;gap:4px;align-items:center;">
+        <label for="lvl-select" style="font-size:11px;color:var(--dim);white-space:nowrap;">Tầng</label>
+        <select id="lvl-select" aria-label="Tầng đang vẽ"></select>
+        <button id="btn-lvl-dup" class="btn btn-xs" title="Nhân bản tầng đang chọn lên +H" style="white-space:nowrap;">+ Nhân bản</button>
+      </div>
+      <div class="field">
+        <div class="range-lbl"><label for="cust-h">Cao tầng H (Global)</label><b id="cust-h-val">3.4 m</b></div>
+        <input id="cust-h" type="range" min="1.8" max="6.0" step="0.1" value="3.4">
+      </div>
+      <div class="field">
+        <div class="range-lbl"><label for="cust-t">Dày tường T (Global)</label><b id="cust-t-val">200 mm</b></div>
+        <input id="cust-t" type="range" min="80" max="500" step="10" value="200">
       </div>
       <div class="field-grid">
+        <div class="field"><label for="ext-h">Cao H mới (m)</label><input id="ext-h" type="number" step="0.1" min="0.2" max="50" value="3.4"></div>
+        <div class="field"><label for="ext-t">Dày T mới (mm)</label><input id="ext-t" type="number" step="10" min="20" max="2000" value="200"></div>
+      </div>
+      <div class="chip-row" id="part-presets">
+        <button class="chip active" data-part="wall">Tường</button>
+        <button class="chip" data-part="col">Cột</button>
+        <button class="chip" data-part="slab">Sàn</button>
+        <button class="chip" data-part="door_header">Lanh tô</button>
+        <button class="chip" data-part="window_sill">Bậu cửa</button>
+      </div>
+    </div>
+
+    <div class="panel-sec">
+      <h2>Dựng 3D từ 2D Layers</h2>
+      <div class="field-grid">
         <div class="field">
-          <label>Nguồn</label>
+          <label for="ext-scope">Nguồn</label>
           <select id="ext-scope">
             <option value="view">Vùng 2D đang xem</option>
             <option value="all">Toàn bản vẽ</option>
           </select>
         </div>
         <div class="field">
-          <label>Đơn vị 2D</label>
+          <label for="ext-unit">Đơn vị 2D</label>
           <select id="ext-unit">
             <option value="auto">Tự nhận (mm/m)</option>
             <option value="0.001">mm → m</option>
@@ -119,47 +212,71 @@
         </div>
       </div>
       <div class="btn-row">
-        <button id="btn-extrude" class="btn btn-primary">Dựng 3D từ Layer</button>
-        <button id="btn-sample" class="btn">Mẫu</button>
+        <button id="btn-extrude" class="btn btn-primary btn-xs">Dựng từ 2D</button>
+        <button id="btn-sample" class="btn btn-xs">Mẫu cũ</button>
       </div>
-      <div style="font-size:11px;color:var(--dim);">Layer dựng 3D sẽ theo các checkbox đang bật ở tab <b>2D → Layers</b> (mặc định tự chọn tường/cột/cửa).</div>
+    </div>
+
+    <div class="tabs">
+      <button id="s3-tab-insp" class="active">Thuộc tính</button>
+      <button id="s3-tab-out">Outliner</button>
     </div>
 
     <div class="panel-sec" id="inspector">
-      <h2>Thuộc tính khối đang chọn</h2>
-      <div id="insp-empty" style="font-size:11.5px;color:var(--dim);">Click vào tường/cột trong cảnh 3D để chọn &amp; chỉnh sửa, hoặc dùng <b>Vẽ Tường (W)</b> / <b>Thêm Cột (C)</b>.</div>
+      <div id="insp-empty" style="font-size:11.5px;color:var(--dim);">Click khối trong cảnh 3D để sửa, hoặc dùng <b>W</b> (Tường), <b>B</b> (Phòng), <b>C</b> (Cột), <b>M</b> (Đo), <b>Ctrl+K</b> (Lệnh).</div>
       <div id="insp-form" hidden style="display:flex;flex-direction:column;gap:6px;">
         <div id="insp-meta" style="font-size:11px;color:var(--acc);">—</div>
         <div class="field-grid">
-          <div class="field"><label>X0 (m)</label><input id="in-x0" type="number" step="0.1"></div>
-          <div class="field"><label>Y0 (m)</label><input id="in-y0" type="number" step="0.1"></div>
-          <div class="field"><label>X1 (m)</label><input id="in-x1" type="number" step="0.1"></div>
-          <div class="field"><label>Y1 (m)</label><input id="in-y1" type="number" step="0.1"></div>
-          <div class="field"><label>Đế Z0 (m)</label><input id="in-z0" type="number" step="0.1"></div>
-          <div class="field"><label>Cao H (m)</label><input id="in-h" type="number" step="0.1" min="0.1"></div>
-          <div class="field"><label>Dày T (mm)</label><input id="in-t" type="number" step="10" min="20"></div>
-          <div class="field"><label>Màu sắc</label><input id="in-col" type="color" value="#dbeafe"></div>
+          <div class="field"><label for="in-x0">X0 (m)</label><input id="in-x0" type="number" step="0.1"></div>
+          <div class="field"><label for="in-y0">Y0 (m)</label><input id="in-y0" type="number" step="0.1"></div>
+          <div class="field"><label for="in-x1">X1 (m)</label><input id="in-x1" type="number" step="0.1"></div>
+          <div class="field"><label for="in-y1">Y1 (m)</label><input id="in-y1" type="number" step="0.1"></div>
+          <div class="field"><label for="in-z0">Đế Z0 (m)</label><input id="in-z0" type="number" step="0.1"></div>
+          <div class="field"><label for="in-h">Cao H (m)</label><input id="in-h" type="number" step="0.1" min="0.1"></div>
+          <div class="field"><label for="in-t">Dày T (mm)</label><input id="in-t" type="number" step="10" min="20"></div>
+          <div class="field"><label for="in-col">Màu sắc</label><input id="in-col" type="color" value="#dbeafe"></div>
         </div>
-        <div class="field"><label>Layer</label><input id="in-layer" type="text"></div>
+        <div class="field-grid">
+          <div class="field"><label for="in-layer">Layer</label><input id="in-layer" type="text"></div>
+          <div class="field"><label for="in-arr-n">Array ×N</label><input id="in-arr-n" type="number" min="2" max="32" value="3"></div>
+        </div>
+        <div class="field-grid">
+          <div class="field"><label for="in-arr-dx">ΔX (m)</label><input id="in-arr-dx" type="number" step="0.5" value="2.0"></div>
+          <div class="field"><label for="in-arr-dy">ΔY (m)</label><input id="in-arr-dy" type="number" step="0.5" value="0.0"></div>
+        </div>
         <div class="btn-row">
-          <button id="btn-dup" class="btn">Nhân bản</button>
-          <button id="btn-del" class="btn btn-danger">Xóa (Del)</button>
+          <button id="btn-dup" class="btn btn-xs">Nhân bản</button>
+          <button id="btn-array" class="btn btn-xs">Array ×N</button>
+          <button id="btn-del" class="btn btn-xs btn-danger">Xóa</button>
         </div>
       </div>
     </div>
 
-    <div class="panel-sec">
-      <h2>Xuất mô hình 3D</h2>
-      <div class="btn-row">
-        <button id="btn-exp-glb" class="btn btn-primary">Tải .glb</button>
-        <button id="btn-exp-obj" class="btn">Tải .obj</button>
-        <button id="btn-exp-pipe" class="btn">Tải .pipe</button>
-      </div>
-      <div style="font-size:11px;color:var(--dim);"><code>.pipe</code> dùng thẳng cho <code>bob-alien</code> render path-tracing / xuất <code>STEP AP214</code> / <code>FBX 7.4</code>.</div>
+    <div id="outliner-panel" class="panel-sec" hidden>
+      <div id="outliner-list" style="max-height:240px;overflow:auto;"></div>
     </div>
 
     <div class="panel-sec">
-      <h2>Thống kê 3D</h2>
+      <h2>Dự án &amp; Xuất 6 định dạng</h2>
+      <div class="btn-row">
+        <button id="btn-proj-save" class="btn btn-xs">Lưu .bobproj</button>
+        <label class="btn btn-xs" for="proj-picker">Mở .bobproj<input id="proj-picker" type="file" accept=".json,.bobproj.json" hidden></label>
+        <button id="btn-proj-reset" class="btn btn-xs btn-danger">Xóa cảnh</button>
+      </div>
+      <div class="btn-row">
+        <button id="btn-exp-glb" class="btn btn-xs btn-primary">.glb</button>
+        <button id="btn-exp-obj" class="btn btn-xs">.obj</button>
+        <button id="btn-exp-stl" class="btn btn-xs">.stl</button>
+      </div>
+      <div class="btn-row">
+        <button id="btn-exp-dxf" class="btn btn-xs">.dxf</button>
+        <button id="btn-exp-pipe" class="btn btn-xs">.pipe</button>
+        <button id="btn-exp-json" class="btn btn-xs">.bobproj.json</button>
+      </div>
+    </div>
+
+    <div class="panel-sec">
+      <h2>Thống kê &amp; Kiểm tra 3D</h2>
       <div id="stats-3d" style="font-size:11.5px;color:var(--dim);font-variant-numeric:tabular-nums;">—</div>
     </div>
   </div>
@@ -169,25 +286,40 @@
   <div class="stage-bar">
     <div class="mode-tabs">
       <button id="mode-2d" class="mode-tab active">2D CAD</button>
-      <button id="mode-3d" class="mode-tab">3D Dựng hình &amp; Edit (Alien WASM)</button>
+      <button id="mode-3d" class="mode-tab">3D Studio (Alien WASM)</button>
     </div>
     <div id="tools-2d" class="stage-tools">
-      <button id="fit" class="btn">Zoom Extents (F)</button>
-      <button id="toggle-text" class="btn">Ẩn/Hiện Text</button>
+      <button id="fit" class="btn btn-xs">Zoom Extents (F)</button>
+      <button id="toggle-text" class="btn btn-xs">Ẩn/Hiện Text</button>
     </div>
     <div id="tools-3d" class="stage-tools" hidden>
-      <button id="t3-select" class="btn btn-active" title="Xoay & Chọn (V)">Chọn (V)</button>
-      <button id="t3-wall" class="btn" title="Click 2 điểm để vẽ tường (W)">+ Tường (W)</button>
-      <button id="t3-col" class="btn" title="Click mặt sàn để đặt cột (C)">+ Cột (C)</button>
-      <select id="t3-snap" style="width:auto;" title="Lưới bắt điểm">
+      <button id="t3-select" class="btn btn-xs btn-active" title="Xoay &amp; Chọn (V)">Chọn (V)</button>
+      <button id="t3-wall" class="btn btn-xs" title="Click 2 điểm vẽ tường (W)">+ Tường (W)</button>
+      <button id="t3-room" class="btn btn-xs" title="Click 2 góc vẽ phòng + sàn (B)">+ Phòng (B)</button>
+      <button id="t3-col" class="btn btn-xs" title="Click mặt sàn đặt cột (C)">+ Cột (C)</button>
+      <button id="t3-measure" class="btn btn-xs" title="Đo khoảng cách 3D (M)">Đo (M)</button>
+      <select id="t3-snap" style="width:auto;padding:2px 5px;font-size:11px;" title="Lưới bắt điểm" aria-label="Lưới bắt điểm">
         <option value="0.1">Snap 0.1m</option>
         <option value="0.25" selected>Snap 0.25m</option>
         <option value="0.5">Snap 0.5m</option>
         <option value="0">Tắt snap</option>
       </select>
-      <button id="t3-undo" class="btn" title="Hoàn tác (Ctrl+Z)" disabled>↶</button>
-      <button id="t3-redo" class="btn" title="Làm lại (Ctrl+Y)" disabled>↷</button>
-      <button id="t3-reset" class="btn" title="Đặt lại camera (R)">Reset Cam</button>
+      <select id="t3-shading" style="width:auto;padding:2px 5px;font-size:11px;" title="Chế độ hiển thị" aria-label="Chế độ hiển thị 3D">
+        <option value="solid" selected>Solid</option>
+        <option value="wire">Wireframe</option>
+        <option value="xray">X-Ray</option>
+        <option value="normals">Normals</option>
+      </select>
+      <button id="t3-v1" class="btn btn-xs" title="Mặt trước (1)">1</button>
+      <button id="t3-v3" class="btn btn-xs" title="Mặt phải (3)">3</button>
+      <button id="t3-v7" class="btn btn-xs" title="Từ trên (7)">7</button>
+      <button id="t3-reset" class="btn btn-xs" title="Góc Iso (R)">R</button>
+      <button id="t3-undo" class="btn btn-xs" title="Hoàn tác (Ctrl+Z)" aria-label="Hoàn tác" disabled>↶</button>
+      <button id="t3-redo" class="btn btn-xs" title="Làm lại (Ctrl+Y)" aria-label="Làm lại" disabled>↷</button>
+      <span id="valid-badge" class="badge">Valid · 0 ov</span>
+      <button id="btn-pipe-drawer" class="btn btn-xs" title="Mở/Đóng code .pipe">.pipe</button>
+      <button id="btn-cmd-palette" class="btn btn-xs" title="Bảng lệnh (Ctrl+K)">⌘K</button>
+      <button id="btn-cheatsheet" class="btn btn-xs" title="Phím tắt &amp; cú pháp .pipe" aria-label="Trợ giúp phím tắt">?</button>
     </div>
   </div>
 
@@ -196,14 +328,63 @@
     <canvas id="cv3d" hidden></canvas>
     <div id="empty" class="empty">
       <div>
-        <p style="font-size:15px;color:#e6edf3;margin-bottom:6px">Mở file .dwg trực tiếp hoặc thư mục rul-sqlite đã migrate</p>
-        <p>100% client-side · Tự giải mã TCVN3 → UTF-8 · Bấm tab <b>3D Dựng hình &amp; Edit</b> để dựng khối bằng <code>bob_cad3d.wasm</code> (Alien <code>game.math3d</code>).</p>
+        <p style="font-size:15px;color:#e6edf3;margin-bottom:6px">Mở file .dwg, kéo thả .bobproj.json, hoặc chọn thư mục rul-sqlite</p>
+        <p>100% client-side · Tự giải mã TCVN3 → UTF-8 · Bấm tab <b>3D Studio</b> để dựng nhanh 6 mẫu Alien WASM.</p>
       </div>
     </div>
+    <div id="measure-badge" class="measure-pill" hidden>—</div>
     <div id="hint" class="hint" hidden>Kéo: xoay · Shift/chuột phải: pan · Cuộn: zoom · Click: chọn khối</div>
     <div id="hud" class="hud">tiles: —</div>
   </div>
+
+  <div id="pipe-drawer" class="pipe-drawer" hidden>
+    <div class="pipe-hdr">
+      <b>Live .pipe DSL</b>
+      <span style="display:flex;gap:4px;">
+        <span id="pipe-status" style="color:var(--dim);font-size:11px;align-self:center;"></span>
+        <button id="btn-pipe-copy" class="btn btn-xs">Copy</button>
+        <button id="btn-pipe-apply" class="btn btn-xs btn-primary">Áp dụng → 3D</button>
+        <button id="btn-pipe-close" class="btn btn-xs" aria-label="Đóng bảng .pipe">✕</button>
+      </span>
+    </div>
+    <textarea id="pipe-code" spellcheck="false" aria-label="Mã Bob DSL .pipe"></textarea>
+  </div>
 </main>
+
+<div id="drop-overlay" class="drop-overlay" hidden>Thả file .dwg hoặc .bobproj.json để mở ngay</div>
+
+<div id="cmd-palette" class="modal-bg" hidden>
+  <div class="modal" role="dialog" aria-label="Bảng lệnh nhanh">
+    <div class="modal-hdr">
+      <input id="cmd-input" type="text" placeholder="Gõ lệnh, mẫu 3D, công cụ, xuất file..." aria-label="Tìm lệnh">
+      <button id="cmd-close" class="btn btn-xs" aria-label="Đóng bảng lệnh">Esc</button>
+    </div>
+    <div id="cmd-list" class="cmd-list"></div>
+  </div>
+</div>
+
+<div id="cheatsheet-modal" class="modal-bg" hidden>
+  <div class="modal" role="dialog" aria-label="Phím tắt và cú pháp .pipe">
+    <div class="modal-hdr">
+      <b>Phím tắt &amp; Bob DSL (.pipe)</b>
+      <button id="cheat-close" class="btn btn-xs" aria-label="Đóng trợ giúp">Esc</button>
+    </div>
+    <div class="cheat-body">
+      <div class="cheat-grid">
+        <code>V / W / B / C / M</code><span>Chọn · Tường · Phòng+sàn · Cột · Đo 3D</span>
+        <code>Shift</code><span>Khóa trục Ortho (X/Y) khi vẽ hoặc đo</span>
+        <code>G / S + ↑↓←→</code><span>Dời khối đang chọn / đổi chiều cao H ±0.2m</span>
+        <code>1 / 3 / 7 / R</code><span>Mặt trước · Phải · Trên · Góc Iso</span>
+        <code>Ctrl+K / /</code><span>Mở bảng lệnh nhanh (Command Palette)</span>
+        <code>Ctrl+Z / Ctrl+Y</code><span>Hoàn tác / Làm lại</span>
+        <code>Del / Esc</code><span>Xóa khối đang chọn / Hủy thao tác</span>
+      </div>
+      <div><b>Cú pháp `.pipe` (mm, có thể sửa và bấm Áp dụng → 3D):</b><br>
+        <code>p_0 = box(6000, 200, 3400) | rot(0, 0, 0) | move(0, 0, 1700) | mat("paint", color=(0.86, 0.92, 1.0), roughness=0.6) # kind=wall layer=TUONG</code>
+      </div>
+    </div>
+  </div>
+</div>
 
 <script>
 'use strict';
@@ -238,8 +419,10 @@ function setMode(m) {
     resize3D();
     if (boxes.length === 0) {
       if (state.loaded) extrudeFrom2D();
-      else loadSamplePlan();
+      else loadTemplate(0, true);
     } else {
+      syncLevelUI();
+      renderOutliner();
       render3D();
     }
   } else {
@@ -702,28 +885,103 @@ document.getElementById('dwg-picker').addEventListener('change', async e => {
 });
 
 // ============================================================================
-// 3. 3D Modeling & Edit Engine (WebGL2 + Alien bob_cad3d.wasm)
+// 3. 3D Studio Engine (WebGL2 + Alien bob_cad3d.wasm + 10-Competitor UX)
 // ============================================================================
-let boxes = []; // { id, x0, y0, x1, y1, z0, h, t, color:'#dbeafe', layer:'TUONG' }
+const PART_META = {
+  wall:        { kind: 0, layer: 'TUONG',  color: '#dbeafe', label: 'Tường' },
+  col:         { kind: 1, layer: 'COT',    color: '#f59e0b', label: 'Cột' },
+  slab:        { kind: 2, layer: 'SAN',    color: '#94a3b8', label: 'Sàn' },
+  door_header: { kind: 3, layer: 'CUA_DI', color: '#a78bfa', label: 'Lanh tô' },
+  window_sill: { kind: 4, layer: 'CUA_SO', color: '#38bdf8', label: 'Bậu cửa' },
+};
+const KIND_TO_PART = ['wall', 'col', 'slab', 'door_header', 'window_sill'];
+const TMPL_NAMES = ['house_1f', 'house_2f', 'l_shape', 'office_grid', 'studio_room', 'corridor_bays'];
+const DRAFT_KEY = 'bob-dwg-draft-v1';
+
+let boxes = []; // { id, x0, y0, x1, y1, z0, h, t, color, layer, kind, visible }
+let visToBoxIdx = [];
 let nextBoxId = 1;
 let selIdx = -1;
-let tool3d = 'select'; // 'select' | 'wall' | 'col'
+let tool3d = 'select'; // 'select' | 'wall' | 'room' | 'col' | 'measure'
+let activePart = 'wall';
+let shadingMode = 'solid'; // 'solid' | 'wire' | 'xray' | 'normals'
+let activeLevel = 0; // 0-indexed: Tầng 1 = 0
+let xformMode = null; // null | 'grab' | 'scale'
 let wallStart = null;
 let ghostPt = null;
+let ghostSnap = false;
+let measureStart = null;
+let measureEnd = null;
+let measuring = false;
 let undoStack = [], redoStack = [];
 let cam3 = { yaw: 0.68, pitch: 0.52, dist: 24, tx: 0, ty: 1.2, tz: 0 };
+let validStats = { total: 0, valid: 0, invalid: 0, overlaps: 0 };
+let layerHidden = new Set();
+let draftTimer = null;
 
 let meshPos = new Float32Array(0);
 let meshNrm = new Float32Array(0);
 let meshCol = new Float32Array(0);
+let wirePos = new Float32Array(0);
+let wireCol = new Float32Array(0);
+let meshCapFloats = 0;
+let glBufCapFloats = 0;
+let wireCapFloats = 0;
+let glWireCapFloats = 0;
+let wireVerts = 0;
 let meshVerts = 0;
 let totalVol = 0;
+let lastRebuildMs = 0;
+
+function boxLevel(b) {
+  const lh = Math.max(1.5, parseFloat(document.getElementById('ext-h').value) || 3.4);
+  return Math.max(0, Math.floor((b.z0 + 0.3) / lh));
+}
+function activeLevelZ() {
+  const lh = Math.max(1.5, parseFloat(document.getElementById('ext-h').value) || 3.4);
+  return activeLevel * lh;
+}
+function getMaxLevel() {
+  let mx = activeLevel;
+  for (const b of boxes) mx = Math.max(mx, boxLevel(b));
+  return Math.max(mx, 0);
+}
+function isBoxVisible(b) {
+  return b.visible !== false && !layerHidden.has(b.layer || 'TUONG');
+}
+function scheduleDraftSave() {
+  if (draftTimer) clearTimeout(draftTimer);
+  draftTimer = setTimeout(() => {
+    try {
+      if (boxes.length > 0) {
+        localStorage.setItem(DRAFT_KEY, JSON.stringify({ version: 1, savedAt: Date.now(), boxes, nextBoxId }));
+      }
+    } catch {}
+  }, 400);
+}
+
+function ensureMeshCap(neededFloats) {
+  if (neededFloats <= meshCapFloats) return;
+  const cap = Math.max(256 * 36 * 3, Math.ceil(neededFloats * 1.5));
+  meshPos = new Float32Array(cap);
+  meshNrm = new Float32Array(cap);
+  meshCol = new Float32Array(cap);
+  meshCapFloats = cap;
+}
+function ensureWireCap(neededFloats) {
+  if (neededFloats <= wireCapFloats) return;
+  const cap = Math.max(256 * 24 * 3, Math.ceil(neededFloats * 1.5));
+  wirePos = new Float32Array(cap);
+  wireCol = new Float32Array(cap);
+  wireCapFloats = cap;
+}
 
 function pushUndo() {
   undoStack.push(JSON.stringify(boxes));
   if (undoStack.length > 40) undoStack.shift();
   redoStack = [];
   updateUndoButtons();
+  scheduleDraftSave();
 }
 function updateUndoButtons() {
   document.getElementById('t3-undo').disabled = undoStack.length === 0;
@@ -734,14 +992,14 @@ function undo() {
   redoStack.push(JSON.stringify(boxes));
   boxes = JSON.parse(undoStack.pop());
   selIdx = Math.min(selIdx, boxes.length - 1);
-  updateUndoButtons(); rebuild3DMesh(); syncInspector();
+  updateUndoButtons(); rebuild3DMesh(); syncInspector(); scheduleDraftSave();
 }
 function redo() {
   if (!redoStack.length) return;
   undoStack.push(JSON.stringify(boxes));
   boxes = JSON.parse(redoStack.pop());
   selIdx = Math.min(selIdx, boxes.length - 1);
-  updateUndoButtons(); rebuild3DMesh(); syncInspector();
+  updateUndoButtons(); rebuild3DMesh(); syncInspector(); scheduleDraftSave();
 }
 document.getElementById('t3-undo').onclick = undo;
 document.getElementById('t3-redo').onclick = redo;
@@ -785,8 +1043,14 @@ function jsExtrudeWall(b, outP, outN, vi) {
 
 const gl = cv3d.getContext('webgl2', { antialias: true });
 let prog = null, vboPos = null, vboNrm = null, vboCol = null, vao = null;
-let gridProg = null, gridVao = null, gridCount = 0;
-let locMvp, locSelMode;
+let wireVao = null, wireVboPos = null, wireVboCol = null;
+let gridProg = null, gridVao = null, gridCount = 0, locGridMvp = null;
+let previewVao = null, previewVboPos = null, previewVboCol = null;
+const PREVIEW_MAX_VERTS = 64;
+let previewVertCount = 0;
+const previewPos = new Float32Array(PREVIEW_MAX_VERTS * 3);
+const previewCol = new Float32Array(PREVIEW_MAX_VERTS * 3);
+let locMvp, locSelMode, locShading, locAlpha;
 
 if (gl) {
   const vs = `#version 300 es
@@ -806,15 +1070,21 @@ if (gl) {
   in vec3 vNrm;
   in vec3 vCol;
   uniform float uHighlight;
+  uniform int uShading;
+  uniform float uAlpha;
   out vec4 outCol;
   void main() {
     vec3 n = normalize(vNrm);
+    if (uShading == 1) {
+      outCol = vec4(n * 0.5 + 0.5, uAlpha);
+      return;
+    }
     float sun = max(dot(n, normalize(vec3(0.45, 0.82, 0.36))), 0.0);
     float fill = max(dot(n, normalize(vec3(-0.5, 0.3, -0.6))), 0.0) * 0.25;
     float light = 0.42 + sun * 0.62 + fill;
     vec3 col = vCol * light;
     col = mix(col, vec3(0.25, 0.72, 1.0), uHighlight);
-    outCol = vec4(col, 1.0);
+    outCol = vec4(col, uAlpha);
   }`;
   const compile = (type, src) => {
     const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
@@ -827,6 +1097,8 @@ if (gl) {
   gl.linkProgram(prog);
   locMvp = gl.getUniformLocation(prog, 'uMvp');
   locSelMode = gl.getUniformLocation(prog, 'uHighlight');
+  locShading = gl.getUniformLocation(prog, 'uShading');
+  locAlpha = gl.getUniformLocation(prog, 'uAlpha');
 
   vao = gl.createVertexArray(); gl.bindVertexArray(vao);
   vboPos = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, vboPos);
@@ -852,6 +1124,7 @@ if (gl) {
   gl.attachShader(gridProg, compile(gl.VERTEX_SHADER, gvs));
   gl.attachShader(gridProg, compile(gl.FRAGMENT_SHADER, gfs));
   gl.linkProgram(gridProg);
+  locGridMvp = gl.getUniformLocation(gridProg, 'uMvp');
 
   const gPts = [], gCols = [];
   const R = 30;
@@ -869,44 +1142,177 @@ if (gl) {
   const gb1 = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, gb1);
   gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(gCols), gl.STATIC_DRAW);
   gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 0, 0);
+
+  // Dynamic overlay VAO (wall/room/measure preview + snap marker, zero alloc per frame)
+  previewVao = gl.createVertexArray(); gl.bindVertexArray(previewVao);
+  previewVboPos = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, previewVboPos);
+  gl.bufferData(gl.ARRAY_BUFFER, previewPos.byteLength, gl.DYNAMIC_DRAW);
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+  previewVboCol = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, previewVboCol);
+  gl.bufferData(gl.ARRAY_BUFFER, previewCol.byteLength, gl.DYNAMIC_DRAW);
+  gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 0, 0);
+
+  // Reusable wireframe overlay VAO (for Wireframe & X-Ray shading modes)
+  wireVao = gl.createVertexArray(); gl.bindVertexArray(wireVao);
+  wireVboPos = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, wireVboPos);
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+  wireVboCol = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, wireVboCol);
+  gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 0, 0);
+}
+
+function jsValidBox(b) {
+  const vals = [b.x0, b.y0, b.x1, b.y1, b.z0, b.h, b.t];
+  if (vals.some(v => !Number.isFinite(v))) return false;
+  return b.h >= 0.01 && b.t >= 0.01;
+}
+function jsOverlapCount(list) {
+  const n = Math.min(list.length, 512);
+  const sh = 0.02;
+  let ov = 0;
+  for (let i = 0; i < n; i++) {
+    const a = list[i];
+    const ax0 = Math.min(a.x0, a.x1) - a.t * 0.5 + sh, ax1 = Math.max(a.x0, a.x1) + a.t * 0.5 - sh;
+    const ay0 = Math.min(a.y0, a.y1) - a.t * 0.5 + sh, ay1 = Math.max(a.y0, a.y1) + a.t * 0.5 - sh;
+    if (ax1 <= ax0 || ay1 <= ay0) continue;
+    for (let j = i + 1; j < n; j++) {
+      const b = list[j];
+      if (a.z0 + a.h - sh <= b.z0 || b.z0 + b.h - sh <= a.z0) continue;
+      const bx0 = Math.min(b.x0, b.x1) - b.t * 0.5 + sh, bx1 = Math.max(b.x0, b.x1) + b.t * 0.5 - sh;
+      const by0 = Math.min(b.y0, b.y1) - b.t * 0.5 + sh, by1 = Math.max(b.y0, b.y1) + b.t * 0.5 - sh;
+      if (bx1 <= bx0 || by1 <= by0) continue;
+      if (ax0 < bx1 && ax1 > bx0 && ay0 < by1 && ay1 > by0) ov++;
+    }
+  }
+  return ov;
+}
+
+function buildWireBuffer(visBoxes) {
+  const n = visBoxes.length;
+  const needed = n * 24 * 3;
+  ensureWireCap(needed);
+  let o = 0;
+  const seg = (ax, ay, az, bx, by, bz, r, g, bl) => {
+    wirePos[o] = ax; wirePos[o+1] = ay; wirePos[o+2] = az;
+    wireCol[o] = r;  wireCol[o+1] = g;  wireCol[o+2] = bl; o += 3;
+    wirePos[o] = bx; wirePos[o+1] = by; wirePos[o+2] = bz;
+    wireCol[o] = r;  wireCol[o+1] = g;  wireCol[o+2] = bl; o += 3;
+  };
+  for (let i = 0; i < n; i++) {
+    const b = visBoxes[i];
+    const isSel = visToBoxIdx[i] === selIdx;
+    const [r, g, bl] = isSel ? [0.98, 0.75, 0.14] : [0.42, 0.72, 1.0];
+    const dx = b.x1 - b.x0, dy = b.y1 - b.y0, len = Math.hypot(dx, dy);
+    const isCol = len < 1e-4;
+    const ht = Math.min(50, Math.max(0.005, b.t * 0.5));
+    const hh = Math.min(500, Math.max(0.01, b.h));
+    const z0 = b.z0, z1 = z0 + hh;
+    const ux = isCol ? 1 : dx / len, uy = isCol ? 0 : dy / len;
+    const px = -uy, py = ux;
+    const ax = isCol ? b.x0 - ht : b.x0, ay = b.y0;
+    const bx = isCol ? b.x0 + ht : b.x1, by = b.y1;
+    const c0x = ax - px * ht, c0z = -(ay - py * ht);
+    const c1x = bx - px * ht, c1z = -(by - py * ht);
+    const c2x = bx + px * ht, c2z = -(by + py * ht);
+    const c3x = ax + px * ht, c3z = -(ay + py * ht);
+    seg(c0x,z0,c0z, c1x,z0,c1z, r,g,bl); seg(c1x,z0,c1z, c2x,z0,c2z, r,g,bl);
+    seg(c2x,z0,c2z, c3x,z0,c3z, r,g,bl); seg(c3x,z0,c3z, c0x,z0,c0z, r,g,bl);
+    seg(c0x,z1,c0z, c1x,z1,c1z, r,g,bl); seg(c1x,z1,c1z, c2x,z1,c2z, r,g,bl);
+    seg(c2x,z1,c2z, c3x,z1,c3z, r,g,bl); seg(c3x,z1,c3z, c0x,z1,c0z, r,g,bl);
+    seg(c0x,z0,c0z, c0x,z1,c0z, r,g,bl); seg(c1x,z0,c1z, c1x,z1,c1z, r,g,bl);
+    seg(c2x,z0,c2z, c2x,z1,c2z, r,g,bl); seg(c3x,z0,c3z, c3x,z1,c3z, r,g,bl);
+  }
+  wireVerts = n * 24;
+  if (gl) {
+    gl.bindVertexArray(wireVao);
+    if (wireCapFloats > glWireCapFloats) {
+      glWireCapFloats = wireCapFloats;
+      gl.bindBuffer(gl.ARRAY_BUFFER, wireVboPos); gl.bufferData(gl.ARRAY_BUFFER, glWireCapFloats * 4, gl.DYNAMIC_DRAW);
+      gl.bindBuffer(gl.ARRAY_BUFFER, wireVboCol); gl.bufferData(gl.ARRAY_BUFFER, glWireCapFloats * 4, gl.DYNAMIC_DRAW);
+    }
+    if (needed > 0) {
+      gl.bindBuffer(gl.ARRAY_BUFFER, wireVboPos); gl.bufferSubData(gl.ARRAY_BUFFER, 0, wirePos.subarray(0, needed));
+      gl.bindBuffer(gl.ARRAY_BUFFER, wireVboCol); gl.bufferSubData(gl.ARRAY_BUFFER, 0, wireCol.subarray(0, needed));
+    }
+  }
+}
+
+function updateValidationBadge() {
+  const vb = document.getElementById('valid-badge');
+  if (!vb) return;
+  if (validStats.invalid > 0) {
+    vb.textContent = `${validStats.invalid} invalid · ${validStats.overlaps} ov`;
+    vb.className = 'badge err';
+  } else if (validStats.overlaps > 0) {
+    vb.textContent = `Valid · ${validStats.overlaps} ov`;
+    vb.className = 'badge warn';
+  } else {
+    vb.textContent = `Valid · 0 ov`;
+    vb.className = 'badge';
+  }
 }
 
 function rebuild3DMesh() {
-  const n = boxes.length;
   const t0 = performance.now();
+  visToBoxIdx = [];
+  const visBoxes = [];
+  for (let i = 0; i < boxes.length; i++) {
+    if (isBoxVisible(boxes[i])) {
+      visToBoxIdx.push(i);
+      visBoxes.push(boxes[i]);
+    }
+  }
+  const n = visBoxes.length;
   if (n === 0) {
-    meshPos = new Float32Array(0); meshNrm = new Float32Array(0); meshCol = new Float32Array(0);
-    meshVerts = 0; totalVol = 0;
-    render3D(); updateStats3D(0); return;
+    meshVerts = 0; wireVerts = 0; totalVol = 0;
+    validStats = { total: boxes.length, valid: boxes.length, invalid: 0, overlaps: 0 };
+    updateValidationBadge();
+    const dt = performance.now() - t0;
+    updateStats3D(dt);
+    syncLevelUI();
+    renderOutliner();
+    syncPipeDrawerIfOpen();
+    render3D();
+    return;
   }
   if (wasm3d) {
     ensureWasmCap(n);
     const f32in = new Float32Array(wasm3d.memory.buffer, wasmMem.inPtr, n * 8);
     for (let i = 0; i < n; i++) {
-      const b = boxes[i], o = i * 8;
+      const b = visBoxes[i], o = i * 8;
       f32in[o] = b.x0; f32in[o+1] = b.y0; f32in[o+2] = b.x1; f32in[o+3] = b.y1;
-      f32in[o+4] = b.z0; f32in[o+5] = b.h; f32in[o+6] = b.t; f32in[o+7] = 0;
+      f32in[o+4] = b.z0; f32in[o+5] = b.h; f32in[o+6] = b.t; f32in[o+7] = b.kind ?? 0;
     }
     meshVerts = wasm3d.ag_cad3d_extrude_batch(wasmMem.inPtr, n, wasmMem.posPtr, wasmMem.nrmPtr);
     totalVol = wasm3d.ag_cad3d_total_volume(wasmMem.inPtr, n);
-    meshPos = new Float32Array(wasm3d.memory.buffer.slice(wasmMem.posPtr, wasmMem.posPtr + meshVerts * 12));
-    meshNrm = new Float32Array(wasm3d.memory.buffer.slice(wasmMem.nrmPtr, wasmMem.nrmPtr + meshVerts * 12));
+    const vCount = typeof wasm3d.ag_cad3d_validate_batch === 'function'
+      ? wasm3d.ag_cad3d_validate_batch(wasmMem.inPtr, n)
+      : visBoxes.filter(jsValidBox).length;
+    const ovCount = typeof wasm3d.ag_cad3d_overlap_count === 'function'
+      ? wasm3d.ag_cad3d_overlap_count(wasmMem.inPtr, n)
+      : jsOverlapCount(visBoxes);
+    validStats = { total: n, valid: Math.max(0, vCount), invalid: Math.max(0, n - Math.max(0, vCount)), overlaps: Math.max(0, ovCount) };
+    const floats = meshVerts * 3;
+    ensureMeshCap(floats);
+    meshPos.set(new Float32Array(wasm3d.memory.buffer, wasmMem.posPtr, floats));
+    meshNrm.set(new Float32Array(wasm3d.memory.buffer, wasmMem.nrmPtr, floats));
   } else {
-    meshPos = new Float32Array(n * 36 * 3);
-    meshNrm = new Float32Array(n * 36 * 3);
+    const floats = n * 36 * 3;
+    ensureMeshCap(floats);
     let vi = 0; totalVol = 0;
     for (let i = 0; i < n; i++) {
-      vi = jsExtrudeWall(boxes[i], meshPos, meshNrm, vi);
-      const len = Math.hypot(boxes[i].x1 - boxes[i].x0, boxes[i].y1 - boxes[i].y0);
-      totalVol += (len < 1e-4 ? boxes[i].t : len) * boxes[i].t * boxes[i].h;
+      vi = jsExtrudeWall(visBoxes[i], meshPos, meshNrm, vi);
+      const len = Math.hypot(visBoxes[i].x1 - visBoxes[i].x0, visBoxes[i].y1 - visBoxes[i].y0);
+      totalVol += (len < 1e-4 ? visBoxes[i].t : len) * visBoxes[i].t * visBoxes[i].h;
     }
     meshVerts = vi;
+    const vCount = visBoxes.filter(jsValidBox).length;
+    validStats = { total: n, valid: vCount, invalid: n - vCount, overlaps: jsOverlapCount(visBoxes) };
   }
 
   // Fill vertex colors (highlight selected box cleanly)
-  meshCol = new Float32Array(meshVerts * 3);
+  const floats = meshVerts * 3;
   for (let i = 0; i < n; i++) {
-    const [r, g, b] = i === selIdx ? [0.98, 0.75, 0.14] : hexToRgb(boxes[i].color);
+    const [r, g, b] = visToBoxIdx[i] === selIdx ? [0.98, 0.75, 0.14] : hexToRgb(visBoxes[i].color);
     const base = i * 36 * 3;
     for (let v = 0; v < 36; v++) {
       meshCol[base + v * 3] = r; meshCol[base + v * 3 + 1] = g; meshCol[base + v * 3 + 2] = b;
@@ -914,20 +1320,37 @@ function rebuild3DMesh() {
   }
   if (gl) {
     gl.bindVertexArray(vao);
-    gl.bindBuffer(gl.ARRAY_BUFFER, vboPos); gl.bufferData(gl.ARRAY_BUFFER, meshPos, gl.DYNAMIC_DRAW);
-    gl.bindBuffer(gl.ARRAY_BUFFER, vboNrm); gl.bufferData(gl.ARRAY_BUFFER, meshNrm, gl.DYNAMIC_DRAW);
-    gl.bindBuffer(gl.ARRAY_BUFFER, vboCol); gl.bufferData(gl.ARRAY_BUFFER, meshCol, gl.DYNAMIC_DRAW);
+    if (meshCapFloats > glBufCapFloats) {
+      glBufCapFloats = meshCapFloats;
+      gl.bindBuffer(gl.ARRAY_BUFFER, vboPos); gl.bufferData(gl.ARRAY_BUFFER, glBufCapFloats * 4, gl.DYNAMIC_DRAW);
+      gl.bindBuffer(gl.ARRAY_BUFFER, vboNrm); gl.bufferData(gl.ARRAY_BUFFER, glBufCapFloats * 4, gl.DYNAMIC_DRAW);
+      gl.bindBuffer(gl.ARRAY_BUFFER, vboCol); gl.bufferData(gl.ARRAY_BUFFER, glBufCapFloats * 4, gl.DYNAMIC_DRAW);
+    }
+    if (floats > 0) {
+      gl.bindBuffer(gl.ARRAY_BUFFER, vboPos); gl.bufferSubData(gl.ARRAY_BUFFER, 0, meshPos.subarray(0, floats));
+      gl.bindBuffer(gl.ARRAY_BUFFER, vboNrm); gl.bufferSubData(gl.ARRAY_BUFFER, 0, meshNrm.subarray(0, floats));
+      gl.bindBuffer(gl.ARRAY_BUFFER, vboCol); gl.bufferSubData(gl.ARRAY_BUFFER, 0, meshCol.subarray(0, floats));
+    }
+    if (shadingMode === 'wire' || shadingMode === 'xray') buildWireBuffer(visBoxes);
   }
+  updateValidationBadge();
   const dt = performance.now() - t0;
   updateStats3D(dt);
+  syncLevelUI();
+  renderOutliner();
+  syncPipeDrawerIfOpen();
   render3D();
 }
 
 function updateStats3D(dtMs) {
+  if (typeof dtMs === 'number' && Number.isFinite(dtMs)) lastRebuildMs = dtMs;
   const el = document.getElementById('stats-3d');
-  el.innerHTML = `Khối: <b>${boxes.length.toLocaleString()}</b> · Đỉnh: <b>${meshVerts.toLocaleString()}</b> · Tam giác: <b>${(meshVerts / 3).toLocaleString()}</b><br>Tổng thể tích: <b>${totalVol.toFixed(2)} m³</b> · Engine: <b>${wasm3d ? 'Alien WASM' : 'JS fallback'}</b>`;
+  const wasmKb = wasm3d && wasm3d.memory ? (wasm3d.memory.buffer.byteLength / 1024).toFixed(1) : null;
+  const memStr = wasmKb !== null ? ` · WASM mem: <b>${wasmKb} KB</b>` : '';
+  const hasNewWasm = wasm3d && typeof wasm3d.ag_cad3d_gen_template === 'function';
+  el.innerHTML = `Khối: <b>${boxes.length.toLocaleString()}</b> (hiển thị ${visToBoxIdx.length}) · Tam giác: <b>${(meshVerts / 3).toLocaleString()}</b><br>Tổng thể tích: <b>${totalVol.toFixed(2)} m³</b> · Rebuild: <b>${lastRebuildMs.toFixed(2)} ms</b>${memStr}<br>Kiểm tra: <b>${validStats.valid}/${validStats.total}</b> hợp lệ · <b>${validStats.overlaps}</b> chồng lấn · Engine: <b>${wasm3d ? (hasNewWasm ? 'Alien WASM v11' : 'Alien WASM') : 'JS fallback'}</b>`;
   if (activeMode === '3d') {
-    hud.textContent = `3D ${boxes.length} blocks · ${(meshVerts/3).toLocaleString()} tris · ${totalVol.toFixed(1)} m³ · ${dtMs.toFixed(1)} ms`;
+    hud.textContent = `3D ${boxes.length} blocks · ${(meshVerts/3).toLocaleString()} tris · ${totalVol.toFixed(1)} m³ · ${lastRebuildMs.toFixed(2)} ms`;
   }
 }
 
@@ -978,26 +1401,133 @@ function resize3D() {
   render3D();
 }
 
+function updateOverlayBuffer() {
+  let o = 0;
+  const seg = (ax, ay, az, bx, by, bz, r, g, bl) => {
+    if (o + 6 > PREVIEW_MAX_VERTS * 3) return;
+    previewPos[o] = ax; previewPos[o+1] = ay; previewPos[o+2] = az;
+    previewCol[o] = r;  previewCol[o+1] = g;  previewCol[o+2] = bl; o += 3;
+    previewPos[o] = bx; previewPos[o+1] = by; previewPos[o+2] = bz;
+    previewCol[o] = r;  previewCol[o+1] = g;  previewCol[o+2] = bl; o += 3;
+  };
+  const h = Math.min(500, Math.max(0.1, parseFloat(document.getElementById('ext-h').value) || 3.4));
+  const t = Math.min(100, Math.max(0.02, (parseFloat(document.getElementById('ext-t').value) || 200) / 1000));
+  const z0 = activeLevelZ();
+  if (tool3d === 'wall' && wallStart && ghostPt) {
+    const x0 = wallStart[0], y0 = wallStart[1], x1 = ghostPt[0], y1 = ghostPt[1];
+    const dx = x1 - x0, dy = y1 - y0, len = Math.hypot(dx, dy);
+    const ht = t * 0.5, isCol = len < 1e-4;
+    const ux = isCol ? 1 : dx / len, uy = isCol ? 0 : dy / len;
+    const px = -uy, py = ux;
+    const ax = isCol ? x0 - ht : x0, ay = y0, bx = isCol ? x0 + ht : x1, by = y1;
+    const c0x = ax - px * ht, c0z = -(ay - py * ht), c1x = bx - px * ht, c1z = -(by - py * ht);
+    const c2x = bx + px * ht, c2z = -(by + py * ht), c3x = ax + px * ht, c3z = -(ay + py * ht);
+    const yb = z0 + 0.015, yt = z0 + h;
+    seg(c0x,yb,c0z, c1x,yb,c1z, .35,.72,1); seg(c1x,yb,c1z, c2x,yb,c2z, .35,.72,1);
+    seg(c2x,yb,c2z, c3x,yb,c3z, .35,.72,1); seg(c3x,yb,c3z, c0x,yb,c0z, .35,.72,1);
+    seg(c0x,yt,c0z, c1x,yt,c1z, .35,.72,1); seg(c1x,yt,c1z, c2x,yt,c2z, .35,.72,1);
+    seg(c2x,yt,c2z, c3x,yt,c3z, .35,.72,1); seg(c3x,yt,c3z, c0x,yt,c0z, .35,.72,1);
+    seg(c0x,yb,c0z, c0x,yt,c0z, .35,.72,1); seg(c1x,yb,c1z, c1x,yt,c1z, .35,.72,1);
+    seg(c2x,yb,c2z, c2x,yt,c2z, .35,.72,1); seg(c3x,yb,c3z, c3x,yt,c3z, .35,.72,1);
+    seg(x0, z0 + 0.025, -y0, x1, z0 + 0.025, -y1, .98,.75,.14);
+  } else if (tool3d === 'room' && wallStart && ghostPt) {
+    const x0 = Math.min(wallStart[0], ghostPt[0]), x1 = Math.max(wallStart[0], ghostPt[0]);
+    const y0 = Math.min(wallStart[1], ghostPt[1]), y1 = Math.max(wallStart[1], ghostPt[1]);
+    const yb = z0 + 0.015, yt = z0 + h;
+    const zA = -y0, zB = -y1;
+    seg(x0,yb,zA, x1,yb,zA, .25,.85,.45); seg(x1,yb,zA, x1,yb,zB, .25,.85,.45);
+    seg(x1,yb,zB, x0,yb,zB, .25,.85,.45); seg(x0,yb,zB, x0,yb,zA, .25,.85,.45);
+    seg(x0,yt,zA, x1,yt,zA, .25,.85,.45); seg(x1,yt,zA, x1,yt,zB, .25,.85,.45);
+    seg(x1,yt,zB, x0,yt,zB, .25,.85,.45); seg(x0,yt,zB, x0,yt,zA, .25,.85,.45);
+    seg(x0,yb,zA, x0,yt,zA, .25,.85,.45); seg(x1,yb,zA, x1,yt,zA, .25,.85,.45);
+    seg(x1,yb,zB, x1,yt,zB, .25,.85,.45); seg(x0,yb,zB, x0,yt,zB, .25,.85,.45);
+    seg(x0,yb,zA, x1,yb,zB, .98,.75,.14); seg(x1,yb,zA, x0,yb,zB, .98,.75,.14);
+  }
+  if (tool3d === 'measure' && measureStart && measureEnd) {
+    const a = measureStart, b = measureEnd;
+    seg(a[0], a[2], -a[1], b[0], b[2], -b[1], 1.0, 0.8, 0.15);
+    const s = 0.2;
+    seg(a[0]-s, a[2], -a[1], a[0]+s, a[2], -a[1], 1.0, 0.4, 0.2);
+    seg(a[0], a[2]-s, -a[1], a[0], a[2]+s, -a[1], 1.0, 0.4, 0.2);
+    seg(b[0]-s, b[2], -b[1], b[0]+s, b[2], -b[1], 1.0, 0.4, 0.2);
+    seg(b[0], b[2]-s, -b[1], b[0], b[2]+s, -b[1], 1.0, 0.4, 0.2);
+  }
+  if (ghostSnap && ghostPt && tool3d !== 'select') {
+    const s = 0.3, gz = z0 + 0.04;
+    seg(ghostPt[0]-s, gz, -ghostPt[1], ghostPt[0]+s, gz, -ghostPt[1], 0.2, 1.0, 0.9);
+    seg(ghostPt[0], gz, -ghostPt[1]-s, ghostPt[0], gz, -ghostPt[1]+s, 0.2, 1.0, 0.9);
+  }
+  previewVertCount = o / 3;
+  return previewVertCount > 0;
+}
+
 function render3D() {
   if (!gl || activeMode !== '3d') return;
   gl.clearColor(0.055, 0.075, 0.105, 1.0);
   gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
   gl.enable(gl.DEPTH_TEST);
+  gl.depthFunc(gl.LEQUAL);
+  gl.depthMask(true);
+  gl.disable(gl.BLEND);
   const mvp = getMvp();
 
   // Draw ground grid
   gl.useProgram(gridProg);
-  gl.uniformMatrix4fv(gl.getUniformLocation(gridProg, 'uMvp'), false, mvp);
+  gl.uniformMatrix4fv(locGridMvp, false, mvp);
   gl.bindVertexArray(gridVao);
   gl.drawArrays(gl.LINES, 0, gridCount);
 
-  // Draw extruded walls/columns
-  if (meshVerts > 0) {
-    gl.useProgram(prog);
-    gl.uniformMatrix4fv(locMvp, false, mvp);
-    gl.uniform1f(locSelMode, 0.0);
-    gl.bindVertexArray(vao);
-    gl.drawArrays(gl.TRIANGLES, 0, meshVerts);
+  // Draw scene geometry according to Shading Mode
+  if (shadingMode === 'solid' || shadingMode === 'normals') {
+    if (meshVerts > 0) {
+      gl.useProgram(prog);
+      gl.uniformMatrix4fv(locMvp, false, mvp);
+      gl.uniform1f(locSelMode, 0.0);
+      gl.uniform1i(locShading, shadingMode === 'normals' ? 1 : 0);
+      gl.uniform1f(locAlpha, 1.0);
+      gl.bindVertexArray(vao);
+      gl.drawArrays(gl.TRIANGLES, 0, meshVerts);
+    }
+  } else if (shadingMode === 'xray') {
+    if (meshVerts > 0) {
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      gl.depthMask(false);
+      gl.useProgram(prog);
+      gl.uniformMatrix4fv(locMvp, false, mvp);
+      gl.uniform1f(locSelMode, 0.0);
+      gl.uniform1i(locShading, 0);
+      gl.uniform1f(locAlpha, 0.34);
+      gl.bindVertexArray(vao);
+      gl.drawArrays(gl.TRIANGLES, 0, meshVerts);
+      gl.depthMask(true);
+      gl.disable(gl.BLEND);
+    }
+    if (wireVerts > 0) {
+      gl.useProgram(gridProg);
+      gl.uniformMatrix4fv(locGridMvp, false, mvp);
+      gl.bindVertexArray(wireVao);
+      gl.drawArrays(gl.LINES, 0, wireVerts);
+    }
+  } else if (shadingMode === 'wire') {
+    if (wireVerts > 0) {
+      gl.useProgram(gridProg);
+      gl.uniformMatrix4fv(locGridMvp, false, mvp);
+      gl.bindVertexArray(wireVao);
+      gl.drawArrays(gl.LINES, 0, wireVerts);
+    }
+  }
+
+  // Draw dynamic preview overlay (wall/room/measure/snap)
+  if (previewVao && updateOverlayBuffer()) {
+    gl.useProgram(gridProg);
+    gl.uniformMatrix4fv(locGridMvp, false, mvp);
+    gl.bindVertexArray(previewVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, previewVboPos);
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, previewPos.subarray(0, previewVertCount * 3));
+    gl.bindBuffer(gl.ARRAY_BUFFER, previewVboCol);
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, previewCol.subarray(0, previewVertCount * 3));
+    gl.drawArrays(gl.LINES, 0, previewVertCount);
   }
 }
 
@@ -1023,30 +1553,80 @@ function screenRay(clientX, clientY) {
   return { ox: eye[0], oy: eye[1], oz: eye[2], dx: dx/dl, dy: dy/dl, dz: dz/dl };
 }
 
-function groundHit(clientX, clientY) {
+function groundHit(clientX, clientY, opts) {
   const ray = screenRay(clientX, clientY);
   if (Math.abs(ray.dy) < 1e-5) return null;
-  const t = -ray.oy / ray.dy;
+  const planeZ = activeLevelZ();
+  const t = (planeZ - ray.oy) / ray.dy;
   if (t < 0 || t > 1000) return null;
   const snap = parseFloat(document.getElementById('t3-snap').value) || 0;
   let x = ray.ox + ray.dx * t;
   let y = -(ray.oz + ray.dz * t); // CAD Y = -WebGL Z
-  if (snap > 0) { x = Math.round(x / snap) * snap; y = Math.round(y / snap) * snap; }
+  ghostSnap = false;
+  // Endpoint magnet snap within 0.35m of any visible box endpoint
+  let bestD = 0.35, sx = x, sy = y;
+  for (let i = 0; i < boxes.length; i++) {
+    const b = boxes[i];
+    if (!isBoxVisible(b)) continue;
+    const d0 = Math.hypot(x - b.x0, y - b.y0);
+    if (d0 < bestD) { bestD = d0; sx = b.x0; sy = b.y0; ghostSnap = true; }
+    const d1 = Math.hypot(x - b.x1, y - b.y1);
+    if (d1 < bestD) { bestD = d1; sx = b.x1; sy = b.y1; ghostSnap = true; }
+  }
+  if (ghostSnap) { x = sx; y = sy; }
+  else if (snap > 0) { x = Math.round(x / snap) * snap; y = Math.round(y / snap) * snap; }
+  // Ortho axis lock with Shift when anchor exists
+  if (opts?.shiftKey && opts?.anchor) {
+    if (Math.abs(x - opts.anchor[0]) >= Math.abs(y - opts.anchor[1])) y = opts.anchor[1];
+    else x = opts.anchor[0];
+  }
   return [x, y];
 }
 
-function pickBox3D(clientX, clientY) {
+function pickBox3DHit(clientX, clientY) {
   const ray = screenRay(clientX, clientY);
   let best = -1, bestT = Infinity;
   for (let i = 0; i < boxes.length; i++) {
     const b = boxes[i];
+    if (!isBoxVisible(b)) continue;
     let t = -1;
     if (wasm3d) {
       t = wasm3d.ag_cad3d_hit_box(ray.ox, ray.oy, ray.oz, ray.dx, ray.dy, ray.dz, b.x0, b.y0, b.x1, b.y1, b.z0, b.h, b.t);
     }
     if (t >= 0 && t < bestT) { bestT = t; best = i; }
   }
-  return best;
+  return { idx: best, t: bestT, ray };
+}
+function pickBox3D(clientX, clientY) {
+  return pickBox3DHit(clientX, clientY).idx;
+}
+function measureHit3D(clientX, clientY, shiftKey) {
+  const hit = pickBox3DHit(clientX, clientY);
+  let pt;
+  if (hit.idx >= 0) {
+    const r = hit.ray;
+    pt = [r.ox + r.dx * hit.t, -(r.oz + r.dz * hit.t), r.oy + r.dy * hit.t];
+  } else {
+    const g = groundHit(clientX, clientY, { shiftKey, anchor: measureStart });
+    if (!g) return null;
+    pt = [g[0], g[1], activeLevelZ()];
+  }
+  if (shiftKey && measureStart) {
+    if (Math.abs(pt[0] - measureStart[0]) >= Math.abs(pt[1] - measureStart[1])) pt[1] = measureStart[1];
+    else pt[0] = measureStart[0];
+  }
+  return pt;
+}
+function updateMeasureUI() {
+  const mb = document.getElementById('measure-badge');
+  if (!measureStart || !measureEnd) { mb.hidden = true; return; }
+  const dx = measureEnd[0] - measureStart[0];
+  const dy = measureEnd[1] - measureStart[1];
+  const dz = measureEnd[2] - measureStart[2];
+  const dist = Math.hypot(dx, dy, dz);
+  const ang = Math.atan2(dy, dx) * 180 / Math.PI;
+  mb.hidden = false;
+  mb.textContent = `Đo: ${dist.toFixed(2)} m · ΔX ${dx.toFixed(2)} · ΔY ${dy.toFixed(2)} · ΔZ ${dz.toFixed(2)} · ${ang.toFixed(1)}°`;
 }
 
 // Pointer controls for 3D
@@ -1059,7 +1639,31 @@ cv3d.addEventListener('pointerdown', e => {
   cv3d.setPointerCapture(e.pointerId);
 });
 cv3d.addEventListener('pointermove', e => {
-  if (!drag3) return;
+  if (!drag3) {
+    if ((tool3d === 'wall' || tool3d === 'room') && wallStart) {
+      const pt = groundHit(e.clientX, e.clientY, { shiftKey: e.shiftKey, anchor: wallStart });
+      const changed = (pt && !ghostPt) || (!pt && ghostPt) || (pt && ghostPt && (pt[0] !== ghostPt[0] || pt[1] !== ghostPt[1]));
+      if (changed) {
+        ghostPt = pt;
+        if (ghostPt) {
+          const snapTag = ghostSnap ? ' · ⊕ Snap' : (e.shiftKey ? ' · ⟂ Ortho' : '');
+          if (tool3d === 'room') {
+            const w = Math.abs(ghostPt[0] - wallStart[0]), l = Math.abs(ghostPt[1] - wallStart[1]);
+            hint.textContent = `Phòng ${w.toFixed(2)}×${l.toFixed(2)} m · Diện tích ${(w * l).toFixed(2)} m²${snapTag} · Click đặt góc 2`;
+          } else {
+            const len = Math.hypot(ghostPt[0] - wallStart[0], ghostPt[1] - wallStart[1]);
+            hint.textContent = `Tường (${wallStart[0].toFixed(2)}, ${wallStart[1].toFixed(2)}) → (${ghostPt[0].toFixed(2)}, ${ghostPt[1].toFixed(2)}) · Dài ${len.toFixed(2)} m${snapTag}`;
+          }
+        }
+        render3D();
+      }
+    } else if (tool3d === 'measure' && measuring && measureStart) {
+      measureEnd = measureHit3D(e.clientX, e.clientY, e.shiftKey);
+      updateMeasureUI();
+      render3D();
+    }
+    return;
+  }
   const dx = e.clientX - lx3, dy = e.clientY - ly3;
   if (Math.abs(dx) + Math.abs(dy) > 2) moved3 = true;
   lx3 = e.clientX; ly3 = e.clientY;
@@ -1075,33 +1679,75 @@ cv3d.addEventListener('pointermove', e => {
   }
   render3D();
 });
+cv3d.addEventListener('pointerleave', () => {
+  if (ghostPt) { ghostPt = null; ghostSnap = false; render3D(); }
+});
 cv3d.addEventListener('pointerup', e => {
   drag3 = false;
   if (moved3) return;
+  const h = parseFloat(document.getElementById('ext-h').value) || 3.4;
+  const t = (parseFloat(document.getElementById('ext-t').value) || 200) / 1000;
+  const lz = activeLevelZ();
+  const pm = PART_META[activePart] || PART_META.wall;
   if (tool3d === 'select') {
     selIdx = pickBox3D(e.clientX, e.clientY);
     syncInspector(); rebuild3DMesh();
   } else if (tool3d === 'wall') {
-    const pt = groundHit(e.clientX, e.clientY); if (!pt) return;
+    const pt = groundHit(e.clientX, e.clientY, { shiftKey: e.shiftKey, anchor: wallStart }); if (!pt) return;
     if (!wallStart) {
-      wallStart = pt;
-      hint.textContent = `Điểm đầu (${pt[0].toFixed(2)}, ${pt[1].toFixed(2)}) — click điểm cuối để tạo tường`;
+      wallStart = pt; ghostPt = pt;
+      hint.textContent = `Điểm đầu (${pt[0].toFixed(2)}, ${pt[1].toFixed(2)}) — di chuột xem trước (Shift=Ortho) & click điểm cuối`;
+      render3D();
     } else {
       pushUndo();
-      const h = parseFloat(document.getElementById('ext-h').value) || 3.4;
-      const t = (parseFloat(document.getElementById('ext-t').value) || 200) / 1000;
-      boxes.push({ id: nextBoxId++, x0: wallStart[0], y0: wallStart[1], x1: pt[0], y1: pt[1], z0: 0, h, t, color: '#dbeafe', layer: 'TUONG' });
-      selIdx = boxes.length - 1; wallStart = null;
-      hint.textContent = 'Đã tạo tường mới! Click 2 điểm để vẽ tiếp hoặc bấm (V) để chọn.';
+      const pz0 = activePart === 'door_header' ? lz + 2.2 : (activePart === 'slab' ? lz - 0.15 : lz);
+      const ph = activePart === 'door_header' ? Math.max(0.2, h - 2.2) : (activePart === 'window_sill' ? 0.9 : (activePart === 'slab' ? 0.15 : h));
+      const ptW = activePart === 'slab' ? Math.max(t, 1.0) : t;
+      boxes.push({ id: nextBoxId++, x0: wallStart[0], y0: wallStart[1], x1: pt[0], y1: pt[1], z0: pz0, h: ph, t: ptW, color: pm.color, layer: pm.layer, kind: pm.kind, visible: true });
+      selIdx = boxes.length - 1; wallStart = null; ghostPt = null; ghostSnap = false;
+      hint.textContent = `Đã tạo ${pm.label} mới! Click 2 điểm để vẽ tiếp hoặc bấm (V) để chọn.`;
+      syncInspector(); rebuild3DMesh();
+    }
+  } else if (tool3d === 'room') {
+    const pt = groundHit(e.clientX, e.clientY, { shiftKey: e.shiftKey, anchor: wallStart }); if (!pt) return;
+    if (!wallStart) {
+      wallStart = pt; ghostPt = pt;
+      hint.textContent = `Góc 1 (${pt[0].toFixed(2)}, ${pt[1].toFixed(2)}) — kéo sang góc đối diện để tạo phòng + sàn`;
+      render3D();
+    } else {
+      const x0 = Math.min(wallStart[0], pt[0]), x1 = Math.max(wallStart[0], pt[0]);
+      const y0 = Math.min(wallStart[1], pt[1]), y1 = Math.max(wallStart[1], pt[1]);
+      if (x1 - x0 < 0.2 || y1 - y0 < 0.2) { wallStart = null; ghostPt = null; render3D(); return; }
+      pushUndo();
+      const ht = t * 0.5;
+      const inY0 = y0 + t, inY1 = y1 - t;
+      boxes.push(
+        { id: nextBoxId++, x0, y0: y0 + ht, x1, y1: y0 + ht, z0: lz, h, t, color: '#dbeafe', layer: 'TUONG', kind: 0, visible: true },
+        { id: nextBoxId++, x0, y0: y1 - ht, x1, y1: y1 - ht, z0: lz, h, t, color: '#dbeafe', layer: 'TUONG', kind: 0, visible: true },
+        { id: nextBoxId++, x0: x0 + ht, y0: inY0, x1: x0 + ht, y1: inY1, z0: lz, h, t, color: '#dbeafe', layer: 'TUONG', kind: 0, visible: true },
+        { id: nextBoxId++, x0: x1 - ht, y0: inY0, x1: x1 - ht, y1: inY1, z0: lz, h, t, color: '#dbeafe', layer: 'TUONG', kind: 0, visible: true },
+        { id: nextBoxId++, x0, y0: (y0 + y1) * 0.5, x1, y1: (y0 + y1) * 0.5, z0: lz - 0.15, h: 0.15, t: y1 - y0, color: '#94a3b8', layer: 'SAN', kind: 2, visible: true },
+      );
+      selIdx = boxes.length - 1; wallStart = null; ghostPt = null; ghostSnap = false;
+      hint.textContent = `Đã tạo phòng ${(x1 - x0).toFixed(2)}×${(y1 - y0).toFixed(2)} m (${((x1 - x0) * (y1 - y0)).toFixed(2)} m²) + sàn!`;
       syncInspector(); rebuild3DMesh();
     }
   } else if (tool3d === 'col') {
     const pt = groundHit(e.clientX, e.clientY); if (!pt) return;
     pushUndo();
-    const h = parseFloat(document.getElementById('ext-h').value) || 3.4;
-    boxes.push({ id: nextBoxId++, x0: pt[0], y0: pt[1], x1: pt[0], y1: pt[1], z0: 0, h, t: 0.4, color: '#f59e0b', layer: 'COT' });
+    boxes.push({ id: nextBoxId++, x0: pt[0], y0: pt[1], x1: pt[0], y1: pt[1], z0: lz, h, t: 0.4, color: '#f59e0b', layer: 'COT', kind: 1, visible: true });
     selIdx = boxes.length - 1;
     syncInspector(); rebuild3DMesh();
+  } else if (tool3d === 'measure') {
+    const pt = measureHit3D(e.clientX, e.clientY, e.shiftKey); if (!pt) return;
+    if (!measuring) {
+      measuring = true; measureStart = pt; measureEnd = pt;
+      hint.textContent = 'Click điểm thứ 2 để hoàn tất phép đo (Shift = Ortho)';
+    } else {
+      measuring = false; measureEnd = pt;
+      hint.textContent = 'Đã đo! Click để bắt đầu phép đo mới hoặc bấm (Esc) để thoát.';
+    }
+    updateMeasureUI(); render3D();
   }
 });
 cv3d.addEventListener('wheel', e => {
@@ -1111,35 +1757,213 @@ cv3d.addEventListener('wheel', e => {
 }, { passive: false });
 
 function setTool3D(t) {
-  tool3d = t; wallStart = null;
-  document.getElementById('t3-select').classList.toggle('btn-active', t === 'select');
-  document.getElementById('t3-wall').classList.toggle('btn-active', t === 'wall');
-  document.getElementById('t3-col').classList.toggle('btn-active', t === 'col');
+  tool3d = t; wallStart = null; ghostPt = null; ghostSnap = false; xformMode = null;
+  if (t !== 'measure') { measuring = false; measureStart = null; measureEnd = null; updateMeasureUI(); }
+  for (const k of ['select', 'wall', 'room', 'col', 'measure']) {
+    document.getElementById('t3-' + k)?.classList.toggle('btn-active', t === k);
+  }
   cv3d.classList.toggle('crosshair', t !== 'select');
-  hint.textContent = t === 'wall' ? 'Vẽ tường: click điểm 1 rồi điểm 2 trên sàn (Z=0)'
-    : t === 'col' ? 'Thêm cột: click vị trí trên mặt sàn (Z=0)'
-    : 'Kéo: xoay · Shift/chuột phải: pan · Cuộn: zoom · Click: chọn khối';
+  hint.textContent = t === 'wall' ? `Vẽ ${PART_META[activePart]?.label || 'Tường'}: click 2 điểm trên Tầng ${activeLevel + 1} (Shift=Ortho)`
+    : t === 'room' ? `Vẽ Phòng (4 tường + sàn): click 2 góc đối diện trên Tầng ${activeLevel + 1}`
+    : t === 'col' ? `Thêm cột: click vị trí trên Tầng ${activeLevel + 1}`
+    : t === 'measure' ? 'Đo 3D: click điểm 1 và điểm 2 (bắt mặt khối & sàn)'
+    : 'Kéo: xoay · Shift/chuột phải: pan · Cuộn: zoom · Click: chọn · Ctrl+K: lệnh';
+  render3D();
 }
 document.getElementById('t3-select').onclick = () => setTool3D('select');
 document.getElementById('t3-wall').onclick = () => setTool3D('wall');
+document.getElementById('t3-room').onclick = () => setTool3D('room');
 document.getElementById('t3-col').onclick = () => setTool3D('col');
-document.getElementById('t3-reset').onclick = fitCamera3D;
+document.getElementById('t3-measure').onclick = () => setTool3D('measure');
+document.getElementById('t3-reset').onclick = () => setCamPreset('iso');
+document.getElementById('t3-v1').onclick = () => setCamPreset('front');
+document.getElementById('t3-v3').onclick = () => setCamPreset('right');
+document.getElementById('t3-v7').onclick = () => setCamPreset('top');
+document.getElementById('t3-shading').onchange = e => {
+  shadingMode = e.target.value;
+  if (shadingMode === 'wire' || shadingMode === 'xray') {
+    buildWireBuffer(visToBoxIdx.map(i => boxes[i]));
+  }
+  render3D();
+};
 
-function fitCamera3D() {
-  if (!boxes.length) { cam3 = { yaw: 0.68, pitch: 0.52, dist: 24, tx: 0, ty: 1.2, tz: 0 }; render3D(); return; }
+function setCamPreset(preset) {
   let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity, maxH = 3;
   for (const b of boxes) {
     x0 = Math.min(x0, b.x0, b.x1); x1 = Math.max(x1, b.x0, b.x1);
     y0 = Math.min(y0, b.y0, b.y1); y1 = Math.max(y1, b.y0, b.y1);
     maxH = Math.max(maxH, b.z0 + b.h);
   }
-  cam3.tx = (x0 + x1) * 0.5;
-  cam3.tz = -(y0 + y1) * 0.5;
-  cam3.ty = maxH * 0.4;
-  cam3.dist = Math.max(12, Math.hypot(x1 - x0, y1 - y0, maxH) * 1.15);
-  cam3.yaw = 0.68; cam3.pitch = 0.52;
+  if (Number.isFinite(x0)) {
+    cam3.tx = (x0 + x1) * 0.5;
+    cam3.tz = -(y0 + y1) * 0.5;
+    cam3.ty = maxH * 0.4;
+    cam3.dist = Math.max(12, Math.hypot(x1 - x0, y1 - y0, maxH) * 1.15);
+  } else {
+    cam3.tx = 0; cam3.tz = 0; cam3.ty = 1.2; cam3.dist = 24;
+  }
+  if (preset === 'front') { cam3.yaw = 0; cam3.pitch = 0.08; }
+  else if (preset === 'right') { cam3.yaw = Math.PI * 0.5; cam3.pitch = 0.08; }
+  else if (preset === 'top') { cam3.yaw = 0; cam3.pitch = 1.52; }
+  else { cam3.yaw = 0.68; cam3.pitch = 0.52; }
   render3D();
 }
+function fitCamera3D() { setCamPreset('iso'); }
+
+// Part preset chips
+document.querySelectorAll('#part-presets .chip').forEach(btn => {
+  btn.onclick = () => {
+    activePart = btn.dataset.part;
+    document.querySelectorAll('#part-presets .chip').forEach(c => c.classList.toggle('active', c === btn));
+    if (tool3d === 'select') setTool3D(activePart === 'col' ? 'col' : 'wall');
+    else hint.textContent = `Đã chọn preset: ${PART_META[activePart]?.label}`;
+  };
+});
+
+// 3D sidebar subtabs: Thuộc tính / Outliner
+document.getElementById('s3-tab-insp').onclick = () => {
+  document.getElementById('inspector').hidden = false;
+  document.getElementById('outliner-panel').hidden = true;
+  document.getElementById('s3-tab-insp').classList.add('active');
+  document.getElementById('s3-tab-out').classList.remove('active');
+};
+document.getElementById('s3-tab-out').onclick = () => {
+  document.getElementById('inspector').hidden = true;
+  document.getElementById('outliner-panel').hidden = false;
+  document.getElementById('s3-tab-out').classList.add('active');
+  document.getElementById('s3-tab-insp').classList.remove('active');
+  renderOutliner();
+};
+
+function renderOutliner() {
+  const el = document.getElementById('outliner-list');
+  if (!el || document.getElementById('outliner-panel').hidden) return;
+  const groups = new Map();
+  boxes.forEach((b, idx) => {
+    const key = b.layer || 'TUONG';
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push({ b, idx });
+  });
+  el.innerHTML = '';
+  if (groups.size === 0) {
+    el.innerHTML = '<div style="color:var(--dim);font-size:11px;padding:6px;">Cảnh trống</div>';
+    return;
+  }
+  for (const [layer, items] of groups) {
+    const gDiv = document.createElement('div');
+    gDiv.className = 'outliner-grp';
+    const hdr = document.createElement('div');
+    hdr.className = 'outliner-hdr';
+    const title = document.createElement('span');
+    title.textContent = `${layer} (${items.length})`;
+    const eye = document.createElement('button');
+    eye.className = 'eye-btn' + (layerHidden.has(layer) ? ' off' : '');
+    eye.textContent = layerHidden.has(layer) ? '◌' : '👁';
+    eye.title = `Ẩn/Hiện layer ${layer}`;
+    eye.setAttribute('aria-label', `Ẩn hiện layer ${layer}`);
+    eye.onclick = () => {
+      if (layerHidden.has(layer)) layerHidden.delete(layer);
+      else layerHidden.add(layer);
+      rebuild3DMesh();
+    };
+    hdr.append(title, eye);
+    gDiv.appendChild(hdr);
+    for (const { b, idx } of items.slice(0, 120)) {
+      const row = document.createElement('div');
+      row.className = 'outliner-item' + (idx === selIdx ? ' sel' : '');
+      const sp = document.createElement('span');
+      const len = Math.hypot(b.x1 - b.x0, b.y1 - b.y0);
+      sp.textContent = `#${b.id} · ${PART_META[KIND_TO_PART[b.kind || 0]]?.label || 'Khối'} · T${boxLevel(b)+1} · ${len < 1e-4 ? 'cột' : len.toFixed(1)+'m'}`;
+      sp.onclick = () => { selIdx = idx; syncInspector(); rebuild3DMesh(); };
+      const ie = document.createElement('button');
+      ie.className = 'eye-btn' + (b.visible === false ? ' off' : '');
+      ie.textContent = b.visible === false ? '◌' : '👁';
+      ie.setAttribute('aria-label', `Ẩn hiện khối ${b.id}`);
+      ie.onclick = (ev) => { ev.stopPropagation(); b.visible = b.visible === false; rebuild3DMesh(); };
+      row.append(sp, ie);
+      gDiv.appendChild(row);
+    }
+    el.appendChild(gDiv);
+  }
+}
+
+// Level Manager UI
+function syncLevelUI() {
+  const sel = document.getElementById('lvl-select');
+  if (!sel) return;
+  const maxL = Math.max(getMaxLevel(), activeLevel);
+  const want = maxL + 2; // always offer 1 next floor above highest
+  if (sel.options.length !== want) {
+    sel.innerHTML = '';
+    for (let i = 0; i < want; i++) {
+      const opt = document.createElement('option');
+      opt.value = String(i);
+      opt.textContent = `Tầng ${i + 1}`;
+      sel.appendChild(opt);
+    }
+  }
+  sel.value = String(activeLevel);
+}
+document.getElementById('lvl-select').onchange = e => {
+  activeLevel = parseInt(e.target.value, 10) || 0;
+  hint.textContent = `Đang làm việc ở Tầng ${activeLevel + 1} (Z0 = ${activeLevelZ().toFixed(2)} m)`;
+};
+document.getElementById('btn-lvl-dup').onclick = duplicateActiveLevel;
+function duplicateActiveLevel() {
+  const lh = Math.max(1.5, parseFloat(document.getElementById('ext-h').value) || 3.4);
+  const src = boxes.filter(b => boxLevel(b) === activeLevel);
+  if (!src.length) return;
+  let minZ = Infinity, maxTop = -Infinity;
+  for (const b of src) {
+    if (b.z0 < minZ) minZ = b.z0;
+    if (b.z0 + b.h > maxTop) maxTop = b.z0 + b.h;
+  }
+  const stepZ = Math.max(lh, +(maxTop - minZ).toFixed(3));
+  pushUndo();
+  const nextL = activeLevel + 1;
+  for (const b of src) {
+    boxes.push({ ...b, id: nextBoxId++, z0: +(b.z0 + stepZ).toFixed(3) });
+  }
+  activeLevel = nextL;
+  syncLevelUI(); rebuild3DMesh(); fitCamera3D();
+  hint.textContent = `Đã nhân bản ${src.length} khối lên Tầng ${activeLevel + 1} (+${stepZ.toFixed(2)} m)!`;
+}
+
+// Global Parametric Customizer sliders (OpenSCAD style)
+const custH = document.getElementById('cust-h');
+const custT = document.getElementById('cust-t');
+let custPushed = false;
+function applyGlobalCustomizer(kindKey, val) {
+  if (!custPushed) { pushUndo(); custPushed = true; }
+  let changed = 0;
+  for (const b of boxes) {
+    if (boxLevel(b) !== activeLevel) continue;
+    const isSlab = b.kind === 2 || b.layer === 'SAN';
+    if (kindKey === 'h') {
+      if (isSlab) continue;
+      if (b.kind === 3) { b.h = Math.max(0.2, val - 2.2); changed++; }
+      else if (b.kind === 4) continue;
+      else { b.h = val; changed++; }
+    } else if (kindKey === 't') {
+      if (isSlab || b.kind === 1) continue;
+      b.t = val / 1000; changed++;
+    }
+  }
+  if (kindKey === 'h') {
+    document.getElementById('cust-h-val').textContent = `${val.toFixed(1)} m`;
+    document.getElementById('ext-h').value = val.toFixed(1);
+  } else {
+    document.getElementById('cust-t-val').textContent = `${val} mm`;
+    document.getElementById('ext-t').value = String(val);
+  }
+  if (changed > 0) { syncInspector(); rebuild3DMesh(); }
+}
+custH.addEventListener('pointerdown', () => { custPushed = false; });
+custH.addEventListener('input', e => applyGlobalCustomizer('h', parseFloat(e.target.value)));
+custH.addEventListener('change', () => { custPushed = false; });
+custT.addEventListener('pointerdown', () => { custPushed = false; });
+custT.addEventListener('input', e => applyGlobalCustomizer('t', parseFloat(e.target.value)));
+custT.addEventListener('change', () => { custPushed = false; });
 
 // Inspector sync
 const inspFields = {
@@ -1156,7 +1980,8 @@ function syncInspector() {
   if (!b) return;
   const len = Math.hypot(b.x1 - b.x0, b.y1 - b.y0);
   const vol = (len < 1e-4 ? b.t : len) * b.t * b.h;
-  document.getElementById('insp-meta').textContent = `#${b.id} · ${len < 1e-4 ? 'Cột' : `Tường ${len.toFixed(2)} m`} · ${vol.toFixed(2)} m³`;
+  const pLabel = PART_META[KIND_TO_PART[b.kind || 0]]?.label || (len < 1e-4 ? 'Cột' : 'Tường');
+  document.getElementById('insp-meta').textContent = `#${b.id} · ${pLabel} · T${boxLevel(b)+1} · ${len < 1e-4 ? `${Math.round(b.t*1000)}mm` : `${len.toFixed(2)} m`} · ${vol.toFixed(2)} m³`;
   inspFields.x0.value = +b.x0.toFixed(2); inspFields.y0.value = +b.y0.toFixed(2);
   inspFields.x1.value = +b.x1.toFixed(2); inspFields.y1.value = +b.y1.toFixed(2);
   inspFields.z0.value = +b.z0.toFixed(2); inspFields.h.value = +b.h.toFixed(2);
@@ -1182,38 +2007,95 @@ document.getElementById('btn-dup').onclick = () => {
   boxes.push({ ...b, id: nextBoxId++, x0: b.x0 + 1, y0: b.y0 + 1, x1: b.x1 + 1, y1: b.y1 + 1 });
   selIdx = boxes.length - 1; syncInspector(); rebuild3DMesh();
 };
+document.getElementById('btn-array').onclick = () => {
+  const b = boxes[selIdx]; if (!b) return;
+  const cnt = Math.max(2, Math.min(32, parseInt(document.getElementById('in-arr-n').value, 10) || 3));
+  const dx = parseFloat(document.getElementById('in-arr-dx').value) || 0;
+  const dy = parseFloat(document.getElementById('in-arr-dy').value) || 0;
+  pushUndo();
+  for (let k = 1; k < cnt; k++) {
+    boxes.push({ ...b, id: nextBoxId++, x0: +(b.x0 + dx * k).toFixed(3), y0: +(b.y0 + dy * k).toFixed(3), x1: +(b.x1 + dx * k).toFixed(3), y1: +(b.y1 + dy * k).toFixed(3) });
+  }
+  selIdx = boxes.length - 1; syncInspector(); rebuild3DMesh();
+};
 function deleteSelected() {
   if (selIdx < 0 || selIdx >= boxes.length) return;
   pushUndo(); boxes.splice(selIdx, 1); selIdx = -1; syncInspector(); rebuild3DMesh();
 }
 document.getElementById('btn-del').onclick = deleteSelected;
 
-// Sample editable Vietnamese house floorplan (instant demo on GitHub Pages)
-function loadSamplePlan() {
-  pushUndo();
+// 6 Parametric Alien WASM Templates (Sculta / Zoo KCL / JSCAD instant creation)
+function loadTemplate(tmplId, silent = false) {
+  const id = Math.max(0, Math.min(5, tmplId | 0));
+  const h = parseFloat(document.getElementById('ext-h').value) || 3.4;
+  const t = (parseFloat(document.getElementById('ext-t').value) || 200) / 1000;
+  let generated = null;
+  if (wasm3d && typeof wasm3d.ag_cad3d_gen_template === 'function') {
+    const maxB = 128;
+    ensureWasmCap(maxB);
+    const count = wasm3d.ag_cad3d_gen_template(id, h, t, wasmMem.inPtr, maxB);
+    if (count > 0) {
+      const f32 = new Float32Array(wasm3d.memory.buffer, wasmMem.inPtr, count * 8);
+      generated = [];
+      for (let i = 0; i < count; i++) {
+        const o = i * 8;
+        const kind = Math.round(f32[o + 7]) | 0;
+        const pm = PART_META[KIND_TO_PART[kind] || 'wall'];
+        generated.push({
+          id: i + 1,
+          x0: +f32[o].toFixed(3), y0: +f32[o+1].toFixed(3),
+          x1: +f32[o+2].toFixed(3), y1: +f32[o+3].toFixed(3),
+          z0: +f32[o+4].toFixed(3), h: +f32[o+5].toFixed(3), t: +f32[o+6].toFixed(3),
+          color: pm.color, layer: pm.layer, kind, visible: true,
+        });
+      }
+    }
+  }
+  if (!generated) {
+    // Fallback to built-in sample plan only if WASM template export is unavailable
+    loadSamplePlan(silent);
+    return;
+  }
+  if (!silent) pushUndo();
+  boxes = generated;
+  nextBoxId = boxes.length + 1;
+  selIdx = -1;
+  activeLevel = 0;
+  layerHidden.clear();
+  document.getElementById('tmpl-select').value = String(id);
+  document.querySelectorAll('#tmpl-chips .chip').forEach(c => c.classList.toggle('active', Number(c.dataset.tmpl) === id));
+  syncInspector(); rebuild3DMesh(); fitCamera3D();
+  if (!silent) hint.textContent = `Đã nạp mẫu "${TMPL_NAMES[id]}" (${boxes.length} khối từ Alien WASM)!`;
+}
+document.getElementById('btn-load-tmpl').onclick = () => loadTemplate(parseInt(document.getElementById('tmpl-select').value, 10) || 0);
+document.getElementById('tmpl-select').onchange = e => loadTemplate(parseInt(e.target.value, 10) || 0);
+document.querySelectorAll('#tmpl-chips .chip').forEach(btn => {
+  btn.onclick = () => loadTemplate(parseInt(btn.dataset.tmpl, 10) || 0);
+});
+
+// Sample editable Vietnamese house floorplan (legacy fallback)
+function loadSamplePlan(silent = false) {
+  if (!silent) pushUndo();
   const H = 3.4, T = 0.22, Ti = 0.11;
   boxes = [
-    // Exterior walls (12m x 8m)
-    { id: 1, x0: -6, y0: -4, x1: 6, y1: -4, z0: 0, h: H, t: T, color: '#dbeafe', layer: 'TUONG' },
-    { id: 2, x0: 6, y0: -4, x1: 6, y1: 4, z0: 0, h: H, t: T, color: '#dbeafe', layer: 'TUONG' },
-    { id: 3, x0: 6, y0: 4, x1: -6, y1: 4, z0: 0, h: H, t: T, color: '#dbeafe', layer: 'TUONG' },
-    { id: 4, x0: -6, y0: 4, x1: -6, y1: -4, z0: 0, h: H, t: T, color: '#dbeafe', layer: 'TUONG' },
-    // Interior partitions
-    { id: 5, x0: -1.5, y0: -4, x1: -1.5, y1: 1.5, z0: 0, h: H, t: Ti, color: '#bfdbfe', layer: 'TUONG' },
-    { id: 6, x0: 2.2, y0: 0.5, x1: 6, y1: 0.5, z0: 0, h: H, t: Ti, color: '#bfdbfe', layer: 'TUONG' },
-    { id: 7, x0: 2.2, y0: 0.5, x1: 2.2, y1: 4, z0: 0, h: H, t: Ti, color: '#bfdbfe', layer: 'TUONG' },
-    // Corner & grid columns
-    { id: 8, x0: -6, y0: -4, x1: -6, y1: -4, z0: 0, h: H + 0.15, t: 0.4, color: '#f59e0b', layer: 'COT' },
-    { id: 9, x0: 0, y0: -4, x1: 0, y1: -4, z0: 0, h: H + 0.15, t: 0.4, color: '#f59e0b', layer: 'COT' },
-    { id: 10, x0: 6, y0: -4, x1: 6, y1: -4, z0: 0, h: H + 0.15, t: 0.4, color: '#f59e0b', layer: 'COT' },
-    { id: 11, x0: -6, y0: 4, x1: -6, y1: 4, z0: 0, h: H + 0.15, t: 0.4, color: '#f59e0b', layer: 'COT' },
-    { id: 12, x0: 0, y0: 4, x1: 0, y1: 4, z0: 0, h: H + 0.15, t: 0.4, color: '#f59e0b', layer: 'COT' },
-    { id: 13, x0: 6, y0: 4, x1: 6, y1: 4, z0: 0, h: H + 0.15, t: 0.4, color: '#f59e0b', layer: 'COT' },
+    { id: 1, x0: -6, y0: -4, x1: 6, y1: -4, z0: 0, h: H, t: T, color: '#dbeafe', layer: 'TUONG', kind: 0, visible: true },
+    { id: 2, x0: 6, y0: -4, x1: 6, y1: 4, z0: 0, h: H, t: T, color: '#dbeafe', layer: 'TUONG', kind: 0, visible: true },
+    { id: 3, x0: 6, y0: 4, x1: -6, y1: 4, z0: 0, h: H, t: T, color: '#dbeafe', layer: 'TUONG', kind: 0, visible: true },
+    { id: 4, x0: -6, y0: 4, x1: -6, y1: -4, z0: 0, h: H, t: T, color: '#dbeafe', layer: 'TUONG', kind: 0, visible: true },
+    { id: 5, x0: -1.5, y0: -4, x1: -1.5, y1: 1.5, z0: 0, h: H, t: Ti, color: '#bfdbfe', layer: 'TUONG', kind: 0, visible: true },
+    { id: 6, x0: 2.2, y0: 0.5, x1: 6, y1: 0.5, z0: 0, h: H, t: Ti, color: '#bfdbfe', layer: 'TUONG', kind: 0, visible: true },
+    { id: 7, x0: 2.2, y0: 0.5, x1: 2.2, y1: 4, z0: 0, h: H, t: Ti, color: '#bfdbfe', layer: 'TUONG', kind: 0, visible: true },
+    { id: 8, x0: -6, y0: -4, x1: -6, y1: -4, z0: 0, h: H + 0.15, t: 0.4, color: '#f59e0b', layer: 'COT', kind: 1, visible: true },
+    { id: 9, x0: 0, y0: -4, x1: 0, y1: -4, z0: 0, h: H + 0.15, t: 0.4, color: '#f59e0b', layer: 'COT', kind: 1, visible: true },
+    { id: 10, x0: 6, y0: -4, x1: 6, y1: -4, z0: 0, h: H + 0.15, t: 0.4, color: '#f59e0b', layer: 'COT', kind: 1, visible: true },
+    { id: 11, x0: -6, y0: 4, x1: -6, y1: 4, z0: 0, h: H + 0.15, t: 0.4, color: '#f59e0b', layer: 'COT', kind: 1, visible: true },
+    { id: 12, x0: 0, y0: 4, x1: 0, y1: 4, z0: 0, h: H + 0.15, t: 0.4, color: '#f59e0b', layer: 'COT', kind: 1, visible: true },
+    { id: 13, x0: 6, y0: 4, x1: 6, y1: 4, z0: 0, h: H + 0.15, t: 0.4, color: '#f59e0b', layer: 'COT', kind: 1, visible: true },
   ];
   nextBoxId = 14; selIdx = -1;
   syncInspector(); rebuild3DMesh(); fitCamera3D();
 }
-document.getElementById('btn-sample').onclick = loadSamplePlan;
+document.getElementById('btn-sample').onclick = () => loadSamplePlan(false);
 
 // Extrude straight from loaded 2D CAD layers
 const WALL_RE = /tuong|wall|cot|col|door|cua|vach|san|dam|beam/i;
@@ -1258,6 +2140,8 @@ function extrudeFrom2D() {
         z0: 0, h: isCol ? h + 0.1 : h, t: isCol ? 0.35 : t,
         color: isCol ? '#f59e0b' : (aciColor(state.color[i]) === '#e6edf3' ? '#dbeafe' : aciColor(state.color[i])),
         layer: ln,
+        kind: isCol ? 1 : 0,
+        visible: true,
       });
     }
   }
@@ -1270,11 +2154,161 @@ function extrudeFrom2D() {
 }
 document.getElementById('btn-extrude').onclick = extrudeFrom2D;
 
-// Exports: real binary GLB 2.0, Wavefront OBJ, and native Bob DSL (.pipe)
+// Unified 6-Format Export Hub: GLB 2.0, OBJ, Binary STL, UTF-8 R2010 DXF, .pipe (by level), .bobproj.json
 function downloadBlob(blob, name) {
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob); a.download = name; a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 1500);
+}
+
+function generatePipeText() {
+  const lines = ['# Generated by bob-dwg + Alien bob_cad3d.wasm (units: metres -> mm)'];
+  const byLevel = new Map();
+  boxes.forEach(b => {
+    const lv = boxLevel(b);
+    if (!byLevel.has(lv)) byLevel.set(lv, []);
+    byLevel.get(lv).push(b);
+  });
+  let idx = 0;
+  for (const lv of [...byLevel.keys()].sort((a, b) => a - b)) {
+    const list = byLevel.get(lv);
+    lines.push(`# --- Tầng ${lv + 1} (${list.length} khối) ---`);
+    for (const b of list) {
+      const dx = b.x1 - b.x0, dy = b.y1 - b.y0, len = Math.hypot(dx, dy);
+      const isCol = len < 1e-4;
+      const lx = (isCol ? b.t : len) * 1000, ly = b.t * 1000, lz = b.h * 1000;
+      const cx = (b.x0 + b.x1) * 500, cy = (b.y0 + b.y1) * 500, cz = (b.z0 + b.h * 0.5) * 1000;
+      const ang = isCol ? 0 : (Math.atan2(dy, dx) * 180 / Math.PI);
+      const [r, g, bl] = hexToRgb(b.color);
+      const kindName = KIND_TO_PART[b.kind || 0] || 'wall';
+      lines.push(`p_${idx++} = box(${lx.toFixed(1)}, ${ly.toFixed(1)}, ${lz.toFixed(1)}) | rot(0, 0, ${ang.toFixed(2)}) | move(${cx.toFixed(1)}, ${cy.toFixed(1)}, ${cz.toFixed(1)}) | mat("paint", color=(${r.toFixed(3)}, ${g.toFixed(3)}, ${bl.toFixed(3)}), roughness=0.6) # kind=${kindName} layer=${b.layer || 'TUONG'}`);
+    }
+  }
+  return lines.join('\n') + '\n';
+}
+
+function parsePipeToBoxes(text) {
+  const out = [];
+  const rgbToHex = (r, g, b) => '#' + [r, g, b].map(v => Math.max(0, Math.min(255, Math.round(v * 255))).toString(16).padStart(2, '0')).join('');
+  for (const raw of String(text || '').split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line || line.startsWith('#')) continue;
+    const bm = line.match(/box\(\s*([-\d.]+)\s*,\s*([-\d.]+)\s*,\s*([-\d.]+)\s*\)/i);
+    if (!bm) continue;
+    const lx = parseFloat(bm[1]) / 1000, ly = parseFloat(bm[2]) / 1000, lz = parseFloat(bm[3]) / 1000;
+    const rm = line.match(/rot\(\s*([-\d.]+)\s*,\s*([-\d.]+)\s*,\s*([-\d.]+)\s*\)/i);
+    const mm = line.match(/move\(\s*([-\d.]+)\s*,\s*([-\d.]+)\s*,\s*([-\d.]+)\s*\)/i);
+    const cm = line.match(/color=\(\s*([-\d.]+)\s*,\s*([-\d.]+)\s*,\s*([-\d.]+)\s*\)/i);
+    const km = line.match(/kind=([a-z_]+)/i);
+    const lm = line.match(/layer=([^\s#]+)/i);
+    const ang = rm ? parseFloat(rm[3]) * Math.PI / 180 : 0;
+    const cx = mm ? parseFloat(mm[1]) / 1000 : 0;
+    const cy = mm ? parseFloat(mm[2]) / 1000 : 0;
+    const cz = mm ? parseFloat(mm[3]) / 1000 : lz * 0.5;
+    const kindName = km && PART_META[km[1]] ? km[1] : (Math.abs(lx - ly) < 1e-3 && lx <= 0.8 ? 'col' : 'wall');
+    const pm = PART_META[kindName];
+    const isCol = kindName === 'col';
+    const hx = isCol ? 0 : (lx * 0.5) * Math.cos(ang);
+    const hy = isCol ? 0 : (lx * 0.5) * Math.sin(ang);
+    out.push({
+      id: out.length + 1,
+      x0: +(cx - hx).toFixed(3), y0: +(cy - hy).toFixed(3),
+      x1: +(cx + hx).toFixed(3), y1: +(cy + hy).toFixed(3),
+      z0: +(cz - lz * 0.5).toFixed(3), h: +Math.max(0.05, lz).toFixed(3), t: +Math.max(0.02, ly).toFixed(3),
+      color: cm ? rgbToHex(parseFloat(cm[1]), parseFloat(cm[2]), parseFloat(cm[3])) : pm.color,
+      layer: lm ? lm[1] : pm.layer,
+      kind: pm.kind,
+      visible: true,
+    });
+  }
+  return out;
+}
+
+function buildBinarySTL() {
+  const tris = Math.floor(meshVerts / 3);
+  const buf = new ArrayBuffer(84 + tris * 50);
+  const dv = new DataView(buf);
+  const u8 = new Uint8Array(buf);
+  const hdr = 'bob-dwg Alien bob_cad3d.wasm Binary STL (units: metres)';
+  for (let i = 0; i < Math.min(80, hdr.length); i++) u8[i] = hdr.charCodeAt(i);
+  dv.setUint32(80, tris, true);
+  let off = 84;
+  for (let t = 0; t < tris; t++) {
+    const i0 = t * 9;
+    const ax = meshPos[i0],   ay = meshPos[i0+1], az = meshPos[i0+2];
+    const bx = meshPos[i0+3], by = meshPos[i0+4], bz = meshPos[i0+5];
+    const cx = meshPos[i0+6], cy = meshPos[i0+7], cz = meshPos[i0+8];
+    const ux = bx - ax, uy = by - ay, uz = bz - az;
+    const vx = cx - ax, vy = cy - ay, vz = cz - az;
+    let nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+    const nl = Math.hypot(nx, ny, nz) || 1;
+    dv.setFloat32(off, nx / nl, true); dv.setFloat32(off+4, ny / nl, true); dv.setFloat32(off+8, nz / nl, true);
+    dv.setFloat32(off+12, ax, true); dv.setFloat32(off+16, ay, true); dv.setFloat32(off+20, az, true);
+    dv.setFloat32(off+24, bx, true); dv.setFloat32(off+28, by, true); dv.setFloat32(off+32, bz, true);
+    dv.setFloat32(off+36, cx, true); dv.setFloat32(off+40, cy, true); dv.setFloat32(off+44, cz, true);
+    dv.setUint16(off+48, 0, true);
+    off += 50;
+  }
+  return new Blob([buf], { type: 'model/stl' });
+}
+
+function buildDxfR2010() {
+  const layers = [...new Set(boxes.map(b => b.layer || 'TUONG'))];
+  const out = [
+    '0','SECTION','2','HEADER',
+    '9','$ACADVER','1','AC1024',
+    '9','$INSUNITS','70','6',
+    '0','ENDSEC',
+    '0','SECTION','2','TABLES',
+    '0','TABLE','2','LAYER','70', String(layers.length),
+  ];
+  layers.forEach((ln, i) => {
+    out.push('0','LAYER','2', ln,'70','0','62', String(1 + (i % 7)),'6','CONTINUOUS');
+  });
+  out.push('0','ENDTAB','0','ENDSEC','0','SECTION','2','ENTITIES');
+  for (const b of boxes) {
+    if (!isBoxVisible(b)) continue;
+    const dx = b.x1 - b.x0, dy = b.y1 - b.y0, len = Math.hypot(dx, dy);
+    const isCol = len < 1e-4, ht = b.t * 0.5;
+    const ux = isCol ? 1 : dx / len, uy = isCol ? 0 : dy / len;
+    const px = -uy, py = ux;
+    const ax = isCol ? b.x0 - ht : b.x0, ay = b.y0;
+    const bx = isCol ? b.x0 + ht : b.x1, by = b.y1;
+    const pts = [
+      [ax - px * ht, ay - py * ht], [bx - px * ht, by - py * ht],
+      [bx + px * ht, by + py * ht], [ax + px * ht, ay + py * ht],
+    ];
+    out.push('0','LWPOLYLINE','8', b.layer || 'TUONG','90','4','70','1','38', b.z0.toFixed(4));
+    for (const [x, y] of pts) out.push('10', x.toFixed(4), '20', y.toFixed(4));
+  }
+  out.push('0','ENDSEC','0','EOF');
+  return new Blob([out.join('\n') + '\n'], { type: 'application/dxf;charset=utf-8' });
+}
+
+function buildProjectJson() {
+  return JSON.stringify({
+    format: 'bobproj',
+    version: 1,
+    generator: 'bob-dwg Alien bob_cad3d.wasm',
+    activeLevel,
+    extH: parseFloat(document.getElementById('ext-h').value) || 3.4,
+    extTmm: parseFloat(document.getElementById('ext-t').value) || 200,
+    boxes,
+  }, null, 2);
+}
+
+function loadProjectJson(raw) {
+  const data = JSON.parse(raw);
+  if (!data || !Array.isArray(data.boxes)) throw new Error('Invalid .bobproj.json format');
+  pushUndo();
+  boxes = data.boxes.map((b, i) => ({ ...b, id: b.id || i + 1, kind: b.kind ?? 0, visible: b.visible !== false }));
+  nextBoxId = boxes.reduce((m, b) => Math.max(m, (b.id || 0) + 1), 1);
+  if (Number.isFinite(data.extH)) document.getElementById('ext-h').value = data.extH;
+  if (Number.isFinite(data.extTmm)) document.getElementById('ext-t').value = data.extTmm;
+  activeLevel = Math.max(0, data.activeLevel | 0);
+  selIdx = -1;
+  setMode('3d');
+  syncInspector(); rebuild3DMesh(); fitCamera3D();
 }
 
 document.getElementById('btn-exp-obj').onclick = () => {
@@ -1284,25 +2318,156 @@ document.getElementById('btn-exp-obj').onclick = () => {
   for (let i = 0; i < meshVerts; i += 3) out += `f ${i+1} ${i+2} ${i+3}\n`;
   downloadBlob(new Blob([out], { type: 'text/plain' }), 'model_3d.obj');
 };
-
-document.getElementById('btn-exp-pipe').onclick = () => {
-  if (!boxes.length) return;
-  const lines = ['# Generated by bob-dwg + Alien bob_cad3d.wasm (units: metres -> mm)'];
-  boxes.forEach((b, i) => {
-    const dx = b.x1 - b.x0, dy = b.y1 - b.y0, len = Math.hypot(dx, dy);
-    const isCol = len < 1e-4;
-    const lx = (isCol ? b.t : len) * 1000, ly = b.t * 1000, lz = b.h * 1000;
-    const cx = (b.x0 + b.x1) * 500, cy = (b.y0 + b.y1) * 500, cz = (b.z0 + b.h * 0.5) * 1000;
-    const ang = isCol ? 0 : (Math.atan2(dy, dx) * 180 / Math.PI);
-    const [r, g, bl] = hexToRgb(b.color);
-    lines.push(`p_${i} = box(${lx.toFixed(1)}, ${ly.toFixed(1)}, ${lz.toFixed(1)}) | rot(0, 0, ${ang.toFixed(2)}) | move(${cx.toFixed(1)}, ${cy.toFixed(1)}, ${cz.toFixed(1)}) | mat("paint", color=(${r.toFixed(3)}, ${g.toFixed(3)}, ${bl.toFixed(3)}), roughness=0.6)`);
-  });
-  downloadBlob(new Blob([lines.join('\n') + '\n'], { type: 'text/plain' }), 'model_3d.pipe');
+document.getElementById('btn-exp-stl').onclick = () => { if (meshVerts) downloadBlob(buildBinarySTL(), 'model_3d.stl'); };
+document.getElementById('btn-exp-dxf').onclick = () => { if (boxes.length) downloadBlob(buildDxfR2010(), 'floorplan_r2010.dxf'); };
+document.getElementById('btn-exp-pipe').onclick = () => { if (boxes.length) downloadBlob(new Blob([generatePipeText()], { type: 'text/plain;charset=utf-8' }), 'model_3d.pipe'); };
+document.getElementById('btn-exp-json').onclick = () => downloadBlob(new Blob([buildProjectJson()], { type: 'application/json' }), 'project.bobproj.json');
+document.getElementById('btn-proj-save').onclick = () => downloadBlob(new Blob([buildProjectJson()], { type: 'application/json' }), 'project.bobproj.json');
+document.getElementById('proj-picker').addEventListener('change', async e => {
+  const f = e.target.files?.[0]; if (!f) return;
+  try { loadProjectJson(await f.text()); } catch (err) { hint.textContent = 'Lỗi mở project: ' + err.message; }
+  e.target.value = '';
+});
+document.getElementById('btn-proj-reset').onclick = () => {
+  pushUndo(); boxes = []; selIdx = -1;
+  try { localStorage.removeItem(DRAFT_KEY); } catch {}
+  syncInspector(); rebuild3DMesh();
 };
+
+// Draft autosave restore prompt
+try {
+  const raw = localStorage.getItem(DRAFT_KEY);
+  if (raw) {
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed?.boxes) && parsed.boxes.length > 0) {
+      document.getElementById('draft-banner').hidden = false;
+      document.getElementById('btn-draft-restore').onclick = () => {
+        try { loadProjectJson(raw); document.getElementById('draft-banner').hidden = true; } catch {}
+      };
+      document.getElementById('btn-draft-discard').onclick = () => {
+        try { localStorage.removeItem(DRAFT_KEY); } catch {}
+        document.getElementById('draft-banner').hidden = true;
+      };
+    }
+  }
+} catch {}
+
+// Full-window Drag & Drop (.dwg or .bobproj.json)
+const dropOverlay = document.getElementById('drop-overlay');
+let dragDepth = 0;
+window.addEventListener('dragenter', e => {
+  if (!e.dataTransfer?.types?.includes('Files')) return;
+  e.preventDefault(); dragDepth++; dropOverlay.hidden = false;
+});
+window.addEventListener('dragover', e => { if (e.dataTransfer?.types?.includes('Files')) e.preventDefault(); });
+window.addEventListener('dragleave', () => { dragDepth = Math.max(0, dragDepth - 1); if (!dragDepth) dropOverlay.hidden = true; });
+window.addEventListener('drop', async e => {
+  e.preventDefault(); dragDepth = 0; dropOverlay.hidden = true;
+  const f = e.dataTransfer?.files?.[0]; if (!f) return;
+  const name = f.name.toLowerCase();
+  if (name.endsWith('.json') || name.endsWith('.bobproj')) {
+    try { loadProjectJson(await f.text()); } catch (err) { hint.textContent = 'Lỗi mở project: ' + err.message; }
+  } else if (name.endsWith('.dwg')) {
+    const dt = new DataTransfer(); dt.items.add(f);
+    const inp = document.getElementById('dwg-picker');
+    inp.files = dt.files; inp.dispatchEvent(new Event('change'));
+  }
+});
+
+// Live .pipe Code Drawer
+const pipeDrawer = document.getElementById('pipe-drawer');
+const pipeCode = document.getElementById('pipe-code');
+const pipeStatus = document.getElementById('pipe-status');
+function syncPipeDrawerIfOpen() {
+  if (!pipeDrawer.hidden && document.activeElement !== pipeCode) {
+    pipeCode.value = generatePipeText();
+  }
+}
+function togglePipeDrawer(force) {
+  pipeDrawer.hidden = force !== undefined ? !force : !pipeDrawer.hidden;
+  if (!pipeDrawer.hidden) { pipeCode.value = generatePipeText(); pipeStatus.textContent = `${boxes.length} khối`; }
+  if (activeMode === '3d') resize3D(); else resize2D();
+}
+document.getElementById('btn-pipe-drawer').onclick = () => togglePipeDrawer();
+document.getElementById('btn-pipe-close').onclick = () => togglePipeDrawer(false);
+document.getElementById('btn-pipe-copy').onclick = () => {
+  navigator.clipboard?.writeText(pipeCode.value).catch(() => {});
+  pipeStatus.textContent = 'Đã copy!';
+  setTimeout(() => { pipeStatus.textContent = `${boxes.length} khối`; }, 1200);
+};
+document.getElementById('btn-pipe-apply').onclick = () => {
+  const parsed = parsePipeToBoxes(pipeCode.value);
+  if (!parsed.length) { pipeStatus.textContent = 'Không tìm thấy box(...) hợp lệ'; return; }
+  pushUndo(); boxes = parsed; nextBoxId = boxes.length + 1; selIdx = -1;
+  syncInspector(); rebuild3DMesh(); fitCamera3D();
+  pipeStatus.textContent = `Đã áp dụng ${boxes.length} khối`;
+};
+
+// Command Palette (Ctrl+K / /) & Cheatsheet (?)
+const cmdModal = document.getElementById('cmd-palette');
+const cmdInput = document.getElementById('cmd-input');
+const cmdList = document.getElementById('cmd-list');
+const cheatModal = document.getElementById('cheatsheet-modal');
+const COMMANDS = [
+  { name: 'Mẫu: Nhà 1 tầng (house_1f)', kbd: 'TMPL', fn: () => { setMode('3d'); loadTemplate(0); } },
+  { name: 'Mẫu: Nhà 2 tầng (house_2f)', kbd: 'TMPL', fn: () => { setMode('3d'); loadTemplate(1); } },
+  { name: 'Mẫu: Biệt thự chữ L (l_shape)', kbd: 'TMPL', fn: () => { setMode('3d'); loadTemplate(2); } },
+  { name: 'Mẫu: Lưới cột VP (office_grid)', kbd: 'TMPL', fn: () => { setMode('3d'); loadTemplate(3); } },
+  { name: 'Mẫu: Phòng studio (studio_room)', kbd: 'TMPL', fn: () => { setMode('3d'); loadTemplate(4); } },
+  { name: 'Mẫu: Hành lang 4 khoang', kbd: 'TMPL', fn: () => { setMode('3d'); loadTemplate(5); } },
+  { name: 'Công cụ: Chọn (Select)', kbd: 'V', fn: () => { setMode('3d'); setTool3D('select'); } },
+  { name: 'Công cụ: Vẽ Tường (Wall)', kbd: 'W', fn: () => { setMode('3d'); setTool3D('wall'); } },
+  { name: 'Công cụ: Vẽ Phòng + Sàn (Room)', kbd: 'B', fn: () => { setMode('3d'); setTool3D('room'); } },
+  { name: 'Công cụ: Đặt Cột (Column)', kbd: 'C', fn: () => { setMode('3d'); setTool3D('col'); } },
+  { name: 'Công cụ: Đo khoảng cách 3D', kbd: 'M', fn: () => { setMode('3d'); setTool3D('measure'); } },
+  { name: 'Nhân bản tầng đang chọn (+H)', kbd: 'LVL', fn: () => { setMode('3d'); duplicateActiveLevel(); } },
+  { name: 'Hiển thị: Solid / Wireframe / X-Ray / Normals', kbd: 'SHD', fn: () => {
+    const order = ['solid', 'wire', 'xray', 'normals'];
+    shadingMode = order[(order.indexOf(shadingMode) + 1) % order.length];
+    document.getElementById('t3-shading').value = shadingMode;
+    if (shadingMode === 'wire' || shadingMode === 'xray') buildWireBuffer(visToBoxIdx.map(i => boxes[i]));
+    render3D();
+  }},
+  { name: 'Camera: Mặt trước / Phải / Trên / Iso', kbd: '1/3/7/R', fn: () => setCamPreset('iso') },
+  { name: 'Mở/Đóng Live .pipe Drawer', kbd: '.pipe', fn: () => togglePipeDrawer() },
+  { name: 'Mở trợ giúp phím tắt (?)', kbd: '?', fn: () => { cheatModal.hidden = false; } },
+  { name: 'Xuất GLB 2.0 (metres)', kbd: '.glb', fn: () => document.getElementById('btn-exp-glb').click() },
+  { name: 'Xuất Binary STL (watertight)', kbd: '.stl', fn: () => document.getElementById('btn-exp-stl').click() },
+  { name: 'Xuất DXF R2010 (UTF-8)', kbd: '.dxf', fn: () => document.getElementById('btn-exp-dxf').click() },
+  { name: 'Xuất Bob DSL (.pipe)', kbd: '.pipe', fn: () => document.getElementById('btn-exp-pipe').click() },
+  { name: 'Xuất Wavefront OBJ', kbd: '.obj', fn: () => document.getElementById('btn-exp-obj').click() },
+  { name: 'Lưu dự án (.bobproj.json)', kbd: 'JSON', fn: () => document.getElementById('btn-proj-save').click() },
+];
+function renderCommands(q) {
+  const ql = (q || '').trim().toLowerCase();
+  cmdList.innerHTML = '';
+  COMMANDS.filter(c => !ql || c.name.toLowerCase().includes(ql) || c.kbd.toLowerCase().includes(ql)).forEach((c, idx) => {
+    const btn = document.createElement('button');
+    btn.className = 'cmd-item' + (idx === 0 ? ' active' : '');
+    btn.innerHTML = `<span>${c.name}</span><kbd>${c.kbd}</kbd>`;
+    btn.onclick = () => { cmdModal.hidden = true; c.fn(); };
+    cmdList.appendChild(btn);
+  });
+}
+function openCmdPalette() {
+  cmdModal.hidden = false; cmdInput.value = ''; renderCommands('');
+  setTimeout(() => cmdInput.focus(), 0);
+}
+cmdInput.addEventListener('input', e => renderCommands(e.target.value));
+cmdInput.addEventListener('keydown', e => {
+  if (e.key === 'Enter') { const first = cmdList.querySelector('.cmd-item'); if (first) first.click(); }
+  else if (e.key === 'Escape') { cmdModal.hidden = true; }
+});
+cmdModal.addEventListener('click', e => { if (e.target === cmdModal) cmdModal.hidden = true; });
+cheatModal.addEventListener('click', e => { if (e.target === cheatModal) cheatModal.hidden = true; });
+document.getElementById('cmd-close').onclick = () => { cmdModal.hidden = true; };
+document.getElementById('btn-cmd-palette').onclick = openCmdPalette;
+document.getElementById('btn-cheatsheet').onclick = () => { cheatModal.hidden = false; };
+document.getElementById('cheat-close').onclick = () => { cheatModal.hidden = true; };
 
 document.getElementById('btn-exp-glb').onclick = () => {
   if (!meshVerts) return;
-  const posB = meshPos.byteLength, nrmB = meshNrm.byteLength, colB = meshCol.byteLength;
+  const posB = meshVerts * 12, nrmB = meshVerts * 12, colB = meshVerts * 12;
   const binLen = posB + nrmB + colB;
   const padBin = (4 - (binLen % 4)) % 4;
   let minX = Infinity, minY = Infinity, minZ = Infinity, maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
@@ -1350,19 +2515,48 @@ document.getElementById('btn-exp-glb').onclick = () => {
 
 // Keyboard shortcuts
 window.addEventListener('keydown', e => {
-  if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
+  const tag = e.target.tagName;
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); openCmdPalette(); return; }
+  if (e.key === 'Escape' && (!cmdModal.hidden || !cheatModal.hidden)) { cmdModal.hidden = true; cheatModal.hidden = true; return; }
+  if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
+  if (e.key === '/') { e.preventDefault(); openCmdPalette(); return; }
+  if (e.key === '?') { cheatModal.hidden = !cheatModal.hidden; return; }
   if (activeMode === '2d') {
     if (e.key === 'f' || e.key === 'F') zoomExtents2D();
     return;
   }
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); if (e.shiftKey) redo(); else undo(); return; }
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'y') { e.preventDefault(); redo(); return; }
-  if (e.key === 'v' || e.key === 'V') setTool3D('select');
-  else if (e.key === 'w' || e.key === 'W') setTool3D('wall');
-  else if (e.key === 'c' || e.key === 'C') setTool3D('col');
-  else if (e.key === 'r' || e.key === 'R') fitCamera3D();
+  const k = e.key.toLowerCase();
+  if (xformMode && selIdx >= 0 && selIdx < boxes.length && e.key.startsWith('Arrow')) {
+    e.preventDefault();
+    const b = boxes[selIdx];
+    const step = parseFloat(document.getElementById('t3-snap').value) || 0.25;
+    if (xformMode === 'grab') {
+      const dx = e.key === 'ArrowRight' ? step : (e.key === 'ArrowLeft' ? -step : 0);
+      const dy = e.key === 'ArrowUp' ? step : (e.key === 'ArrowDown' ? -step : 0);
+      b.x0 += dx; b.x1 += dx; b.y0 += dy; b.y1 += dy;
+    } else if (xformMode === 'scale') {
+      if (e.key === 'ArrowUp') b.h = +(b.h + 0.2).toFixed(2);
+      else if (e.key === 'ArrowDown') b.h = +Math.max(0.1, b.h - 0.2).toFixed(2);
+    }
+    syncInspector(); rebuild3DMesh(); scheduleDraftSave();
+    return;
+  }
+  if (k === 'v') setTool3D('select');
+  else if (k === 'w') setTool3D('wall');
+  else if (k === 'b') setTool3D('room');
+  else if (k === 'c') setTool3D('col');
+  else if (k === 'm') setTool3D('measure');
+  else if (k === 'g') { if (selIdx >= 0) { if (xformMode !== 'grab') pushUndo(); xformMode = xformMode === 'grab' ? null : 'grab'; hint.textContent = xformMode ? 'Grab (G): bấm ↑↓←→ để dời khối · Enter/Esc thoát' : 'Đã thoát Grab'; } }
+  else if (k === 's') { if (selIdx >= 0) { if (xformMode !== 'scale') pushUndo(); xformMode = xformMode === 'scale' ? null : 'scale'; hint.textContent = xformMode ? 'Scale H (S): bấm ↑/↓ đổi chiều cao ±0.2m · Enter/Esc thoát' : 'Đã thoát Scale'; } }
+  else if (e.key === 'Enter' && xformMode) { xformMode = null; hint.textContent = 'Đã xác nhận biến đổi.'; }
+  else if (e.key === '1') setCamPreset('front');
+  else if (e.key === '3') setCamPreset('right');
+  else if (e.key === '7') setCamPreset('top');
+  else if (k === 'r') setCamPreset('iso');
   else if (e.key === 'Delete' || e.key === 'Backspace') deleteSelected();
-  else if (e.key === 'Escape') { wallStart = null; selIdx = -1; setTool3D('select'); syncInspector(); rebuild3DMesh(); }
+  else if (e.key === 'Escape') { wallStart = null; ghostPt = null; ghostSnap = false; measuring = false; measureStart = null; measureEnd = null; xformMode = null; selIdx = -1; setTool3D('select'); syncInspector(); rebuild3DMesh(); }
 });
 
 resize2D();

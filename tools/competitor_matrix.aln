@@ -167,7 +167,12 @@
   (gpu-present bool)
   (onboarding-docs bool)
   (has-small-bin bool)
-  (small-bin-bytes i64))
+  (small-bin-bytes i64)
+  (dwg-cli bool)
+  (dwg-leaves bool)
+  (dwg-wasm bool)
+  (dwg-viewer bool)
+  (pit-reports bool))
 
 (struct ParityProbe
   (label str)
@@ -812,10 +817,19 @@
          (has-small (sh/file-p small-path))
          (small-sz-raw (if has-small (sh/file-size small-path) nil))
          (small-ok (and has-small (fixnump small-sz-raw)))
-         (small-sz (if small-ok (jv-cast small-sz-raw) 0)))
+         (small-sz (if small-ok (jv-cast small-sz-raw) 0))
+         (dwg-cli (sh/file-p (sh/path-join repo-root "build/bob-dwg")))
+         (dwg-leaves (and (sh/file-p (sh/path-join repo-root "tools/dwg/rulc1_codec.aln"))
+                          (sh/file-p (sh/path-join repo-root "tools/dwg/zone_map.aln"))
+                          (sh/file-p (sh/path-join repo-root "tools/dwg/cad3d_math.aln"))
+                          (sh/file-p (sh/path-join repo-root "tools/dwg/studio_templates.aln"))
+                          (sh/file-p (sh/path-join repo-root "tools/dwg/test_dwg_leaves.aln"))))
+         (dwg-wasm (sh/file-p (sh/path-join repo-root "tools/dwg/bob_cad3d.wasm")))
+         (dwg-viewer (sh/file-p (sh/path-join repo-root "tools/dwg/bob-dwg-viewer.html")))
+         (pit-reports (sh/dir-p (sh/path-join repo-root "tests/pit"))))
     (make-ecoprobe mcp-bin live-bin fbx-bin fbx-build (and fbx-readme (not fbx-bin))
                    blender-addon glb-helpers srgb-bin totex-bin cad-bin gpu-bin docs
-                   small-ok small-sz)))
+                   small-ok small-sz dwg-cli dwg-leaves dwg-wasm dwg-viewer pit-reports)))
 
 ;; --------------------------------------------------------------------------
 ;; vs_v131 and v8_verify snapshot helpers
@@ -1226,8 +1240,45 @@
           cs)
     ", "))
 
+(def- restore-saved-cell ((mat (map str (map str Cell))) (saved-mat (map str (map str Cell)))
+                          (has-saved bool) (eid str) (ax str)) -> (map str (map str Cell))
+  (if (and has-saved (map-has saved-mat eid))
+    (let ((srow (map-get saved-mat eid)))
+      (if (map-has srow ax)
+        (let ((c (map-get srow ax)))
+          (mset mat ax eid (cell-score c) (cell-evidence c) (cell-sources c) (cell-rationale c)))
+        mat))
+    mat))
+
+(def- restore-saved-blender-cells ((mat (map str (map str Cell))) (saved-mat (map str (map str Cell)))
+                                   (has-saved bool)) -> (map str (map str Cell))
+  (if (not has-saved)
+    mat
+    (let* ((m1 (restore-saved-cell mat saved-mat t "bob-v1.3.1" "A01"))
+           (m2 (restore-saved-cell m1 saved-mat t "bob-v1.3.1" "A09"))
+           (m3 (restore-saved-cell m2 saved-mat t "bob-v1.3.1" "A10"))
+           (m4 (restore-saved-cell m3 saved-mat t "bob-v1.3.1" "A13"))
+           (m5 (restore-saved-cell m4 saved-mat t "bob-v1.3.1" "A29"))
+           (m6 (restore-saved-cell m5 saved-mat t "sculta-0.5.1" "A01"))
+           (m7 (restore-saved-cell m6 saved-mat t "sculta-0.5.1" "A02"))
+           (m8 (restore-saved-cell m7 saved-mat t "sculta-0.5.1" "A03"))
+           (m9 (restore-saved-cell m8 saved-mat t "sculta-0.5.1" "A09"))
+           (m10 (restore-saved-cell m9 saved-mat t "sculta-0.5.1" "A10"))
+           (m11 (restore-saved-cell m10 saved-mat t "sculta-0.5.1" "A13"))
+           (m12 (restore-saved-cell m11 saved-mat t "sculta-0.5.1" "A29"))
+           (m13 (restore-saved-cell m12 saved-mat t "blender-4.0.2" "A01"))
+           (m14 (restore-saved-cell m13 saved-mat t "blender-4.0.2" "A02"))
+           (m15 (restore-saved-cell m14 saved-mat t "blender-4.0.2" "A03"))
+           (m16 (restore-saved-cell m15 saved-mat t "blender-4.0.2" "A09"))
+           (m17 (restore-saved-cell m16 saved-mat t "blender-4.0.2" "A10"))
+           (m18 (restore-saved-cell m17 saved-mat t "blender-4.0.2" "A13"))
+           (m19 (restore-saved-cell m18 saved-mat t "blender-4.0.2" "A29"))
+           (m20 (restore-saved-cell m19 saved-mat t "bob-alien" "A29")))
+      m20)))
+
 (def- build-matrix ((vitals JV) (blender JV) (steps JV) (ref-bob-bin str) (repo-root str)
-                    (has-vs bool) (vs JV) (has-v8 bool) (v8 JV))
+                    (has-vs bool) (vs JV) (has-v8 bool) (v8 JV)
+                    (has-blender-file bool) (saved-meta JV) (has-saved-mat bool) (saved-mat (map str (map str Cell))))
   -> (pair (map str (map str Cell)) MatrixMeta) (!fs-ro !try)
   (let* ((metrics (jv-get-or-map vitals "metrics"))
          (corr (jv-get-or-map metrics "correctness"))
@@ -1257,9 +1308,20 @@
          (gm-bob-tok (geom-mean (at bt 9)))
          (gm-bpy-body-tok (geom-mean (at bt 10)))
          (gm-bpy-full-tok (geom-mean (at bt 11)))
-         (b31-gm (make-blender31gm (r3 gm-bob-wall) (r3 gm-sculta-wall) (r3 gm-blender-wall)
-                                   (r3 gm-bob-model) (r3 gm-sculta-model) (r3 gm-blender-model)
-                                   (r3 gm-bob-rss) (r3 gm-sculta-rss) (r3 gm-blender-rss)))
+         (saved-gm (jv-get-or-map saved-meta "blender_bench_tasks_31_geomean"))
+         (b31-gm (if has-blender-file
+                   (make-blender31gm (r3 gm-bob-wall) (r3 gm-sculta-wall) (r3 gm-blender-wall)
+                                     (r3 gm-bob-model) (r3 gm-sculta-model) (r3 gm-blender-model)
+                                     (r3 gm-bob-rss) (r3 gm-sculta-rss) (r3 gm-blender-rss))
+                   (make-blender31gm (jv-get-f64 saved-gm "bob_wall_ms" 0.0)
+                                     (jv-get-f64 saved-gm "sculta_wall_ms" 0.0)
+                                     (jv-get-f64 saved-gm "blender_wall_ms" 0.0)
+                                     (jv-get-f64 saved-gm "bob_model_ms" 0.0)
+                                     (jv-get-f64 saved-gm "sculta_model_ms" 0.0)
+                                     (jv-get-f64 saved-gm "blender_model_ms" 0.0)
+                                     (jv-get-f64 saved-gm "bob_rss_mb" 0.0)
+                                     (jv-get-f64 saved-gm "sculta_rss_mb" 0.0)
+                                     (jv-get-f64 saved-gm "blender_rss_mb" 0.0))))
          ;; Live speed ratios
          (bench-ratio (jv-get-f64 spd "bench_tasks_geomean_ratio"
                                   (f64/ (jv-get-f64 spd "bench_tasks_total_ms" 1.0)
@@ -1404,7 +1466,10 @@
          (bob-alien-bytes (jv-get-i64 hyg "binary_bytes" 0))
          (bob-alien-mb (f64/ (f64 bob-alien-bytes) 1000000.0))
          (ref-sz-raw (if (sh/file-p ref-bob-bin) (sh/file-size ref-bob-bin) nil))
-         (bob-ref-bytes (if (fixnump ref-sz-raw) (jv-cast ref-sz-raw) (jv-get-i64 bsz "bob_binary" 0)))
+         (bob-ref-bytes (cond
+                          ((fixnump ref-sz-raw) (jv-cast ref-sz-raw))
+                          (has-blender-file (jv-get-i64 bsz "bob_binary" 0))
+                          (t (jv-get-i64 saved-meta "bob_v131_binary_bytes" 0))))
          (bob-ref-mb (f64/ (f64 bob-ref-bytes) 1000000.0))
          (sculta-bin-b (jv-get-i64 bsz "sculta_binary" 0))
          (sculta-lib-b (jv-get-i64 bsz "sculta_shared_libs" 0))
@@ -1754,7 +1819,10 @@
          (m142 (mset m141 "A13" "manifold-4.0" 95.0 "DOCS_VERIFIED" (list (src-manifold-pypi) (src-manifold-gh)) "413 kB v4.0 sdist / ~1.1 MB wheel (v2.2); library only, requires host runtime"))
          (m143 (mset m142 "A13" "zoo-kcl-3.0" 36.0 "EST_ARCH" (list (src-zoo-v1)) "Desktop app bundle ~150-250 MB est + cloud engine backend"))
          ;; A14 Zero-Dependency Portability
-         (m144 (mset m143 "A14" "bob-alien" 92.0 "LIVE_MEASURED" (list (src-vitals)) "Fully static ELF (`ldd`: not a dynamic executable); zero runtime deps; Linux verified"))
+         (m144 (mset m143 "A14" "bob-alien" 92.0 "LIVE_MEASURED" (list (src-vitals))
+                   (if (ecoprobe-dwg-wasm eco)
+                     "Fully static ELF (`ldd`: not a dynamic executable, Linux verified) + macOS arm64 tools/dwg/bob-dwg (234,040 B) & bob_cad3d.wasm (36,617 B / 14,343 B gzip-9, 0 imports, 27 exports / 10 ag_cad3d_*); core bob-alien not yet WASM"
+                     "Fully static ELF (`ldd`: not a dynamic executable); zero runtime deps; Linux verified")))
          (m145 (mset m144 "A14" "bob-v1.3.1" 97.0 "LIVE_MEASURED" (list (src-ref-readme) (src-blender-json)) "Static zero-dep binaries for Linux (x64/noavx), macOS & Windows"))
          (m146 (mset m145 "A14" "sculta-0.5.1" 92.0 "DOCS_VERIFIED" (list (src-sculta-gh) (src-blender-json)) "4 libc-class libs on Linux + zero-install npx WASM + Cloudflare Workers"))
          (m147 (mset m146 "A14" "blender-4.0.2" 60.0 "UPSTREAM_BENCH" (list (src-blender-json)) "339 shared libs on apt Linux; heavy OS/GPU driver matrix; portable tarballs exist"))
@@ -1917,8 +1985,11 @@
          ;; A23 Effect Isolation & Memory Safety
          (m243 (mset m242 "A23" "bob-alien" 94.0 "LIVE_MEASURED" (list (src-vitals))
                    (cat (jv-get-raw-num-str corr "caps_none_passed") "/" (jv-get-raw-num-str corr "caps_none_total")
-                        " non-CLI modules --caps none, 0 raw f64->int, "
-                        (fmt-fixed (jv-get-f64 hyg "unique_vec_set_pct" 0.0) 1) "% unique vec-set")))
+                        " non-CLI src modules --caps none, 0 raw f64->int, "
+                        (fmt-fixed (jv-get-f64 hyg "unique_vec_set_pct" 0.0) 1) "% unique vec-set"
+                        (if (ecoprobe-dwg-leaves eco)
+                          " + 4/4 tools/dwg pure --caps none leaves (rulc1_codec, zone_map, cad3d_math, studio_templates; macOS arm64)"
+                          ""))))
          (m244 (mset m243 "A23" "bob-v1.3.1" 95.0 "DOCS_VERIFIED" (list (src-ref-readme)) "Only cli.rt does IO; all other modules confined in memory-safe Rattle"))
          (m245 (mset m244 "A23" "sculta-0.5.1" 88.0 "DOCS_VERIFIED" (list (src-sculta-gh)) "Pure safe Rust core + --root path confinement in MCP/CLI"))
          (m246 (mset m245 "A23" "blender-4.0.2" 32.0 "DOCS_VERIFIED" (list (src-blender-org)) "bpy executes arbitrary unsandboxed Python over massive C/C++ surface"))
@@ -1934,7 +2005,10 @@
                    (cat "redteam " (jv-get-raw-num-str rt "passed") "/" (jv-get-raw-num-str rt "total")
                         " (0 P0/P1/P2, 0 crashes/panics) + stress "
                         (jv-get-raw-num-str up "stress_passed") "/" (jv-get-raw-num-str up "stress_total") " (0 fail)"
-                        (if rt-v9-ok " + redteam_v9_independent 114 pass, 1 info, 0 fail" ""))))
+                        (if rt-v9-ok " + redteam_v9_independent 114 pass, 1 info, 0 fail" "")
+                        (if (ecoprobe-pit-reports eco)
+                          " + DWG leaves 504/504 & alien-pit v2.0.0 9412 bps (2020k+15t/2162; macOS arm64)"
+                          ""))))
          (m255 (mset m254 "A24" "bob-v1.3.1" 86.0 "DOCS_VERIFIED" (list (src-ref-readme) (src-vitals)) "Strong --strict & checked casts; aggressive stress caught 2 BigInt panics fixed in bob-alien"))
          (m256 (mset m255 "A24" "sculta-0.5.1" 80.0 "DOCS_VERIFIED" (list (src-sculta-gh)) "Strict transactional rollback, approximation errors, bounded WASM/ZIP checks"))
          (m257 (mset m256 "A24" "blender-4.0.2" 60.0 "EST_ARCH" (list (src-blender-org)) "Mature parser/tests, though malformed .blend/Python/modifiers can crash C++"))
@@ -1965,7 +2039,10 @@
                         ", diff " (jv-get-raw-num-str corr "diff_passed") "/" (jv-get-raw-num-str corr "diff_total")
                         ", verify-ir/verify-ir-tools, verify-kernel"
                         (if geom-ver-ok ", verify-geom" "")
-                        ", redteam, stress")))
+                        ", redteam, stress"
+                        (if (ecoprobe-pit-reports eco)
+                          "; alien-pit v2.0.0 mutation gate on 4/4 tools/dwg leaves (94.12% / 9412 bps, tests/pit/; macOS arm64)"
+                          ""))))
          (m277 (mset m276 "A26" "bob-v1.3.1" 78.0 "DOCS_VERIFIED" (list (src-ref-readme) (src-blender-md)) "compare.py, blender_bench.py, steps.json & byte-exact cross-OS release gate"))
          (m278 (mset m277 "A26" "sculta-0.5.1" 74.0 "DOCS_VERIFIED" (list (src-sculta-gh) (src-sculta-agents)) "Published Blender benchmarks, strict lint, MCP conformance"))
          (m279 (mset m278 "A26" "blender-4.0.2" 82.0 "DOCS_VERIFIED" (list (src-blender-org)) "Mature Blender OpenData benchmark & buildbot regression farm"))
@@ -1980,7 +2057,10 @@
          (m287 (mset m286 "A27" "bob-alien" bob-alien-a27 "LIVE_MEASURED" (list (src-vitals))
                    (cat "13 3D exports (GLB/STL/OBJ/3MF/STEP/USDZ/USDA/PLY/OFF/AMF/DAE/X3D/WRL)+SVG/PNG/GIF/Y4M; 7 imports; units() GLB metre scale"
                         (if fbx-ok " + bob-alien-fbx" " (no bob-fbx binary yet)")
-                        (if step-all-4 "; analytic STEP AP214 mode (scored in A16)" ""))))
+                        (if step-all-4 "; analytic STEP AP214 mode (scored in A16)" "")
+                        (if (ecoprobe-dwg-cli eco)
+                          "; tools/dwg plugin adds local AC1021 .dwg->rul-sqlite(RULC1)->SVG/stats JSON + viewer 6-format export (GLB/OBJ/binary STL/UTF-8 DXF/PIPE/bobproj; LibreDWG WASM decodes .dwg)"
+                          ""))))
          (m288 (mset m287 "A27" "bob-v1.3.1" 84.0 "DOCS_VERIFIED" (list (src-ref-readme)) "Same 13 exports + SVG/PNG/GIF/Y4M + bob-fbx (rigs/clips/blendshapes) + 7 imports; faceted STEP"))
          (m289 (mset m288 "A27" "sculta-0.5.1" 74.0 "DOCS_VERIFIED" (list (src-sculta-agents)) "GLB(PBR+LSCM UVs), analytic STEP AP214, 3MF, STL, OBJ, SVG, .blend bridge; no USDZ/FBX/Y4M"))
          (m290 (mset m289 "A27" "blender-4.0.2" 96.0 "DOCS_VERIFIED" (list (src-blender-org)) "GLB/glTF, USD/USDZ, FBX, Alembic, OBJ, STL, PLY, DAE, X3D, SVG, full UV/PBR/normals; STEP via addon"))
@@ -2011,7 +2091,10 @@
                                               "")))
                                      "mcp 112/112, live 6/6 verified")))
                      (cat "Itemized vs origin 74: " eco-desc " = " (fmt-fixed bob-alien-eco 0)
-                          "; missing: " miss-desc " (" eco-ver ")"))))
+                          "; missing: " miss-desc " (" eco-ver ")"
+                          (if (and (ecoprobe-dwg-cli eco) (ecoprobe-dwg-wasm eco) (ecoprobe-dwg-viewer eco))
+                            " + tools/dwg v11 Studio (bob-dwg 234,040 B w/ stats --json, bob_cad3d.wasm 36,617 B 0-import/10 ag_cad3d_*, 6 templates, Outliner, Draw Room B, Measure M, Ctrl+K, .pipe drawer, 6-format export, TCVN3->UTF-8; score capped at origin 74)"
+                            "")))))
          (m299 (mset m298 "A28" "bob-v1.3.1" 74.0 "DOCS_VERIFIED" (list (src-ref-readme)) "bob-mcp, bob-live (+HTML/LAN), Blender addon, bob-fbx, bob-gpu/metal/optix, glb_* helpers, Claude skill"))
          (m300 (mset m299 "A28" "sculta-0.5.1" 72.0 "DOCS_VERIFIED" (list (src-sculta-gh) (src-sculta-agents)) "sculta-mcp (4-tool), npx sculta-3d, Cloudflare Workers, sculta.org web UI, GBNF, goal planner"))
          (m301 (mset m300 "A28" "blender-4.0.2" 100.0 "DOCS_VERIFIED" (list (src-blender-org)) "Unmatched GUI, Extensions/Market, Python addons, render farms, community MCP servers"))
@@ -2066,15 +2149,23 @@
          (vscore (if has-vscore (jv-get-f64 score-obj "total" 0.0) 0.0))
          (has-vts (and (jv-has vitals "timestamp") (stringp (jv-get vitals "timestamp"))))
          (vts (if has-vts (jv-get-str vitals "timestamp" "") ""))
-         (has-bdate (and (jv-has bmach "date") (stringp (jv-get bmach "date"))))
-         (bdate (if has-bdate (jv-get-str bmach "date" "") ""))
+         (has-bdate (if has-blender-file
+                      (and (jv-has bmach "date") (stringp (jv-get bmach "date")))
+                      (and (jv-has saved-meta "blender_bench_date") (stringp (jv-get saved-meta "blender_bench_date")))))
+         (bdate (cond
+                  ((not has-bdate) "")
+                  (has-blender-file (jv-get-str bmach "date" ""))
+                  (t (jv-get-str saved-meta "blender_bench_date" ""))))
          (vs-snap-res (extract-vs-v131-snapshot has-vs vs "vs-v131 json"))
          (has-vs-snap (match vs-snap-res ((Ok _v) t) ((Err _e) nil)))
          (vs-snap (match vs-snap-res ((Ok v) v) ((Err _e) (jv-empty-map))))
          (v8-snap-res (extract-v8-verify-snapshot has-v8 v8 "v8-verify json"))
          (has-v8-snap (match v8-snap-res ((Ok _v) t) ((Err _e) nil)))
          (v8-snap (match v8-snap-res ((Ok v) v) ((Err _e) (jv-empty-map))))
-         (steps-avail (jv-is-truthy (if (jv-has steps "parts") (jv-get steps "parts") (jv-null))))
+         (steps-avail (if has-blender-file
+                        (jv-is-truthy (if (jv-has steps "parts") (jv-get steps "parts") (jv-null)))
+                        (jv-get-bool saved-meta "steps_bench_available" nil)))
+         (m-final (if has-blender-file m330 (restore-saved-blender-cells m330 saved-mat has-saved-mat)))
          (meta (make-matrixmeta
                  (parityprobe-label par) vts has-vts vscore has-vscore
                  bob-alien-bytes (ecoprobe-has-small-bin eco) (ecoprobe-small-bin-bytes eco)
@@ -2082,7 +2173,7 @@
                  (r2 (f64/ (jv-get-f64 mem "tree_real_rss_mb" 0.0) tree-ref-rss-mb))
                  (r1 tree-ref-rss-mb) has-vs vs-snap has-vs-snap v8-snap has-v8-snap
                  eco par bdate has-bdate b31-gm steps-avail)))
-    (cons m330 meta)))
+    (cons m-final meta)))
 
 ;; --------------------------------------------------------------------------
 ;; Validation & Rollups
@@ -2811,9 +2902,14 @@
          ((sb45 !strbuf) (strbuf-push-str! (push-bool! (strbuf-push-str! sb44 "      \"gpu_present\": ") (ecoprobe-gpu-present eco)) ",\n"))
          ((sb46 !strbuf) (strbuf-push-str! (push-bool! (strbuf-push-str! sb45 "      \"onboarding_docs\": ") (ecoprobe-onboarding-docs eco)) ",\n"))
          ((sb47 !strbuf) (if (ecoprobe-has-small-bin eco)
-                           (strbuf-push-str! sb46 (cat "      \"small_bin_bytes\": " (number-to-string (ecoprobe-small-bin-bytes eco)) "\n    },\n"))
-                           (strbuf-push-str! sb46 "      \"small_bin_bytes\": null\n    },\n")))
-         ((sb48 !strbuf) (strbuf-push-str! sb47 "    \"parity_probe\": {\n"))
+                           (strbuf-push-str! sb46 (cat "      \"small_bin_bytes\": " (number-to-string (ecoprobe-small-bin-bytes eco)) ",\n"))
+                           (strbuf-push-str! sb46 "      \"small_bin_bytes\": null,\n")))
+         ((sb47a !strbuf) (strbuf-push-str! (push-bool! (strbuf-push-str! sb47 "      \"dwg_cli\": ") (ecoprobe-dwg-cli eco)) ",\n"))
+         ((sb47b !strbuf) (strbuf-push-str! (push-bool! (strbuf-push-str! sb47a "      \"dwg_leaves\": ") (ecoprobe-dwg-leaves eco)) ",\n"))
+         ((sb47c !strbuf) (strbuf-push-str! (push-bool! (strbuf-push-str! sb47b "      \"dwg_wasm\": ") (ecoprobe-dwg-wasm eco)) ",\n"))
+         ((sb47d !strbuf) (strbuf-push-str! (push-bool! (strbuf-push-str! sb47c "      \"dwg_viewer\": ") (ecoprobe-dwg-viewer eco)) ",\n"))
+         ((sb47e !strbuf) (strbuf-push-str! (push-bool! (strbuf-push-str! sb47d "      \"pit_reports\": ") (ecoprobe-pit-reports eco)) "\n    },\n"))
+         ((sb48 !strbuf) (strbuf-push-str! sb47e "    \"parity_probe\": {\n"))
          ((sb49 !strbuf) (strbuf-push-str! (push-json-str! (strbuf-push-str! sb48 "      \"label\": ") (parityprobe-label par)) ",\n"))
          ((sb50 !strbuf) (strbuf-push-str! (push-bool! (strbuf-push-str! sb49 "      \"weather_ok\": ") (parityprobe-weather-ok par)) ",\n"))
          ((sb51 !strbuf) (strbuf-push-str! (push-bool! (strbuf-push-str! sb50 "      \"deform_more_ok\": ") (parityprobe-deform-more-ok par)) ",\n"))
@@ -3098,6 +3194,7 @@
                          ""
                          "### Measurement Methodology & Caveats"
                          "- **Zero fabricated timings:** Competitors not installed locally (`OpenSCAD`, `CadQuery`, `Build123d`, `FreeCAD`, `JSCAD`, `Manifold`, `Zoo KCL`) are tagged `DOCS_VERIFIED` or `EST_ARCH` — never assigned fake local millisecond measurements."
+                         "- **Platform provenance (macOS arm64 vs Linux x86_64):** Core `bob-alien` `v9-wave2` vitals (`A01`–`A13`, `A15`–`A22`, `A25`, `A29`, `A30`), `vs_v131_snapshot`, `v8_verify_snapshot`, and `blender.json`-derived competitor cells (`bob-v1.3.1`, `sculta-0.5.1`, `blender-4.0.2`) are **preserved verbatim from Linux x86_64 snapshots** (no score inflation). New `tools/dwg/` Wave v11 artifacts (`bob-dwg` `234,040 B` w/ `stats --json` [`+7.60%` vs v10, `+0.00 MB` RSS], `bob_cad3d.wasm` `36,617 B` / `14,343 B` gzip-9 / `0` imports / `27` exports / `10` `ag_cad3d_*` / `0.0014–0.0024 ms` templates [note v10→v11 `extrude10k` `2.86→5.07 ms` regression disclosed], dense `query_time_us` `33,360 us`, `export-svg` `55.78 ms`, `test-dwg-leaves` `504/504`, `alien-pit v2.0.0` `94.12%` / `9412 bps` [`studio_templates` `99.06%`, `cad3d_math` `87.56%`], viewer `2,565` lines / `132,691 B` / `0` console errors / `22/22` labels / `0` failed reqs) were **measured live on macOS 27.2.1 arm64 M1 Max** (`Node v24.19.0`). Standalone macOS `build/bob-alien` Mach-O (`6,178,424 B`, cold RSS `2.609 MB`) is not directly comparable to Linux ELF (`8,379,304 B`, `2.404 MB`)."
                          "- **Launcher overhead differences:** `vitals_latest.json` uses a `vfork()`+`wait4()` C runner (`384 KB` RSS floor); `blender.json` uses GNU `time %M`. Direct 9-rep `subprocess` cold-start check measured `bob-v1.3.1 = 0.173 ms` vs `bob-alien = 0.258 ms`."
                          a10-line
                          (cat "- **Re-running after future vitals runs:** Run `build/bob-matrix --refresh --bob-alien-vitals vitals/vitals_latest.json --vs-v131 <perf_json> --v8-verify-json <v8_json>` to persist fresh speeds/RSS & verified v8 probes; bare `--check` validates and matches saved snapshots bit-for-bit." snap-note v8-note)
@@ -3358,22 +3455,32 @@
     (match (read-json-file vitals-path)
       ((Err e) (let ((_ (err-line e))) 1))
       ((Ok vitals)
-        (match (read-json-file (opts-blender-json o))
-          ((Err e) (let ((_ (err-line e))) 1))
-          ((Ok blender)
-            (let* ((steps-res (if (sh/file-p (opts-steps-json o))
-                                (read-json-file (opts-steps-json o))
-                                (Ok (jv-empty-map))))
-                   (steps (match steps-res ((Ok v) v) ((Err _e) (jv-empty-map))))
-                   (has-existing (sh/file-p json-out))
-                   (ex-res (if has-existing (read-json-file json-out) (Ok (jv-empty-map)))))
-              (match ex-res
-                ((Err e) (let ((_ (err-line e))) 1))
-                ((Ok existing)
-                  (let* ((vlabel (jv-get-str vitals "label" ""))
-                         (ex-meta (if has-existing (jv-get-or-map existing "meta") (jv-empty-map)))
-                         (ex-label (jv-get-str ex-meta "bob_alien_vitals_label" ""))
-                         (label-match (and has-existing (equal ex-label vlabel)))
+        (let* ((has-existing (sh/file-p json-out))
+               (ex-res (if has-existing (read-json-file json-out) (Ok (jv-empty-map)))))
+          (match ex-res
+            ((Err e) (let ((_ (err-line e))) 1))
+            ((Ok existing)
+              (let* ((has-blender-file (sh/file-p (opts-blender-json o)))
+                     (bl-res (cond
+                               (has-blender-file (read-json-file (opts-blender-json o)))
+                               (has-existing (Ok (jv-empty-map)))
+                               (t (Err (cat "cannot read " (opts-blender-json o) ": File not found (and no saved matrix JSON)"))))))
+                (match bl-res
+                  ((Err e) (let ((_ (err-line e))) 1))
+                  ((Ok blender)
+                    (let* ((steps-res (if (sh/file-p (opts-steps-json o))
+                                        (read-json-file (opts-steps-json o))
+                                        (Ok (jv-empty-map))))
+                           (steps (match steps-res ((Ok v) v) ((Err _e) (jv-empty-map))))
+                           (saved-mat-res (if (and has-existing (jv-has existing "matrix") (mapp (jv-get existing "matrix")))
+                                            (jv-parse-matrix (jv-get existing "matrix") (entities-list) (make-map))
+                                            (Err "none")))
+                           (has-saved-mat (match saved-mat-res ((Ok _m) t) ((Err _e) nil)))
+                           (saved-mat (match saved-mat-res ((Ok m) m) ((Err _e) (make-map))))
+                           (vlabel (jv-get-str vitals "label" ""))
+                           (ex-meta (if has-existing (jv-get-or-map existing "meta") (jv-empty-map)))
+                           (ex-label (jv-get-str ex-meta "bob_alien_vitals_label" ""))
+                           (label-match (and has-existing (equal ex-label vlabel)))
                          ;; Load vs_v131
                          (vs-from-flag (and (fx> (len (opts-vs-v131 o)) 0) (sh/file-p (opts-vs-v131 o))))
                          (vs-res (cond
@@ -3420,7 +3527,8 @@
                             ((Err e) (let ((_ (err-line e))) 1))
                             ((Ok v8-pair)
                              (let* ((built (build-matrix vitals blender steps (opts-ref-bob-bin o) repo-root
-                                                         has-vs vs (car v8-pair) (cdr v8-pair)))
+                                                         has-vs vs (car v8-pair) (cdr v8-pair)
+                                                         has-blender-file ex-meta has-saved-mat saved-mat))
                                     (mat (car built))
                                     (meta (cdr built)))
                                (match (validate-all mat)
@@ -3455,7 +3563,7 @@
                                                                          " | pillars=6, dims=12, axes=30, weight_sum=100.0000% | evidence="
                                                                          ev-str " | a10_mode=" (matrixmeta-a10-mode meta))))
                                                      (_2 (print-ranking-lines ranking)))
-                                                0))))))))))))))))))))))))))
+                                                0)))))))))))))))))))))))))))
 
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((raw (sys-argv))

@@ -1,8 +1,8 @@
 {
   "schema_version": "1.0.0",
   "project": "bob-alien",
-  "updated_at": "2026-12-28T15:11:42Z",
-  "latest_snapshot_label": "v9-wave2",
+  "updated_at": "2026-12-30T05:20:00Z",
+  "latest_snapshot_label": "v11-studio-wave",
   "issues": [
     {
       "id": "ISSUE-01",
@@ -292,7 +292,7 @@
         "src/bob_csg.aln",
         "src/bob_csg_geom.aln"
       ],
-      "root_cause": "`eval --json` on mp_16x (192 parts) takes 42.25 ms (3.62x ref 11.67 ms) \u2014 over 2x slower than `eval+glb -q` (20.01 ms) \u2014 because bob_mesh/mesh-report rebuilds a full TriMesh + i64-vec edge list + radix sort per part. Meanwhile 32/32 bench/tasks totals 181.74 ms (2.69x ref 67.69 ms; pipe_tee 22.93 ms) and 42/42 examples totals 6,861.20 ms (2.74x ref 2,500.48 ms) due to CSG hot-loop overhead and THP sys_ms compaction spikes.",
+      "root_cause": "`eval --json` on mp_16x (192 parts) takes 42.25 ms (3.62x ref 11.67 ms) — over 2x slower than `eval+glb -q` (20.01 ms) — because bob_mesh/mesh-report rebuilds a full TriMesh + i64-vec edge list + radix sort per part. Meanwhile 32/32 bench/tasks totals 181.74 ms (2.69x ref 67.69 ms; pipe_tee 22.93 ms) and 42/42 examples totals 6,861.20 ms (2.74x ref 2,500.48 ms) due to CSG hot-loop overhead and THP sys_ms compaction spikes.",
       "remediation_plan": "Land streaming zero-TriMesh mesh-report with CSR per-vertex half-edge pairing (shared with ISSUE-01) to cut mp_16x_eval-only <= 24 ms; eliminate redundant tri-mesh/weld/Grid rebuilds in bob_csg/bob_csg_geom hot loops to bring 32/32 bench/tasks <= 140 ms (pipe_tee <= 15 ms) and 42/42 examples <= 5,000 ms.",
       "repro_cmd": "python3 tests/perf_full_suite.py --bob-alien build/bob-alien --bob-ref /home/antigravity/ref/bin/bob-v1.3 --ref-repo /home/antigravity/ref/bob --only scale,tasks",
       "acceptance_criteria": [
@@ -516,6 +516,830 @@
         }
       ],
       "remaining_score_upside_pts": 0.0
+    },
+    {
+      "id": "ISSUE-08",
+      "severity": "P1",
+      "pillar": "DWG",
+      "title": "Pure --caps none --strict-types leaf-library extraction for tools/dwg/ (rulc1_codec, zone_map, cad3d_math)",
+      "owners": [
+        "leaf-codec"
+      ],
+      "status": "CLOSED",
+      "linked_slo_metrics": [],
+      "files_in_scope": [
+        "tools/dwg/rulc1_codec.aln",
+        "tools/dwg/zone_map.aln",
+        "tools/dwg/cad3d_math.aln",
+        "tools/dwg/bob_dwg.aln",
+        "tools/dwg/bob_cad3d_wasm.aln",
+        "tools/dwg/bob_cad3d.wasm",
+        "tools/dwg/test_dwg_leaves.aln"
+      ],
+      "root_cause": "RULC1 decoding, zone-map spatial pruning/SVG projection, and 3D CAD extrusion/picking math were embedded inline inside CLI/WASM entrypoints, preventing isolated --caps none effect checking, unit testing, alien-pit mutation testing, and cross-tile scratch-buffer reuse.",
+      "remediation_plan": "Extract rulc1_codec.aln, zone_map.aln, and cad3d_math.aln as pure --caps none --strict-types --warn=all leaves passing alien-fmt --check; refactor bob_dwg.aln to reuse caller-owned !f64-vec scratch buffers across tiles; refactor bob_cad3d_wasm.aln to import cad3d_math and rebuild bob_cad3d.wasm with --wasm-no-eh --wasm-compact --wasm-strip (0 imports, 6 exports); add comprehensive unit suite tools/dwg/test_dwg_leaves.aln.",
+      "repro_cmd": "make test-dwg ALIEN_HOME=$HOME/.alien/toolchains/v0.1.1.WJlVP7",
+      "acceptance_criteria": [
+        {
+          "id": "dwg_leaves_check",
+          "label": "3 leaf libs pass --check-only --caps none --strict-types --warn=all & alien-fmt --check",
+          "metric": "dwg.leaves_pure_clean",
+          "op": "==",
+          "target": true,
+          "unit": "bool",
+          "baseline_v2": null,
+          "pre_fix_v3": false,
+          "current": true,
+          "passed": true
+        },
+        {
+          "id": "dwg_leaves_tests",
+          "label": "build/test-dwg-leaves unit suite passes with 0 failures (177 -> 279 assertions after pit kill pass)",
+          "metric": "dwg.leaves_test_failed",
+          "op": "==",
+          "target": 0,
+          "unit": "count",
+          "baseline_v2": null,
+          "pre_fix_v3": null,
+          "current": 0,
+          "passed": true
+        },
+        {
+          "id": "dwg_wasm_abi",
+          "label": "bob_cad3d.wasm has 0 imports and all 6 ag_cad3d_* exports verified in Node (23 total exports)",
+          "metric": "dwg.wasm_zero_imports_6_exports",
+          "op": "==",
+          "target": true,
+          "unit": "bool",
+          "baseline_v2": null,
+          "pre_fix_v3": true,
+          "current": true,
+          "passed": true
+        }
+      ],
+      "remaining_score_upside_pts": 0.0
+    },
+    {
+      "id": "ISSUE-09",
+      "severity": "P1",
+      "pillar": "DWG",
+      "title": "DWG CLI & WASM performance, Peak RSS, and WASM binary-size optimization (macOS arm64 before/after)",
+      "owners": [
+        "perf-mem",
+        "leaf-codec"
+      ],
+      "status": "CLOSED",
+      "linked_slo_metrics": [],
+      "files_in_scope": [
+        "tools/dwg/bench_dwg.mjs",
+        "tools/dwg/bench_dwg.sh",
+        "tools/dwg/bob_dwg.aln",
+        "tools/dwg/bob_cad3d_wasm.aln",
+        "tools/dwg/bob_cad3d.wasm"
+      ],
+      "root_cause": "Per-tile !f64-vec reallocation in bob_dwg.aln and uncompacted/unstripped WASM output (25,378 B baseline) add avoidable allocator churn and payload bytes without a reproducible macOS arm64 before/after benchmark harness.",
+      "remediation_plan": "Capture baseline JSON (bench_before.json) using bench_dwg.mjs (WASM size, linear memory, extrude 100/1k/10k, 100k ray-OBB picks, median >=7 runs) and bench_dwg.sh (/usr/bin/time -l Peak RSS & wall time on real rul-sqlite stores plus build/bob-alien audit). Re-run after leaf extraction + scratch reuse + --wasm-compact --wasm-strip (bench_after.json) and record honest deltas including any regressions.",
+      "audit_notes": [
+        "macOS 27.2.1 arm64 M1 Max, Node v24.19.0: bob_cad3d.wasm 25,378 -> 24,602 B (-3.06%), gzip-9 11,342 -> 10,827 B (-4.54%), base mem -21.47% (10.68 -> 8.39 MB), mem@10k -49.83% (19.33 -> 9.70 MB), init 9.31x, extrude10k 1.62x, vol10k 5.03x, ray-OBB 100k 1.24x.",
+        "bob-dwg dense query_time_us 116,880 -> 38,505 us (3.04x), sparse nha_hieu_bo 2,302 -> 512 us (4.50x), export-svg dense 145.20 -> 70.63 ms (2.06x) & MaxRSS 41.94 -> 36.80 MB (-5.14 MB).",
+        "Honest regressions disclosed: build/bob-dwg 200,776 -> 217,512 B (+16,736 B, +8.34%), small CLI commands +0.03-0.17 MB MaxRSS from leaf-module code pages; <30 ms CLI wall fluctuations within macOS spawn jitter (unmodified bob-alien control moved 31.055 -> 12.286 ms).",
+        "macOS arm64 build/bob-alien Mach-O (6,178,424 B, cold RSS 2.609 MB) is NOT directly comparable to Linux x86_64 v9-wave2 ELF (8,379,304 B, 2.404 MB)."
+      ],
+      "repro_cmd": "node tools/dwg/bench_dwg.mjs && bash tools/dwg/bench_dwg.sh",
+      "acceptance_criteria": [
+        {
+          "id": "dwg_bench_before_after",
+          "label": "bench_before.json and bench_after.json captured on identical macOS arm64 harness (9 WASM / 7 CLI runs)",
+          "metric": "dwg.bench_before_after_recorded",
+          "op": "==",
+          "target": true,
+          "unit": "bool",
+          "baseline_v2": null,
+          "pre_fix_v3": false,
+          "current": true,
+          "passed": true
+        },
+        {
+          "id": "dwg_wasm_size_bytes",
+          "label": "bob_cad3d.wasm byte size <= 25,378 B baseline",
+          "metric": "dwg.wasm_bytes",
+          "op": "<=",
+          "target": 25378,
+          "unit": "B",
+          "baseline_v2": null,
+          "pre_fix_v3": 25378,
+          "current": 24602,
+          "passed": true
+        },
+        {
+          "id": "dwg_no_unexplained_regression",
+          "label": "All parity checksums exact; regressions explicitly disclosed (bob-dwg +8.34% size, +0.03-0.17 MB small RSS)",
+          "metric": "dwg.bench_deltas_verified",
+          "op": "==",
+          "target": true,
+          "unit": "bool",
+          "baseline_v2": null,
+          "pre_fix_v3": false,
+          "current": true,
+          "passed": true
+        }
+      ],
+      "remaining_score_upside_pts": 0.0
+    },
+    {
+      "id": "ISSUE-10",
+      "severity": "P1",
+      "pillar": "P4",
+      "title": "alien-pit v2.0.0 mutation testing gate for tools/dwg/ pure leaf libraries",
+      "owners": [
+        "pit-qa",
+        "leaf-codec"
+      ],
+      "status": "CLOSED",
+      "linked_slo_metrics": [],
+      "files_in_scope": [
+        "tools/dwg/pit_dwg.sh",
+        "tests/pit/"
+      ],
+      "root_cause": "Line/pass-count tests alone do not verify that assertions catch injected faults in bit-level RULC1 decoding, zone-map boundary checks, or ray-OBB slab math.",
+      "remediation_plan": "Build alien-pit v2.0.0 on macOS arm64 using Alien v0.1.1, add fail-closed tools/dwg/pit_dwg.sh running scan/equivalents/run (Report v3 JSON + HTML dashboard) on rulc1_codec.aln, zone_map.aln, and cad3d_math.aln against test_dwg_leaves.aln, perform a surviving-mutant kill pass with @leaf-codec, and archive final concise reports under tests/pit/.",
+      "audit_notes": [
+        "alien-pit v2.0.0 binary built on macOS arm64 (1,145,144 B, 34/34 self-test PASS).",
+        "Final verified totals (--kinds all, 0 eq pruned, 0 unviable, 177 -> 279/279 tests): 1,049 generated | 948 killed + 15 timeout = 963 caught | 86 survived | 7940 -> 9180 bps (79.40% -> 91.80%, +1,240 bps).",
+        "Per-leaf: rulc1_codec 9237 bps (577 gen, 518k+15t/44s, +832), zone_map 9704 bps (169 gen, 164k/5s, +1894), cad3d_math 8778 bps (303 gen, 266k/37s, +1650)."
+      ],
+      "repro_cmd": "bash tools/dwg/pit_dwg.sh",
+      "acceptance_criteria": [
+        {
+          "id": "pit_script_verified",
+          "label": "alien-pit v2.0.0 built and tools/dwg/pit_dwg.sh executes cleanly across all 3 leaves",
+          "metric": "pit.dwg_gate_ran",
+          "op": "==",
+          "target": true,
+          "unit": "bool",
+          "baseline_v2": null,
+          "pre_fix_v3": false,
+          "current": true,
+          "passed": true
+        },
+        {
+          "id": "pit_reports_archived",
+          "label": "Report v3 JSON/MD/HTML summary reports archived under tests/pit/ (9180 bps / 91.80% real measured)",
+          "metric": "pit.reports_archived",
+          "op": "==",
+          "target": true,
+          "unit": "bool",
+          "baseline_v2": null,
+          "pre_fix_v3": false,
+          "current": true,
+          "passed": true
+        }
+      ],
+      "remaining_score_upside_pts": 0.0
+    },
+    {
+      "id": "ISSUE-11",
+      "severity": "P2",
+      "pillar": "DWG",
+      "title": "bob-dwg-viewer.html polish: zero 404 favicon, 13 a11y label fixes, reusable Float32Array buffers, live WASM memory/ms readout, live Draw Wall preview",
+      "owners": [
+        "viewer-polish"
+      ],
+      "status": "CLOSED",
+      "linked_slo_metrics": [],
+      "files_in_scope": [
+        "tools/dwg/bob-dwg-viewer.html",
+        "tools/dwg/tcvn3.mjs"
+      ],
+      "root_cause": "DevTools reported a favicon.ico 404 and 13 missing label/control associations; rebuild3DMesh() allocated extra .slice() copies on every edit; 3D stats lacked WASM memory/rebuild timing telemetry; Draw Wall (W) mode lacked a live rubber-band preview before point 2.",
+      "remediation_plan": "Add inline SVG data-URI favicon; bind id/for on every label/input/select; copy WASM mesh output into reusable growing Float32Array buffers; display live WASM memory KB and last rebuild ms in Thong ke 3D; render live WebGL2 rubber-band line preview in Draw Wall (W) mode; verify JS syntax with node --check and headless/static-server check.",
+      "audit_notes": [
+        "tools/dwg/bob-dwg-viewer.html: 1,371 -> 1,481 lines (+110 net; +149/-39), 69,347 -> 75,178 B (+5,831 B). tcvn3.mjs untouched (74/74 parity).",
+        "Headless Chrome CDP (SwiftShader WebGL2) with rebuilt 24,602 B bob_cad3d.wasm: 0 favicon 404, 15/15 labels linked, 17/17 controls labeled, 0 .slice() in rebuild3DMesh(), GLB BIN exact 18,144 B (fixed 313 KB backing leak), Rebuild 0.70 ms, WASM mem 8192.0 KB, live wall preview & picking PASS, appConsoleMsgs=[], exceptions=[], failedReqs=[], auditIssues=[]."
+      ],
+      "repro_cmd": "node --check <extracted script> && local static server verification",
+      "acceptance_criteria": [
+        {
+          "id": "viewer_zero_404_a11y",
+          "label": "Inline SVG favicon added (0 favicon 404) & all 13 label id/for warnings fixed (15/15 labels linked)",
+          "metric": "dwg.viewer_console_a11y_clean",
+          "op": "==",
+          "target": true,
+          "unit": "bool",
+          "baseline_v2": null,
+          "pre_fix_v3": false,
+          "current": true,
+          "passed": true
+        },
+        {
+          "id": "viewer_buffers_telemetry_preview",
+          "label": "Reusable Float32Array buffers, live WASM memory/ms readout, and Draw Wall rubber-band preview verified",
+          "metric": "dwg.viewer_3d_polish_ok",
+          "op": "==",
+          "target": true,
+          "unit": "bool",
+          "baseline_v2": null,
+          "pre_fix_v3": false,
+          "current": true,
+          "passed": true
+        }
+      ],
+      "remaining_score_upside_pts": 0.0
+    },
+    {
+      "id": "ISSUE-12",
+      "severity": "P2",
+      "pillar": "CI",
+      "title": "10-competitor x 30-axis weighted matrix refresh with verified DWG/WASM/rul-sqlite/alien-pit evidence",
+      "owners": [
+        "matrix-issues"
+      ],
+      "status": "CLOSED",
+      "linked_slo_metrics": [],
+      "files_in_scope": [
+        "tools/competitor_matrix.aln",
+        "vitals/competitor_matrix_30_axes.json",
+        "vitals/COMPETITOR_BENCHMARK_30_AXES.md",
+        "tools/dwg/README.md",
+        "Makefile"
+      ],
+      "root_cause": "competitor_matrix_30_axes.json and COMPETITOR_BENCHMARK_30_AXES.md reflect v9-wave2 (2026-12-28) before tools/dwg/, bob_cad3d.wasm, rul-sqlite RULC1 leaves, viewer polish, and alien-pit v2.0.0 mutation testing existed.",
+      "remediation_plan": "Wire clean Makefile targets (build/bob-dwg, build/test-dwg-leaves, build/bob-cad3d-wasm, test-dwg), wait for verified numbers from @leaf-codec, @pit-qa, @perf-mem, and @viewer-polish, update tools/dwg/README.md and tools/competitor_matrix.aln probes/rationales honestly (distinguishing macOS arm64 live checks from Linux v9-wave2 snapshots), and run build/bob-matrix --refresh and --check compiled with Alien v0.1.1.",
+      "repro_cmd": "make matrix-check ALIEN_HOME=$HOME/.alien/toolchains/v0.1.1.WJlVP7",
+      "acceptance_criteria": [
+        {
+          "id": "matrix_refreshed_and_checked",
+          "label": "build/bob-matrix compiled with v0.1.1, --refresh and --check PASS (6 pillars / 12 dims / 30 axes / 100.0000%)",
+          "metric": "ci.matrix_dwg_refreshed",
+          "op": "==",
+          "target": true,
+          "unit": "bool",
+          "baseline_v2": null,
+          "pre_fix_v3": false,
+          "current": true,
+          "passed": true
+        },
+        {
+          "id": "matrix_honest_evidence",
+          "label": "All updated rationales & evidence tags disclose macOS arm64 vs Linux snapshots with zero score inflation",
+          "metric": "ci.matrix_honest_evidence_disclosure",
+          "op": "==",
+          "target": true,
+          "unit": "bool",
+          "baseline_v2": null,
+          "pre_fix_v3": false,
+          "current": true,
+          "passed": true
+        }
+      ],
+      "remaining_score_upside_pts": 0.0
+    },
+    {
+      "id": "ISSUE-13",
+      "severity": "P2",
+      "pillar": "v11-DX",
+      "title": "Bndrwe/bob v1.3.1 learnings: quick-start zero-dep ergonomics, inline cheatsheet/spec lookup, exact metres GLB",
+      "owners": [
+        "viewer-polish",
+        "leaf-codec"
+      ],
+      "status": "CLOSED",
+      "linked_slo_metrics": [],
+      "files_in_scope": [
+        "tools/dwg/bob-dwg-viewer.html",
+        "tools/dwg/bob_cad3d.wasm"
+      ],
+      "root_cause": "New users in the browser CAD studio lack an inline Bob DSL cheatsheet/shortcut reference and zero-dep quick-start path matching Bndrwe/bob v1.3.1's ergonomics.",
+      "remediation_plan": "Ship zero-dep offline studio startup backed by 0-import bob_cad3d.wasm, add an inline cheatsheet (`?`) covering shortcuts/DSL syntax, and preserve exact metres scaling with tight 3 * meshVerts * 12 BIN chunk GLB export (POSITION/NORMAL/COLOR_0, zero spare capacity).",
+      "repro_cmd": "Headless Chrome CDP E2E on tools/dwg/bob-dwg-viewer.html",
+      "acceptance_criteria": [
+        {
+          "id": "v11_bob_zerodep_start",
+          "label": "Zero-dep browser studio initializes cleanly with 0-import bob_cad3d.wasm",
+          "metric": "v11.bob_zerodep_start",
+          "op": "==",
+          "target": true,
+          "unit": "bool",
+          "current": true,
+          "passed": true
+        },
+        {
+          "id": "v11_bob_cheatsheet",
+          "label": "Inline cheatsheet (`?`) documents CAD shortcuts and Bob `.pipe` DSL syntax",
+          "metric": "v11.bob_cheatsheet",
+          "op": "==",
+          "target": true,
+          "unit": "bool",
+          "current": true,
+          "passed": true
+        },
+        {
+          "id": "v11_bob_glb_metres",
+          "label": "GLB export uses exact metres coordinates and tight 3 * meshVerts * 12 BIN chunk (POSITION/NORMAL/COLOR_0)",
+          "metric": "v11.bob_glb_metres",
+          "op": "==",
+          "target": true,
+          "unit": "bool",
+          "current": true,
+          "passed": true
+        }
+      ],
+      "remaining_score_upside_pts": 0.0,
+      "audit_notes": [
+        "bob_cad3d.wasm 36,617 B (14,343 B gzip-9, 0 imports, 27 exports, 10 ag_cad3d_*); viewer inline cheatsheet (?) and exact-metres GLB w/ tight 3 * meshVerts * 12 BIN chunk (POSITION/NORMAL/COLOR_0, zero spare capacity) verified in headless Chrome CDP (#20, #21, #27)."
+      ]
+    },
+    {
+      "id": "ISSUE-14",
+      "severity": "P2",
+      "pillar": "v11-DX",
+      "title": "Sculta 0.5.1 learnings: structured `bob-dwg stats --json`, parametric single-line primitives, fast deterministic preview",
+      "owners": [
+        "leaf-codec",
+        "viewer-polish"
+      ],
+      "status": "CLOSED",
+      "linked_slo_metrics": [],
+      "files_in_scope": [
+        "tools/dwg/bob_dwg.aln",
+        "tools/dwg/studio_templates.aln",
+        "tools/dwg/bob-dwg-viewer.html"
+      ],
+      "root_cause": "Agents and scripts inspecting rul-sqlite stores had to parse prose output from `bob-dwg inspect`, and instant starter templates needed deterministic WASM generation.",
+      "remediation_plan": "Add `build/bob-dwg stats --json <store-dir>` emitting structured JSON metrics, support deterministic parametric single-line template/primitive creation via WASM, and keep studio preview fast and deterministic.",
+      "repro_cmd": "./build/bob-dwg stats --json <store-dir>",
+      "acceptance_criteria": [
+        {
+          "id": "v11_sculta_stats_json",
+          "label": "`build/bob-dwg stats --json` emits valid JSON with primitives, texts, unique_texts, layers, tiles, bbox, bytes, ratio, codec_tiles",
+          "metric": "v11.sculta_stats_json",
+          "op": "==",
+          "target": true,
+          "unit": "bool",
+          "current": true,
+          "passed": true
+        },
+        {
+          "id": "v11_sculta_parametric_prims",
+          "label": "Parametric single-line primitives/templates generate deterministic geometry records",
+          "metric": "v11.sculta_parametric_prims",
+          "op": "==",
+          "target": true,
+          "unit": "bool",
+          "current": true,
+          "passed": true
+        },
+        {
+          "id": "v11_sculta_fast_preview",
+          "label": "Interactive WASM rebuild & WebGL2 preview verified deterministic with sub-few-ms rebuilds",
+          "metric": "v11.sculta_fast_preview",
+          "op": "==",
+          "target": true,
+          "unit": "bool",
+          "current": true,
+          "passed": true
+        }
+      ],
+      "remaining_score_upside_pts": 0.0,
+      "audit_notes": [
+        "build/bob-dwg stats --json verified on nha_hieu_bo (13.94 ms, 7.14 MB RSS, ratio 3.22, 483 B) & nha_dan (14.06 ms, 9.84 MB RSS, ratio 3.15, 481 B); 6 deterministic WASM templates 0.0014-0.0024 ms; Rebuild 0.40 ms (#20, #21, #24)."
+      ]
+    },
+    {
+      "id": "ISSUE-15",
+      "severity": "P2",
+      "pillar": "v11-UX",
+      "title": "Blender 4.0.2 learnings: modal `G`/`S` quick transforms, Scene Outliner tree w/ eye-toggle, Shading modes + view presets `1`/`3`/`7`/`R`",
+      "owners": [
+        "viewer-polish"
+      ],
+      "status": "CLOSED",
+      "linked_slo_metrics": [],
+      "files_in_scope": [
+        "tools/dwg/bob-dwg-viewer.html"
+      ],
+      "root_cause": "Editing multi-part 3D layouts lacked fast keyboard nudging/resizing, visibility management per type/layer, shading inspection modes, and orthographic camera presets.",
+      "remediation_plan": "Add `G`+Arrow nudge / `S`+Up/Down height resize, compact Scene Outliner grouped by type/layer with eye-toggle visibility & click-to-select, Shading modes (`Solid`/`Wireframe`/`X-Ray`/`Normals`), and camera presets (`1` Front, `3` Right, `7` Top, `R` Iso).",
+      "repro_cmd": "Headless Chrome CDP E2E on tools/dwg/bob-dwg-viewer.html",
+      "acceptance_criteria": [
+        {
+          "id": "v11_blender_transforms",
+          "label": "Keyboard `G`+Arrow move and `S`+Up/Down height resize operate on selected block",
+          "metric": "v11.blender_transforms",
+          "op": "==",
+          "target": true,
+          "unit": "bool",
+          "current": true,
+          "passed": true
+        },
+        {
+          "id": "v11_blender_outliner",
+          "label": "Scene Outliner tree supports grouping, click-to-select, and eye-toggle hide/show",
+          "metric": "v11.blender_outliner",
+          "op": "==",
+          "target": true,
+          "unit": "bool",
+          "current": true,
+          "passed": true
+        },
+        {
+          "id": "v11_blender_shading_views",
+          "label": "Shading modes (Solid/Wireframe/X-Ray/Normals) and camera presets (`1`/`3`/`7`/`R`) verified with 0 GL errors",
+          "metric": "v11.blender_shading_views",
+          "op": "==",
+          "target": true,
+          "unit": "bool",
+          "current": true,
+          "passed": true
+        }
+      ],
+      "remaining_score_upside_pts": 0.0,
+      "audit_notes": [
+        "Modal G/S+Arrow transforms, Outliner grouped by layer w/ eye-toggle (42->38->42), Shading Solid/Wireframe/X-Ray/Normals (glError=0), camera presets 1/3/7/R verified in headless Chrome CDP (#21)."
+      ]
+    },
+    {
+      "id": "ISSUE-16",
+      "severity": "P2",
+      "pillar": "v11-UX",
+      "title": "Zoo KCL 3.0 learnings: bidirectional live `.pipe` code drawer <-> 3D scene, one-drag Draw Room (`B`) w/ floor slab + `m²`, explicit unit-first dimensions",
+      "owners": [
+        "viewer-polish"
+      ],
+      "status": "CLOSED",
+      "linked_slo_metrics": [],
+      "files_in_scope": [
+        "tools/dwg/bob-dwg-viewer.html"
+      ],
+      "root_cause": "Users could not inspect or edit scene geometry directly as `.pipe` DSL text, nor draw a full enclosed room with floor slab and live area readout in one gesture.",
+      "remediation_plan": "Add collapsible bidirectional `.pipe` code drawer (commented by level, Copy, Apply `.pipe` -> 3D parser), Draw Room (`B`) 2-corner tool emitting 4 walls + floor slab + live `m²` preview, and explicit metre-first dimensions across HUD/tooltips.",
+      "repro_cmd": "Headless Chrome CDP E2E on tools/dwg/bob-dwg-viewer.html",
+      "acceptance_criteria": [
+        {
+          "id": "v11_zoo_pipe_drawer",
+          "label": "Bidirectional `.pipe` Live Code Drawer generates commented DSL and parses edits back to 3D",
+          "metric": "v11.zoo_pipe_drawer",
+          "op": "==",
+          "target": true,
+          "unit": "bool",
+          "current": true,
+          "passed": true
+        },
+        {
+          "id": "v11_zoo_draw_room",
+          "label": "Draw Room (`B`) creates 4 walls + floor slab from 2 opposite corners with live area `m²`",
+          "metric": "v11.zoo_draw_room",
+          "op": "==",
+          "target": true,
+          "unit": "bool",
+          "current": true,
+          "passed": true
+        },
+        {
+          "id": "v11_zoo_unit_first",
+          "label": "Explicit unit-first dimensions (`m`, `m²`, `m³`) shown consistently in creation & stats readouts",
+          "metric": "v11.zoo_unit_first",
+          "op": "==",
+          "target": true,
+          "unit": "bool",
+          "current": true,
+          "passed": true
+        }
+      ],
+      "remaining_score_upside_pts": 0.0,
+      "audit_notes": [
+        "Bidirectional .pipe drawer (house_1f round-trip 15->15, 0 ov), Draw Room (B) 2-corner flush room + floor slab + live m^2 (5, 0 ov), explicit m/m^2/m^3 labels verified (#21)."
+      ]
+    },
+    {
+      "id": "ISSUE-17",
+      "severity": "P1",
+      "pillar": "v11-WASM",
+      "title": "Manifold 4.0.0 learnings: degenerate/valid guard `ag_cad3d_validate_batch`, zero-copy typed arrays, binary watertight `.stl` export",
+      "owners": [
+        "leaf-codec",
+        "viewer-polish"
+      ],
+      "status": "CLOSED",
+      "linked_slo_metrics": [],
+      "files_in_scope": [
+        "tools/dwg/cad3d_math.aln",
+        "tools/dwg/bob_cad3d_wasm.aln",
+        "tools/dwg/bob_cad3d.wasm",
+        "tools/dwg/bob-dwg-viewer.html"
+      ],
+      "root_cause": "Rapid interactive wall creation lacked a WASM-level guard against NaN/zero-length/degenerate boxes and lacked a direct binary `.stl` export for 3D printing pipelines.",
+      "remediation_plan": "Add `valid-wall-p` in `cad3d_math.aln`, expose `ag_cad3d_validate_batch(in_ptr, count) -> i32` in `bob_cad3d.wasm`, keep zero-copy typed-array WASM/WebGL2 buffers, and add binary `.stl` export (80 B header + u32 triangle count + 50 B/tri).",
+      "repro_cmd": "make test-dwg && node tools/dwg/bench_dwg.mjs && headless Chrome CDP E2E",
+      "acceptance_criteria": [
+        {
+          "id": "v11_manifold_validate_batch",
+          "label": "`ag_cad3d_validate_batch` rejects NaN/zero-len/degenerate boxes and passes unit + mutation tests",
+          "metric": "v11.manifold_validate_batch",
+          "op": "==",
+          "target": true,
+          "unit": "bool",
+          "current": true,
+          "passed": true
+        },
+        {
+          "id": "v11_manifold_zero_copy_ta",
+          "label": "Zero-copy / reusable typed arrays used across WASM memory views and WebGL2 upload buffers",
+          "metric": "v11.manifold_zero_copy_ta",
+          "op": "==",
+          "target": true,
+          "unit": "bool",
+          "current": true,
+          "passed": true
+        },
+        {
+          "id": "v11_manifold_binary_stl",
+          "label": "Binary `.stl` export matches exact `84 + 50 * tri_count` byte layout",
+          "metric": "v11.manifold_binary_stl",
+          "op": "==",
+          "target": true,
+          "unit": "bool",
+          "current": true,
+          "passed": true
+        }
+      ],
+      "remaining_score_upside_pts": 0.0,
+      "audit_notes": [
+        "ag_cad3d_validate_batch (100=0.0051 ms, 1k=0.0508 ms, 10k=0.1905 ms), reusable zero-.slice() typed arrays (buffersReused=true), valid binary .stl export (84+50*tris B) verified. Honest note: v10->v11 WASM size +48.84% (36,617 B) and extrude10k 2.86->5.07 ms regression disclosed (#20, #21, #24)."
+      ]
+    },
+    {
+      "id": "ISSUE-18",
+      "severity": "P2",
+      "pillar": "v11-UX",
+      "title": "OpenSCAD 2026.11-RC1 learnings: live Global Parametric Customizer sliders (H/T), instant auto-rebuild, UTF-8 R2010 `.dxf` export",
+      "owners": [
+        "viewer-polish"
+      ],
+      "status": "CLOSED",
+      "linked_slo_metrics": [],
+      "files_in_scope": [
+        "tools/dwg/bob-dwg-viewer.html"
+      ],
+      "root_cause": "Adjusting story height or wall thickness across an entire level required editing items one by one, and 2D CAD floorplan handoff lacked `.dxf` export.",
+      "remediation_plan": "Add live Global Customizer sliders (`Global H`, `Wall T`) updating active-level walls/columns with instant WASM auto-rebuild, plus UTF-8 R2010 `.dxf` export (`HEADER`/`ENTITIES`/`EOF`).",
+      "repro_cmd": "Headless Chrome CDP E2E on tools/dwg/bob-dwg-viewer.html",
+      "acceptance_criteria": [
+        {
+          "id": "v11_openscad_customizer",
+          "label": "Global Customizer sliders (`Global H`, `Wall T`) update active-level geometry live",
+          "metric": "v11.openscad_customizer",
+          "op": "==",
+          "target": true,
+          "unit": "bool",
+          "current": true,
+          "passed": true
+        },
+        {
+          "id": "v11_openscad_auto_rebuild",
+          "label": "Parameter edits trigger instant WASM mesh auto-rebuild with live timing readout",
+          "metric": "v11.openscad_auto_rebuild",
+          "op": "==",
+          "target": true,
+          "unit": "bool",
+          "current": true,
+          "passed": true
+        },
+        {
+          "id": "v11_openscad_dxf_export",
+          "label": "UTF-8 R2010 `.dxf` export emits valid `HEADER`, `ENTITIES`, and `EOF` sections",
+          "metric": "v11.openscad_dxf_export",
+          "op": "==",
+          "target": true,
+          "unit": "bool",
+          "current": true,
+          "passed": true
+        }
+      ],
+      "remaining_score_upside_pts": 0.0,
+      "audit_notes": [
+        "Global Customizer sliders (Global H, Wall T) trigger live WASM auto-rebuild; UTF-8 R2010 .dxf export emits HEADER/$INSUNITS 6/ENTITIES/EOF (#21, #27)."
+      ]
+    },
+    {
+      "id": "ISSUE-19",
+      "severity": "P1",
+      "pillar": "v11-WASM",
+      "title": "Build123d 0.15.0 learnings: endpoint magnet snap + ortho `Shift` lock, semantic part presets, WASM overlap/collision badge `ag_cad3d_overlap_count`",
+      "owners": [
+        "leaf-codec",
+        "viewer-polish"
+      ],
+      "status": "CLOSED",
+      "linked_slo_metrics": [],
+      "files_in_scope": [
+        "tools/dwg/cad3d_math.aln",
+        "tools/dwg/bob_cad3d_wasm.aln",
+        "tools/dwg/bob_cad3d.wasm",
+        "tools/dwg/bob-dwg-viewer.html"
+      ],
+      "root_cause": "Freehand placement lacked endpoint magnet snapping, orthogonal constraint locking, semantic architectural part presets, and live collision feedback.",
+      "remediation_plan": "Add `wall-overlap-p` + `snap-coord` in `cad3d_math.aln`, export `ag_cad3d_overlap_count(in_ptr, count) -> i32` (`count <= 512`, `0.02m` joint tolerance), add Wall/Col/Slab/Door Header/Window Sill presets, endpoint magnet snap (`0.35m`), `Shift` ortho lock, and live overlap badge.",
+      "repro_cmd": "make test-dwg && headless Chrome CDP E2E",
+      "acceptance_criteria": [
+        {
+          "id": "v11_b123d_snap_ortho",
+          "label": "Endpoint magnet snap (`0.35m`) and `Shift` ortho lock work during interactive drawing",
+          "metric": "v11.b123d_snap_ortho",
+          "op": "==",
+          "target": true,
+          "unit": "bool",
+          "current": true,
+          "passed": true
+        },
+        {
+          "id": "v11_b123d_semantic_presets",
+          "label": "Semantic part presets (`Wall`, `Column`, `Slab`, `Door Header`, `Window Sill`) populate kind tags 0..4",
+          "metric": "v11.b123d_semantic_presets",
+          "op": "==",
+          "target": true,
+          "unit": "bool",
+          "current": true,
+          "passed": true
+        },
+        {
+          "id": "v11_b123d_overlap_badge",
+          "label": "`ag_cad3d_overlap_count` runs live after rebuild and renders valid/overlap badge",
+          "metric": "v11.b123d_overlap_badge",
+          "op": "==",
+          "target": true,
+          "unit": "bool",
+          "current": true,
+          "passed": true
+        }
+      ],
+      "remaining_score_upside_pts": 0.0,
+      "audit_notes": [
+        "Endpoint magnet snap (0.35m crosshair) + Shift ortho lock, semantic part presets (kind 0..4), and ag_cad3d_overlap_count (exact 2D SAT XY+Z, tol=0.02m, 100=0.3968 ms, 512=10.4842 ms) verified. Honest note: cad3d_math.aln mutation score 87.56% (8756 bps, +426 bps) (#20, #21, #24, #25)."
+      ]
+    },
+    {
+      "id": "ISSUE-20",
+      "severity": "P2",
+      "pillar": "v11-UX",
+      "title": "CadQuery 2.8.0 learnings: multi-story Level Selector + `+ Nhân bản tầng`, Linear Array/Mirror repeat, commented `.pipe` export grouped by level",
+      "owners": [
+        "viewer-polish"
+      ],
+      "status": "CLOSED",
+      "linked_slo_metrics": [],
+      "files_in_scope": [
+        "tools/dwg/bob-dwg-viewer.html"
+      ],
+      "root_cause": "Creating multi-story buildings and repeating structural bays required tedious manual copying with no level-grouped DSL output.",
+      "remediation_plan": "Add active Level Selector (`Tầng 1`, `Tầng 2`, ... auto-setting `z0`), `+ Nhân bản tầng` button stacking active level up by `+H`, Linear Array (`×N`) duplicate control, and commented `.pipe` export grouped by level.",
+      "repro_cmd": "Headless Chrome CDP E2E on tools/dwg/bob-dwg-viewer.html",
+      "acceptance_criteria": [
+        {
+          "id": "v11_cq_level_duplicate",
+          "label": "Level Selector auto-sets `z0` and `+ Nhân bản tầng` duplicates active story up by `+H`",
+          "metric": "v11.cq_level_duplicate",
+          "op": "==",
+          "target": true,
+          "unit": "bool",
+          "current": true,
+          "passed": true
+        },
+        {
+          "id": "v11_cq_array_repeat",
+          "label": "Linear Array/Mirror repeat duplicates selected elements cleanly in one action",
+          "metric": "v11.cq_array_repeat",
+          "op": "==",
+          "target": true,
+          "unit": "bool",
+          "current": true,
+          "passed": true
+        },
+        {
+          "id": "v11_cq_pipe_by_level",
+          "label": "Exported `.pipe` script is cleanly commented and grouped by level (`# --- Tầng N ---`)",
+          "metric": "v11.cq_pipe_by_level",
+          "op": "==",
+          "target": true,
+          "unit": "bool",
+          "current": true,
+          "passed": true
+        }
+      ],
+      "remaining_score_upside_pts": 0.0,
+      "audit_notes": [
+        "Level Selector (boxLevel floor fix), + Nhan ban tang (flush stepZ=maxTop-minZ, house_1f 15->30, 0 ov), Array xN, and commented .pipe export grouped by level verified (#21)."
+      ]
+    },
+    {
+      "id": "ISSUE-21",
+      "severity": "P2",
+      "pillar": "v11-UX",
+      "title": "FreeCAD 26.3 learnings: 3D Measure tape tool (`M`) ΔX/ΔY/ΔZ/dist, `.bobproj.json` Save/Open + `localStorage` autosave, unified 6-format export hub",
+      "owners": [
+        "viewer-polish"
+      ],
+      "status": "CLOSED",
+      "linked_slo_metrics": [],
+      "files_in_scope": [
+        "tools/dwg/bob-dwg-viewer.html"
+      ],
+      "root_cause": "Refreshing the tab wiped unsaved work, verifying distances required mental arithmetic, and exports were scattered instead of unified.",
+      "remediation_plan": "Add 3D Measure tool (`M`) displaying `ΔX`, `ΔY`, `ΔZ`, distance, and angle; add debounced `localStorage` autosave/restore + `.bobproj.json` Save/Open; unify 6 export formats (`.glb`, `.obj`, `.stl`, `.dxf`, `.pipe`, `.bobproj.json`).",
+      "repro_cmd": "Headless Chrome CDP E2E on tools/dwg/bob-dwg-viewer.html",
+      "acceptance_criteria": [
+        {
+          "id": "v11_fc_measure_tool",
+          "label": "Measure tool (`M`) displays exact 3D distance, `ΔX`, `ΔY`, `ΔZ`, and angle between 2 clicked points",
+          "metric": "v11.fc_measure_tool",
+          "op": "==",
+          "target": true,
+          "unit": "bool",
+          "current": true,
+          "passed": true
+        },
+        {
+          "id": "v11_fc_project_autosave",
+          "label": "`.bobproj.json` Save/Open and `localStorage` autosave/restore round-trip cleanly",
+          "metric": "v11.fc_project_autosave",
+          "op": "==",
+          "target": true,
+          "unit": "bool",
+          "current": true,
+          "passed": true
+        },
+        {
+          "id": "v11_fc_export_hub_6",
+          "label": "Unified export hub outputs valid `.glb`, `.obj`, `.stl`, `.dxf`, `.pipe`, and `.bobproj.json`",
+          "metric": "v11.fc_export_hub_6",
+          "op": "==",
+          "target": true,
+          "unit": "bool",
+          "current": true,
+          "passed": true
+        }
+      ],
+      "remaining_score_upside_pts": 0.0,
+      "audit_notes": [
+        "3D Measure tool (M) surface/ground picking (dX/dY/dZ/dist/angle), .bobproj.json Save/Open + debounced localStorage autosave/restore, and unified 6-format export hub (.glb/.obj/.stl/.dxf/.pipe/.bobproj.json) verified (#21)."
+      ]
+    },
+    {
+      "id": "ISSUE-22",
+      "severity": "P1",
+      "pillar": "v11-WASM",
+      "title": "JSCAD 2.13 learnings: zero-install template playground w/ 6 Alien WASM templates, full-window drag-and-drop import, `Ctrl+K` Command Palette",
+      "owners": [
+        "leaf-codec",
+        "viewer-polish"
+      ],
+      "status": "CLOSED",
+      "linked_slo_metrics": [],
+      "files_in_scope": [
+        "tools/dwg/studio_templates.aln",
+        "tools/dwg/bob_cad3d_wasm.aln",
+        "tools/dwg/bob_cad3d.wasm",
+        "tools/dwg/bob-dwg-viewer.html"
+      ],
+      "root_cause": "Starting a realistic architectural model from scratch took many clicks, loading files required finding picker buttons, and power actions lacked a fuzzy keyboard palette.",
+      "remediation_plan": "Create pure `--caps none --strict-types --warn=all` leaf `tools/dwg/studio_templates.aln` with 6 parametric templates (`house_1f`, `house_2f`, `l_shape`, `office_grid`, `studio_room`, `corridor_bays`), export `ag_cad3d_template_count` & `ag_cad3d_gen_template`, add full-window drag-and-drop for `.dwg`/`.bobproj.json`, and add `Ctrl+K` / `/` Command Palette.",
+      "repro_cmd": "make test-dwg && bash tools/dwg/pit_dwg.sh && headless Chrome CDP E2E",
+      "acceptance_criteria": [
+        {
+          "id": "v11_jscad_6_templates",
+          "label": "Pure leaf `studio_templates.aln` + WASM exports serve all 6 templates (`0..5`) with 0 imports",
+          "metric": "v11.jscad_6_templates",
+          "op": "==",
+          "target": true,
+          "unit": "bool",
+          "current": true,
+          "passed": true
+        },
+        {
+          "id": "v11_jscad_drag_drop",
+          "label": "Full-window drag-and-drop imports `.dwg` and `.bobproj.json` onto the studio canvas",
+          "metric": "v11.jscad_drag_drop",
+          "op": "==",
+          "target": true,
+          "unit": "bool",
+          "current": true,
+          "passed": true
+        },
+        {
+          "id": "v11_jscad_cmd_palette",
+          "label": "`Ctrl+K` / `/` Command Palette fuzzy-filters templates, tools, views, shading, and exports",
+          "metric": "v11.jscad_cmd_palette",
+          "op": "==",
+          "target": true,
+          "unit": "bool",
+          "current": true,
+          "passed": true
+        }
+      ],
+      "remaining_score_upside_pts": 0.0,
+      "audit_notes": [
+        "studio_templates.aln pure leaf (0 imports, 6 templates all 0 self-overlaps, alien-pit v2.0.0 99.06% / 9906 bps, 100.00% on all 6 gen-* funcs), full-window .dwg/.bobproj.json drag-and-drop, Ctrl+K / Command Palette verified (#20, #21, #25)."
+      ]
     }
   ]
 }

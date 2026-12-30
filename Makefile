@@ -23,7 +23,7 @@ TOOL_BINS := \
 	build/bob-vitals \
 	build/bob-matrix
 
-.PHONY: all build build-size build-fbx build-tools verify-ir verify-ir-tools verify-kernel verify-geom fmt-check check test test-phase2 test-phase34 test-tools test-v8-step diff-test diff-phase2 diff-phase34 bench audit-bench redteam redteam-v9 stress perf-full vitals vitals-check matrix-check matrix-refresh qa clean
+.PHONY: all build build-size build-fbx build-tools build-dwg build/bob-cad3d-wasm verify-ir verify-ir-tools verify-kernel verify-geom fmt-check check test test-phase2 test-phase34 test-tools test-v8-step test-dwg diff-test diff-phase2 diff-phase34 bench audit-bench redteam redteam-v9 stress perf-full vitals vitals-check matrix-check matrix-refresh qa clean
 
 all: build build-tools
 
@@ -99,6 +99,28 @@ build/bob-vitals: tools/vitals_tracker.aln
 build/bob-matrix: tools/competitor_matrix.aln
 	mkdir -p build
 	$(ALIEN) -O2 --strict-types $(TOOLS_LIB) --file tools/competitor_matrix.aln --out-elf $@
+
+build-dwg: build/bob-dwg build/bob-cad3d-wasm build/test-dwg-leaves
+
+build/bob-dwg: tools/dwg/bob_dwg.aln tools/dwg/rulc1_codec.aln tools/dwg/zone_map.aln
+	mkdir -p build
+	$(ALIEN) -O2 --strict-types $(TOOLS_LIB) --lib-dir tools/dwg --file tools/dwg/bob_dwg.aln --out-elf $@
+
+build/bob-cad3d-wasm: tools/dwg/bob_cad3d.wasm
+
+tools/dwg/bob_cad3d.wasm: tools/dwg/bob_cad3d_wasm.aln tools/dwg/cad3d_math.aln tools/dwg/studio_templates.aln
+	$(ALIEN) -O2 --strict-types --target wasm32-unknown-unknown --wasm-no-eh --wasm-compact --wasm-strip --lib --lib-dir $(ALIEN_LIB) --lib-dir tools/dwg --file tools/dwg/bob_cad3d_wasm.aln --out-obj $@
+
+build/test-dwg-leaves: tools/dwg/test_dwg_leaves.aln tools/dwg/rulc1_codec.aln tools/dwg/zone_map.aln tools/dwg/cad3d_math.aln tools/dwg/studio_templates.aln
+	mkdir -p build
+	$(ALIEN) -O2 --strict-types $(TOOLS_LIB) --lib-dir tools/dwg --file tools/dwg/test_dwg_leaves.aln --out-elf $@
+
+test-dwg: build/bob-dwg build/test-dwg-leaves build/bob-cad3d-wasm
+	$(ALIEN) --check-only --caps none --strict-types --warn=all --lib-dir $(ALIEN_LIB) --file tools/dwg/rulc1_codec.aln
+	$(ALIEN) --check-only --caps none --strict-types --warn=all --lib-dir $(ALIEN_LIB) --file tools/dwg/zone_map.aln
+	$(ALIEN) --check-only --caps none --strict-types --warn=all --lib-dir $(ALIEN_LIB) --file tools/dwg/cad3d_math.aln
+	$(ALIEN) --check-only --caps none --strict-types --warn=all --lib-dir $(ALIEN_LIB) --file tools/dwg/studio_templates.aln
+	build/test-dwg-leaves
 
 # --check-only rejects --verify-ir on Alien v0.1.1, so compile to a temp ELF and remove it.
 verify-ir:
@@ -211,4 +233,4 @@ matrix-refresh: build/bob-matrix
 qa: fmt-check check verify-ir verify-ir-tools verify-kernel test test-phase2 test-phase34 test-v8-step test-tools diff-test diff-phase2 diff-phase34 redteam stress vitals-check matrix-check
 
 clean:
-	rm -rf build/bob-alien build/bob-alien-small build/bob-alien-fbx $(TOOL_BINS) build/test-live build/test-mcp build/test-geom-verified build/redteam-suite build/redteam-v9 build/bob-stress build/bob-perf
+	rm -rf build/bob-alien build/bob-alien-small build/bob-alien-fbx $(TOOL_BINS) build/bob-dwg build/test-dwg-leaves build/test-live build/test-mcp build/test-geom-verified build/redteam-suite build/redteam-v9 build/bob-stress build/bob-perf

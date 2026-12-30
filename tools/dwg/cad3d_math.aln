@@ -1,0 +1,283 @@
+;;; tools/dwg/cad3d_math.aln -- Pure --caps none --strict-types 3D wall/column geometry,
+;;; ray-OBB slab intersection, volume (m^3), and Lambertian lighting reusing game.math3d.
+
+(module cad3d_math
+  (import game.math3d :as m3)
+  (export WallGeom
+          make-wallgeom
+          wallgeom-c0x
+          wallgeom-c0z
+          wallgeom-c1x
+          wallgeom-c1z
+          wallgeom-c2x
+          wallgeom-c2z
+          wallgeom-c3x
+          wallgeom-c3z
+          wallgeom-z0
+          wallgeom-z1
+          wallgeom-nfront-x
+          wallgeom-nfront-z
+          wallgeom-nback-x
+          wallgeom-nback-z
+          wallgeom-nleft-x
+          wallgeom-nleft-z
+          wallgeom-nright-x
+          wallgeom-nright-z
+          f64-abs
+          f64<=
+          f64>=
+          cad-sqrt
+          wall-geom-from-seg
+          wall-volume
+          slab-t0
+          slab-t1
+          ray-hit-box
+          shade-lambert-rgba
+          rot-x
+          rot-y
+          snap-coord
+          valid-wall-p
+          wall-overlap-p
+          slab-area
+          slab-volume
+          slab-geom-from-rect)
+
+  ;; Extruded wall/column footprint corners and outward face normals in WebGL Y-up (X=cadX, Y=cadZ, Z=-cadY).
+  (struct WallGeom
+    (c0x f64) (c0z f64)
+    (c1x f64) (c1z f64)
+    (c2x f64) (c2z f64)
+    (c3x f64) (c3z f64)
+    (z0 f64) (z1 f64)
+    (nfront-x f64) (nfront-z f64)
+    (nback-x f64) (nback-z f64)
+    (nleft-x f64) (nleft-z f64)
+    (nright-x f64) (nright-z f64))
+
+  (def f64-abs ((x f64)) -> f64 (if (f64< x 0.0) (f64* x -1.0) x))
+
+  (def f64<= ((a f64) (b f64)) -> bool (or (f64< a b) (f64= a b)))
+
+  (def f64>= ((a f64) (b f64)) -> bool (or (f64> a b) (f64= a b)))
+
+  ;; Hardware IEEE-754 square root (0.0 for x <= 0.0 or NaN).
+  (def cad-sqrt ((x f64)) -> f64
+    (if (or (not (f64= x x)) (f64<= x 0.0)) 0.0 (f64sqrt x)))
+
+  ;; Compute 4 footprint corners, elevation span, and 4 horizontal outward normals for a wall/column segment.
+  ;; Segments shorter than 1e-4 collapse into a square column of side `t0` centered at (x0, y0).
+  (def wall-geom-from-seg ((x0 f64) (y0 f64) (x1 f64) (y1 f64)
+                           (z0 f64) (h f64) (t0 f64)) -> WallGeom
+    (let* ((dx (f64- x1 x0))
+           (dy (f64- y1 y0))
+           (len2 (f64+ (f64* dx dx) (f64* dy dy)))
+           (seg-len (if (f64> len2 0.0) (f64sqrt len2) 0.0))
+           (is-col (f64< seg-len 0.0001))
+           (ht (m3/m3-clamp (f64* t0 0.5) 0.005 50.0))
+           (hh (m3/m3-clamp h 0.01 500.0))
+           (z1 (f64+ z0 hh))
+           (ux (if is-col 1.0 (f64/ dx seg-len)))
+           (uy (if is-col 0.0 (f64/ dy seg-len)))
+           (px (f64* uy -1.0))
+           (py ux)
+           (ax (if is-col (f64- x0 ht) x0))
+           (ay y0)
+           (bx (if is-col (f64+ x0 ht) x1))
+           (by y1)
+           (c0x (f64- ax (f64* px ht)))
+           (c0z (f64* (f64- ay (f64* py ht)) -1.0))
+           (c1x (f64- bx (f64* px ht)))
+           (c1z (f64* (f64- by (f64* py ht)) -1.0))
+           (c2x (f64+ bx (f64* px ht)))
+           (c2z (f64* (f64+ by (f64* py ht)) -1.0))
+           (c3x (f64+ ax (f64* px ht)))
+           (c3z (f64* (f64+ ay (f64* py ht)) -1.0)))
+      (make-wallgeom c0x c0z c1x c1z c2x c2z c3x c3z z0 z1
+                     (f64* px -1.0) py px (f64* py -1.0)
+                     (f64* ux -1.0) uy ux (f64* uy -1.0))))
+
+  ;; Extruded volume (m^3 when coords are metres); columns shorter than 1e-4 use side `t0`.
+  (def wall-volume ((x0 f64) (y0 f64) (x1 f64) (y1 f64) (h f64) (t0 f64)) -> f64
+    (let* ((hc (m3/m3-clamp h 0.01 500.0))
+           (tc (m3/m3-clamp t0 0.01 100.0))
+           (dx (f64- x1 x0))
+           (dy (f64- y1 y0))
+           (len2 (f64+ (f64* dx dx) (f64* dy dy)))
+           (seg-len (if (f64> len2 0.0) (f64sqrt len2) 0.0))
+           (eff-len (if (f64< seg-len 0.0001) tc seg-len)))
+      (f64* eff-len (f64* tc hc))))
+
+  ;; One-axis slab entry distance update (returns >= 1e12 on parallel miss).
+  (def slab-t0 ((ro f64) (rd f64) (lo f64) (hi f64) (cur-t0 f64)) -> f64
+    (if (f64< (f64-abs rd) 0.0000001)
+      (if (or (f64< ro lo) (f64> ro hi)) 1000000000000.0 cur-t0)
+      (let* ((a (f64/ (f64- lo ro) rd))
+             (b (f64/ (f64- hi ro) rd))
+             (tn (if (f64< a b) a b)))
+        (if (f64> tn cur-t0) tn cur-t0))))
+
+  ;; One-axis slab exit distance update (returns -1.0 on parallel miss).
+  (def slab-t1 ((ro f64) (rd f64) (lo f64) (hi f64) (cur-t1 f64)) -> f64
+    (if (f64< (f64-abs rd) 0.0000001)
+      (if (or (f64< ro lo) (f64> ro hi)) -1.0 cur-t1)
+      (let* ((a (f64/ (f64- lo ro) rd))
+             (b (f64/ (f64- hi ro) rd))
+             (tf (if (f64> a b) a b)))
+        (if (f64< tf cur-t1) tf cur-t1))))
+
+  ;; Exact ray-OBB intersection against an extruded wall/column in WebGL Y-up space.
+  ;; Returns hit distance >= 0.0, or -1.0 on miss.
+  (def ray-hit-box ((ox f64) (oy f64) (oz f64)
+                    (dx f64) (dy f64) (dz f64)
+                    (x0 f64) (y0 f64) (x1 f64) (y1 f64)
+                    (z0 f64) (h f64) (t0 f64)) -> f64
+    (let* ((wx (f64- x1 x0))
+           (wy (f64- y1 y0))
+           (len2 (f64+ (f64* wx wx) (f64* wy wy)))
+           (seg-len (if (f64> len2 0.0) (f64sqrt len2) 0.0))
+           (is-col (f64< seg-len 0.0001))
+           (ht (m3/m3-clamp (f64* t0 0.5) 0.005 50.0))
+           (hh (m3/m3-clamp h 0.01 500.0))
+           (ux (if is-col 1.0 (f64/ wx seg-len)))
+           (uy (if is-col 0.0 (f64/ wy seg-len)))
+           (cx (f64* (f64+ x0 x1) 0.5))
+           (cy (f64* (f64+ y0 y1) 0.5))
+           (hl (if is-col ht (f64* seg-len 0.5)))
+           (rcx (f64- ox cx))
+           (rcy (f64- (f64* oz -1.0) cy))
+           (dcy (f64* dz -1.0))
+           (nuy (f64* uy -1.0))
+           (lu (m3/m3-rot-x rcx rcy ux nuy))
+           (lv (m3/m3-rot-y rcx rcy ux nuy))
+           (du (m3/m3-rot-x dx dcy ux nuy))
+           (dv (m3/m3-rot-y dx dcy ux nuy))
+           (tmin0 (slab-t0 lu du (f64* hl -1.0) hl 0.0))
+           (tmin1 (slab-t0 lv dv (f64* ht -1.0) ht tmin0))
+           (tmin2 (slab-t0 oy dy z0 (f64+ z0 hh) tmin1))
+           (tmax0 (slab-t1 lu du (f64* hl -1.0) hl 1000000000000.0))
+           (tmax1 (slab-t1 lv dv (f64* ht -1.0) ht tmax0))
+           (tmax2 (slab-t1 oy dy z0 (f64+ z0 hh) tmax1)))
+      (if (and (f64<= tmin2 tmax2) (f64>= tmax2 0.0)) tmin2 -1.0)))
+
+  ;; Directional Lambertian shading reusing game.math3d/m3-shade-rgba (returns signed i32 range).
+  (def shade-lambert-rgba ((rgba i64) (nx f64) (ny f64) (nz f64)) -> i64
+    (let* ((dot (f64+ (f64* nx 0.45) (f64+ (f64* ny 0.80) (f64* nz 0.38))))
+           (k (m3/m3-clamp (f64+ 0.42 (f64* (if (f64> dot 0.0) dot 0.0) 0.72)) 0.25 1.35))
+           (u (fxand (m3/m3-shade-rgba (fxand rgba 4294967295) k) 4294967295)))
+      (if (fx>= u 2147483648) (fx- u 4294967296) u)))
+
+  (def rot-x ((x f64) (y f64) (cr f64) (sr f64)) -> f64 (m3/m3-rot-x x y cr sr))
+
+  (def rot-y ((x f64) (y f64) (cr f64) (sr f64)) -> f64 (m3/m3-rot-y x y cr sr))
+
+  ;; True iff x is finite (neither NaN nor +/-Inf).
+  (def- f64-finite-p ((x f64)) -> bool
+    (f64= (f64- x x) 0.0))
+
+  ;; Snap coordinate `v` to nearest multiple of `grid` (returns `v` when grid <= 0 or non-finite).
+  (def snap-coord ((v f64) (grid f64)) -> f64
+    (if (or (not (f64-finite-p v)) (not (f64-finite-p grid)) (f64<= grid 0.0))
+      v
+      (let* ((q (f64/ v grid))
+             (r (if (f64>= q 0.0) (f64+ q 0.5) (f64- q 0.5)))
+             (k (f64 (f64->int r))))
+        (f64* k grid))))
+
+  ;; Guard against NaN, Inf, non-positive/extreme height or thickness, or extreme segment length.
+  ;; Zero-length segments are valid square columns of side `t0`.
+  (def valid-wall-p ((x0 f64) (y0 f64) (x1 f64) (y1 f64)
+                     (z0 f64) (h f64) (t0 f64)) -> bool
+    (if (not (and (f64-finite-p x0) (f64-finite-p y0)
+                  (f64-finite-p x1) (f64-finite-p y1)
+                  (f64-finite-p z0) (f64-finite-p h) (f64-finite-p t0)))
+      nil
+      (let* ((dx (f64- x1 x0))
+             (dy (f64- y1 y0))
+             (len2 (f64+ (f64* dx dx) (f64* dy dy))))
+        (and (f64>= h 0.01) (f64<= h 500.0)
+             (f64>= t0 0.01) (f64<= t0 100.0)
+             (f64-finite-p len2)
+             (f64<= len2 1000000000000.0)))))
+
+  ;; Project oriented box half-extents (hl, ht) with axes (ux,uy)/(-uy,ux) onto unit axis (nx,ny).
+  (def- obb-proj-rad ((hl f64) (ht f64) (ux f64) (uy f64) (nx f64) (ny f64)) -> f64
+    (let ((du (f64-abs (f64+ (f64* ux nx) (f64* uy ny))))
+          (dv (f64-abs (f64+ (f64* (f64* uy -1.0) nx) (f64* ux ny)))))
+      (f64+ (f64* hl du) (f64* ht dv))))
+
+  ;; Test whether two OBBs overlap along unit axis (nx, ny) using shrunk half-extents.
+  (def- sat-axis-overlap-p ((dcx f64) (dcy f64)
+                            (ahl f64) (aht f64) (aux f64) (auy f64)
+                            (bhl f64) (bht f64) (bux f64) (buy f64)
+                            (nx f64) (ny f64)) -> bool
+    (let ((dist (f64-abs (f64+ (f64* dcx nx) (f64* dcy ny))))
+          (ra (obb-proj-rad ahl aht aux auy nx ny))
+          (rb (obb-proj-rad bhl bht bux buy nx ny)))
+      (f64< dist (f64+ ra rb))))
+
+  ;; Exact 2D SAT OBB overlap test in XY + Z span overlap, with shrink tolerance `tol` (e.g. 0.02 m)
+  ;; to ignore touching faces and flush wall/column joints.
+  (def wall-overlap-p ((ax0 f64) (ay0 f64) (ax1 f64) (ay1 f64)
+                       (az0 f64) (ah f64) (at f64)
+                       (bx0 f64) (by0 f64) (bx1 f64) (by1 f64)
+                       (bz0 f64) (bh f64) (bt f64)
+                       (tol f64)) -> bool
+    (let* ((ef-tol (if (f64> tol 0.0) tol 0.0))
+           (ahh (m3/m3-clamp ah 0.01 500.0))
+           (bhh (m3/m3-clamp bh 0.01 500.0))
+           (az1 (f64+ az0 ahh))
+           (bz1 (f64+ bz0 bhh))
+           (zlo (if (f64> az0 bz0) az0 bz0))
+           (zhi (if (f64< az1 bz1) az1 bz1)))
+      (if (f64<= (f64- zhi zlo) ef-tol)
+        nil
+        (let* ((adx (f64- ax1 ax0))
+               (ady (f64- ay1 ay0))
+               (alen2 (f64+ (f64* adx adx) (f64* ady ady)))
+               (alen (if (f64> alen2 0.0) (f64sqrt alen2) 0.0))
+               (acol (f64< alen 0.0001))
+               (aht0 (m3/m3-clamp (f64* at 0.5) 0.005 50.0))
+               (ahl0 (if acol aht0 (f64* alen 0.5)))
+               (ahl (f64- ahl0 ef-tol))
+               (aht (f64- aht0 ef-tol))
+               (bdx (f64- bx1 bx0))
+               (bdy (f64- by1 by0))
+               (blen2 (f64+ (f64* bdx bdx) (f64* bdy bdy)))
+               (blen (if (f64> blen2 0.0) (f64sqrt blen2) 0.0))
+               (bcol (f64< blen 0.0001))
+               (bht0 (m3/m3-clamp (f64* bt 0.5) 0.005 50.0))
+               (bhl0 (if bcol bht0 (f64* blen 0.5)))
+               (bhl (f64- bhl0 ef-tol))
+               (bht (f64- bht0 ef-tol)))
+          (if (or (f64<= ahl 0.0) (f64<= aht 0.0) (f64<= bhl 0.0) (f64<= bht 0.0))
+            nil
+            (let* ((aux (if acol 1.0 (f64/ adx alen)))
+                   (auy (if acol 0.0 (f64/ ady alen)))
+                   (bux (if bcol 1.0 (f64/ bdx blen)))
+                   (buy (if bcol 0.0 (f64/ bdy blen)))
+                   (dcx (f64* (f64- (f64+ bx0 bx1) (f64+ ax0 ax1)) 0.5))
+                   (dcy (f64* (f64- (f64+ by0 by1) (f64+ ay0 ay1)) 0.5)))
+              (and (sat-axis-overlap-p dcx dcy ahl aht aux auy bhl bht bux buy aux auy)
+                   (sat-axis-overlap-p dcx dcy ahl aht aux auy bhl bht bux buy (f64* auy -1.0) aux)
+                   (sat-axis-overlap-p dcx dcy ahl aht aux auy bhl bht bux buy bux buy)
+                   (sat-axis-overlap-p dcx dcy ahl aht aux auy bhl bht bux buy (f64* buy -1.0) bux))))))))
+
+  ;; Footprint area (m^2) of an axis-aligned rectangular slab.
+  (def slab-area ((x0 f64) (y0 f64) (x1 f64) (y1 f64)) -> f64
+    (f64* (f64-abs (f64- x1 x0)) (f64-abs (f64- y1 y0))))
+
+  ;; Volume (m^3) of an axis-aligned rectangular slab with clamped thickness [0.01, 500.0].
+  (def slab-volume ((x0 f64) (y0 f64) (x1 f64) (y1 f64) (thickness f64)) -> f64
+    (f64* (slab-area x0 y0 x1 y1) (m3/m3-clamp thickness 0.01 500.0)))
+
+  ;; Build WebGL Y-up WallGeom for an axis-aligned horizontal slab covering [x0,y0]..[x1,y1].
+  (def slab-geom-from-rect ((x0 f64) (y0 f64) (x1 f64) (y1 f64)
+                            (z0 f64) (thickness f64)) -> WallGeom
+    (let* ((lo-x (if (f64< x0 x1) x0 x1))
+           (hi-x (if (f64> x0 x1) x0 x1))
+           (lo-y (if (f64< y0 y1) y0 y1))
+           (hi-y (if (f64> y0 y1) y0 y1))
+           (cy (f64* (f64+ lo-y hi-y) 0.5))
+           (span-y (f64- hi-y lo-y))
+           (w (if (f64< span-y 0.01) 0.01 span-y)))
+      (wall-geom-from-seg lo-x cy hi-x cy z0 thickness w))))

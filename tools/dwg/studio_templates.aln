@@ -1,0 +1,235 @@
+;;; tools/dwg/studio_templates.aln -- Pure --caps none --strict-types parametric
+;;; architectural content templates (0 imports) emitting 8-f64 records:
+;;;   [x0, y0, x1, y1, z0, h, t, kind]
+;;; where kind = 0 (wall), 1 (col), 2 (slab), 3 (door_header), 4 (window_sill).
+;;; All walls/partitions/openings are framed flush to column/wall faces (0 overlaps!).
+;;;
+;;; Template IDs:
+;;;   0: house_1f       (15 boxes: 10x8 m modern 1-floor house w/ door & window openings)
+;;;   1: house_2f       (25 boxes: 8x10 m 2-story townhouse w/ door & window openings)
+;;;   2: l_shape        (15 boxes: L-shaped villa wing)
+;;;   3: office_grid    (21 boxes: 12x8 m open-plan column grid + core)
+;;;   4: studio_room    (13 boxes: 5x4 m compact starter room w/ door & window openings)
+;;;   5: corridor_bays  (17 boxes: 16x6 m 4-bay corridor / clinic wing)
+
+(module studio_templates
+  (export template-count
+          template-box-count
+          template-emit-count
+          template-gen-into)
+
+  ;; Clamp helper (0 imports).
+  (def- clamp-f64 ((x f64) (lo f64) (hi f64)) -> f64
+    (cond
+      ((or (not (f64= x x)) (f64< x lo)) lo)
+      ((f64> x hi) hi)
+      (t x)))
+
+  ;; Total number of parametric templates.
+  (def template-count () -> i64 6)
+
+  ;; Exact box count emitted by template `tmpl-id` (0 for unknown ID).
+  (def template-box-count ((tmpl-id i64)) -> i64
+    (cond
+      ((fx= tmpl-id 0) 15)
+      ((fx= tmpl-id 1) 25)
+      ((fx= tmpl-id 2) 15)
+      ((fx= tmpl-id 3) 21)
+      ((fx= tmpl-id 4) 13)
+      ((fx= tmpl-id 5) 17)
+      (t 0)))
+
+  ;; Number of boxes that fit into a buffer of capacity `max-boxes` (0 on invalid ID or capacity).
+  (def template-emit-count ((tmpl-id i64) (max-boxes i64)) -> i64
+    (let ((n (template-box-count tmpl-id)))
+      (cond
+        ((or (fx<= n 0) (fx<= max-boxes 0)) 0)
+        ((fx< max-boxes n) max-boxes)
+        (t n))))
+
+  ;; Write one 8-float record [x0, y0, x1, y1, z0, h, t, kind] at box slot `idx` if `idx < limit`.
+  (def- put-box ((out !f64-vec) (idx i64) (limit i64)
+                 (x0 f64) (y0 f64) (x1 f64) (y1 f64)
+                 (z0 f64) (h f64) (t0 f64) (kind f64)) -> !f64-vec
+    (if (or (fx< idx 0) (fx>= idx limit))
+      out
+      (let ((b (fxshl idx 3)))
+        (if (fx> (fx+ b 8) (f64-vec-len out))
+          out
+          (let* (((o1 !f64-vec) (f64-vec-set out b x0))
+                 ((o2 !f64-vec) (f64-vec-set o1 (fx+ b 1) y0))
+                 ((o3 !f64-vec) (f64-vec-set o2 (fx+ b 2) x1))
+                 ((o4 !f64-vec) (f64-vec-set o3 (fx+ b 3) y1))
+                 ((o5 !f64-vec) (f64-vec-set o4 (fx+ b 4) z0))
+                 ((o6 !f64-vec) (f64-vec-set o5 (fx+ b 5) h))
+                 ((o7 !f64-vec) (f64-vec-set o6 (fx+ b 6) t0)))
+            (f64-vec-set o7 (fx+ b 7) kind))))))
+
+  ;; Convenience helper for a square structural column at (cx, cy).
+  (def- put-col ((out !f64-vec) (idx i64) (limit i64)
+                 (cx f64) (cy f64) (z0 f64) (h f64) (ct f64)) -> !f64-vec
+    (put-box out idx limit cx cy cx cy z0 h ct 1.0))
+
+  ;; Convenience helper for a rectangular floor/roof slab spanning [x0, y0]..[x1, y1].
+  (def- put-slab ((out !f64-vec) (idx i64) (limit i64)
+                  (x0 f64) (y0 f64) (x1 f64) (y1 f64)
+                  (z0 f64) (thickness f64)) -> !f64-vec
+    (let ((cy (f64* (f64+ y0 y1) 0.5))
+          (w (f64- y1 y0)))
+      (put-box out idx limit x0 cy x1 cy z0 thickness w 2.0)))
+
+  ;; Template 0: house_1f (10x8 m modern 1-floor house w/ door & window openings, 15 boxes).
+  (def- gen-house-1f ((h f64) (t0 f64) (ct f64) (out !f64-vec) (lim i64)) -> !f64-vec
+    (let* ((hc (f64* ct 0.5))
+           (ht (f64* t0 0.5))
+           ((o0 !f64-vec) (put-slab out 0 lim 0.0 0.0 10.0 8.0 -0.2 0.2))
+           ((o1 !f64-vec) (put-box o0 1 lim hc 0.0 1.5 0.0 0.0 h t0 0.0))
+           ((o2 !f64-vec) (put-box o1 2 lim 2.7 0.0 6.0 0.0 0.0 h t0 0.0))
+           ((o3 !f64-vec) (put-box o2 3 lim 8.0 0.0 (f64- 10.0 hc) 0.0 0.0 h t0 0.0))
+           ((o4 !f64-vec) (put-box o3 4 lim 10.0 hc 10.0 (f64- 8.0 hc) 0.0 h t0 0.0))
+           ((o5 !f64-vec) (put-box o4 5 lim (f64- 10.0 hc) 8.0 hc 8.0 0.0 h t0 0.0))
+           ((o6 !f64-vec) (put-box o5 6 lim 0.0 (f64- 8.0 hc) 0.0 hc 0.0 h t0 0.0))
+           ((o7 !f64-vec) (put-box o6 7 lim 4.5 ht 4.5 5.2 0.0 h t0 0.0))
+           ((o8 !f64-vec) (put-box o7 8 lim (f64+ 4.5 ht) 5.2 (f64- 10.0 ht) 5.2 0.0 h t0 0.0))
+           ((o9 !f64-vec) (put-col o8 9 lim 0.0 0.0 0.0 h ct))
+           ((o10 !f64-vec) (put-col o9 10 lim 10.0 0.0 0.0 h ct))
+           ((o11 !f64-vec) (put-col o10 11 lim 10.0 8.0 0.0 h ct))
+           ((o12 !f64-vec) (put-col o11 12 lim 0.0 8.0 0.0 h ct))
+           ((o13 !f64-vec) (put-box o12 13 lim 1.5 0.0 2.7 0.0 (f64* h 0.72) (f64* h 0.28) t0 3.0)))
+      (put-box o13 14 lim 6.0 0.0 8.0 0.0 0.0 (f64* h 0.32) t0 4.0)))
+
+  ;; Template 1: house_2f (8x10 m 2-story townhouse w/ door & window openings, 25 boxes).
+  (def- gen-house-2f ((h f64) (t0 f64) (ct f64) (out !f64-vec) (lim i64)) -> !f64-vec
+    (let* ((hc (f64* ct 0.5))
+           (ht (f64* t0 0.5))
+           (z2 (f64+ h 0.2))
+           (zr (f64+ z2 h))
+           ((o0 !f64-vec) (put-slab out 0 lim 0.0 0.0 8.0 10.0 -0.2 0.2))
+           ((o1 !f64-vec) (put-box o0 1 lim hc 0.0 2.0 0.0 0.0 h t0 0.0))
+           ((o2 !f64-vec) (put-box o1 2 lim 3.4 0.0 (f64- 8.0 hc) 0.0 0.0 h t0 0.0))
+           ((o3 !f64-vec) (put-box o2 3 lim 8.0 hc 8.0 (f64- 10.0 hc) 0.0 h t0 0.0))
+           ((o4 !f64-vec) (put-box o3 4 lim (f64- 8.0 hc) 10.0 hc 10.0 0.0 h t0 0.0))
+           ((o5 !f64-vec) (put-box o4 5 lim 0.0 (f64- 10.0 hc) 0.0 hc 0.0 h t0 0.0))
+           ((o6 !f64-vec) (put-box o5 6 lim ht 5.5 5.8 5.5 0.0 h t0 0.0))
+           ((o7 !f64-vec) (put-col o6 7 lim 0.0 0.0 0.0 h ct))
+           ((o8 !f64-vec) (put-col o7 8 lim 8.0 0.0 0.0 h ct))
+           ((o9 !f64-vec) (put-col o8 9 lim 8.0 10.0 0.0 h ct))
+           ((o10 !f64-vec) (put-col o9 10 lim 0.0 10.0 0.0 h ct))
+           ((o11 !f64-vec) (put-box o10 11 lim 2.0 0.0 3.4 0.0 (f64* h 0.72) (f64* h 0.28) t0 3.0))
+           ((o12 !f64-vec) (put-slab o11 12 lim 0.0 0.0 8.0 10.0 h 0.2))
+           ((o13 !f64-vec) (put-box o12 13 lim hc 0.0 1.2 0.0 z2 h t0 0.0))
+           ((o14 !f64-vec) (put-box o13 14 lim 3.0 0.0 (f64- 8.0 hc) 0.0 z2 h t0 0.0))
+           ((o15 !f64-vec) (put-box o14 15 lim 8.0 hc 8.0 (f64- 10.0 hc) z2 h t0 0.0))
+           ((o16 !f64-vec) (put-box o15 16 lim (f64- 8.0 hc) 10.0 hc 10.0 z2 h t0 0.0))
+           ((o17 !f64-vec) (put-box o16 17 lim 0.0 (f64- 10.0 hc) 0.0 hc z2 h t0 0.0))
+           ((o18 !f64-vec) (put-box o17 18 lim 4.0 ht 4.0 (f64- 10.0 ht) z2 h t0 0.0))
+           ((o19 !f64-vec) (put-col o18 19 lim 0.0 0.0 z2 h ct))
+           ((o20 !f64-vec) (put-col o19 20 lim 8.0 0.0 z2 h ct))
+           ((o21 !f64-vec) (put-col o20 21 lim 8.0 10.0 z2 h ct))
+           ((o22 !f64-vec) (put-col o21 22 lim 0.0 10.0 z2 h ct))
+           ((o23 !f64-vec) (put-box o22 23 lim 1.2 0.0 3.0 0.0 z2 (f64* h 0.32) t0 4.0)))
+      (put-slab o23 24 lim 0.0 0.0 8.0 10.0 zr 0.2)))
+
+  ;; Template 2: l_shape (L-shaped villa wing, 15 boxes).
+  (def- gen-l-shape ((h f64) (t0 f64) (ct f64) (out !f64-vec) (lim i64)) -> !f64-vec
+    (let* ((hc (f64* ct 0.5))
+           ((o0 !f64-vec) (put-slab out 0 lim 0.0 0.0 10.0 5.0 -0.2 0.2))
+           ((o1 !f64-vec) (put-slab o0 1 lim 0.0 5.0 5.0 10.0 -0.2 0.2))
+           ((o2 !f64-vec) (put-box o1 2 lim hc 0.0 (f64- 10.0 hc) 0.0 0.0 h t0 0.0))
+           ((o3 !f64-vec) (put-box o2 3 lim 10.0 hc 10.0 (f64- 5.0 hc) 0.0 h t0 0.0))
+           ((o4 !f64-vec) (put-box o3 4 lim (f64- 10.0 hc) 5.0 (f64+ 5.0 hc) 5.0 0.0 h t0 0.0))
+           ((o5 !f64-vec) (put-box o4 5 lim 5.0 (f64+ 5.0 hc) 5.0 (f64- 10.0 hc) 0.0 h t0 0.0))
+           ((o6 !f64-vec) (put-box o5 6 lim (f64- 5.0 hc) 10.0 hc 10.0 0.0 h t0 0.0))
+           ((o7 !f64-vec) (put-box o6 7 lim 0.0 (f64- 10.0 hc) 0.0 hc 0.0 h t0 0.0))
+           ((o8 !f64-vec) (put-box o7 8 lim (f64* t0 0.5) 5.0 3.2 5.0 0.0 h t0 0.0))
+           ((o9 !f64-vec) (put-col o8 9 lim 0.0 0.0 0.0 h ct))
+           ((o10 !f64-vec) (put-col o9 10 lim 10.0 0.0 0.0 h ct))
+           ((o11 !f64-vec) (put-col o10 11 lim 10.0 5.0 0.0 h ct))
+           ((o12 !f64-vec) (put-col o11 12 lim 5.0 5.0 0.0 h ct))
+           ((o13 !f64-vec) (put-col o12 13 lim 5.0 10.0 0.0 h ct)))
+      (put-col o13 14 lim 0.0 10.0 0.0 h ct)))
+
+  ;; Template 3: office_grid (12x8 m open-plan structural grid + core, 21 boxes).
+  (def- gen-office-grid ((h f64) (t0 f64) (ct f64) (out !f64-vec) (lim i64)) -> !f64-vec
+    (let* ((hc (f64* ct 0.5))
+           (ht (f64* t0 0.5))
+           (sh (f64* h 0.34))
+           ((o0 !f64-vec) (put-slab out 0 lim 0.0 0.0 12.0 8.0 -0.2 0.2))
+           ((o1 !f64-vec) (put-col o0 1 lim 0.0 0.0 0.0 h ct))
+           ((o2 !f64-vec) (put-col o1 2 lim 4.0 0.0 0.0 h ct))
+           ((o3 !f64-vec) (put-col o2 3 lim 8.0 0.0 0.0 h ct))
+           ((o4 !f64-vec) (put-col o3 4 lim 12.0 0.0 0.0 h ct))
+           ((o5 !f64-vec) (put-col o4 5 lim 0.0 4.0 0.0 h ct))
+           ((o6 !f64-vec) (put-col o5 6 lim 4.0 4.0 0.0 h ct))
+           ((o7 !f64-vec) (put-col o6 7 lim 8.0 4.0 0.0 h ct))
+           ((o8 !f64-vec) (put-col o7 8 lim 12.0 4.0 0.0 h ct))
+           ((o9 !f64-vec) (put-col o8 9 lim 0.0 8.0 0.0 h ct))
+           ((o10 !f64-vec) (put-col o9 10 lim 4.0 8.0 0.0 h ct))
+           ((o11 !f64-vec) (put-col o10 11 lim 8.0 8.0 0.0 h ct))
+           ((o12 !f64-vec) (put-col o11 12 lim 12.0 8.0 0.0 h ct))
+           ((o13 !f64-vec) (put-box o12 13 lim hc 0.0 (f64- 4.0 hc) 0.0 0.0 sh t0 4.0))
+           ((o14 !f64-vec) (put-box o13 14 lim (f64+ 4.0 hc) 0.0 (f64- 8.0 hc) 0.0 0.0 sh t0 4.0))
+           ((o15 !f64-vec) (put-box o14 15 lim (f64+ 8.0 hc) 0.0 (f64- 12.0 hc) 0.0 0.0 sh t0 4.0))
+           ((o16 !f64-vec) (put-box o15 16 lim hc 8.0 (f64- 4.0 hc) 8.0 0.0 sh t0 4.0))
+           ((o17 !f64-vec) (put-box o16 17 lim 5.0 3.0 7.0 3.0 0.0 h t0 0.0))
+           ((o18 !f64-vec) (put-box o17 18 lim 7.0 (f64+ 3.0 ht) 7.0 (f64- 5.0 ht) 0.0 h t0 0.0))
+           ((o19 !f64-vec) (put-box o18 19 lim 7.0 5.0 5.0 5.0 0.0 h t0 0.0)))
+      (put-box o19 20 lim 5.0 (f64- 5.0 ht) 5.0 (f64+ 3.0 ht) 0.0 h t0 0.0)))
+
+  ;; Template 4: studio_room (5x4 m compact starter room w/ door & window openings, 13 boxes).
+  (def- gen-studio-room ((h f64) (t0 f64) (ct f64) (out !f64-vec) (lim i64)) -> !f64-vec
+    (let* ((hc (f64* ct 0.5))
+           ((o0 !f64-vec) (put-slab out 0 lim 0.0 0.0 5.0 4.0 -0.2 0.2))
+           ((o1 !f64-vec) (put-box o0 1 lim hc 0.0 0.8 0.0 0.0 h t0 0.0))
+           ((o2 !f64-vec) (put-box o1 2 lim 1.8 0.0 2.8 0.0 0.0 h t0 0.0))
+           ((o3 !f64-vec) (put-box o2 3 lim 4.2 0.0 (f64- 5.0 hc) 0.0 0.0 h t0 0.0))
+           ((o4 !f64-vec) (put-box o3 4 lim 5.0 hc 5.0 (f64- 4.0 hc) 0.0 h t0 0.0))
+           ((o5 !f64-vec) (put-box o4 5 lim (f64- 5.0 hc) 4.0 hc 4.0 0.0 h t0 0.0))
+           ((o6 !f64-vec) (put-box o5 6 lim 0.0 (f64- 4.0 hc) 0.0 hc 0.0 h t0 0.0))
+           ((o7 !f64-vec) (put-col o6 7 lim 0.0 0.0 0.0 h ct))
+           ((o8 !f64-vec) (put-col o7 8 lim 5.0 0.0 0.0 h ct))
+           ((o9 !f64-vec) (put-col o8 9 lim 5.0 4.0 0.0 h ct))
+           ((o10 !f64-vec) (put-col o9 10 lim 0.0 4.0 0.0 h ct))
+           ((o11 !f64-vec) (put-box o10 11 lim 0.8 0.0 1.8 0.0 (f64* h 0.72) (f64* h 0.28) t0 3.0)))
+      (put-box o11 12 lim 2.8 0.0 4.2 0.0 0.0 (f64* h 0.32) t0 4.0)))
+
+  ;; Template 5: corridor_bays (16x6 m modular 4-bay corridor / clinic wing, 17 boxes).
+  (def- gen-corridor-bays ((h f64) (t0 f64) (ct f64) (out !f64-vec) (lim i64)) -> !f64-vec
+    (let* ((hc (f64* ct 0.5))
+           (ht (f64* t0 0.5))
+           ((o0 !f64-vec) (put-slab out 0 lim 0.0 0.0 16.0 6.0 -0.2 0.2))
+           ((o1 !f64-vec) (put-box o0 1 lim hc 0.0 (f64- 4.0 hc) 0.0 0.0 h t0 0.0))
+           ((o2 !f64-vec) (put-box o1 2 lim (f64+ 4.0 hc) 0.0 (f64- 8.0 hc) 0.0 0.0 h t0 0.0))
+           ((o3 !f64-vec) (put-box o2 3 lim (f64+ 8.0 hc) 0.0 (f64- 12.0 hc) 0.0 0.0 h t0 0.0))
+           ((o4 !f64-vec) (put-box o3 4 lim (f64+ 12.0 hc) 0.0 (f64- 16.0 hc) 0.0 0.0 h t0 0.0))
+           ((o5 !f64-vec) (put-box o4 5 lim 0.0 6.0 16.0 6.0 0.0 h t0 0.0))
+           ((o6 !f64-vec) (put-box o5 6 lim 0.0 hc 0.0 (f64- 6.0 ht) 0.0 h t0 0.0))
+           ((o7 !f64-vec) (put-box o6 7 lim 16.0 hc 16.0 (f64- 6.0 ht) 0.0 h t0 0.0))
+           ((o8 !f64-vec) (put-box o7 8 lim ht 2.0 14.0 2.0 0.0 h t0 0.0))
+           ((o9 !f64-vec) (put-box o8 9 lim 4.0 (f64+ 2.0 ht) 4.0 (f64- 6.0 ht) 0.0 h t0 0.0))
+           ((o10 !f64-vec) (put-box o9 10 lim 8.0 (f64+ 2.0 ht) 8.0 (f64- 6.0 ht) 0.0 h t0 0.0))
+           ((o11 !f64-vec) (put-box o10 11 lim 12.0 (f64+ 2.0 ht) 12.0 (f64- 6.0 ht) 0.0 h t0 0.0))
+           ((o12 !f64-vec) (put-col o11 12 lim 0.0 0.0 0.0 h ct))
+           ((o13 !f64-vec) (put-col o12 13 lim 4.0 0.0 0.0 h ct))
+           ((o14 !f64-vec) (put-col o13 14 lim 8.0 0.0 0.0 h ct))
+           ((o15 !f64-vec) (put-col o14 15 lim 12.0 0.0 0.0 h ct)))
+      (put-col o15 16 lim 16.0 0.0 0.0 h ct)))
+
+  ;; Populate caller-owned `!f64-vec` with up to `max-boxes` 8-float records for `tmpl-id`.
+  ;; Use `template-emit-count` for the exact number of boxes written.
+  (def template-gen-into ((tmpl-id i64) (h f64) (t0 f64)
+                          (out !f64-vec) (max-boxes i64)) -> !f64-vec
+    (let ((lim (template-emit-count tmpl-id max-boxes)))
+      (if (fx<= lim 0)
+        out
+        (let* ((hh (clamp-f64 h 0.5 12.0))
+               (tt (clamp-f64 t0 0.08 1.0))
+               (ct (if (f64> (f64* tt 1.5) 0.30) (f64* tt 1.5) 0.30)))
+          (cond
+            ((fx= tmpl-id 0) (gen-house-1f hh tt ct out lim))
+            ((fx= tmpl-id 1) (gen-house-2f hh tt ct out lim))
+            ((fx= tmpl-id 2) (gen-l-shape hh tt ct out lim))
+            ((fx= tmpl-id 3) (gen-office-grid hh tt ct out lim))
+            ((fx= tmpl-id 4) (gen-studio-room hh tt ct out lim))
+            ((fx= tmpl-id 5) (gen-corridor-bays hh tt ct out lim))
+            (t out)))))))

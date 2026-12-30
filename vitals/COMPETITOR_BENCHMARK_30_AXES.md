@@ -1,7 +1,7 @@
 # 10-Competitor × 30-Axis Benchmark Scorecard (`bob-alien`)
 
 > Generated deterministically by `build/bob-matrix --refresh` · Schema `1.0.0` · Date `2026-12-27`
-> Live `bob-alien` snapshot: **`v9-wave2`** (`96.24/100` internal vitals, `-O2` ELF `8,379,304 B`, `-Os` `3,897,576 B`)
+> Live `bob-alien` snapshot: **`v9-wave2`** (`96.24/100` internal vitals, `-O2` ELF `8,379,304 B`)
 > Reference `Bndrwe/bob v1.3.1` ELF: `1,273,785 B` · `blender.json` date: `2026-12-25 23:59:55 UTC`
 
 ## 1. Overall Weighted Ranking (6 Pillars → 12 Dimensions → 30 Axes, `100.00%`)
@@ -116,13 +116,13 @@ Evidence tags: `L` = `LIVE_MEASURED`, `U` = `UPSTREAM_BENCH`, `D` = `DOCS_VERIFI
 ## 5. Honest Strengths, Gaps & Caveats
 
 ### Where `bob-alien` genuinely leads or ties at the top
-- **Adversarial & OOM Resilience (`A12`, `A24`):** redteam 477/477 (0 P0/P1/P2, 0 crashes/panics) + stress 132/134 (0 fail) + redteam_v9_independent 114 pass, 1 info, 0 fail; `swaps=0`, `majflt=0`, bounded `ALIEN_MAX_HEAP` verification.
-- **Deterministic Reproducibility & Vitals Gates (`A25`, `A26`):** `0` SHA-256 determinism failures, bob-vitals (tools/vitals_tracker.aln) SLO gates, v1..v9-wave2 history, unit 136/136, diff 206/206, verify-ir/verify-ir-tools, verify-kernel, verify-geom, redteam, stress (`108` combined contracts, `11,588` VCs, `9,918` certs).
-- **Effect Isolation (`A23`):** 25/25 non-CLI modules --caps none, 0 raw f64->int, 100.0% unique vec-set (`--strict-types`).
+- **Adversarial & OOM Resilience (`A12`, `A24`):** redteam 477/477 (0 P0/P1/P2, 0 crashes/panics) + stress 132/134 (0 fail) + DWG leaves 504/504 & alien-pit v2.0.0 9412 bps (2020k+15t/2162; macOS arm64); `swaps=0`, `majflt=0`, bounded `ALIEN_MAX_HEAP` verification.
+- **Deterministic Reproducibility & Vitals Gates (`A25`, `A26`):** `0` SHA-256 determinism failures, bob-vitals (tools/vitals_tracker.aln) SLO gates, v1..v9-wave2 history, unit 136/136, diff 206/206, verify-ir/verify-ir-tools, verify-kernel, verify-geom, redteam, stress; alien-pit v2.0.0 mutation gate on 4/4 tools/dwg leaves (94.12% / 9412 bps, tests/pit/; macOS arm64) (`108` combined contracts, `11,588` VCs, `9,918` certs).
+- **Effect Isolation (`A23`):** 25/25 non-CLI src modules --caps none, 0 raw f64->int, 100.0% unique vec-set + 4/4 tools/dwg pure --caps none leaves (rulc1_codec, zone_map, cad3d_math, studio_templates; macOS arm64) (`--strict-types`).
 - **Agent-First Onboarding & Token Efficiency (`A29`):** ~`71` tokens geomean (`1.96×` smaller than `bpy` body, `10.26×` smaller than standalone `bpy`+header), verbatim `bob spec` (`13/13`), plus `index.html`, `llms.txt`, `llms-full.txt`, and `AGENTS.md`.
 
 ### Honest gaps vs specific competitors (do not hide)
-- **vs `Bndrwe/bob v1.3.1`:** Origin cold-start (`0.173 ms` vs `0.258 ms` direct), smaller static ELF (`1.274 MB` vs `8.379 MB -O2` / `3.898 MB -Os`), faster on `A02`/`A03`/`A05`, whole-program Rattle proof (`A22`), and experimental GPU backends (`bob-gpu`/`metal`/`optix`).
+- **vs `Bndrwe/bob v1.3.1`:** Origin cold-start (`0.173 ms` vs `0.258 ms` direct), smaller static ELF (`1.274 MB` vs `8.379 MB -O2`), faster on `A02`/`A03`/`A05`, whole-program Rattle proof (`A22`), and experimental GPU backends (`bob-gpu`/`metal`/`optix`).
 - **vs `Manifold 4.0.0`:** Manifold is the strongest open-source mesh CSG kernel on parallel speed (`A03`), TBB scaling (`A06`), Morton-sorted large-mesh scaling (`A07`), and watertightness guarantee (`A15`).
 - **vs `Blender 4.0.2` (and Dec 2026 `5.3.1`):** Unmatched GPU Cycles/EEVEE (`A08`/`A19`/`A20`), modifier stack (`A17`), rigging/weather/physics (`A21`), format breadth (`A27`), and ecosystem (`A28`).
 - **vs `CadQuery 2.8.0` / `Build123d 0.15.0` / `FreeCAD 26.3`:** True analytic NURBS B-Rep STEP (`A16`), constraint sketching & assemblies (`A18`), and `build123d` holds #1 on Hugging Face CADGenBench (`0.830` w/ `build123d-mcp`, Oct 2026).
@@ -131,6 +131,7 @@ Evidence tags: `L` = `LIVE_MEASURED`, `U` = `UPSTREAM_BENCH`, `D` = `DOCS_VERIFI
 
 ### Measurement Methodology & Caveats
 - **Zero fabricated timings:** Competitors not installed locally (`OpenSCAD`, `CadQuery`, `Build123d`, `FreeCAD`, `JSCAD`, `Manifold`, `Zoo KCL`) are tagged `DOCS_VERIFIED` or `EST_ARCH` — never assigned fake local millisecond measurements.
+- **Platform provenance (macOS arm64 vs Linux x86_64):** Core `bob-alien` `v9-wave2` vitals (`A01`–`A13`, `A15`–`A22`, `A25`, `A29`, `A30`), `vs_v131_snapshot`, `v8_verify_snapshot`, and `blender.json`-derived competitor cells (`bob-v1.3.1`, `sculta-0.5.1`, `blender-4.0.2`) are **preserved verbatim from Linux x86_64 snapshots** (no score inflation). New `tools/dwg/` Wave v11 artifacts (`bob-dwg` `234,040 B` w/ `stats --json` [`+7.60%` vs v10, `+0.00 MB` RSS], `bob_cad3d.wasm` `36,617 B` / `14,343 B` gzip-9 / `0` imports / `27` exports / `10` `ag_cad3d_*` / `0.0014–0.0024 ms` templates [note v10→v11 `extrude10k` `2.86→5.07 ms` regression disclosed], dense `query_time_us` `33,360 us`, `export-svg` `55.78 ms`, `test-dwg-leaves` `504/504`, `alien-pit v2.0.0` `94.12%` / `9412 bps` [`studio_templates` `99.06%`, `cad3d_math` `87.56%`], viewer `2,565` lines / `132,691 B` / `0` console errors / `22/22` labels / `0` failed reqs) were **measured live on macOS 27.2.1 arm64 M1 Max** (`Node v24.19.0`). Standalone macOS `build/bob-alien` Mach-O (`6,178,424 B`, cold RSS `2.609 MB`) is not directly comparable to Linux ELF (`8,379,304 B`, `2.404 MB`).
 - **Launcher overhead differences:** `vitals_latest.json` uses a `vfork()`+`wait4()` C runner (`384 KB` RSS floor); `blender.json` uses GNU `time %M`. Direct 9-rep `subprocess` cold-start check measured `bob-v1.3.1 = 0.173 ms` vs `bob-alien = 0.258 ms`.
 - **`A10` apples-to-apples disclosure (`apples_to_apples_31_plus_heavy6`):** Same-workload `vfork()` `bob-alien` vs `bob-v1.3.1` geomean Peak RSS: **31 `bench/tasks`** (excl. `chess_pawn`) = **`8.68 / 1.68 MB` (`5.18×`, score `75.3`)** (`32`-task incl. `chess_pawn`: `8.71/1.70 MB`, `5.12×`); **6 heavy scenes** (`bicycle, walk_cycle, pond_real, tree_real, mod_decimate_8k_1k, mod_pegboard_4x`) = **`41.3 / 19.1 MB` (`2.16×`, score `86.3`)**. Cross-competitor `blender.json` anchor (31 tasks, GNU `time`): `bob-v1.3.1` `1.76 MB`, `Sculta` `8.04 MB`, `Blender` `222 MB`.
 - **Re-running after future vitals runs:** Run `build/bob-matrix --refresh --bob-alien-vitals vitals/vitals_latest.json --vs-v131 <perf_json> --v8-verify-json <v8_json>` to persist fresh speeds/RSS & verified v8 probes; bare `--check` validates and matches saved snapshots bit-for-bit. Saved `vs_v131`: `/tmp/v9_w2verify/v9_w2_vs_v131.json`. Saved `v8_verify`: `v9-verifier live verification on build/bob-alien (v0.1.1 -O2, no --verify-ir) + build/bob-alien-fbx (v0.1.1 -O2)`.

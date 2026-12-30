@@ -1,31 +1,24 @@
 ;;; tools/dwg/bob_cad3d_wasm.aln -- Pure-Alien 3D wall/column extrusion, ray-OBB picking,
 ;;; shading & volume kernel compiled to zero-import wasm32-unknown-unknown.
 ;;;
-;;; Reuses lib/game/math3d.aln (`m3-clamp`, `m3-rot-x`, `m3-rot-y`, `m3-shade-rgba`).
-;;; Zero GC, zero imports, writes WebGL2-ready float32 vertex/normal buffers directly
-;;; into WebAssembly linear memory.
+;;; Reuses pure --caps none --strict-types leaf `cad3d_math` (which reuses `game.math3d`).
+;;; Writes WebGL2-ready float32 vertex/normal buffers directly into WebAssembly linear memory.
 ;;;
 ;;; Build:
 ;;;   ALIEN_HOME="$HOME/.alien/toolchains/v0.1.1.WJlVP7"
 ;;;   "$ALIEN_HOME/bin/alien" -O2 --strict-types --target wasm32-unknown-unknown \
-;;;     --wasm-no-eh --lib --lib-dir "$ALIEN_HOME/lib" \
+;;;     --wasm-no-eh --wasm-compact --wasm-strip --lib \
+;;;     --lib-dir tools/dwg --lib-dir "$ALIEN_HOME/lib" \
 ;;;     --file tools/dwg/bob_cad3d_wasm.aln --out-obj tools/dwg/bob_cad3d.wasm
 
-(import game.math3d :as m3)
-
-(def- f64-abs ((x f64)) -> f64 (if (f64< x 0.0) (f64* x -1.0) x))
-(def- f64<= ((a f64) (b f64)) -> bool (or (f64< a b) (f64= a b)))
-(def- f64>= ((a f64) (b f64)) -> bool (or (f64> a b) (f64= a b)))
-(def- sqrt-iter ((x f64) (g f64) (k i64)) -> f64
-  (if (fx<= k 0) g (sqrt-iter x (f64* 0.5 (f64+ g (f64/ x g))) (fx- k 1))))
-(def- my-sqrt ((x f64)) -> f64
-  (if (f64<= x 0.0) 0.0 (sqrt-iter x (if (f64> x 1.0) (f64* x 0.5) 1.0) 12)))
+(import cad3d_math :as cm)
+(import studio_templates :as st)
 
 ;; Read float32 from linear memory byte offset.
 (def- rd-f32 ((p int) (off i64)) -> f64 !ffi
   (f32-bits->f64 (ffi-read-u32 p off)))
 
-;; Write one 3D vertex (x, y, z) as 3 little-endian f32s into `out` at float index `vi`.
+;; Write one 3D vertex (x, y, z) as 3 little-endian f32s into `out` at vertex index `vi`.
 (def- wr-v3 ((out int) (vi i64) (x f64) (y f64) (z f64)) -> i64 !ffi
   (let ((b (fx* vi 12)))
     (progn
@@ -59,51 +52,26 @@
   (let ((v1 (emit-tri op on vi ax ay az bx by bz cx cy cz nx ny nz)))
     (emit-tri op on v1 ax ay az cx cy cz dx dy dz nx ny nz)))
 
-;; Emit one extruded wall/column box (36 verts = 12 tris = 6 outward faces).
-;; Input: (x0, y0, x1, y1) endpoints in XY (ground plane), z0 base elevation, h height, t thickness.
-;; When segment length < 1e-4, extrudes a square column of side `t` centered at (x0, y0).
-;; Note: WebGL uses Y-up; here CAD (x, y, z) maps directly to world (X=x, Y=z_up, Z=-y) so plans sit upright.
+;; Emit one extruded wall/column box (36 verts = 12 tris = 6 outward faces) from `cad3d_math/WallGeom`.
 (def- emit-box-wall ((op int) (on int) (vi i64)
                      (x0 f64) (y0 f64) (x1 f64) (y1 f64)
-                     (z0 f64) (h f64) (t f64)) -> i64 !ffi
-  (let* ((dx (f64- x1 x0))
-         (dy (f64- y1 y0))
-         (len (my-sqrt (f64+ (f64* dx dx) (f64* dy dy))))
-         (is-col (f64< len 0.0001))
-         (ht (m3/m3-clamp (f64* t 0.5) 0.005 50.0))
-         (hh (m3/m3-clamp h 0.01 500.0))
-         (z1 (f64+ z0 hh))
-         ;; Unit tangent (ux, uy) and left normal (px, py)
-         (ux (if is-col 1.0 (f64/ dx len)))
-         (uy (if is-col 0.0 (f64/ dy len)))
-         (px (f64* uy -1.0))
-         (py ux)
-         ;; Half-extents along tangent: for column, extend ±ht from center
-         (ax (if is-col (f64- x0 ht) x0))
-         (ay (if is-col (f64- y0 0.0) y0))
-         (bx (if is-col (f64+ x0 ht) x1))
-         (by (if is-col (f64+ y0 0.0) y1))
-         ;; 4 XY footprint corners in CAD plane (mapped to WebGL X=cx, Y=cz, Z=-cy)
-         (c0x (f64- ax (f64* px ht)))
-         (c0z (f64* (f64- ay (f64* py ht)) -1.0))
-         (c1x (f64- bx (f64* px ht)))
-         (c1z (f64* (f64- by (f64* py ht)) -1.0))
-         (c2x (f64+ bx (f64* px ht)))
-         (c2z (f64* (f64+ by (f64* py ht)) -1.0))
-         (c3x (f64+ ax (f64* px ht)))
-         (c3z (f64* (f64+ ay (f64* py ht)) -1.0))
-         ;; Outward normals in WebGL Y-up (X=cx, Y=cz, Z=-cy)
-         (nfront-x (f64* px -1.0)) (nfront-z py)
-         (nback-x px)              (nback-z (f64* py -1.0))
-         (nleft-x (f64* ux -1.0))  (nleft-z uy)
-         (nright-x ux)             (nright-z (f64* uy -1.0))
-         ;; 6 faces (36 vertices)
-         (v1 (emit-quad op on vi c0x z0 c0z c1x z0 c1z c1x z1 c1z c0x z1 c0z nfront-x 0.0 nfront-z))
-         (v2 (emit-quad op on v1 c2x z0 c2z c3x z0 c3z c3x z1 c3z c2x z1 c2z nback-x  0.0 nback-z))
-         (v3 (emit-quad op on v2 c3x z0 c3z c0x z0 c0z c0x z1 c0z c3x z1 c3z nleft-x  0.0 nleft-z))
-         (v4 (emit-quad op on v3 c1x z0 c1z c2x z0 c2z c2x z1 c2z c1x z1 c1z nright-x 0.0 nright-z))
-         (v5 (emit-quad op on v4 c0x z1 c0z c1x z1 c1z c2x z1 c2z c3x z1 c3z 0.0 1.0 0.0)))
-    (emit-quad op on v5 c3x z0 c3z c2x z0 c2z c1x z0 c1z c0x z0 c0z 0.0 -1.0 0.0)))
+                     (z0 f64) (h f64) (t0 f64)) -> i64 !ffi
+  (let* ((g (cm/wall-geom-from-seg x0 y0 x1 y1 z0 h t0))
+         (c0x (cm/wallgeom-c0x g)) (c0z (cm/wallgeom-c0z g))
+         (c1x (cm/wallgeom-c1x g)) (c1z (cm/wallgeom-c1z g))
+         (c2x (cm/wallgeom-c2x g)) (c2z (cm/wallgeom-c2z g))
+         (c3x (cm/wallgeom-c3x g)) (c3z (cm/wallgeom-c3z g))
+         (zb (cm/wallgeom-z0 g)) (zt (cm/wallgeom-z1 g))
+         (v1 (emit-quad op on vi c0x zb c0z c1x zb c1z c1x zt c1z c0x zt c0z
+                        (cm/wallgeom-nfront-x g) 0.0 (cm/wallgeom-nfront-z g)))
+         (v2 (emit-quad op on v1 c2x zb c2z c3x zb c3z c3x zt c3z c2x zt c2z
+                        (cm/wallgeom-nback-x g) 0.0 (cm/wallgeom-nback-z g)))
+         (v3 (emit-quad op on v2 c3x zb c3z c0x zb c0z c0x zt c0z c3x zt c3z
+                        (cm/wallgeom-nleft-x g) 0.0 (cm/wallgeom-nleft-z g)))
+         (v4 (emit-quad op on v3 c1x zb c1z c2x zb c2z c2x zt c2z c1x zt c1z
+                        (cm/wallgeom-nright-x g) 0.0 (cm/wallgeom-nright-z g)))
+         (v5 (emit-quad op on v4 c0x zt c0z c1x zt c1z c2x zt c2z c3x zt c3z 0.0 1.0 0.0)))
+    (emit-quad op on v5 c3x zb c3z c2x zb c2z c1x zb c1z c0x zb c0z 0.0 -1.0 0.0)))
 
 ;; Batch loop: reads 32-byte records [x0,y0,x1,y1,z0,h,t,pad] (f32 LE) from `in-ptr`.
 (def- extrude-loop ((in-ptr int) (i i64) (cnt i64) (op int) (on int) (vi i64)) -> i64 !ffi
@@ -115,10 +83,10 @@
            (x1 (rd-f32 in-ptr (fx+ off 8)))
            (y1 (rd-f32 in-ptr (fx+ off 12)))
            (z0 (rd-f32 in-ptr (fx+ off 16)))
-           (h  (rd-f32 in-ptr (fx+ off 20)))
-           (t0 (rd-f32 in-ptr (fx+ off 24)))
-           (nv (emit-box-wall op on vi x0 y0 x1 y1 z0 h t0)))
-      (extrude-loop in-ptr (fx+ i 1) cnt op on nv))))
+           (h (rd-f32 in-ptr (fx+ off 20))))
+      (->> (rd-f32 in-ptr (fx+ off 24))
+        (emit-box-wall op on vi x0 y0 x1 y1 z0 h)
+        (extrude-loop in-ptr (fx+ i 1) cnt op on)))))
 
 (def- w-extrude-batch ((in-ptr int) (count i64) (op int) (on int)) -> i64 !ffi
   (if (or (fx<= count 0) (ffi-ptr-null? in-ptr) (ffi-ptr-null? op) (ffi-ptr-null? on))
@@ -134,82 +102,116 @@
            (y0 (rd-f32 in-ptr (fx+ off 4)))
            (x1 (rd-f32 in-ptr (fx+ off 8)))
            (y1 (rd-f32 in-ptr (fx+ off 12)))
-           (h  (m3/m3-clamp (rd-f32 in-ptr (fx+ off 20)) 0.01 500.0))
-           (t0 (m3/m3-clamp (rd-f32 in-ptr (fx+ off 24)) 0.01 100.0))
-           (dx (f64- x1 x0))
-           (dy (f64- y1 y0))
-           (len (my-sqrt (f64+ (f64* dx dx) (f64* dy dy))))
-           (eff-len (if (f64< len 0.0001) t0 len)))
-      (vol-loop in-ptr (fx+ i 1) cnt (f64+ acc (f64* eff-len (f64* t0 h)))))))
+           (h (rd-f32 in-ptr (fx+ off 20)))
+           (t0 (rd-f32 in-ptr (fx+ off 24))))
+      (vol-loop in-ptr (fx+ i 1) cnt (f64+ acc (cm/wall-volume x0 y0 x1 y1 h t0))))))
 
 (def- w-total-volume ((in-ptr int) (count i64)) -> f64 !ffi
   (if (or (fx<= count 0) (ffi-ptr-null? in-ptr))
     0.0
     (vol-loop in-ptr 0 count 0.0)))
 
-;; Slab intersection helper for one axis (returns min of two intervals updated).
-(def- slab-t0 ((ro f64) (rd f64) (lo f64) (hi f64) (cur-t0 f64)) -> f64
-  (if (f64< (f64-abs rd) 0.0000001)
-    (if (or (f64< ro lo) (f64> ro hi)) 1000000000000.0 cur-t0)
-    (let* ((a (f64/ (f64- lo ro) rd))
-           (b (f64/ (f64- hi ro) rd))
-           (tn (if (f64< a b) a b)))
-      (if (f64> tn cur-t0) tn cur-t0))))
-
-(def- slab-t1 ((ro f64) (rd f64) (lo f64) (hi f64) (cur-t1 f64)) -> f64
-  (if (f64< (f64-abs rd) 0.0000001)
-    (if (or (f64< ro lo) (f64> ro hi)) -1.0 cur-t1)
-    (let* ((a (f64/ (f64- lo ro) rd))
-           (b (f64/ (f64- hi ro) rd))
-           (tf (if (f64> a b) a b)))
-      (if (f64< tf cur-t1) tf cur-t1))))
-
-;; Exact ray-OBB intersection against an extruded wall in WebGL Y-up space.
-;; Returns hit distance >= 0 or -1.0 on miss.
+;; Exact ray-OBB intersection delegated to pure leaf `cad3d_math`.
 (def- w-hit-box ((ox f64) (oy f64) (oz f64)
                  (dx f64) (dy f64) (dz f64)
                  (x0 f64) (y0 f64) (x1 f64) (y1 f64)
                  (z0 f64) (h f64) (t0 f64)) -> f64
-  (let* ((wx (f64- x1 x0))
-         (wy (f64- y1 y0))
-         (len (my-sqrt (f64+ (f64* wx wx) (f64* wy wy))))
-         (is-col (f64< len 0.0001))
-         (ht (m3/m3-clamp (f64* t0 0.5) 0.005 50.0))
-         (hh (m3/m3-clamp h 0.01 500.0))
-         (ux (if is-col 1.0 (f64/ wx len)))
-         (uy (if is-col 0.0 (f64/ wy len)))
-         ;; Center in CAD XY
-         (cx (f64* (f64+ x0 x1) 0.5))
-         (cy (f64* (f64+ y0 y1) 0.5))
-         (hl (if is-col ht (f64* len 0.5)))
-         ;; Transform ray (WebGL X=cadX, Y=cadZ, Z=-cadY) into CAD local (u, v, z)
-         (rcx (f64- ox cx))
-         (rcy (f64- (f64* oz -1.0) cy))
-         (dcx dx)
-         (dcy (f64* dz -1.0))
-         ;; Local coords via game.math3d m3-rot-x / m3-rot-y (cos=ux, sin=-uy)
-         (lu (m3/m3-rot-x rcx rcy ux (f64* uy -1.0)))
-         (lv (m3/m3-rot-y rcx rcy ux (f64* uy -1.0)))
-         (du (m3/m3-rot-x dcx dcy ux (f64* uy -1.0)))
-         (dv (m3/m3-rot-y dcx dcy ux (f64* uy -1.0)))
-         (tmin0 (slab-t0 lu du (f64* hl -1.0) hl 0.0))
-         (tmin1 (slab-t0 lv dv (f64* ht -1.0) ht tmin0))
-         (tmin2 (slab-t0 oy dy z0 (f64+ z0 hh) tmin1))
-         (tmax0 (slab-t1 lu du (f64* hl -1.0) hl 1000000000000.0))
-         (tmax1 (slab-t1 lv dv (f64* ht -1.0) ht tmax0))
-         (tmax2 (slab-t1 oy dy z0 (f64+ z0 hh) tmax1)))
-    (if (and (f64<= tmin2 tmax2) (f64>= tmax2 0.0)) tmin2 -1.0)))
+  (cm/ray-hit-box ox oy oz dx dy dz x0 y0 x1 y1 z0 h t0))
 
-;; Directional Lambertian lighting using game.math3d/m3-shade-rgba (signed i32 ABI).
+;; Directional Lambertian lighting delegated to pure leaf `cad3d_math`.
 (def- w-shade-rgba ((rgba i64) (nx f64) (ny f64) (nz f64)) -> i64
-  (let* ((dot (f64+ (f64* nx 0.45) (f64+ (f64* ny 0.80) (f64* nz 0.38))))
-         (k (m3/m3-clamp (f64+ 0.42 (f64* (if (f64> dot 0.0) dot 0.0) 0.72)) 0.25 1.35))
-         (u (fxand (m3/m3-shade-rgba (fxand rgba 4294967295) k) 4294967295)))
-    (if (fx>= u 2147483648) (fx- u 4294967296) u)))
+  (cm/shade-lambert-rgba rgba nx ny nz))
 
-;; Direct exports of game.math3d rotation helpers.
-(def- w-rot-x ((x f64) (y f64) (cr f64) (sr f64)) -> f64 (m3/m3-rot-x x y cr sr))
-(def- w-rot-y ((x f64) (y f64) (cr f64) (sr f64)) -> f64 (m3/m3-rot-y x y cr sr))
+;; Direct exports of `game.math3d` rotation helpers via `cad3d_math`.
+(def- w-rot-x ((x f64) (y f64) (cr f64) (sr f64)) -> f64 (cm/rot-x x y cr sr))
+(def- w-rot-y ((x f64) (y f64) (cr f64) (sr f64)) -> f64 (cm/rot-y x y cr sr))
+
+;; Batch validator: returns count of finite, non-degenerate boxes (-1 on null/negative args).
+(def- validate-loop ((in-ptr int) (i i64) (cnt i64) (ok i64)) -> i64 !ffi
+  (if (fx>= i cnt)
+    ok
+    (let* ((off (fx* i 32))
+           (x0 (rd-f32 in-ptr off))
+           (y0 (rd-f32 in-ptr (fx+ off 4)))
+           (x1 (rd-f32 in-ptr (fx+ off 8)))
+           (y1 (rd-f32 in-ptr (fx+ off 12)))
+           (z0 (rd-f32 in-ptr (fx+ off 16)))
+           (h (rd-f32 in-ptr (fx+ off 20)))
+           (t0 (rd-f32 in-ptr (fx+ off 24)))
+           (next-ok (if (cm/valid-wall-p x0 y0 x1 y1 z0 h t0) (fx+ ok 1) ok)))
+      (validate-loop in-ptr (fx+ i 1) cnt next-ok))))
+
+(def- w-validate-batch ((in-ptr int) (count i64)) -> i64 !ffi
+  (cond
+    ((or (fx< count 0) (ffi-ptr-null? in-ptr)) -1)
+    ((fx= count 0) 0)
+    (t (validate-loop in-ptr 0 count 0))))
+
+;; Pairwise XY+Z overlap check (shrink tolerance 0.02 m; capped at 512 boxes for O(n^2) safety).
+(def- overlap-inner ((in-ptr int) (i i64) (j i64) (n i64)
+                     (ax0 f64) (ay0 f64) (ax1 f64) (ay1 f64)
+                     (az0 f64) (ah f64) (at f64) (hits i64)) -> i64 !ffi
+  (if (fx>= j n)
+    hits
+    (let* ((boff (fx* j 32))
+           (bx0 (rd-f32 in-ptr boff))
+           (by0 (rd-f32 in-ptr (fx+ boff 4)))
+           (bx1 (rd-f32 in-ptr (fx+ boff 8)))
+           (by1 (rd-f32 in-ptr (fx+ boff 12)))
+           (bz0 (rd-f32 in-ptr (fx+ boff 16)))
+           (bh (rd-f32 in-ptr (fx+ boff 20)))
+           (bt (rd-f32 in-ptr (fx+ boff 24)))
+           (next-h (if (cm/wall-overlap-p ax0 ay0 ax1 ay1 az0 ah at bx0 by0 bx1 by1 bz0 bh bt 0.02)
+                     (fx+ hits 1)
+                     hits)))
+      (overlap-inner in-ptr i (fx+ j 1) n ax0 ay0 ax1 ay1 az0 ah at next-h))))
+
+(def- overlap-outer ((in-ptr int) (i i64) (n i64) (hits i64)) -> i64 !ffi
+  (if (fx>= i n)
+    hits
+    (let* ((aoff (fx* i 32))
+           (ax0 (rd-f32 in-ptr aoff))
+           (ay0 (rd-f32 in-ptr (fx+ aoff 4)))
+           (ax1 (rd-f32 in-ptr (fx+ aoff 8)))
+           (ay1 (rd-f32 in-ptr (fx+ aoff 12)))
+           (az0 (rd-f32 in-ptr (fx+ aoff 16)))
+           (ah (rd-f32 in-ptr (fx+ aoff 20)))
+           (at (rd-f32 in-ptr (fx+ aoff 24)))
+           (h1 (overlap-inner in-ptr i (fx+ i 1) n ax0 ay0 ax1 ay1 az0 ah at hits)))
+      (overlap-outer in-ptr (fx+ i 1) n h1))))
+
+(def- w-overlap-count ((in-ptr int) (count i64)) -> i64 !ffi
+  (cond
+    ((or (fx< count 0) (ffi-ptr-null? in-ptr)) -1)
+    ((fx<= count 1) 0)
+    (t (overlap-outer in-ptr 0 (if (fx> count 512) 512 count) 0))))
+
+;; Parametric architectural template count (6).
+(def- w-template-count () -> i64
+  (st/template-count))
+
+;; Copy `n-floats` from `!f64-vec` buffer into linear memory as little-endian f32s.
+(def- copy-f64vec-to-f32 ((src &f64-vec) (out-ptr int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n)
+    n
+    (progn
+      (ffi-write-f32 out-ptr (fxshl i 2) (f64-vec-ref src i))
+      (copy-f64vec-to-f32 src out-ptr (fx+ i 1) n))))
+
+;; Generate parametric template `tmpl-id` directly into caller-owned 32-byte f32 records.
+;; Returns box count written, or -1 on invalid template ID / null pointer / negative max-boxes.
+(def- w-gen-template ((tmpl-id i64) (h f64) (t0 f64) (out-ptr int) (max-boxes i64)) -> i64 !ffi
+  (cond
+    ((or (fx< tmpl-id 0) (fx>= tmpl-id (st/template-count))
+         (fx< max-boxes 0) (ffi-ptr-null? out-ptr))
+     -1)
+    ((fx= max-boxes 0) 0)
+    (t
+     (let* ((cnt (st/template-emit-count tmpl-id max-boxes))
+            (nf (fxshl cnt 3))
+            ((buf !f64-vec) (st/template-gen-into tmpl-id h t0 (f64-vec-make nf 0.0) cnt))
+            (_ (copy-f64vec-to-f32 buf out-ptr 0 nf)))
+       cnt))))
 
 (export-c "ag_cad3d_extrude_batch" w-extrude-batch ((in_ptr c-ptr) (count i32) (op c-ptr) (on c-ptr)) -> i32)
 (export-c "ag_cad3d_total_volume" w-total-volume ((in_ptr c-ptr) (count i32)) -> f64)
@@ -218,3 +220,7 @@
 (export-c "ag_cad3d_shade_rgba" w-shade-rgba ((rgba i32) (nx f64) (ny f64) (nz f64)) -> i32)
 (export-c "ag_cad3d_rot_x" w-rot-x ((x f64) (y f64) (cr f64) (sr f64)) -> f64)
 (export-c "ag_cad3d_rot_y" w-rot-y ((x f64) (y f64) (cr f64) (sr f64)) -> f64)
+(export-c "ag_cad3d_validate_batch" w-validate-batch ((in_ptr c-ptr) (count i32)) -> i32)
+(export-c "ag_cad3d_overlap_count" w-overlap-count ((in_ptr c-ptr) (count i32)) -> i32)
+(export-c "ag_cad3d_template_count" w-template-count () -> i32)
+(export-c "ag_cad3d_gen_template" w-gen-template ((tmpl_id i32) (h f64) (t f64) (out_ptr c-ptr) (max_boxes i32)) -> i32)

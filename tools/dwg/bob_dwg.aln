@@ -1,21 +1,20 @@
 ;;; tools/dwg/bob_dwg.aln -- Pure-Alien rul-sqlite (RULITE-MANIFEST 4) CAD store inspector
 ;;; and spatial zone-map query plugin for bob-alien.
 ;;;
-;;; Reads immutable rul-sqlite stores produced by tools/dwg/dwg_to_rulite.mjs:
-;;;   - MANIFEST (RULITE-MANIFEST 4)
-;;;   - Raw .col columns (u64 LE rows + f64 LE values)
-;;;   - F1 compressed .ccol columns (RULC1: Raw(0), Delta(1), DoubleDelta(2), Gorilla(3))
-;;;   - UTF-8 .dict dictionaries (TCVN3-decoded Vietnamese layer names & texts)
-;;;   - tiles.idx binary spatial zone map (40 B/tile: bbox + row slice)
+;;; Imports pure --caps none --strict-types leaf libraries:
+;;;   - rulc1_codec (RULC1 header, Raw/Delta/DoubleDelta/Gorilla decode into caller-owned !f64-vec)
+;;;   - zone_map    (bbox overlap, tiles.idx reader, hit/skip accumulator, SVG projection)
 ;;;
 ;;; Usage:
-;;;   bob-dwg inspect  <store-dir>
-;;;   bob-dwg layers   <store-dir>
-;;;   bob-dwg search   <store-dir> <substring>
-;;;   bob-dwg viewport <store-dir> <xmin> <ymin> <xmax> <ymax>
+;;;   bob-dwg inspect    <store-dir>
+;;;   bob-dwg layers     <store-dir>
+;;;   bob-dwg search     <store-dir> <substring>
+;;;   bob-dwg viewport   <store-dir> <xmin> <ymin> <xmax> <ymax>
 ;;;   bob-dwg export-svg <store-dir> <xmin> <ymin> <xmax> <ymax> -o <out.svg>
 
 (import bob_base :as bb)
+(import rulc1_codec :as rc)
+(import zone_map :as zm)
 
 ;; Minimal Alien v0.1.1 compatibility wrappers
 (def- int->str ((n i64)) -> str (number-to-string n))
@@ -40,6 +39,13 @@
       (cons t (at tr 1))
       (cons nil (cat "cannot read " path)))))
 
+(def- try-file-size ((path str)) -> i64 (!fs-ro !try)
+  (let ((tr (xa-try (lambda () -> (list i64) (sys-stat path)))))
+    (if (eq (at tr 0) 'ok)
+      (let ((st (at tr 1)))
+        (if (null st) 0 (car st)))
+      0)))
+
 (def- try-write-bytes ((path str) (data str)) -> (pair bool str) (!fs !try)
   (let ((tr (xa-try (lambda () -> bool (bytes-write-file data path 420)))))
     (if (and (eq (at tr 0) 'ok) (at tr 1))
@@ -47,56 +53,8 @@
       (cons nil (cat "cannot write " path)))))
 
 ;; ============================================================================
-;; Low-level little-endian byte readers on raw str
+;; String / formatting helpers
 ;; ============================================================================
-
-(def- u8-at ((s str) (i i64)) -> i64
-  (if (and (fx>= i 0) (fx< i (len s))) (byte s i) 0))
-
-(def- u16-le ((s str) (i i64)) -> i64
-  (fx+ (u8-at s i) (fxshl (u8-at s (fx+ i 1)) 8)))
-
-(def- u32-le ((s str) (i i64)) -> i64
-  (fx+ (fx+ (u8-at s i) (fxshl (u8-at s (fx+ i 1)) 8))
-       (fx+ (fxshl (u8-at s (fx+ i 2)) 16) (fxshl (u8-at s (fx+ i 3)) 24))))
-
-;; Read signed 64-bit integer from LE bytes when magnitude fits in INT61 (CAD IDs, tile IDs, coords < 2^53).
-(def- i56-le ((s str) (i i64)) -> i64
-  (let* ((lo (u32-le s i))
-         (b4 (u8-at s (fx+ i 4)))
-         (b5 (u8-at s (fx+ i 5)))
-         (b6 (u8-at s (fx+ i 6)))
-         (b7 (u8-at s (fx+ i 7)))
-         (hi-pos (fx+ b4 (fx+ (fxshl b5 8) (fxshl (fxand b6 15) 16)))))
-    (if (fx= (fxand b7 128) 0)
-      (fx+ lo (fxshl hi-pos 32))
-      ;; Negative two's complement within INT61
-      (let* ((nlo (fxand (fxxor lo 4294967295) 4294967295))
-             (nb4 (fxxor b4 255))
-             (nb5 (fxxor b5 255))
-             (nb6 (fxxor b6 255))
-             (nhi (fx+ nb4 (fx+ (fxshl nb5 8) (fxshl (fxand nb6 15) 16))))
-             (mag (fx+ (fx+ nlo (fxshl nhi 32)) 1)))
-        (fx- 0 mag)))))
-
-;; Read unsigned lane of size 0/1/2/4/8 LE bytes (fits in INT61 for Delta/DoubleDelta spans).
-(def- read-ulane-le ((s str) (i i64) (lane i64)) -> i64
-  (cond
-    ((fx= lane 0) 0)
-    ((fx= lane 1) (u8-at s i))
-    ((fx= lane 2) (u16-le s i))
-    ((fx= lane 4) (u32-le s i))
-    (t (i56-le s i))))
-
-;; Exact IEEE-754 f64 decode from 8 LE bytes (works for all finite/±0/Inf/NaN values without INT61 overflow).
-(def- f64-le ((s str) (i i64)) -> f64
-  (let ((lo (u32-le s i))
-        (hi (u32-le s (fx+ i 4))))
-    (bits->f64 (+ (* hi 4294967296) lo))))
-
-;; Exact IEEE-754 f64 from two unsigned 32-bit words (hi, lo).
-(def- f64-from-u32pair ((hi i64) (lo i64)) -> f64
-  (bits->f64 (+ (* (fxand hi 4294967295) 4294967296) (fxand lo 4294967295))))
 
 (def- ws-byte-p ((c i64)) -> bool
   (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13)))
@@ -116,15 +74,15 @@
 (def- split-lines ((s str)) -> (list str)
   (split-lines-loop s 0 (len s) 0 nil))
 
+(def- split-ws-end ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (not (ws-byte-p (byte s i)))) (split-ws-end s (fx+ i 1) n) i))
+
 (def- split-ws-loop ((s str) (i i64) (n i64) (acc (list str))) -> (list str)
   (cond
     ((fx>= i n) (rev-str-list acc nil))
     ((ws-byte-p (byte s i)) (split-ws-loop s (fx+ i 1) n acc))
     (t (let ((j (split-ws-end s i n)))
          (split-ws-loop s j n (cons (sub s i j) acc))))))
-
-(def- split-ws-end ((s str) (i i64) (n i64)) -> i64
-  (if (and (fx< i n) (not (ws-byte-p (byte s i)))) (split-ws-end s (fx+ i 1) n) i))
 
 (def- split-ws ((s str)) -> (list str)
   (split-ws-loop s 0 (len s) nil))
@@ -159,11 +117,6 @@
     (cat dir name)
     (cat dir "/" name)))
 
-(def- f64-min ((a f64) (b f64)) -> f64 (if (f64< a b) a b))
-(def- f64-max ((a f64) (b f64)) -> f64 (if (f64> a b) a b))
-(def- f64<= ((a f64) (b f64)) -> bool (or (f64< a b) (f64= a b)))
-(def- f64>= ((a f64) (b f64)) -> bool (or (f64> a b) (f64= a b)))
-
 (def- fmt-f64-2 ((x f64)) -> str
   (let* ((neg (f64< x 0.0))
          (ax (if neg (f64* x -1.0) x))
@@ -177,122 +130,18 @@
   (cat (fmt-f64-2 (f64/ (i64->f64 bytes) 1048576.0)) " MB"))
 
 ;; ============================================================================
-;; Bit reader over raw str (for Gorilla XOR 64-bit stream using 2x u32 words)
+;; Column index (tiles jump table over RULC1 .ccol or raw .col)
 ;; ============================================================================
 
-(def- read-bit ((s str) (pos i64)) -> i64
-  (let* ((bi (fxshr pos 3))
-         (off (fx- 7 (fxand pos 7))))
-    (fxand (fxshr (u8-at s bi) off) 1)))
-
-(def- read-bits-u32 ((s str) (pos i64) (n i64) (acc i64)) -> i64
-  (if (fx<= n 0)
-    acc
-    (read-bits-u32 s (fx+ pos 1) (fx- n 1)
-                   (fx+ (fxshl acc 1) (read-bit s pos)))))
-
-;; Shift (hi, lo) 64-bit pair left by k bits (0 <= k < 64).
-(def- pair-shl-hi ((hi i64) (lo i64) (k i64)) -> i64
-  (cond
-    ((fx= k 0) (fxand hi 4294967295))
-    ((fx< k 32) (fxand (fxor (fxshl hi k) (fxshr lo (fx- 32 k))) 4294967295))
-    (t (fxand (fxshl lo (fx- k 32)) 4294967295))))
-
-(def- pair-shl-lo ((lo i64) (k i64)) -> i64
-  (if (fx< k 32) (fxand (fxshl lo k) 4294967295) 0))
-
-;; ============================================================================
-;; RULC1 (.ccol) & raw (.col) decoder (single-tile and full-column)
-;; ============================================================================
-
-(def- decode-raw-tile ((data str) (off i64) (cnt i64) (i i64) (out !f64-vec)) -> !f64-vec
-  (if (fx>= i cnt)
-    out
-    (decode-raw-tile data off cnt (fx+ i 1)
-                     (f64-vec-set out i (f64-le data (fx+ off (fxshl i 3)))))))
-
-(def- decode-delta-loop ((data str) (off i64) (min-d i64) (lane i64) (cur i64) (i i64) (cnt i64) (out !f64-vec)) -> !f64-vec
-  (if (fx>= i cnt)
-    out
-    (let* ((d (fx+ min-d (read-ulane-le data off lane)))
-           (next-v (fx+ cur d)))
-      (decode-delta-loop data (fx+ off lane) min-d lane next-v (fx+ i 1) cnt
-                         (f64-vec-set out i (i64->f64 next-v))))))
-
-(def- decode-ddelta-loop ((data str) (off i64) (min-dd i64) (lane i64) (cur i64) (prev-d i64) (i i64) (cnt i64) (out !f64-vec)) -> !f64-vec
-  (if (fx>= i cnt)
-    out
-    (let* ((dd (fx+ min-dd (read-ulane-le data off lane)))
-           (d (fx+ prev-d dd))
-           (next-v (fx+ cur d)))
-      (decode-ddelta-loop data (fx+ off lane) min-dd lane next-v d (fx+ i 1) cnt
-                          (f64-vec-set out i (i64->f64 next-v))))))
-
-(def- decode-gorilla-loop ((data str) (base-bit i64) (pos i64) (hi i64) (lo i64) (p-lead i64) (p-trail i64) (i i64) (cnt i64) (out !f64-vec)) -> !f64-vec
-  (if (fx>= i cnt)
-    out
-    (let ((b0 (read-bit data pos)))
-      (if (fx= b0 0)
-        (decode-gorilla-loop data base-bit (fx+ pos 1) hi lo p-lead p-trail (fx+ i 1) cnt
-                             (f64-vec-set out i (f64-from-u32pair hi lo)))
-        (let* ((b1 (read-bit data (fx+ pos 1)))
-               (p2 (fx+ pos 2))
-               (lead (if (fx= b1 0) p-lead (read-bits-u32 data p2 5 0)))
-               (mean (if (fx= b1 0) (fx- 64 (fx+ p-lead p-trail)) (fx+ (read-bits-u32 data (fx+ p2 5) 6 0) 1)))
-               (trail (if (fx= b1 0) p-trail (fx- 64 (fx+ lead mean))))
-               (p3 (if (fx= b1 0) p2 (fx+ p2 11)))
-               (x-hi-bits (if (fx> mean 32) (fx- mean 32) 0))
-               (x-lo-bits (if (fx> mean 32) 32 mean))
-               (v-hi (if (fx> x-hi-bits 0) (read-bits-u32 data p3 x-hi-bits 0) 0))
-               (v-lo (read-bits-u32 data (fx+ p3 x-hi-bits) x-lo-bits 0))
-               (s-hi (pair-shl-hi v-hi v-lo trail))
-               (s-lo (pair-shl-lo v-lo trail))
-               (nhi (fxand (fxxor hi s-hi) 4294967295))
-               (nlo (fxand (fxxor lo s-lo) 4294967295)))
-          (decode-gorilla-loop data base-bit (fx+ p3 mean) nhi nlo lead trail (fx+ i 1) cnt
-                               (f64-vec-set out i (f64-from-u32pair nhi nlo))))))))
-
-(def- decode-tile-into ((data str) (codec i64) (off i64) (plen i64) (cnt i64) (out !f64-vec)) -> !f64-vec
-  (cond
-    ((fx<= cnt 0) out)
-    ((fx= codec 0) (decode-raw-tile data off cnt 0 out))
-    ((fx= codec 1)
-     (let* ((first (i56-le data off))
-            ((out1 !f64-vec) (f64-vec-set out 0 (i64->f64 first))))
-       (if (fx<= cnt 1)
-         out1
-         (let ((min-d (i56-le data (fx+ off 8)))
-               (lane (u8-at data (fx+ off 16))))
-           (decode-delta-loop data (fx+ off 17) min-d lane first 1 cnt out1)))))
-    ((fx= codec 2)
-     (let* ((first (i56-le data off))
-            (d0 (i56-le data (fx+ off 8)))
-            ((out1 !f64-vec) (f64-vec-set out 0 (i64->f64 first))))
-       (if (fx<= cnt 1)
-         out1
-         (let* ((v1 (fx+ first d0))
-                ((out2 !f64-vec) (f64-vec-set out1 1 (i64->f64 v1))))
-           (if (fx<= cnt 2)
-             out2
-             (let ((min-dd (i56-le data (fx+ off 16)))
-                   (lane (u8-at data (fx+ off 24))))
-               (decode-ddelta-loop data (fx+ off 25) min-dd lane v1 d0 2 cnt out2)))))))
-    ((fx= codec 3)
-     (let* ((base-bit (fxshl off 3))
-            (hi (read-bits-u32 data base-bit 32 0))
-            (lo (read-bits-u32 data (fx+ base-bit 32) 32 0))
-            ((out1 !f64-vec) (f64-vec-set out 0 (f64-from-u32pair hi lo))))
-       (decode-gorilla-loop data base-bit (fx+ base-bit 64) hi lo 0 0 1 cnt out1)))
-    (t out)))
-
-;; Build byte-offset index of tiles in a RULC1 .ccol file so viewport queries jump straight to hit tiles!
 (struct CcolIndex (raw str) (rows i64) (tile-size i64) (ntiles i64) (codecs i64-vec) (offs i64-vec) (lens i64-vec))
 
-(def- build-ccol-index-loop ((s str) (off i64) (i i64) (n i64) (cs !i64-vec) (os !i64-vec) (ls !i64-vec)) -> (pair i64-vec (pair i64-vec i64-vec))
+(def- build-ccol-index-loop ((s str) (off i64) (i i64) (n i64)
+                             (cs !i64-vec) (os !i64-vec) (ls !i64-vec))
+  -> (pair i64-vec (pair i64-vec i64-vec))
   (if (fx>= i n)
     (cons cs (cons os ls))
-    (let* ((c (u8-at s off))
-           (pl (u32-le s (fx+ off 1)))
+    (let* ((c (rc/u8-at s off))
+           (pl (rc/u32-le s (fx+ off 1)))
            (po (fx+ off 5)))
       (build-ccol-index-loop s (fx+ po pl) (fx+ i 1) n
                              (i64-vec-set cs i c)
@@ -303,40 +152,49 @@
   (let ((rd (try-read-bytes path)))
     (if (not (car rd))
       (cons nil (make-ccolindex "" 0 1024 0 (i64-vec-make 0 0) (i64-vec-make 0 0) (i64-vec-make 0 0)))
-      (let ((s (cdr rd)))
+      (let* ((s (cdr rd))
+             (hdr (if (fx= enc 1) (rc/parse-rulc1-header s) (rc/make-rulc1header nil 0 0 0 0))))
         (cond
-          ((and (fx= enc 1) (fx>= (len s) 21) (equal (sub s 0 5) "RULC1"))
-           (let* ((rows (i56-le s 5))
-                  (ts (u32-le s 13))
-                  (nt (u32-le s 17))
-                  (idx (build-ccol-index-loop s 21 0 nt (i64-vec-make nt 0) (i64-vec-make nt 0) (i64-vec-make nt 0))))
+          ((rc/rulc1header-ok hdr)
+           (let* ((rows (rc/rulc1header-rows hdr))
+                  (ts (rc/rulc1header-tile-size hdr))
+                  (nt (rc/rulc1header-ntiles hdr))
+                  (idx (build-ccol-index-loop s (rc/rulc1header-data-off hdr) 0 nt
+                                              (i64-vec-make nt 0) (i64-vec-make nt 0) (i64-vec-make nt 0))))
              (cons t (make-ccolindex s rows ts nt (car idx) (car (cdr idx)) (cdr (cdr idx))))))
-          ;; Raw .col (enc = 0)
           ((fx>= (len s) 8)
-           (let* ((rows (i56-le s 0))
+           (let* ((rows (rc/i56-le s 0))
                   (ts 1024)
                   (nt (fxquot (fx+ rows (fx- ts 1)) ts)))
              (cons t (make-ccolindex s rows ts nt (i64-vec-make 0 -1) (i64-vec-make 0 0) (i64-vec-make 0 0)))))
           (t
            (cons nil (make-ccolindex "" 0 1024 0 (i64-vec-make 0 0) (i64-vec-make 0 0) (i64-vec-make 0 0)))))))))
 
-(def- ccol-decode-tile ((ci CcolIndex) (ti i64)) -> (pair i64 f64-vec)
+(def- tile-row-count ((ci CcolIndex) (ti i64)) -> i64
   (let* ((ts (ccolindex-tile-size ci))
          (start (fx* ti ts))
-         (rem (fx- (ccolindex-rows ci) start))
-         (cnt (if (fx> rem ts) ts rem))
-         (cs (ccolindex-codecs ci))
-         (raw (ccolindex-raw ci)))
+         (rem (fx- (ccolindex-rows ci) start)))
     (cond
-      ((fx<= cnt 0) (cons 0 (f64-vec-make 0 0.0)))
+      ((fx<= rem 0) 0)
+      ((fx> rem ts) ts)
+      (t rem))))
+
+;; Decode tile `ti` directly into caller-owned `!f64-vec` scratch buffer (zero per-tile allocations).
+(def- ccol-decode-tile-into ((ci CcolIndex) (ti i64) (cnt i64) (out !f64-vec)) -> !f64-vec
+  (let ((cs (ccolindex-codecs ci))
+        (raw (ccolindex-raw ci)))
+    (cond
+      ((fx<= cnt 0) out)
       ((fx= (i64-vec-len cs) 0)
-       ;; Raw .col
-       (cons cnt (decode-raw-tile raw (fx+ 8 (fxshl start 3)) cnt 0 (f64-vec-make cnt 0.0))))
+       (let ((start (fx* ti (ccolindex-tile-size ci))))
+         (rc/decode-raw-tile raw (fx+ 8 (fxshl start 3)) cnt 0 out)))
       (t
-       (let ((c (i64-vec-ref cs ti))
-             (o (i64-vec-ref (ccolindex-offs ci) ti))
-             (l (i64-vec-ref (ccolindex-lens ci) ti)))
-         (cons cnt (decode-tile-into raw c o l cnt (f64-vec-make cnt 0.0))))))))
+       (rc/decode-tile-into raw
+                            (i64-vec-ref cs ti)
+                            (i64-vec-ref (ccolindex-offs ci) ti)
+                            (i64-vec-ref (ccolindex-lens ci) ti)
+                            cnt
+                            out)))))
 
 ;; ============================================================================
 ;; Dictionary (.dict) reader
@@ -345,7 +203,7 @@
 (def- read-dict-loop ((s str) (off i64) (i i64) (n i64) (acc (list str))) -> (list str)
   (if (or (fx>= i n) (fx> (fx+ off 4) (len s)))
     (rev-str-list acc nil)
-    (let* ((slen (u32-le s off))
+    (let* ((slen (rc/u32-le s off))
            (s0 (fx+ off 4))
            (s1 (fx+ s0 slen)))
       (if (fx> s1 (len s))
@@ -359,8 +217,7 @@
       (let ((s (cdr rd)))
         (if (fx< (len s) 4)
           (bb/list-to-vec nil)
-          (let ((n (u32-le s 0)))
-            (bb/list-to-vec (read-dict-loop s 4 0 n nil))))))))
+          (bb/list-to-vec (read-dict-loop s 4 0 (rc/u32-le s 0) nil)))))))
 
 ;; ============================================================================
 ;; MANIFEST parser
@@ -375,16 +232,20 @@
   (if (null lines)
     (rev-col-list acc nil)
     (let ((toks (split-ws (car lines))))
-      (if (and (not (null toks)) (equal (car toks) "col") (fx>= (vec-len (bb/list-to-vec toks)) 9))
-        (let* ((tv (bb/list-to-vec toks))
-               (tid (str->int (vec-ref tv 1)))
-               (ci (str->int (vec-ref tv 2)))
-               (kind (vec-ref tv 3))
-               (file (vec-ref tv 4))
-               (df (vec-ref tv 5))
-               (rows (str->int (vec-ref tv 6)))
-               (enc (str->int (vec-ref tv 8))))
-          (parse-manifest-cols (cdr lines) (cons (make-colentry tid ci kind file df rows enc) acc)))
+      (if (and (not (null toks)) (equal (car toks) "col"))
+        (let ((tv (bb/list-to-vec toks)))
+          (if (fx>= (vec-len tv) 9)
+            (parse-manifest-cols
+              (cdr lines)
+              (cons (make-colentry (str->int (vec-ref tv 1))
+                                   (str->int (vec-ref tv 2))
+                                   (vec-ref tv 3)
+                                   (vec-ref tv 4)
+                                   (vec-ref tv 5)
+                                   (str->int (vec-ref tv 6))
+                                   (str->int (vec-ref tv 8)))
+                    acc))
+            (parse-manifest-cols (cdr lines) acc)))
         (parse-manifest-cols (cdr lines) acc)))))
 
 (def- find-col ((cols (list ColEntry)) (tid i64) (ci i64)) -> (pair bool ColEntry)
@@ -414,6 +275,81 @@
 ;; Commands
 ;; ============================================================================
 
+;; Stat-based store size accumulator (avoids reading multi-MB column blobs just to sum lengths).
+(def- store-bytes-loop ((dir str) (cols (list ColEntry)) (acc i64)) -> i64 (!fs-ro !try)
+  (if (null cols)
+    acc
+    (let* ((c (car cols))
+           (s1 (try-file-size (path-join dir (colentry-file c))))
+           (s2 (if (equal (colentry-dict-file c) "-")
+                 0
+                 (try-file-size (path-join dir (colentry-dict-file c))))))
+      (store-bytes-loop dir (cdr cols) (fx+ acc (fx+ s1 s2))))))
+
+(def- codec-summary-counts ((dir str) (cols (list ColEntry)) (r i64) (d i64) (dd i64) (g i64)) -> (list i64) (!fs-ro !try)
+  (if (null cols)
+    (list r d dd g)
+    (let ((c (car cols)))
+      (if (fx= (colentry-enc c) 1)
+        (let ((oc (open-col-index (path-join dir (colentry-file c)) 1)))
+          (if (car oc)
+            (let* ((cs (ccolindex-codecs (cdr oc)))
+                   (h (count-codecs-loop cs 0 (i64-vec-len cs) r d dd g)))
+              (codec-summary-counts dir (cdr cols) (at h 0) (at h 1) (at h 2) (at h 3)))
+            (codec-summary-counts dir (cdr cols) r d dd g)))
+        (codec-summary-counts dir (cdr cols) r d dd g)))))
+
+(def- codec-summary-loop ((dir str) (cols (list ColEntry)) (r i64) (d i64) (dd i64) (g i64)) -> str (!fs-ro !try)
+  (let ((h (codec-summary-counts dir cols r d dd g)))
+    (cat "codec_tiles: raw=" (int->str (at h 0))
+         " delta=" (int->str (at h 1))
+         " double-delta=" (int->str (at h 2))
+         " gorilla=" (int->str (at h 3)) "\n")))
+
+(def- cmd-stats-json ((dir str)) -> i64 (!io !fs-ro !try)
+  (let ((mp (try-read-bytes (path-join dir "MANIFEST")))
+        (ip (try-read-bytes (path-join dir "tiles.idx"))))
+    (if (not (car mp))
+      (let ((_ (write-stderr (cat "error: " (cdr mp) "\n")))) 1)
+      (let* ((lines (split-lines (cdr mp)))
+             (cols (parse-manifest-cols lines nil))
+             (hdr (if (null lines) "" (car lines)))
+             (prims (let ((f (find-col cols 0 0))) (if (car f) (colentry-rows (cdr f)) 0)))
+             (texts (let ((f (find-col cols 1 0))) (if (car f) (colentry-rows (cdr f)) 0)))
+             (enc (let ((f (find-col cols 0 0))) (if (car f) (colentry-enc (cdr f)) 0)))
+             (layers (let ((f (find-col cols 0 3)))
+                       (if (car f) (vec-len (read-dict-vec (path-join dir (colentry-dict-file (cdr f))))) 0)))
+             (utexts (let ((f (find-col cols 1 6)))
+                       (if (car f) (vec-len (read-dict-vec (path-join dir (colentry-dict-file (cdr f))))) 0)))
+             (ibuf (if (car ip) (cdr ip) ""))
+             (thdr (zm/read-tiles-header ibuf))
+             (total-bytes (store-bytes-loop dir cols (if (car ip) (len ibuf) 0)))
+             (raw-bytes (fx* (fx+ (fx* prims 9) (fx* texts 7)) 8))
+             (ratio (if (fx> total-bytes 0) (f64/ (i64->f64 raw-bytes) (i64->f64 total-bytes)) 1.0))
+             (h (codec-summary-counts dir cols 0 0 0 0))
+             (out (cat "{\"store\":" (bb/json-quote dir nil)
+                       ",\"format\":" (bb/json-quote hdr nil)
+                       ",\"mode\":" (bb/json-quote (if (fx= enc 1) "rulc1-ccol" "raw-col") nil)
+                       ",\"primitives\":" (int->str prims)
+                       ",\"texts\":" (int->str texts)
+                       ",\"unique_texts\":" (int->str utexts)
+                       ",\"layers\":" (int->str layers)
+                       ",\"tiles\":" (int->str (zm/tileheader-ntiles thdr))
+                       ",\"tile_rows\":" (int->str (zm/tileheader-tile-rows thdr))
+                       ",\"bbox\":{\"xmin\":" (fmt-f64-2 (zm/tileheader-gx0 thdr))
+                       ",\"ymin\":" (fmt-f64-2 (zm/tileheader-gy0 thdr))
+                       ",\"xmax\":" (fmt-f64-2 (zm/tileheader-gx1 thdr))
+                       ",\"ymax\":" (fmt-f64-2 (zm/tileheader-gy1 thdr)) "}"
+                       ",\"raw_col_bytes\":" (int->str raw-bytes)
+                       ",\"store_bytes\":" (int->str total-bytes)
+                       ",\"ratio\":" (fmt-f64-2 ratio)
+                       ",\"codec_tiles\":{\"raw\":" (int->str (at h 0))
+                       ",\"delta\":" (int->str (at h 1))
+                       ",\"double_delta\":" (int->str (at h 2))
+                       ",\"gorilla\":" (int->str (at h 3)) "}}\n"))
+             (_ (write-stdout out)))
+        0))))
+
 (def- cmd-inspect ((dir str)) -> i64 (!io !fs-ro !try)
   (let ((mp (try-read-bytes (path-join dir "MANIFEST")))
         (ip (try-read-bytes (path-join dir "tiles.idx"))))
@@ -429,58 +365,49 @@
                        (if (car f) (vec-len (read-dict-vec (path-join dir (colentry-dict-file (cdr f))))) 0)))
              (utexts (let ((f (find-col cols 1 6)))
                        (if (car f) (vec-len (read-dict-vec (path-join dir (colentry-dict-file (cdr f))))) 0)))
-             (idx-ok (and (car ip) (fx>= (len (cdr ip)) 44)))
-             (ibuf (if idx-ok (cdr ip) ""))
-             (ntiles (if idx-ok (u32-le ibuf 8) 0))
-             (gx0 (if idx-ok (f64-le ibuf 12) 0.0))
-             (gy0 (if idx-ok (f64-le ibuf 20) 0.0))
-             (gx1 (if idx-ok (f64-le ibuf 28) 0.0))
-             (gy1 (if idx-ok (f64-le ibuf 36) 0.0))
-             (total-bytes (store-bytes-loop dir cols (if idx-ok (len ibuf) 0)))
+             (ibuf (if (car ip) (cdr ip) ""))
+             (thdr (zm/read-tiles-header ibuf))
+             (total-bytes (store-bytes-loop dir cols (if (car ip) (len ibuf) 0)))
              (raw-bytes (fx* (fx+ (fx* prims 9) (fx* texts 7)) 8))
              (ratio (if (fx> total-bytes 0) (f64/ (i64->f64 raw-bytes) (i64->f64 total-bytes)) 1.0))
-             (codec-line (codec-summary dir cols))
+             (codec-line (codec-summary-loop dir cols 0 0 0 0))
              (out (cat
                     "store: " dir "\n"
                     "format: " hdr " (" (if (fx= enc 1) "rulc1-ccol" "raw-col") ")\n"
                     "primitives: " (int->str prims) "\n"
                     "texts: " (int->str texts) " (" (int->str utexts) " unique UTF-8)\n"
                     "layers: " (int->str layers) "\n"
-                    "tiles: " (int->str ntiles) " (1024 rows/tile)\n"
-                    "bbox: [" (fmt-f64-2 gx0) ", " (fmt-f64-2 gy0) "] -> [" (fmt-f64-2 gx1) ", " (fmt-f64-2 gy1) "]\n"
+                    "tiles: " (int->str (zm/tileheader-ntiles thdr)) " (1024 rows/tile)\n"
+                    "bbox: [" (fmt-f64-2 (zm/tileheader-gx0 thdr)) ", " (fmt-f64-2 (zm/tileheader-gy0 thdr))
+                    "] -> [" (fmt-f64-2 (zm/tileheader-gx1 thdr)) ", " (fmt-f64-2 (zm/tileheader-gy1 thdr)) "]\n"
                     "raw_col_bytes: " (int->str raw-bytes) " (" (fmt-mb raw-bytes) ")\n"
                     "store_bytes: " (int->str total-bytes) " (" (fmt-mb total-bytes) ", " (fmt-f64-2 ratio) "x vs raw .col)\n"
                     codec-line))
              (_ (write-stdout out)))
         0))))
 
-(def- store-bytes-loop ((dir str) (cols (list ColEntry)) (acc i64)) -> i64 (!fs-ro !try)
-  (if (null cols)
-    acc
-    (let* ((c (car cols))
-           (f1 (try-read-bytes (path-join dir (colentry-file c))))
-           (s1 (if (car f1) (len (cdr f1)) 0))
-           (s2 (if (equal (colentry-dict-file c) "-")
-                 0
-                 (let ((f2 (try-read-bytes (path-join dir (colentry-dict-file c)))))
-                   (if (car f2) (len (cdr f2)) 0)))))
-      (store-bytes-loop dir (cdr cols) (fx+ acc (fx+ s1 s2))))))
+(def- tally-tile-loop ((vs &f64-vec) (i i64) (cnt i64) (nl i64) (counts !i64-vec)) -> !i64-vec
+  (if (fx>= i cnt)
+    counts
+    (let ((code (bb/safe-f64->i64 (f64-vec-ref vs i))))
+      (if (and (fx>= code 0) (fx< code nl))
+        (tally-tile-loop vs (fx+ i 1) cnt nl (i64-vec-set counts code (fx+ (i64-vec-ref counts code) 1)))
+        (tally-tile-loop vs (fx+ i 1) cnt nl counts)))))
 
-(def- codec-summary-loop ((dir str) (cols (list ColEntry)) (r i64) (d i64) (dd i64) (g i64)) -> str (!fs-ro !try)
-  (if (null cols)
-    (cat "codec_tiles: raw=" (int->str r) " delta=" (int->str d) " double-delta=" (int->str dd) " gorilla=" (int->str g) "\n")
-    (let ((c (car cols)))
-      (if (fx= (colentry-enc c) 1)
-        (let ((oc (open-col-index (path-join dir (colentry-file c)) 1)))
-          (if (car oc)
-            (let* ((cs (ccolindex-codecs (cdr oc)))
-                   (h (count-codecs-loop cs 0 (i64-vec-len cs) r d dd g)))
-              (codec-summary-loop dir (cdr cols) (at h 0) (at h 1) (at h 2) (at h 3)))
-            (codec-summary-loop dir (cdr cols) r d dd g)))
-        (codec-summary-loop dir (cdr cols) r d dd g)))))
+(def- tally-col-tiles ((ci CcolIndex) (ti i64) (nt i64) (nl i64)
+                        (scratch !f64-vec) (counts !i64-vec)) -> !i64-vec
+  (if (fx>= ti nt)
+    counts
+    (let* ((cnt (tile-row-count ci ti))
+           ((sc1 !f64-vec) (ccol-decode-tile-into ci ti cnt scratch))
+           ((c2 !i64-vec) (tally-tile-loop sc1 0 cnt nl counts)))
+      (tally-col-tiles ci (fx+ ti 1) nt nl sc1 c2))))
 
-(def- codec-summary ((dir str) (cols (list ColEntry))) -> str (!fs-ro !try)
-  (codec-summary-loop dir cols 0 0 0 0))
+(def- fmt-layers-loop ((dict (vec str)) (counts &i64-vec) (i i64) (n i64) (sb !strbuf)) -> !strbuf
+  (if (fx>= i n)
+    sb
+    (let (((s1 !strbuf) (strbuf-push-str! sb (cat (int->str i) "\t" (int->str (i64-vec-ref counts i)) "\t" (vec-ref dict i) "\n"))))
+      (fmt-layers-loop dict counts (fx+ i 1) n s1))))
 
 (def- cmd-layers ((dir str)) -> i64 (!io !fs-ro !try)
   (let ((mp (try-read-bytes (path-join dir "MANIFEST"))))
@@ -493,44 +420,13 @@
           (let* ((dict (read-dict-vec (path-join dir (colentry-dict-file (cdr fl)))))
                  (n (vec-len dict))
                  (oc (open-col-index (path-join dir (colentry-file (cdr fl))) (colentry-enc (cdr fl))))
-                 (counts2 (if (car oc) (tally-col-tiles (cdr oc) 0 (ccolindex-ntiles (cdr oc)) n (i64-vec-make n 0)) (i64-vec-make n 0)))
+                 (counts2 (if (car oc)
+                            (let ((ts (ccolindex-tile-size (cdr oc))))
+                              (tally-col-tiles (cdr oc) 0 (ccolindex-ntiles (cdr oc)) n
+                                               (f64-vec-make ts 0.0) (i64-vec-make n 0)))
+                            (i64-vec-make n 0)))
                  ((sb !strbuf) (fmt-layers-loop dict counts2 0 n (strbuf-new 2048)))
                  (_ (write-stdout (strbuf-to-str sb))))
-            0))))))
-
-(def- tally-tile-loop ((vs &f64-vec) (i i64) (cnt i64) (nl i64) (counts !i64-vec)) -> !i64-vec
-  (if (fx>= i cnt)
-    counts
-    (let ((code (bb/safe-f64->i64 (f64-vec-ref vs i))))
-      (if (and (fx>= code 0) (fx< code nl))
-        (tally-tile-loop vs (fx+ i 1) cnt nl (i64-vec-set counts code (fx+ (i64-vec-ref counts code) 1)))
-        (tally-tile-loop vs (fx+ i 1) cnt nl counts)))))
-
-(def- tally-col-tiles ((ci CcolIndex) (ti i64) (nt i64) (nl i64) (counts !i64-vec)) -> !i64-vec
-  (if (fx>= ti nt)
-    counts
-    (let* ((dec (ccol-decode-tile ci ti))
-           ((c2 !i64-vec) (tally-tile-loop (cdr dec) 0 (car dec) nl counts)))
-      (tally-col-tiles ci (fx+ ti 1) nt nl c2))))
-
-(def- fmt-layers-loop ((dict (vec str)) (counts &i64-vec) (i i64) (n i64) (sb !strbuf)) -> !strbuf
-  (if (fx>= i n)
-    sb
-    (let (((s1 !strbuf) (strbuf-push-str! sb (cat (int->str i) "\t" (int->str (i64-vec-ref counts i)) "\t" (vec-ref dict i) "\n"))))
-      (fmt-layers-loop dict counts (fx+ i 1) n s1))))
-
-(def- cmd-search ((dir str) (needle str)) -> i64 (!io !fs-ro !try)
-  (let ((mp (try-read-bytes (path-join dir "MANIFEST"))))
-    (if (not (car mp))
-      (let ((_ (write-stderr (cat "error: " (cdr mp) "\n")))) 1)
-      (let* ((cols (parse-manifest-cols (split-lines (cdr mp)) nil))
-             (ft (find-col cols 1 6)))
-        (if (not (car ft))
-          (let ((_ (write-stderr "error: texts column not found\n"))) 1)
-          (let* ((dict (read-dict-vec (path-join dir (colentry-dict-file (cdr ft)))))
-                 (n (vec-len dict))
-                 (out (search-dict-loop dict needle 0 n 0 (strbuf-new 1024)))
-                 (_ (write-stdout out)))
             0))))))
 
 (def- search-dict-loop ((dict (vec str)) (needle str) (i i64) (n i64) (hits i64) (sb !strbuf)) -> str
@@ -542,90 +438,101 @@
                           (strbuf-push-str! sb (cat (int->str i) "\t" s "\n")))
         (search-dict-loop dict needle (fx+ i 1) n hits sb)))))
 
-(def- bbox-overlap-p ((ax0 f64) (ay0 f64) (ax1 f64) (ay1 f64) (bx0 f64) (by0 f64) (bx1 f64) (by1 f64)) -> bool
-  (and (f64<= ax0 bx1) (f64>= ax1 bx0) (f64<= ay0 by1) (f64>= ay1 by0)))
+(def- cmd-search ((dir str) (needle str)) -> i64 (!io !fs-ro !try)
+  (let ((mp (try-read-bytes (path-join dir "MANIFEST"))))
+    (if (not (car mp))
+      (let ((_ (write-stderr (cat "error: " (cdr mp) "\n")))) 1)
+      (let* ((cols (parse-manifest-cols (split-lines (cdr mp)) nil))
+             (ft (find-col cols 1 6)))
+        (if (not (car ft))
+          (let ((_ (write-stderr "error: texts column not found\n"))) 1)
+          (let* ((dict (read-dict-vec (path-join dir (colentry-dict-file (cdr ft)))))
+                 (out (search-dict-loop dict needle 0 (vec-len dict) 0 (strbuf-new 1024)))
+                 (_ (write-stdout out)))
+            0))))))
 
-;; Safe bbox hit counter across a decoded tile.
-(def- count-prim-hits-ok ((kind &f64-vec) (x0 &f64-vec) (y0 &f64-vec) (x1 &f64-vec) (y1 &f64-vec)
-                           (i i64) (cnt i64) (vx0 f64) (vy0 f64) (vx1 f64) (vy1 f64) (acc i64)) -> i64
+;; Count primitives inside viewport across a decoded tile.
+(def- count-prim-hits ((kind &f64-vec) (x0 &f64-vec) (y0 &f64-vec) (x1 &f64-vec) (y1 &f64-vec)
+                       (i i64) (cnt i64) (vx0 f64) (vy0 f64) (vx1 f64) (vy1 f64) (acc i64)) -> i64
   (if (fx>= i cnt)
     acc
     (let* ((k (bb/safe-f64->i64 (f64-vec-ref kind i)))
-           (px0 (f64-vec-ref x0 i))
-           (py0 (f64-vec-ref y0 i))
-           (px1 (f64-vec-ref x1 i))
-           (py1 (f64-vec-ref y1 i))
-           (hit (if (fx= k 3)
-                  (bbox-overlap-p (f64- px0 px1) (f64- py0 px1) (f64+ px0 px1) (f64+ py0 px1) vx0 vy0 vx1 vy1)
-                  (bbox-overlap-p (f64-min px0 px1) (f64-min py0 py1) (f64-max px0 px1) (f64-max py0 py1) vx0 vy0 vx1 vy1))))
-      (count-prim-hits-ok kind x0 y0 x1 y1 (fx+ i 1) cnt vx0 vy0 vx1 vy1 (if hit (fx+ acc 1) acc)))))
+           (hit (zm/prim-bbox-hit-p k
+                                    (f64-vec-ref x0 i) (f64-vec-ref y0 i)
+                                    (f64-vec-ref x1 i) (f64-vec-ref y1 i)
+                                    vx0 vy0 vx1 vy1)))
+      (count-prim-hits kind x0 y0 x1 y1 (fx+ i 1) cnt vx0 vy0 vx1 vy1 (if hit (fx+ acc 1) acc)))))
 
 (def- emit-svg-hits ((kind &f64-vec) (x0 &f64-vec) (y0 &f64-vec) (x1 &f64-vec) (y1 &f64-vec)
-                     (i i64) (cnt i64) (vx0 f64) (vy0 f64) (vx1 f64) (vy1 f64) (svg-h f64) (scale f64) (sb !strbuf)) -> !strbuf
+                     (i i64) (cnt i64) (vx0 f64) (vy0 f64) (vx1 f64) (vy1 f64)
+                     (proj zm/SvgProj) (sb !strbuf)) -> !strbuf
   (if (fx>= i cnt)
     sb
     (let* ((k (bb/safe-f64->i64 (f64-vec-ref kind i)))
            (px0 (f64-vec-ref x0 i))
            (py0 (f64-vec-ref y0 i))
            (px1 (f64-vec-ref x1 i))
-           (py1 (f64-vec-ref y1 i))
-           (hit (if (fx= k 3)
-                  (bbox-overlap-p (f64- px0 px1) (f64- py0 px1) (f64+ px0 px1) (f64+ py0 px1) vx0 vy0 vx1 vy1)
-                  (bbox-overlap-p (f64-min px0 px1) (f64-min py0 py1) (f64-max px0 px1) (f64-max py0 py1) vx0 vy0 vx1 vy1))))
-      (if (not hit)
-        (emit-svg-hits kind x0 y0 x1 y1 (fx+ i 1) cnt vx0 vy0 vx1 vy1 svg-h scale sb)
+           (py1 (f64-vec-ref y1 i)))
+      (if (not (zm/prim-bbox-hit-p k px0 py0 px1 py1 vx0 vy0 vx1 vy1))
+        (emit-svg-hits kind x0 y0 x1 y1 (fx+ i 1) cnt vx0 vy0 vx1 vy1 proj sb)
         (let ((elem (if (fx= k 3)
-                      (cat "<circle cx=\"" (fmt-f64-2 (f64* (f64- px0 vx0) scale))
-                           "\" cy=\"" (fmt-f64-2 (f64- svg-h (f64* (f64- py0 vy0) scale)))
-                           "\" r=\"" (fmt-f64-2 (f64* px1 scale)) "\"/>\n")
-                      (cat "<line x1=\"" (fmt-f64-2 (f64* (f64- px0 vx0) scale))
-                           "\" y1=\"" (fmt-f64-2 (f64- svg-h (f64* (f64- py0 vy0) scale)))
-                           "\" x2=\"" (fmt-f64-2 (f64* (f64- px1 vx0) scale))
-                           "\" y2=\"" (fmt-f64-2 (f64- svg-h (f64* (f64- py1 vy0) scale))) "\"/>\n"))))
-          (emit-svg-hits kind x0 y0 x1 y1 (fx+ i 1) cnt vx0 vy0 vx1 vy1 svg-h scale (strbuf-push-str! sb elem)))))))
+                      (cat "<circle cx=\"" (fmt-f64-2 (zm/svg-proj-x proj px0))
+                           "\" cy=\"" (fmt-f64-2 (zm/svg-proj-y proj py0))
+                           "\" r=\"" (fmt-f64-2 (zm/svg-proj-r proj px1)) "\"/>\n")
+                      (cat "<line x1=\"" (fmt-f64-2 (zm/svg-proj-x proj px0))
+                           "\" y1=\"" (fmt-f64-2 (zm/svg-proj-y proj py0))
+                           "\" x2=\"" (fmt-f64-2 (zm/svg-proj-x proj px1))
+                           "\" y2=\"" (fmt-f64-2 (zm/svg-proj-y proj py1)) "\"/>\n"))))
+          (emit-svg-hits kind x0 y0 x1 y1 (fx+ i 1) cnt vx0 vy0 vx1 vy1 proj (strbuf-push-str! sb elem)))))))
 
+;; Reuses 5 caller-owned `!f64-vec` scratch buffers across every hit tile (zero per-tile allocations).
 (def- viewport-loop ((ibuf str) (ti i64) (ntiles i64)
                      (ck CcolIndex) (cx0 CcolIndex) (cy0 CcolIndex) (cx1 CcolIndex) (cy1 CcolIndex)
+                     (bk !f64-vec) (bx0 !f64-vec) (by0 !f64-vec) (bx1 !f64-vec) (by1 !f64-vec)
                      (vx0 f64) (vy0 f64) (vx1 f64) (vy1 f64)
-                     (t-hit i64) (t-skip i64) (r-scan i64) (p-hit i64)) -> (list i64)
+                     (st zm/ZoneStats)) -> zm/ZoneStats
   (if (fx>= ti ntiles)
-    (list t-hit t-skip r-scan p-hit)
-    (let* ((off (fx+ 44 (fx* ti 40)))
-           (tx0 (f64-le ibuf off))
-           (ty0 (f64-le ibuf (fx+ off 8)))
-           (tx1 (f64-le ibuf (fx+ off 16)))
-           (ty1 (f64-le ibuf (fx+ off 24))))
-      (if (not (bbox-overlap-p tx0 ty0 tx1 ty1 vx0 vy0 vx1 vy1))
-        (viewport-loop ibuf (fx+ ti 1) ntiles ck cx0 cy0 cx1 cy1 vx0 vy0 vx1 vy1 t-hit (fx+ t-skip 1) r-scan p-hit)
-        (let* ((dk (ccol-decode-tile ck ti))
-               (dx0 (ccol-decode-tile cx0 ti))
-               (dy0 (ccol-decode-tile cy0 ti))
-               (dx1 (ccol-decode-tile cx1 ti))
-               (dy1 (ccol-decode-tile cy1 ti))
-               (cnt (car dk))
-               (hits (count-prim-hits-ok (cdr dk) (cdr dx0) (cdr dy0) (cdr dx1) (cdr dy1) 0 cnt vx0 vy0 vx1 vy1 0)))
-          (viewport-loop ibuf (fx+ ti 1) ntiles ck cx0 cy0 cx1 cy1 vx0 vy0 vx1 vy1
-                         (fx+ t-hit 1) t-skip (fx+ r-scan cnt) (fx+ p-hit hits)))))))
+    st
+    (let ((te (zm/read-tile-entry ibuf ti)))
+      (if (not (zm/bbox-overlap-p (zm/tileentry-tx0 te) (zm/tileentry-ty0 te)
+                                  (zm/tileentry-tx1 te) (zm/tileentry-ty1 te)
+                                  vx0 vy0 vx1 vy1))
+        (viewport-loop ibuf (fx+ ti 1) ntiles ck cx0 cy0 cx1 cy1
+                       bk bx0 by0 bx1 by1 vx0 vy0 vx1 vy1 (zm/zone-stats-skip st))
+        (let* ((cnt (tile-row-count ck ti))
+               ((bk1 !f64-vec) (ccol-decode-tile-into ck ti cnt bk))
+               ((bx01 !f64-vec) (ccol-decode-tile-into cx0 ti cnt bx0))
+               ((by01 !f64-vec) (ccol-decode-tile-into cy0 ti cnt by0))
+               ((bx11 !f64-vec) (ccol-decode-tile-into cx1 ti cnt bx1))
+               ((by11 !f64-vec) (ccol-decode-tile-into cy1 ti cnt by1))
+               (hits (count-prim-hits bk1 bx01 by01 bx11 by11 0 cnt vx0 vy0 vx1 vy1 0)))
+          (viewport-loop ibuf (fx+ ti 1) ntiles ck cx0 cy0 cx1 cy1
+                         bk1 bx01 by01 bx11 by11 vx0 vy0 vx1 vy1
+                         (zm/zone-stats-hit st cnt hits)))))))
 
+;; Reuses 5 caller-owned `!f64-vec` scratch buffers across every hit tile for SVG export.
 (def- svg-loop ((ibuf str) (ti i64) (ntiles i64)
                 (ck CcolIndex) (cx0 CcolIndex) (cy0 CcolIndex) (cx1 CcolIndex) (cy1 CcolIndex)
-                (vx0 f64) (vy0 f64) (vx1 f64) (vy1 f64) (svg-h f64) (scale f64) (sb !strbuf)) -> !strbuf
+                (bk !f64-vec) (bx0 !f64-vec) (by0 !f64-vec) (bx1 !f64-vec) (by1 !f64-vec)
+                (vx0 f64) (vy0 f64) (vx1 f64) (vy1 f64)
+                (proj zm/SvgProj) (sb !strbuf)) -> !strbuf
   (if (fx>= ti ntiles)
     sb
-    (let* ((off (fx+ 44 (fx* ti 40)))
-           (tx0 (f64-le ibuf off))
-           (ty0 (f64-le ibuf (fx+ off 8)))
-           (tx1 (f64-le ibuf (fx+ off 16)))
-           (ty1 (f64-le ibuf (fx+ off 24))))
-      (if (not (bbox-overlap-p tx0 ty0 tx1 ty1 vx0 vy0 vx1 vy1))
-        (svg-loop ibuf (fx+ ti 1) ntiles ck cx0 cy0 cx1 cy1 vx0 vy0 vx1 vy1 svg-h scale sb)
-        (let* ((dk (ccol-decode-tile ck ti))
-               (dx0 (ccol-decode-tile cx0 ti))
-               (dy0 (ccol-decode-tile cy0 ti))
-               (dx1 (ccol-decode-tile cx1 ti))
-               (dy1 (ccol-decode-tile cy1 ti))
-               ((sb2 !strbuf) (emit-svg-hits (cdr dk) (cdr dx0) (cdr dy0) (cdr dx1) (cdr dy1) 0 (car dk) vx0 vy0 vx1 vy1 svg-h scale sb)))
-          (svg-loop ibuf (fx+ ti 1) ntiles ck cx0 cy0 cx1 cy1 vx0 vy0 vx1 vy1 svg-h scale sb2))))))
+    (let ((te (zm/read-tile-entry ibuf ti)))
+      (if (not (zm/bbox-overlap-p (zm/tileentry-tx0 te) (zm/tileentry-ty0 te)
+                                  (zm/tileentry-tx1 te) (zm/tileentry-ty1 te)
+                                  vx0 vy0 vx1 vy1))
+        (svg-loop ibuf (fx+ ti 1) ntiles ck cx0 cy0 cx1 cy1
+                  bk bx0 by0 bx1 by1 vx0 vy0 vx1 vy1 proj sb)
+        (let* ((cnt (tile-row-count ck ti))
+               ((bk1 !f64-vec) (ccol-decode-tile-into ck ti cnt bk))
+               ((bx01 !f64-vec) (ccol-decode-tile-into cx0 ti cnt bx0))
+               ((by01 !f64-vec) (ccol-decode-tile-into cy0 ti cnt by0))
+               ((bx11 !f64-vec) (ccol-decode-tile-into cx1 ti cnt bx1))
+               ((by11 !f64-vec) (ccol-decode-tile-into cy1 ti cnt by1))
+               ((sb2 !strbuf) (emit-svg-hits bk1 bx01 by01 bx11 by11 0 cnt vx0 vy0 vx1 vy1 proj sb)))
+          (svg-loop ibuf (fx+ ti 1) ntiles ck cx0 cy0 cx1 cy1
+                    bk1 bx01 by01 bx11 by11 vx0 vy0 vx1 vy1 proj sb2))))))
 
 (def- cmd-viewport ((dir str) (vx0 f64) (vy0 f64) (vx1 f64) (vy1 f64) (svg-out str)) -> i64 (!io !fs !fs-ro !try)
   (let ((mp (try-read-bytes (path-join dir "MANIFEST")))
@@ -644,38 +551,43 @@
              (cx1 (open-col-index (path-join dir (colentry-file (cdr fx1))) (colentry-enc (cdr fx1))))
              (cy1 (open-col-index (path-join dir (colentry-file (cdr fy1))) (colentry-enc (cdr fy1))))
              (ibuf (cdr ip))
-             (ntiles (u32-le ibuf 8))
+             (thdr (zm/read-tiles-header ibuf))
+             (ntiles (zm/tileheader-ntiles thdr))
+             (ts (ccolindex-tile-size (cdr ck)))
              (total-rows (ccolindex-rows (cdr ck)))
              (t0 (sys-time-ns)))
         (if (fx> (len svg-out) 0)
-          (let* ((w (f64-max 1.0 (f64- vx1 vx0)))
-                 (h (f64-max 1.0 (f64- vy1 vy0)))
-                 (scale (f64/ 1200.0 w))
-                 (svg-h (f64* h scale))
+          (let* ((proj (zm/svg-proj-make vx0 vy0 vx1 vy1 1200.0))
                  ((sb0 !strbuf) (strbuf-push-str! (strbuf-new 65536)
                         (cat "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1200 "
-                             (fmt-f64-2 svg-h) "\" style=\"background:#111\">\n<g stroke=\"#7dd3fc\" stroke-width=\"0.6\" fill=\"none\">\n")))
-                 ((sb1 !strbuf) (svg-loop ibuf 0 ntiles (cdr ck) (cdr cx0) (cdr cy0) (cdr cx1) (cdr cy1) vx0 vy0 vx1 vy1 svg-h scale sb0))
+                             (fmt-f64-2 (zm/svgproj-svg-h proj))
+                             "\" style=\"background:#111\">\n<g stroke=\"#7dd3fc\" stroke-width=\"0.6\" fill=\"none\">\n")))
+                 ((sb1 !strbuf) (svg-loop ibuf 0 ntiles
+                                          (cdr ck) (cdr cx0) (cdr cy0) (cdr cx1) (cdr cy1)
+                                          (f64-vec-make ts 0.0) (f64-vec-make ts 0.0)
+                                          (f64-vec-make ts 0.0) (f64-vec-make ts 0.0)
+                                          (f64-vec-make ts 0.0)
+                                          vx0 vy0 vx1 vy1 proj sb0))
                  ((sb2 !strbuf) (strbuf-push-str! sb1 "</g></svg>\n"))
                  (wr (try-write-bytes svg-out (strbuf-to-str sb2))))
             (if (car wr)
               (let ((_ (write-stdout (cat "wrote " svg-out "\n")))) 0)
               (let ((_ (write-stderr (cat "error: " (cdr wr) "\n")))) 1)))
-          (let* ((res (viewport-loop ibuf 0 ntiles (cdr ck) (cdr cx0) (cdr cy0) (cdr cx1) (cdr cy1) vx0 vy0 vx1 vy1 0 0 0 0))
+          (let* ((st (viewport-loop ibuf 0 ntiles
+                                    (cdr ck) (cdr cx0) (cdr cy0) (cdr cx1) (cdr cy1)
+                                    (f64-vec-make ts 0.0) (f64-vec-make ts 0.0)
+                                    (f64-vec-make ts 0.0) (f64-vec-make ts 0.0)
+                                    (f64-vec-make ts 0.0)
+                                    vx0 vy0 vx1 vy1 (zm/zone-stats-empty)))
                  (t1 (sys-time-ns))
                  (elapsed-us (fxquot (fx- t1 t0) 1000))
-                 (th (at res 0))
-                 (ts (at res 1))
-                 (rs (at res 2))
-                 (ph (at res 3))
-                 (skip-pct (if (fx> ntiles 0) (f64/ (i64->f64 (fx* ts 100)) (i64->f64 ntiles)) 0.0))
                  (msg (cat "tiles_total: " (int->str ntiles)
-                           "  tiles_hit: " (int->str th)
-                           "  tiles_skipped: " (int->str ts)
-                           " (" (fmt-f64-2 skip-pct) "%)\n"
+                           "  tiles_hit: " (int->str (zm/zonestats-tiles-hit st))
+                           "  tiles_skipped: " (int->str (zm/zonestats-tiles-skip st))
+                           " (" (fmt-f64-2 (zm/zone-skip-pct st)) "%)\n"
                            "rows_total: " (int->str total-rows)
-                           "  rows_scanned: " (int->str rs)
-                           "  primitives_in_viewport: " (int->str ph) "\n"
+                           "  rows_scanned: " (int->str (zm/zonestats-rows-scan st))
+                           "  primitives_in_viewport: " (int->str (zm/zonestats-prims-hit st)) "\n"
                            "query_time_us: " (int->str elapsed-us) "\n"))
                  (_ (write-stdout msg)))
             0))))))
@@ -685,11 +597,12 @@
 
 (def- usage () -> str
   (cat "usage:\n"
-       "  bob-dwg inspect    <store-dir>\n"
-       "  bob-dwg layers     <store-dir>\n"
-       "  bob-dwg search     <store-dir> <text>\n"
-       "  bob-dwg viewport   <store-dir> <xmin> <ymin> <xmax> <ymax>\n"
-       "  bob-dwg export-svg <store-dir> <xmin> <ymin> <xmax> <ymax> -o <out.svg>\n"))
+       "  bob-dwg inspect      <store-dir>\n"
+       "  bob-dwg stats --json <store-dir>\n"
+       "  bob-dwg layers       <store-dir>\n"
+       "  bob-dwg search       <store-dir> <text>\n"
+       "  bob-dwg viewport     <store-dir> <xmin> <ymin> <xmax> <ymax>\n"
+       "  bob-dwg export-svg   <store-dir> <xmin> <ymin> <xmax> <ymax> -o <out.svg>\n"))
 
 (def main () -> i64 (!io !fs !fs-ro !try)
   (let* ((raw (sys-argv))
@@ -702,6 +615,8 @@
             (dir (vec-ref av 1)))
         (cond
           ((equal cmd "inspect") (cmd-inspect dir))
+          ((and (equal cmd "stats") (equal dir "--json") (fx>= n 3)) (cmd-stats-json (vec-ref av 2)))
+          ((equal cmd "stats") (cmd-stats-json dir))
           ((equal cmd "layers") (cmd-layers dir))
           ((and (equal cmd "search") (fx>= n 3)) (cmd-search dir (vec-ref av 2)))
           ((and (equal cmd "viewport") (fx>= n 6))

@@ -1,0 +1,290 @@
+;;; tools/dwg/rulc1_codec.aln -- Pure --caps none --strict-types RULC1 (.ccol) codec,
+;;; little-endian byte readers, bit reader, and 64-bit FNV-1a checksum leaf library.
+
+(module rulc1_codec
+  (export Rulc1Header
+          make-rulc1header
+          rulc1header-ok
+          rulc1header-rows
+          rulc1header-tile-size
+          rulc1header-ntiles
+          rulc1header-data-off
+          Fnv64
+          make-fnv64
+          fnv64-hi
+          fnv64-lo
+          u8-at
+          u16-le
+          u32-le
+          i56-le
+          read-ulane-le
+          f64-le
+          f64-from-u32pair
+          read-bit
+          read-bits-u32
+          pair-shl-hi
+          pair-shl-lo
+          parse-rulc1-header
+          decode-raw-tile
+          decode-delta-loop
+          decode-ddelta-loop
+          decode-gorilla-loop
+          decode-tile-into
+          fnv1a-init
+          fnv1a-update-byte
+          fnv1a-update-str
+          fnv1a-str
+          fnv1a-eq
+          fnv1a-hex)
+
+  (struct Rulc1Header (ok bool) (rows i64) (tile-size i64) (ntiles i64) (data-off i64))
+
+  (struct Fnv64 (hi i64) (lo i64))
+
+  ;; Read unsigned byte at index `i`, or 0 when out of bounds.
+  (def u8-at ((s str) (i i64)) -> i64
+    (if (and (fx>= i 0) (fx< i (len s))) (byte s i) 0))
+
+  ;; Read unsigned 16-bit little-endian integer.
+  (def u16-le ((s str) (i i64)) -> i64
+    (fx+ (u8-at s i) (fxshl (u8-at s (fx+ i 1)) 8)))
+
+  ;; Read unsigned 32-bit little-endian integer.
+  (def u32-le ((s str) (i i64)) -> i64
+    (fx+ (fx+ (u8-at s i) (fxshl (u8-at s (fx+ i 1)) 8))
+         (fx+ (fxshl (u8-at s (fx+ i 2)) 16) (fxshl (u8-at s (fx+ i 3)) 24))))
+
+  ;; Read signed 56-bit little-endian integer into INT61 (exact for CAD IDs, tile IDs, and 2^53 ints).
+  (def i56-le ((s str) (i i64)) -> i64
+    (let* ((lo (u32-le s i))
+           (b4 (u8-at s (fx+ i 4)))
+           (b5 (u8-at s (fx+ i 5)))
+           (b6 (u8-at s (fx+ i 6)))
+           (b7 (u8-at s (fx+ i 7)))
+           (hi-pos (fx+ b4 (fx+ (fxshl b5 8) (fxshl b6 16)))))
+      (if (fx= (fxand b7 128) 0)
+        (fx+ lo (fxshl hi-pos 32))
+        (let* ((nlo (fxand (fxxor lo 4294967295) 4294967295))
+               (nb4 (fxxor b4 255))
+               (nb5 (fxxor b5 255))
+               (nb6 (fxxor b6 255))
+               (nhi (fx+ nb4 (fx+ (fxshl nb5 8) (fxshl nb6 16))))
+               (mag (fx+ (fx+ nlo (fxshl nhi 32)) 1)))
+          (fx- 0 mag)))))
+
+  ;; Read unsigned lane of size 0/1/2/4/8 LE bytes.
+  (def read-ulane-le ((s str) (i i64) (lane i64)) -> i64
+    (cond
+      ((fx= lane 0) 0)
+      ((fx= lane 1) (u8-at s i))
+      ((fx= lane 2) (u16-le s i))
+      ((fx= lane 4) (u32-le s i))
+      (t (i56-le s i))))
+
+  ;; Exact IEEE-754 f64 decode from 8 little-endian bytes.
+  (def f64-le ((s str) (i i64)) -> f64
+    (let ((lo (u32-le s i))
+          (hi (u32-le s (fx+ i 4))))
+      (bits->f64 (+ (* hi 4294967296) lo))))
+
+  ;; Exact IEEE-754 f64 decode from two unsigned 32-bit words (hi, lo).
+  (def f64-from-u32pair ((hi i64) (lo i64)) -> f64
+    (bits->f64 (+ (* (fxand hi 4294967295) 4294967296) (fxand lo 4294967295))))
+
+  ;; Read single MSB-first bit at global bit offset `pos`.
+  (def read-bit ((s str) (pos i64)) -> i64
+    (let* ((bi (fxshr pos 3))
+           (off (fx- 7 (fxand pos 7))))
+      (fxand (fxshr (u8-at s bi) off) 1)))
+
+  ;; Read `n` (0..32) MSB-first bits starting at bit offset `pos`, consuming up to one byte per step.
+  (def read-bits-u32 ((s str) (pos i64) (n i64) (acc i64)) -> i64
+    (if (fx<= n 0)
+      acc
+      (let* ((bi (fxshr pos 3))
+             (bit-off (fxand pos 7))
+             (avail (fx- 8 bit-off))
+             (take (if (fx< n avail) n avail))
+             (shift (fx- avail take))
+             (mask (fx- (fxshl 1 take) 1))
+             (chunk (fxand (fxshr (u8-at s bi) shift) mask)))
+        (read-bits-u32 s (fx+ pos take) (fx- n take) (fx+ (fxshl acc take) chunk)))))
+
+  ;; Shift (hi, lo) 64-bit word pair left by k bits (0 <= k < 64) - high 32-bit word.
+  (def pair-shl-hi ((hi i64) (lo i64) (k i64)) -> i64
+    (cond
+      ((fx= k 0) (fxand hi 4294967295))
+      ((fx< k 32) (fxand (fxor (fxshl hi k) (fxshr lo (fx- 32 k))) 4294967295))
+      (t (fxand (fxshl lo (fx- k 32)) 4294967295))))
+
+  ;; Shift (hi, lo) 64-bit word pair left by k bits (0 <= k < 64) - low 32-bit word.
+  (def pair-shl-lo ((lo i64) (k i64)) -> i64
+    (if (fx< k 32) (fxand (fxshl lo k) 4294967295) 0))
+
+  ;; Parse 21-byte RULC1 (.ccol) header: "RULC1" + u64 rows + u32 tile_size + u32 n_tiles.
+  (def parse-rulc1-header ((s str)) -> Rulc1Header
+    (if (and (fx>= (len s) 21) (equal (sub s 0 5) "RULC1"))
+      (let ((rows (i56-le s 5))
+            (ts (u32-le s 13))
+            (nt (u32-le s 17)))
+        (if (and (fx>= rows 0) (fx> ts 0) (fx>= nt 0))
+          (make-rulc1header t rows ts nt 21)
+          (make-rulc1header nil 0 0 0 0)))
+      (make-rulc1header nil 0 0 0 0)))
+
+  ;; Decode Raw (codec 0) tile of `cnt` f64 LE values into caller-owned `!f64-vec`.
+  (def decode-raw-tile ((data str) (off i64) (cnt i64) (i i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i cnt)
+      out
+      (decode-raw-tile data off cnt (fx+ i 1)
+                       (f64-vec-set out i (f64-le data (fx+ off (fxshl i 3)))))))
+
+  ;; Decode Delta (codec 1) tile values starting at index `i` into caller-owned `!f64-vec`.
+  (def decode-delta-loop ((data str) (off i64) (min-d i64) (lane i64) (cur i64) (i i64) (cnt i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i cnt)
+      out
+      (let* ((d (fx+ min-d (read-ulane-le data off lane)))
+             (next-v (fx+ cur d)))
+        (decode-delta-loop data (fx+ off lane) min-d lane next-v (fx+ i 1) cnt
+                           (f64-vec-set out i (f64 next-v))))))
+
+  ;; Decode DoubleDelta (codec 2) tile values starting at index `i` into caller-owned `!f64-vec`.
+  (def decode-ddelta-loop ((data str) (off i64) (min-dd i64) (lane i64) (cur i64) (prev-d i64) (i i64) (cnt i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i cnt)
+      out
+      (let* ((dd (fx+ min-dd (read-ulane-le data off lane)))
+             (d (fx+ prev-d dd))
+             (next-v (fx+ cur d)))
+        (decode-ddelta-loop data (fx+ off lane) min-dd lane next-v d (fx+ i 1) cnt
+                            (f64-vec-set out i (f64 next-v))))))
+
+  ;; Decode Gorilla XOR (codec 3) tile values starting at index `i` into caller-owned `!f64-vec`.
+  (def decode-gorilla-loop ((data str) (pos i64) (hi i64) (lo i64) (p-lead i64) (p-trail i64) (i i64) (cnt i64) (out !f64-vec)) -> !f64-vec
+    (cond
+      ((fx>= i cnt) out)
+      ((fx= (read-bit data pos) 0)
+       (decode-gorilla-loop data (fx+ pos 1) hi lo p-lead p-trail (fx+ i 1) cnt
+                            (f64-vec-set out i (f64-from-u32pair hi lo))))
+      (t
+       (let* ((b1 (read-bit data (fx+ pos 1)))
+              (p2 (fx+ pos 2))
+              (lead (if (fx= b1 0) p-lead (read-bits-u32 data p2 5 0)))
+              (mean (if (fx= b1 0) (fx- 64 (fx+ p-lead p-trail)) (fx+ (read-bits-u32 data (fx+ p2 5) 6 0) 1)))
+              (trail (if (fx= b1 0) p-trail (fx- 64 (fx+ lead mean))))
+              (p3 (if (fx= b1 0) p2 (fx+ p2 11)))
+              (x-hi-bits (if (fx> mean 32) (fx- mean 32) 0))
+              (x-lo-bits (if (fx> mean 32) 32 mean))
+              (v-hi (if (fx> x-hi-bits 0) (read-bits-u32 data p3 x-hi-bits 0) 0))
+              (v-lo (read-bits-u32 data (fx+ p3 x-hi-bits) x-lo-bits 0))
+              (s-hi (pair-shl-hi v-hi v-lo trail))
+              (s-lo (pair-shl-lo v-lo trail))
+              (nhi (fxand (fxxor hi s-hi) 4294967295))
+              (nlo (fxand (fxxor lo s-lo) 4294967295)))
+         (decode-gorilla-loop data (fx+ p3 mean) nhi nlo lead trail (fx+ i 1) cnt
+                              (f64-vec-set out i (f64-from-u32pair nhi nlo)))))))
+
+  ;; True when byte slice [off, off + need) lies within both `plen` and `(len data)`.
+  (def- slice-ok-p ((data-len i64) (off i64) (plen i64) (need i64)) -> bool
+    (and (fx>= need 0) (fx<= need plen) (fx<= (fx+ off need) data-len)))
+
+  ;; True when `lane` is a legal RULC1 integer byte width (0, 1, 2, 4, or 8).
+  (def- valid-lane-p ((lane i64)) -> bool
+    (or (fx= lane 0) (fx= lane 1) (fx= lane 2) (fx= lane 4) (fx= lane 8)))
+
+  ;; Decode one RULC1 tile payload directly into caller-owned `!f64-vec` scratch buffer.
+  (def decode-tile-into ((data str) (codec i64) (off i64) (plen i64) (cnt i64) (out !f64-vec)) -> !f64-vec
+    (let ((dlen (len data)))
+      (cond
+        ((or (fx<= cnt 0) (fx< off 0) (fx< plen 0) (fx> cnt (f64-vec-len out))) out)
+        ((fx= codec 0)
+         (if (slice-ok-p dlen off plen (fxshl cnt 3))
+           (decode-raw-tile data off cnt 0 out)
+           out))
+        ((fx= codec 1)
+         (if (not (slice-ok-p dlen off plen 8))
+           out
+           (let* ((first (i56-le data off))
+                  ((out1 !f64-vec) (f64-vec-set out 0 (f64 first))))
+             (cond
+               ((fx<= cnt 1) out1)
+               ((not (slice-ok-p dlen off plen 17)) out1)
+               (t
+                (let ((min-d (i56-le data (fx+ off 8)))
+                      (lane (u8-at data (fx+ off 16))))
+                  (if (and (valid-lane-p lane) (slice-ok-p dlen off plen (fx+ 17 (fx* (fx- cnt 1) lane))))
+                    (decode-delta-loop data (fx+ off 17) min-d lane first 1 cnt out1)
+                    out1)))))))
+        ((fx= codec 2)
+         (if (not (slice-ok-p dlen off plen 8))
+           out
+           (let* ((first (i56-le data off))
+                  ((out1 !f64-vec) (f64-vec-set out 0 (f64 first))))
+             (if (or (fx<= cnt 1) (not (slice-ok-p dlen off plen 16)))
+               out1
+               (let* ((d0 (i56-le data (fx+ off 8)))
+                      (v1 (fx+ first d0))
+                      ((out2 !f64-vec) (f64-vec-set out1 1 (f64 v1))))
+                 (cond
+                   ((fx<= cnt 2) out2)
+                   ((not (slice-ok-p dlen off plen 25)) out2)
+                   (t
+                    (let ((min-dd (i56-le data (fx+ off 16)))
+                          (lane (u8-at data (fx+ off 24))))
+                      (if (and (valid-lane-p lane) (slice-ok-p dlen off plen (fx+ 25 (fx* (fx- cnt 2) lane))))
+                        (decode-ddelta-loop data (fx+ off 25) min-dd lane v1 d0 2 cnt out2)
+                        out2)))))))))
+        ((fx= codec 3)
+         (if (not (slice-ok-p dlen off plen 8))
+           out
+           (let* ((base-bit (fxshl off 3))
+                  (hi (read-bits-u32 data base-bit 32 0))
+                  (lo (read-bits-u32 data (fx+ base-bit 32) 32 0))
+                  ((out1 !f64-vec) (f64-vec-set out 0 (f64-from-u32pair hi lo))))
+             (decode-gorilla-loop data (fx+ base-bit 64) hi lo 0 0 1 cnt out1))))
+        (t out))))
+
+  ;; FNV-1a 64-bit offset basis: 0xcbf29ce484222325 split into unsigned (hi, lo) 32-bit words.
+  (def fnv1a-init () -> Fnv64
+    (make-fnv64 3421674724 2216829733))
+
+  ;; Update FNV-1a 64-bit hash with one byte using exact INT61 arithmetic:
+  ;; prime = 0x100000001b3 = 2^40 + 435.
+  (def fnv1a-update-byte ((h Fnv64) (b i64)) -> Fnv64
+    (let* ((lo (fxxor (fnv64-lo h) (fxand b 255)))
+           (hi (fnv64-hi h))
+           (lo-prod (fx* lo 435))
+           (new-lo (fxand lo-prod 4294967295))
+           (carry (fxshr lo-prod 32))
+           (sh40 (fxshl (fxand lo 16777215) 8))
+           (new-hi (fxand (fx+ (fx+ (fx* hi 435) carry) sh40) 4294967295)))
+      (make-fnv64 new-hi new-lo)))
+
+  ;; Update FNV-1a 64-bit hash with `n` bytes starting at `off` in `s`.
+  (def fnv1a-update-str ((h Fnv64) (s str) (off i64) (n i64)) -> Fnv64
+    (if (fx<= n 0)
+      h
+      (fnv1a-update-str (fnv1a-update-byte h (u8-at s off)) s (fx+ off 1) (fx- n 1))))
+
+  ;; Compute FNV-1a 64-bit hash of the full byte string `s`.
+  (def fnv1a-str ((s str)) -> Fnv64
+    (fnv1a-update-str (fnv1a-init) s 0 (len s)))
+
+  ;; Compare FNV-1a hash against expected unsigned (hi, lo) 32-bit pair.
+  (def fnv1a-eq ((h Fnv64) (hi i64) (lo i64)) -> bool
+    (and (fx= (fnv64-hi h) hi) (fx= (fnv64-lo h) lo)))
+
+  (def- hex-digit ((n i64)) -> i64
+    (let ((d (fxand n 15)))
+      (if (fx< d 10) (fx+ 48 d) (fx+ 87 d))))
+
+  (def- push-u32-hex ((sb !strbuf) (w i64) (shift i64)) -> !strbuf
+    (if (fx< shift 0)
+      sb
+      (push-u32-hex (strbuf-push-byte! sb (hex-digit (fxshr w shift))) w (fx- shift 4))))
+
+  ;; Format FNV-1a 64-bit hash as 16 lowercase hex characters.
+  (def fnv1a-hex ((h Fnv64)) -> str
+    (let* (((sb0 !strbuf) (strbuf-new 16))
+           ((sb1 !strbuf) (push-u32-hex sb0 (fnv64-hi h) 28))
+           ((sb2 !strbuf) (push-u32-hex sb1 (fnv64-lo h) 28)))
+      (strbuf-to-str sb2))))
