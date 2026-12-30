@@ -108,10 +108,10 @@ build/bob-dwg: tools/dwg/bob_dwg.aln tools/dwg/rulc1_codec.aln tools/dwg/zone_ma
 
 build/bob-cad3d-wasm: tools/dwg/bob_cad3d.wasm
 
-tools/dwg/bob_cad3d.wasm: tools/dwg/bob_cad3d_wasm.aln tools/dwg/cad3d_math.aln tools/dwg/studio_templates.aln tools/dwg/kiri_slice.aln
+tools/dwg/bob_cad3d.wasm: tools/dwg/bob_cad3d_wasm.aln tools/dwg/cad3d_math.aln tools/dwg/studio_templates.aln tools/dwg/kiri_slice.aln tools/dwg/cam_gcode.aln
 	$(ALIEN) -O2 --strict-types --target wasm32-unknown-unknown --wasm-no-eh --wasm-compact --wasm-strip --lib --lib-dir $(ALIEN_LIB) --lib-dir tools/dwg --file tools/dwg/bob_cad3d_wasm.aln --out-obj $@
 
-build/test-dwg-leaves: tools/dwg/test_dwg_leaves.aln tools/dwg/rulc1_codec.aln tools/dwg/zone_map.aln tools/dwg/cad3d_math.aln tools/dwg/studio_templates.aln tools/dwg/kiri_slice.aln
+build/test-dwg-leaves: tools/dwg/test_dwg_leaves.aln tools/dwg/rulc1_codec.aln tools/dwg/zone_map.aln tools/dwg/cad3d_math.aln tools/dwg/studio_templates.aln tools/dwg/kiri_slice.aln tools/dwg/cam_gcode.aln
 	mkdir -p build
 	$(ALIEN) -O2 --strict-types $(TOOLS_LIB) --lib-dir tools/dwg --file tools/dwg/test_dwg_leaves.aln --out-elf $@
 
@@ -121,6 +121,7 @@ test-dwg: build/bob-dwg build/test-dwg-leaves build/bob-cad3d-wasm
 	$(ALIEN) --check-only --caps none --strict-types --warn=all --lib-dir $(ALIEN_LIB) --file tools/dwg/cad3d_math.aln
 	$(ALIEN) --check-only --caps none --strict-types --warn=all --lib-dir $(ALIEN_LIB) --file tools/dwg/studio_templates.aln
 	$(ALIEN) --check-only --caps none --strict-types --warn=all --lib-dir $(ALIEN_LIB) --file tools/dwg/kiri_slice.aln
+	$(ALIEN) --check-only --caps none --strict-types --warn=all --lib-dir $(ALIEN_LIB) --file tools/dwg/cam_gcode.aln
 	build/test-dwg-leaves
 
 # --check-only rejects --verify-ir on Alien v0.1.1, so compile to a temp ELF and remove it.

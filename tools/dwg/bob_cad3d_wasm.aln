@@ -403,3 +403,106 @@
 (export-c "ag_cad3d_slice_stats" w-slice-stats ((in_ptr c-ptr) (count i32) (layer_h_mm f64) (scale_mm_per_unit f64) (feed_mm_min f64) (out_ptr c-ptr)) -> i32)
 (export-c "ag_cad3d_slice_layer" w-slice-layer ((in_ptr c-ptr) (count i32) (z_plane_unit f64) (out_segs_ptr c-ptr) (max_segs i32)) -> i32)
 (export-c "ag_cad3d_slice_infill" w-slice-infill ((in_ptr c-ptr) (count i32) (z_plane_unit f64) (spacing_unit f64) (out_segs_ptr c-ptr) (max_segs i32)) -> i32)
+
+;; ============================================================================
+;; Wave v13: Compact scalar Arrange bbox/scale & Laser cut-sheet packing exports
+;; Matches `tools/dwg/cam_gcode.aln` exactly without pulling unused module defs into WASM.
+;; ============================================================================
+
+(def- fmin2 ((a f64) (b f64)) -> f64 (if (f64< a b) a b))
+(def- fmax2 ((a f64) (b f64)) -> f64 (if (f64> a b) a b))
+
+(def- ceil-pos-i64 ((x f64)) -> i64
+  (if (or (not (ks/f64-finite-p x)) (not (f64> x 0.0)))
+    0
+    (let ((k (f64->int x)))
+      (if (f64> x (f64 k)) (fx+ k 1) k))))
+
+(def- arrange-scan ((in-ptr int) (i i64) (cnt i64) (out-ptr int)
+                    (valid i64) (xlo f64) (ylo f64) (zlo f64) (xhi f64) (yhi f64)
+                    (bed-mm f64) (margin-mm f64)) -> i64 !ffi
+  (if (fx>= i cnt)
+    (let* ((m (if (f64> margin-mm 0.0) margin-mm 0.0))
+           (usable (f64- bed-mm (f64* m 2.0)))
+           (span (fmax2 (f64- xhi xlo) (f64- yhi ylo)))
+           (sc (if (and (fx> valid 0) (ks/f64-finite-p bed-mm) (ks/f64-finite-p margin-mm)
+                        (f64> usable 0.0) (f64> span 0.0))
+                 (f64/ usable span)
+                 0.0)))
+      (progn
+        (wr-f64 out-ptr 0 (if (fx> valid 0) xlo 0.0))
+        (wr-f64 out-ptr 8 (if (fx> valid 0) ylo 0.0))
+        (wr-f64 out-ptr 16 (if (fx> valid 0) zlo 0.0))
+        (wr-f64 out-ptr 24 (if (fx> valid 0) xhi 0.0))
+        (wr-f64 out-ptr 32 (if (fx> valid 0) yhi 0.0))
+        (wr-f64 out-ptr 40 sc)
+        valid))
+    (let* ((off (fx* i 32))
+           (x0 (rd-f32 in-ptr off))
+           (y0 (rd-f32 in-ptr (fx+ off 4)))
+           (x1 (rd-f32 in-ptr (fx+ off 8)))
+           (y1 (rd-f32 in-ptr (fx+ off 12)))
+           (z0 (rd-f32 in-ptr (fx+ off 16)))
+           (h (rd-f32 in-ptr (fx+ off 20)))
+           (t0 (rd-f32 in-ptr (fx+ off 24))))
+      (if (not (ks/box-valid-for-slice-p x0 y0 x1 y1 z0 h t0))
+        (arrange-scan in-ptr (fx+ i 1) cnt out-ptr valid xlo ylo zlo xhi yhi bed-mm margin-mm)
+        (let* ((dx (f64- x1 x0))
+               (dy (f64- y1 y0))
+               (l2 (f64+ (f64* dx dx) (f64* dy dy)))
+               (sl (if (f64> l2 0.0) (f64sqrt l2) 0.0))
+               (col (f64< sl 0.0001))
+               (ht0 (f64* t0 0.5))
+               (ht
+                 (cond
+                   ((f64< ht0 0.005) 0.005)
+                   ((f64> ht0 50.0) 50.0)
+                   (t ht0)))
+               (ux (if col 1.0 (f64/ dx sl)))
+               (uy (if col 0.0 (f64/ dy sl)))
+               (px (f64* uy -1.0))
+               (py ux)
+               (ax (if col (f64- x0 ht) x0))
+               (bx (if col (f64+ x0 ht) x1))
+               (ox (f64* px ht))
+               (oy (f64* py ht))
+               (bxlo (fmin2 (fmin2 (f64- ax ox) (f64- bx ox)) (fmin2 (f64+ bx ox) (f64+ ax ox))))
+               (bxhi (fmax2 (fmax2 (f64- ax ox) (f64- bx ox)) (fmax2 (f64+ bx ox) (f64+ ax ox))))
+               (bylo (fmin2 (fmin2 (f64- y0 oy) (f64- y1 oy)) (fmin2 (f64+ y1 oy) (f64+ y0 oy))))
+               (byhi (fmax2 (fmax2 (f64- y0 oy) (f64- y1 oy)) (fmax2 (f64+ y1 oy) (f64+ y0 oy)))))
+          (if (fx= valid 0)
+            (arrange-scan in-ptr (fx+ i 1) cnt out-ptr 1 bxlo bylo z0 bxhi byhi bed-mm margin-mm)
+            (arrange-scan in-ptr (fx+ i 1) cnt out-ptr (fx+ valid 1)
+                          (fmin2 xlo bxlo) (fmin2 ylo bylo) (fmin2 zlo z0)
+                          (fmax2 xhi bxhi) (fmax2 yhi byhi) bed-mm margin-mm)))))))
+
+;; Writes 6 f64 LE (48 B): [minX, minY, minZ, maxX, maxY, scale_to_bed].
+;; Returns valid box count, or -1 on null pointer / negative count.
+(def- w-arrange-stats ((in-ptr int) (count i64) (bed-mm f64) (margin-mm f64) (out-ptr int)) -> i64 !ffi
+  (if (or (ffi-ptr-null? in-ptr) (ffi-ptr-null? out-ptr) (fx< count 0))
+    -1
+    (arrange-scan in-ptr 0 count out-ptr 0 0.0 0.0 0.0 0.0 0.0 bed-mm margin-mm)))
+
+;; Compute Laser cut-sheet grid packing. When `out-ptr` is non-null, writes 2 f64 LE [sheet_w, sheet_h].
+;; Returns `cols * rows` capacity, or -1 on invalid args.
+(def- w-pack-sheet ((layers i64) (cell-w f64) (cell-h f64) (gap f64) (req-cols i64) (out-ptr int)) -> i64 !ffi
+  (if (or (fx<= layers 0) (not (ks/f64-finite-p cell-w)) (not (ks/f64-finite-p cell-h))
+          (not (ks/f64-finite-p gap)) (not (f64> cell-w 0.0)) (not (f64> cell-h 0.0)) (f64< gap 0.0))
+    -1
+    (let* ((c0 (if (fx> req-cols 0) (if (fx< req-cols layers) req-cols layers) (ceil-pos-i64 (f64sqrt (f64 layers)))))
+           (cols (if (fx<= c0 0) 1 c0))
+           (q (/ (fx+ layers (fx- cols 1)) cols))
+           (rows (if (fixnump q) q 0))
+           (sw (f64+ (f64* (f64 cols) cell-w) (f64* (f64 (fx+ cols 1)) gap)))
+           (sh (f64+ (f64* (f64 rows) cell-h) (f64* (f64 (fx+ rows 1)) gap))))
+      (progn
+        (if (not (ffi-ptr-null? out-ptr))
+          (progn
+            (wr-f64 out-ptr 0 sw)
+            (wr-f64 out-ptr 8 sh)
+            0)
+          0)
+        (fx* cols rows)))))
+
+(export-c "ag_cad3d_arrange_stats" w-arrange-stats ((in_ptr c-ptr) (count i32) (bed_mm f64) (margin_mm f64) (out_ptr c-ptr)) -> i32)
+(export-c "ag_cad3d_pack_sheet" w-pack-sheet ((layers i32) (cell_w_mm f64) (cell_h_mm f64) (gap_mm f64) (cols i32) (out_ptr c-ptr)) -> i32)
