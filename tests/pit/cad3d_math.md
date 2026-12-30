@@ -1,7 +1,7 @@
 ## Alien-PIT Mutation Report: `cad3d_math.aln`
 
-- **Mutation Score**: **87.56%** (8756/0 bps — PASS)
-- **Total**: 563 | **Killed**: 493 | **Timeout**: 0 | **Survived**: 70 | **Unviable**: 0 (0.00%) | **Suppressed**: 0 | **Elapsed**: 92162 ms
+- **Mutation Score**: **90.05%** (9005/0 bps — PASS)
+- **Total**: 563 | **Killed**: 507 | **Timeout**: 0 | **Survived**: 56 | **Unviable**: 0 (0.00%) | **Suppressed**: 0 | **Elapsed**: 588665 ms
 
 ### Survived Mutants
 
@@ -31,15 +31,10 @@
 | #243 | `ray-hit-box` | L148:18 | `arith` | `f64*` -> `f64/` | `(dcy (f64* dz -1.0))` | `--lines 148 --kinds arith` |
 | #245 | `ray-hit-box` | L149:18 | `arith` | `f64*` -> `f64/` | `(nuy (f64* uy -1.0))` | `--lines 149 --kinds arith` |
 | #247 | `ray-hit-box` | L154:35 | `arith` | `f64*` -> `f64/` | `(tmin0 (slab-t0 lu du (f64* hl -1.0) hl 0.0))` | `--lines 154 --kinds arith` |
-| #248 | `ray-hit-box` | L154:43 | `float_const` | `-1.0` -> `0.0` | `(tmin0 (slab-t0 lu du (f64* hl -1.0) hl 0.0))` | `--lines 154 --kinds float_const` |
 | #250 | `ray-hit-box` | L155:35 | `arith` | `f64*` -> `f64/` | `(tmin1 (slab-t0 lv dv (f64* ht -1.0) ht tmin0))` | `--lines 155 --kinds arith` |
 | #253 | `ray-hit-box` | L157:35 | `arith` | `f64*` -> `f64/` | `(tmax0 (slab-t1 lu du (f64* hl -1.0) hl 1000000000000.0))` | `--lines 157 --kinds arith` |
-| #254 | `ray-hit-box` | L157:43 | `float_const` | `-1.0` -> `0.0` | `(tmax0 (slab-t1 lu du (f64* hl -1.0) hl 1000000000000.0))` | `--lines 157 --kinds float_const` |
 | #256 | `ray-hit-box` | L158:35 | `arith` | `f64*` -> `f64/` | `(tmax1 (slab-t1 lv dv (f64* ht -1.0) ht tmax0))` | `--lines 158 --kinds arith` |
-| #257 | `ray-hit-box` | L158:43 | `float_const` | `-1.0` -> `0.0` | `(tmax1 (slab-t1 lv dv (f64* ht -1.0) ht tmax0))` | `--lines 158 --kinds float_const` |
 | #261 | `ray-hit-box` | L160:12 | `cond_neg` | `and` -> `or` | `(if (and (f64<= tmin2 tmax2) (f64>= tmax2 0.0)) tmin2 -1.0)))` | `--lines 160 --kinds cond_neg` |
-| #272 | `shade-lambert-rgba` | L164:24 | `arith` | `f64*` -> `f64/` | `(let* ((dot (f64+ (f64* nx 0.45) (f64+ (f64* ny 0.80) (f64* nz 0.38))))` | `--lines 164 --kinds arith` |
-| #273 | `shade-lambert-rgba` | L164:32 | `float_const` | `0.45` -> `0.0` | `(let* ((dot (f64+ (f64* nx 0.45) (f64+ (f64* ny 0.80) (f64* nz 0.38))))` | `--lines 164 --kinds float_const` |
 | #290 | `shade-lambert-rgba` | L165:80 | `float_const` | `0.25` -> `0.0` | `(k (m3/m3-clamp (f64+ 0.42 (f64* (if (f64> dot 0.0) dot 0.0) 0.72)) 0.25 1.35))` | `--lines 165 --kinds float_const` |
 | #320 | `snap-coord` | L182:22 | `boundary` | `f64>=` -> `f64>` | `(r (if (f64>= q 0.0) (f64+ q 0.5) (f64- q 0.5)))` | `--lines 182 --kinds boundary` |
 | #337 | `valid-wall-p` | L194:18 | `arg_swap` | `(f64- x1 x0)` -> `(f64- x0 x1)` | `(let* ((dx (f64- x1 x0))` | `--lines 194 --kinds arg_swap` |
@@ -48,23 +43,14 @@
 | #370 | `obb-proj-rad` | L205:37 | `arith` | `f64*` -> `f64/` | `(dv (f64-abs (f64+ (f64* (f64* uy -1.0) nx) (f64* ux ny)))))` | `--lines 205 --kinds arith` |
 | #371 | `obb-proj-rad` | L205:45 | `float_const` | `-1.0` -> `0.0` | `(dv (f64-abs (f64+ (f64* (f64* uy -1.0) nx) (f64* ux ny)))))` | `--lines 205 --kinds float_const` |
 | #377 | `sat-axis-overlap-p` | L213:27 | `arith` | `f64+` -> `f64-` | `(let ((dist (f64-abs (f64+ (f64* dcx nx) (f64* dcy ny))))` | `--lines 213 --kinds arith` |
-| #392 | `wall-overlap-p` | L226:33 | `float_const` | `0.01` -> `0.0` | `(ahh (m3/m3-clamp ah 0.01 500.0))` | `--lines 226 --kinds float_const` |
 | #394 | `wall-overlap-p` | L227:33 | `float_const` | `0.01` -> `0.0` | `(bhh (m3/m3-clamp bh 0.01 500.0))` | `--lines 227 --kinds float_const` |
-| #399 | `wall-overlap-p` | L230:21 | `branch` | `(f64> az0 bz0)` -> `nil` | `(zlo (if (f64> az0 bz0) az0 bz0))` | `--lines 230 --kinds branch` |
-| #403 | `wall-overlap-p` | L231:21 | `branch` | `(f64< az1 bz1)` -> `t` | `(zhi (if (f64< az1 bz1) az1 bz1)))` | `--lines 231 --kinds branch` |
 | #418 | `wall-overlap-p` | L235:22 | `arith` | `f64-` -> `f64+` | `(ady (f64- ay1 ay0))` | `--lines 235 --kinds arith` |
-| #420 | `wall-overlap-p` | L236:24 | `arith` | `f64+` -> `f64-` | `(alen2 (f64+ (f64* adx adx) (f64* ady ady)))` | `--lines 236 --kinds arith` |
 | #422 | `wall-overlap-p` | L236:45 | `arith` | `f64*` -> `f64/` | `(alen2 (f64+ (f64* adx adx) (f64* ady ady)))` | `--lines 236 --kinds arith` |
 | #423 | `wall-overlap-p` | L237:26 | `branch` | `(f64> alen2 0.0)` -> `t` | `(alen (if (f64> alen2 0.0) (f64sqrt alen2) 0.0))` | `--lines 237 --kinds branch` |
-| #424 | `wall-overlap-p` | L237:26 | `branch` | `(f64> alen2 0.0)` -> `nil` | `(alen (if (f64> alen2 0.0) (f64sqrt alen2) 0.0))` | `--lines 237 --kinds branch` |
-| #427 | `wall-overlap-p` | L237:26 | `arg_swap` | `(f64> alen2 0.0)` -> `(f64> 0.0 alen2)` | `(alen (if (f64> alen2 0.0) (f64sqrt alen2) 0.0))` | `--lines 237 --kinds arg_swap` |
 | #428 | `wall-overlap-p` | L237:38 | `float_const` | `0.0` -> `1.0` | `(alen (if (f64> alen2 0.0) (f64sqrt alen2) 0.0))` | `--lines 237 --kinds float_const` |
-| #436 | `wall-overlap-p` | L239:49 | `float_const` | `0.005` -> `0.0` | `(aht0 (m3/m3-clamp (f64* at 0.5) 0.005 50.0))` | `--lines 239 --kinds float_const` |
-| #438 | `wall-overlap-p` | L240:37 | `arith` | `f64*` -> `f64/` | `(ahl0 (if acol aht0 (f64* alen 0.5)))` | `--lines 240 --kinds arith` |
 | #450 | `wall-overlap-p` | L245:45 | `arith` | `f64*` -> `f64/` | `(blen2 (f64+ (f64* bdx bdx) (f64* bdy bdy)))` | `--lines 245 --kinds arith` |
 | #451 | `wall-overlap-p` | L246:26 | `branch` | `(f64> blen2 0.0)` -> `t` | `(blen (if (f64> blen2 0.0) (f64sqrt blen2) 0.0))` | `--lines 246 --kinds branch` |
 | #456 | `wall-overlap-p` | L246:38 | `float_const` | `0.0` -> `1.0` | `(blen (if (f64> blen2 0.0) (f64sqrt blen2) 0.0))` | `--lines 246 --kinds float_const` |
-| #464 | `wall-overlap-p` | L248:49 | `float_const` | `0.005` -> `0.0` | `(bht0 (m3/m3-clamp (f64* bt 0.5) 0.005 50.0))` | `--lines 248 --kinds float_const` |
 | #475 | `wall-overlap-p` | L252:20 | `boundary` | `f64<=` -> `f64<` | `(if (or (f64<= ahl 0.0) (f64<= aht 0.0) (f64<= bhl 0.0) (f64<= bht 0.0))` | `--lines 252 --kinds boundary` |
 | #483 | `wall-overlap-p` | L252:52 | `boundary` | `f64<=` -> `f64<` | `(if (or (f64<= ahl 0.0) (f64<= aht 0.0) (f64<= bhl 0.0) (f64<= bht 0.0))` | `--lines 252 --kinds boundary` |
 | #506 | `wall-overlap-p` | L258:31 | `arg_swap` | `(f64- (f64+ bx0 bx1) (f64+ ax0 ax1))` -> `(f64- (f64+ ax0 ax1) (f64+ bx0 bx1))` | `(dcx (f64* (f64- (f64+ bx0 bx1) (f64+ ax0 ax1)) 0.5))` | `--lines 258 --kinds arg_swap` |
