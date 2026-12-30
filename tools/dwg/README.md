@@ -18,7 +18,8 @@ Pure client-side / local plugin for `bob-alien` that decodes real-world AutoCAD 
 | `tcvn3.mjs` | TCVN3 / `.VnTime` / `VH*` → Unicode UTF-8 Vietnamese decoder (auto-detects legacy fonts & byte ranges; leaves UTF-8 untouched). |
 | `dwg_to_rulite.mjs` | DWG → `rul-sqlite` (`RULITE-MANIFEST 4`) converter via `@mlightcad/libredwg-web` WASM (local only, zero uploads). |
 | `bob_dwg.aln` | Pure-Alien CLI (`build/bob-dwg`): `inspect`, `layers`, `search`, `viewport` (zone-map pruned), `export-svg`. |
-| `bob-dwg-viewer.html` | Zero-dep browser viewer: opens `.dwg` directly (LibreDWG WASM + TCVN3→UTF-8) **or** offline `rul-sqlite` folders (`.ccol` / `.dict` / `tiles.idx`). |
+| `bob_cad3d_wasm.aln` → `bob_cad3d.wasm` | Pure-Alien `game.math3d` → `wasm32-unknown-unknown` (`24.8 KB`, `0` imports): batch wall/column extrusion, ray–OBB picking, Lambertian shading, volume (`m³`). |
+| `bob-dwg-viewer.html` | Zero-dep browser CAD Studio: **2D CAD** (`.dwg` WASM + TCVN3→UTF-8 or `rul-sqlite` folder) + **3D Dựng hình & Edit** (`bob_cad3d.wasm` + WebGL2, draw/edit walls & columns, undo/redo, export `.glb` / `.obj` / `.pipe`). |
 
 ## Build & Usage
 
@@ -28,6 +29,11 @@ ALIEN_HOME="$HOME/.alien/toolchains/v0.1.1.WJlVP7"
 "$ALIEN_HOME/bin/alien" -O2 --strict-types --verify-ir \
   --lib-dir src --lib-dir tools --lib-dir "$ALIEN_HOME/lib" \
   --file tools/dwg/bob_dwg.aln --out-elf build/bob-dwg
+
+# 1b. Build Alien game.math3d WASM 3D engine (24.8 KB, zero imports)
+"$ALIEN_HOME/bin/alien" -O2 --strict-types --target wasm32-unknown-unknown \
+  --wasm-no-eh --lib --lib-dir "$ALIEN_HOME/lib" \
+  --file tools/dwg/bob_cad3d_wasm.aln --out-obj tools/dwg/bob_cad3d.wasm
 
 # 2. Migrate a .dwg into a rul-sqlite store (pass --raw for uncompressed .col)
 BOB_DWG_NODE_MODULES=/path/to/node_modules \

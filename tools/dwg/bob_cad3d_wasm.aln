@@ -1,0 +1,220 @@
+;;; tools/dwg/bob_cad3d_wasm.aln -- Pure-Alien 3D wall/column extrusion, ray-OBB picking,
+;;; shading & volume kernel compiled to zero-import wasm32-unknown-unknown.
+;;;
+;;; Reuses lib/game/math3d.aln (`m3-clamp`, `m3-rot-x`, `m3-rot-y`, `m3-shade-rgba`).
+;;; Zero GC, zero imports, writes WebGL2-ready float32 vertex/normal buffers directly
+;;; into WebAssembly linear memory.
+;;;
+;;; Build:
+;;;   ALIEN_HOME="$HOME/.alien/toolchains/v0.1.1.WJlVP7"
+;;;   "$ALIEN_HOME/bin/alien" -O2 --strict-types --target wasm32-unknown-unknown \
+;;;     --wasm-no-eh --lib --lib-dir "$ALIEN_HOME/lib" \
+;;;     --file tools/dwg/bob_cad3d_wasm.aln --out-obj tools/dwg/bob_cad3d.wasm
+
+(import game.math3d :as m3)
+
+(def- f64-abs ((x f64)) -> f64 (if (f64< x 0.0) (f64* x -1.0) x))
+(def- f64<= ((a f64) (b f64)) -> bool (or (f64< a b) (f64= a b)))
+(def- f64>= ((a f64) (b f64)) -> bool (or (f64> a b) (f64= a b)))
+(def- sqrt-iter ((x f64) (g f64) (k i64)) -> f64
+  (if (fx<= k 0) g (sqrt-iter x (f64* 0.5 (f64+ g (f64/ x g))) (fx- k 1))))
+(def- my-sqrt ((x f64)) -> f64
+  (if (f64<= x 0.0) 0.0 (sqrt-iter x (if (f64> x 1.0) (f64* x 0.5) 1.0) 12)))
+
+;; Read float32 from linear memory byte offset.
+(def- rd-f32 ((p int) (off i64)) -> f64 !ffi
+  (f32-bits->f64 (ffi-read-u32 p off)))
+
+;; Write one 3D vertex (x, y, z) as 3 little-endian f32s into `out` at float index `vi`.
+(def- wr-v3 ((out int) (vi i64) (x f64) (y f64) (z f64)) -> i64 !ffi
+  (let ((b (fx* vi 12)))
+    (progn
+      (ffi-write-f32 out b x)
+      (ffi-write-f32 out (fx+ b 4) y)
+      (ffi-write-f32 out (fx+ b 8) z)
+      (fx+ vi 1))))
+
+;; Emit one CCW triangle (p0, p1, p2) with constant outward normal (nx, ny, nz).
+(def- emit-tri ((op int) (on int) (vi i64)
+                (x0 f64) (y0 f64) (z0 f64)
+                (x1 f64) (y1 f64) (z1 f64)
+                (x2 f64) (y2 f64) (z2 f64)
+                (nx f64) (ny f64) (nz f64)) -> i64 !ffi
+  (let ((v1 (wr-v3 op vi x0 y0 z0))
+        (v2 (wr-v3 op (fx+ vi 1) x1 y1 z1))
+        (v3 (wr-v3 op (fx+ vi 2) x2 y2 z2)))
+    (progn
+      (wr-v3 on vi nx ny nz)
+      (wr-v3 on v1 nx ny nz)
+      (wr-v3 on v2 nx ny nz)
+      v3)))
+
+;; Emit one quad (a, b, c, d) as 2 CCW triangles (a,b,c) + (a,c,d).
+(def- emit-quad ((op int) (on int) (vi i64)
+                 (ax f64) (ay f64) (az f64)
+                 (bx f64) (by f64) (bz f64)
+                 (cx f64) (cy f64) (cz f64)
+                 (dx f64) (dy f64) (dz f64)
+                 (nx f64) (ny f64) (nz f64)) -> i64 !ffi
+  (let ((v1 (emit-tri op on vi ax ay az bx by bz cx cy cz nx ny nz)))
+    (emit-tri op on v1 ax ay az cx cy cz dx dy dz nx ny nz)))
+
+;; Emit one extruded wall/column box (36 verts = 12 tris = 6 outward faces).
+;; Input: (x0, y0, x1, y1) endpoints in XY (ground plane), z0 base elevation, h height, t thickness.
+;; When segment length < 1e-4, extrudes a square column of side `t` centered at (x0, y0).
+;; Note: WebGL uses Y-up; here CAD (x, y, z) maps directly to world (X=x, Y=z_up, Z=-y) so plans sit upright.
+(def- emit-box-wall ((op int) (on int) (vi i64)
+                     (x0 f64) (y0 f64) (x1 f64) (y1 f64)
+                     (z0 f64) (h f64) (t f64)) -> i64 !ffi
+  (let* ((dx (f64- x1 x0))
+         (dy (f64- y1 y0))
+         (len (my-sqrt (f64+ (f64* dx dx) (f64* dy dy))))
+         (is-col (f64< len 0.0001))
+         (ht (m3/m3-clamp (f64* t 0.5) 0.005 50.0))
+         (hh (m3/m3-clamp h 0.01 500.0))
+         (z1 (f64+ z0 hh))
+         ;; Unit tangent (ux, uy) and left normal (px, py)
+         (ux (if is-col 1.0 (f64/ dx len)))
+         (uy (if is-col 0.0 (f64/ dy len)))
+         (px (f64* uy -1.0))
+         (py ux)
+         ;; Half-extents along tangent: for column, extend ±ht from center
+         (ax (if is-col (f64- x0 ht) x0))
+         (ay (if is-col (f64- y0 0.0) y0))
+         (bx (if is-col (f64+ x0 ht) x1))
+         (by (if is-col (f64+ y0 0.0) y1))
+         ;; 4 XY footprint corners in CAD plane (mapped to WebGL X=cx, Y=cz, Z=-cy)
+         (c0x (f64- ax (f64* px ht)))
+         (c0z (f64* (f64- ay (f64* py ht)) -1.0))
+         (c1x (f64- bx (f64* px ht)))
+         (c1z (f64* (f64- by (f64* py ht)) -1.0))
+         (c2x (f64+ bx (f64* px ht)))
+         (c2z (f64* (f64+ by (f64* py ht)) -1.0))
+         (c3x (f64+ ax (f64* px ht)))
+         (c3z (f64* (f64+ ay (f64* py ht)) -1.0))
+         ;; Outward normals in WebGL Y-up (X=cx, Y=cz, Z=-cy)
+         (nfront-x (f64* px -1.0)) (nfront-z py)
+         (nback-x px)              (nback-z (f64* py -1.0))
+         (nleft-x (f64* ux -1.0))  (nleft-z uy)
+         (nright-x ux)             (nright-z (f64* uy -1.0))
+         ;; 6 faces (36 vertices)
+         (v1 (emit-quad op on vi c0x z0 c0z c1x z0 c1z c1x z1 c1z c0x z1 c0z nfront-x 0.0 nfront-z))
+         (v2 (emit-quad op on v1 c2x z0 c2z c3x z0 c3z c3x z1 c3z c2x z1 c2z nback-x  0.0 nback-z))
+         (v3 (emit-quad op on v2 c3x z0 c3z c0x z0 c0z c0x z1 c0z c3x z1 c3z nleft-x  0.0 nleft-z))
+         (v4 (emit-quad op on v3 c1x z0 c1z c2x z0 c2z c2x z1 c2z c1x z1 c1z nright-x 0.0 nright-z))
+         (v5 (emit-quad op on v4 c0x z1 c0z c1x z1 c1z c2x z1 c2z c3x z1 c3z 0.0 1.0 0.0)))
+    (emit-quad op on v5 c3x z0 c3z c2x z0 c2z c1x z0 c1z c0x z0 c0z 0.0 -1.0 0.0)))
+
+;; Batch loop: reads 32-byte records [x0,y0,x1,y1,z0,h,t,pad] (f32 LE) from `in-ptr`.
+(def- extrude-loop ((in-ptr int) (i i64) (cnt i64) (op int) (on int) (vi i64)) -> i64 !ffi
+  (if (fx>= i cnt)
+    vi
+    (let* ((off (fx* i 32))
+           (x0 (rd-f32 in-ptr off))
+           (y0 (rd-f32 in-ptr (fx+ off 4)))
+           (x1 (rd-f32 in-ptr (fx+ off 8)))
+           (y1 (rd-f32 in-ptr (fx+ off 12)))
+           (z0 (rd-f32 in-ptr (fx+ off 16)))
+           (h  (rd-f32 in-ptr (fx+ off 20)))
+           (t0 (rd-f32 in-ptr (fx+ off 24)))
+           (nv (emit-box-wall op on vi x0 y0 x1 y1 z0 h t0)))
+      (extrude-loop in-ptr (fx+ i 1) cnt op on nv))))
+
+(def- w-extrude-batch ((in-ptr int) (count i64) (op int) (on int)) -> i64 !ffi
+  (if (or (fx<= count 0) (ffi-ptr-null? in-ptr) (ffi-ptr-null? op) (ffi-ptr-null? on))
+    0
+    (extrude-loop in-ptr 0 count op on 0)))
+
+;; Volume accumulator (m^3 if coords in metres).
+(def- vol-loop ((in-ptr int) (i i64) (cnt i64) (acc f64)) -> f64 !ffi
+  (if (fx>= i cnt)
+    acc
+    (let* ((off (fx* i 32))
+           (x0 (rd-f32 in-ptr off))
+           (y0 (rd-f32 in-ptr (fx+ off 4)))
+           (x1 (rd-f32 in-ptr (fx+ off 8)))
+           (y1 (rd-f32 in-ptr (fx+ off 12)))
+           (h  (m3/m3-clamp (rd-f32 in-ptr (fx+ off 20)) 0.01 500.0))
+           (t0 (m3/m3-clamp (rd-f32 in-ptr (fx+ off 24)) 0.01 100.0))
+           (dx (f64- x1 x0))
+           (dy (f64- y1 y0))
+           (len (my-sqrt (f64+ (f64* dx dx) (f64* dy dy))))
+           (eff-len (if (f64< len 0.0001) t0 len)))
+      (vol-loop in-ptr (fx+ i 1) cnt (f64+ acc (f64* eff-len (f64* t0 h)))))))
+
+(def- w-total-volume ((in-ptr int) (count i64)) -> f64 !ffi
+  (if (or (fx<= count 0) (ffi-ptr-null? in-ptr))
+    0.0
+    (vol-loop in-ptr 0 count 0.0)))
+
+;; Slab intersection helper for one axis (returns min of two intervals updated).
+(def- slab-t0 ((ro f64) (rd f64) (lo f64) (hi f64) (cur-t0 f64)) -> f64
+  (if (f64< (f64-abs rd) 0.0000001)
+    (if (or (f64< ro lo) (f64> ro hi)) 1000000000000.0 cur-t0)
+    (let* ((a (f64/ (f64- lo ro) rd))
+           (b (f64/ (f64- hi ro) rd))
+           (tn (if (f64< a b) a b)))
+      (if (f64> tn cur-t0) tn cur-t0))))
+
+(def- slab-t1 ((ro f64) (rd f64) (lo f64) (hi f64) (cur-t1 f64)) -> f64
+  (if (f64< (f64-abs rd) 0.0000001)
+    (if (or (f64< ro lo) (f64> ro hi)) -1.0 cur-t1)
+    (let* ((a (f64/ (f64- lo ro) rd))
+           (b (f64/ (f64- hi ro) rd))
+           (tf (if (f64> a b) a b)))
+      (if (f64< tf cur-t1) tf cur-t1))))
+
+;; Exact ray-OBB intersection against an extruded wall in WebGL Y-up space.
+;; Returns hit distance >= 0 or -1.0 on miss.
+(def- w-hit-box ((ox f64) (oy f64) (oz f64)
+                 (dx f64) (dy f64) (dz f64)
+                 (x0 f64) (y0 f64) (x1 f64) (y1 f64)
+                 (z0 f64) (h f64) (t0 f64)) -> f64
+  (let* ((wx (f64- x1 x0))
+         (wy (f64- y1 y0))
+         (len (my-sqrt (f64+ (f64* wx wx) (f64* wy wy))))
+         (is-col (f64< len 0.0001))
+         (ht (m3/m3-clamp (f64* t0 0.5) 0.005 50.0))
+         (hh (m3/m3-clamp h 0.01 500.0))
+         (ux (if is-col 1.0 (f64/ wx len)))
+         (uy (if is-col 0.0 (f64/ wy len)))
+         ;; Center in CAD XY
+         (cx (f64* (f64+ x0 x1) 0.5))
+         (cy (f64* (f64+ y0 y1) 0.5))
+         (hl (if is-col ht (f64* len 0.5)))
+         ;; Transform ray (WebGL X=cadX, Y=cadZ, Z=-cadY) into CAD local (u, v, z)
+         (rcx (f64- ox cx))
+         (rcy (f64- (f64* oz -1.0) cy))
+         (dcx dx)
+         (dcy (f64* dz -1.0))
+         ;; Local coords via game.math3d m3-rot-x / m3-rot-y (cos=ux, sin=-uy)
+         (lu (m3/m3-rot-x rcx rcy ux (f64* uy -1.0)))
+         (lv (m3/m3-rot-y rcx rcy ux (f64* uy -1.0)))
+         (du (m3/m3-rot-x dcx dcy ux (f64* uy -1.0)))
+         (dv (m3/m3-rot-y dcx dcy ux (f64* uy -1.0)))
+         (tmin0 (slab-t0 lu du (f64* hl -1.0) hl 0.0))
+         (tmin1 (slab-t0 lv dv (f64* ht -1.0) ht tmin0))
+         (tmin2 (slab-t0 oy dy z0 (f64+ z0 hh) tmin1))
+         (tmax0 (slab-t1 lu du (f64* hl -1.0) hl 1000000000000.0))
+         (tmax1 (slab-t1 lv dv (f64* ht -1.0) ht tmax0))
+         (tmax2 (slab-t1 oy dy z0 (f64+ z0 hh) tmax1)))
+    (if (and (f64<= tmin2 tmax2) (f64>= tmax2 0.0)) tmin2 -1.0)))
+
+;; Directional Lambertian lighting using game.math3d/m3-shade-rgba (signed i32 ABI).
+(def- w-shade-rgba ((rgba i64) (nx f64) (ny f64) (nz f64)) -> i64
+  (let* ((dot (f64+ (f64* nx 0.45) (f64+ (f64* ny 0.80) (f64* nz 0.38))))
+         (k (m3/m3-clamp (f64+ 0.42 (f64* (if (f64> dot 0.0) dot 0.0) 0.72)) 0.25 1.35))
+         (u (fxand (m3/m3-shade-rgba (fxand rgba 4294967295) k) 4294967295)))
+    (if (fx>= u 2147483648) (fx- u 4294967296) u)))
+
+;; Direct exports of game.math3d rotation helpers.
+(def- w-rot-x ((x f64) (y f64) (cr f64) (sr f64)) -> f64 (m3/m3-rot-x x y cr sr))
+(def- w-rot-y ((x f64) (y f64) (cr f64) (sr f64)) -> f64 (m3/m3-rot-y x y cr sr))
+
+(export-c "ag_cad3d_extrude_batch" w-extrude-batch ((in_ptr c-ptr) (count i32) (op c-ptr) (on c-ptr)) -> i32)
+(export-c "ag_cad3d_total_volume" w-total-volume ((in_ptr c-ptr) (count i32)) -> f64)
+(export-c "ag_cad3d_hit_box" w-hit-box ((ox f64) (oy f64) (oz f64) (dx f64) (dy f64) (dz f64)
+                                        (x0 f64) (y0 f64) (x1 f64) (y1 f64) (z0 f64) (h f64) (t0 f64)) -> f64)
+(export-c "ag_cad3d_shade_rgba" w-shade-rgba ((rgba i32) (nx f64) (ny f64) (nz f64)) -> i32)
+(export-c "ag_cad3d_rot_x" w-rot-x ((x f64) (y f64) (cr f64) (sr f64)) -> f64)
+(export-c "ag_cad3d_rot_y" w-rot-y ((x f64) (y f64) (cr f64) (sr f64)) -> f64)
