@@ -1,8 +1,8 @@
 # bob-alien Comprehensive Issues Plan
 
-- **Synced Snapshot**: `v12-kiri-wave` (`2026-12-30T08:31:00Z`; core Linux x86_64 vitals remain `v9-wave2` `2026-12-28T15:11:42Z`)
+- **Synced Snapshot**: `v13-doctrine-perf-wave` (`2026-12-30T10:16:00Z`; core Linux x86_64 vitals remain `v9-wave2` `2026-12-28T15:11:42Z`)
 - **Current Vitals Score**: **`96.24 / 100.0`** (closing all open issues recovers **`+3.36 pts`** -> **`99.60 / 100.0`**)
-- **Ticket Status**: `2` **OPEN**, `23` **CLOSED** (total `25`)
+- **Ticket Status**: `2` **OPEN**, `28` **CLOSED** (total `30`)
 
 ## 1. Executive Ticket Tracker
 
@@ -33,6 +33,11 @@
 | **ISSUE-23** | `P2` | `CI` | **CLOSED** | `matrix-issues` | 2/2 | 0.00 pts | Add Kiri:Moto 4.2 (GridSpace) as 11th competitor (`12` engines, `360` cells, #7 at `56.62`, `21D/9E/0L/0U`) in 30-axis matrix |
 | **ISSUE-24** | `P1` | `DWG` | **CLOSED** | `leaf-codec`, `pit-qa`, `perf-mem` | 3/3 | 0.00 pts | Pure leaf `tools/dwg/kiri_slice.aln` + 3 WASM exports (`46,971 B`, `0` imp, `13` `ag_cad3d_*`, `f32` guard) + `alien-pit` `92.68%` (`kiri_slice` `88.04%`) |
 | **ISSUE-25** | `P2` | `DWG` | **CLOSED** | `viewer-polish` | 2/2 | 0.00 pts | Tab 3 `Slice / CAM (Kiri)` in `bob-dwg-viewer.html` (`3,191` lines): FDM `18/18`, Laser `24/24`, CNC `36/36`, scrubber, Arrange, `.gcode` & `.svg` |
+| **ISSUE-26** | `P1` | `UI/UX` | **CLOSED** | `viewer-polish` | 3/3 | 0.00 pts | PR #3 (`477cd8d`): `G1–G10` UI/UX doctrine compliance on `bob-dwg-viewer.html` (`3,270` lines / `169,675 B`, `0` physical CSS, `0` contrast/target/overflow fails) |
+| **ISSUE-27** | `P1` | `DWG` | **CLOSED** | `leaf-codec`, `pit-qa`, `perf-mem` | 3/3 | 0.00 pts | PR #4 (`77e89bf`): `cam_gcode.aln` 6th pure leaf + 15-export `bob_cad3d.wasm` (`49,582 B`) + `931/931` tests + **6/6 leaves `>= 90%`** `alien-pit` (`93.39%`) |
+| **ISSUE-28** | `P1` | `P6` | **CLOSED** | `core-perf`, `perf-mem` | 2/2 | 0.00 pts | PR #5 (`5f53cdd`): macOS arm64 `-O2` `6,063,224→6,046,696 B` (`-16,528 B`, `__text -13,056 B`), cold `instr -11.23%` / `cycles -32.99%` (`ISSUE-02` Linux gate stays OPEN) |
+| **ISSUE-29** | `P1` | `P3` | **CLOSED** | `core-perf`, `perf-mem` | 2/2 | 0.00 pts | PR #5 (`5f53cdd`): macOS arm64 path tracer bit-exact (`MAE=0.0`), `instr` 5/5 disjoint `-3.38%..-4.63%`, `cycles` 4/5 disjoint `-11.40%..-16.16%`, `user_ms -11.70%..-15.69%` (`ISSUE-04` Linux gate stays OPEN) |
+| **ISSUE-30** | `P2` | `CI` | **CLOSED** | `matrix-issues`, `release-pr` | 2/2 | 0.00 pts | PR #6: 11-competitor (`12`-engine, `360`-cell) 30-axis refresh + `tools/dwg/README.md` + `issues.json`/`ISSUES_PLAN.md` + PRs #1–#6 & Pages rollout |
 
 ## 2. Detailed Issue Dossiers & Measurable Acceptance Criteria
 
@@ -224,4 +229,15 @@
 | **ISSUE-21** | FreeCAD 26.3 | **CLOSED** | (1) 3D Measure tool (`M`) ΔX/ΔY/ΔZ/dist/angle; (2) `.bobproj.json` Save/Open + `localStorage` autosave; (3) 6-format export hub |
 | **ISSUE-22** | JSCAD 2.13 | **CLOSED** | (1) 6 Alien WASM templates (`studio_templates.aln`, `0` ov, `99.06%` pit); (2) full-window drag-and-drop; (3) `Ctrl+K` / `/` Command Palette |
 
-> **Wave v11 Honest Notes**: `bob_cad3d.wasm` grew `24,602 → 36,617 B (+48.84%)` for 6 templates + SAT + validate; `build/bob-dwg` grew `217,512 → 234,040 B (+7.60%)` for `stats --json` (`+0.00 MB` MaxRSS across all existing commands). Existing WASM API timings regressed vs idle v10 (`extrude10k` `2.86 → 5.07 ms`, `vol10k` `0.042 → 0.169 ms`, `ray-OBB 100k` `8.95 → 11.52 ms`; host load avg 71 settling after `alien-pit`). `alien-pit v2.0.0` total across 4 leaves: **`2,162` gen | `2,020k+15t/127s` | `94.12%` (`9412 bps`, `+2,845 bps`)**; `cad3d_math.aln` sits honestly at `87.56%`. Matrix totals unchanged (`bob-alien=84.03`, `bob-v1.3.1=86.71`, `Δ=0.00`).
+> **Wave v11 Honest Notes**: `bob_cad3d.wasm` grew `24,602 → 36,617 B (+48.84%)` for 6 templates + SAT + validate; `build/bob-dwg` grew `217,512 → 234,040 B (+7.60%)` for `stats --json` (`+0.00 MB` MaxRSS across all existing commands). Existing WASM API timings regressed vs idle v10 (`extrude10k` `2.86 → 5.07 ms`, `vol10k` `0.042 → 0.169 ms`, `ray-OBB 100k` `8.95 → 11.52 ms`; host load avg 71 settling after `alien-pit`).
+
+## 4. Wave v13 — UI/UX Doctrine, 6/6 Leaves `>= 90%`, Core Perf & PR Rollout
+
+| PR | Issue | Status | Key Verified Outcome (`macOS arm64` live; Linux `ISSUE-02`/`04` stay **OPEN**) |
+|---|---|---|---|
+| **#1** `6dc12ce` | — | **MERGED** | UI/UX Doctrine (`docs/ui-ux-doctrine.md`, `AGENTS.md`, `:focus-visible`, `prefers-reduced-motion`) |
+| **#2** `abde2f2` | `ISSUE-23`–`25` | **MERGED** | Kiri:Moto 4.2 11th competitor (`12` engines, `360` cells, #7 at `56.62`), `kiri_slice.aln`, Tab 3 `Slice / CAM (Kiri)` |
+| **#3** `477cd8d` | `ISSUE-26` | **MERGED** | `G1–G10` Doctrine on `bob-dwg-viewer.html` (`3,270` lines / `169,675 B`, `0` physical CSS, `0` contrast/target/overflow fails) |
+| **#4** `77e89bf` | `ISSUE-27` | **MERGED** | `cam_gcode.aln` 6th pure leaf + 15-export `bob_cad3d.wasm` (`49,582 B`) + `931/931` tests + **6/6 leaves `>= 90%`** `alien-pit` (`93.39%` / `9339 bps`) |
+| **#5** `5f53cdd` | `ISSUE-28`, `29` | **MERGED** | `bob_render`/`bob_render_bvh`: `-O2` `-16,528 B` (`__text -13,056 B`), cold `instr -11.23%` / `cycles -32.99%`, 5 scenes bit-exact `MAE=0.0`, **`instr` 5/5 disjoint `-3.38%..-4.63%`, `cycles` 4/5 disjoint `-11.40%..-16.16%`** (`+0.29%/+0.32%` peak FP on 2 studio scenes) |
+| **#6** | `ISSUE-30` | **MERGED/READY** | Final matrix/vitals/README refresh (`bob-alien=84.03`, `bob-v1.3.1=86.71`, `kiri-moto-4.2=56.62`, zero score inflation) |

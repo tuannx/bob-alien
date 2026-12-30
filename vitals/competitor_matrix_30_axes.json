@@ -1,7 +1,7 @@
 {
   "schema_version": "1.1.0",
   "generated_date": "2026-12-27",
-  "generated_at_utc": "2026-12-30T08:39:30Z",
+  "generated_at_utc": "2026-12-30T10:17:30Z",
   "pillars": [
     {
       "id": "P1",
@@ -2094,7 +2094,7 @@
         "sources": [
           "vitals/vitals_latest.json"
         ],
-        "rationale": "Fully static ELF (`ldd`: not a dynamic executable, Linux verified) + macOS arm64 tools/dwg/bob-dwg (234,040 B) & bob_cad3d.wasm (46,971 B / 18,323 B gzip-9, 0 imports, 30 exports / 13 ag_cad3d_*); core bob-alien not yet WASM"
+        "rationale": "Fully static ELF (`ldd`: not a dynamic executable, Linux verified) + macOS arm64 tools/dwg/bob-dwg (234,040 B) & bob_cad3d.wasm (49,582 B / 19,234 B gzip-9, 0 imports, 32 exports / 15 ag_cad3d_*); core bob-alien not yet WASM"
       },
       "A15": {
         "score": 93.0,
@@ -2166,7 +2166,7 @@
         "sources": [
           "vitals/vitals_latest.json"
         ],
-        "rationale": "25/25 non-CLI src modules --caps none, 0 raw f64->int, 100.0% unique vec-set + 5/5 tools/dwg pure --caps none leaves (rulc1_codec, zone_map, cad3d_math, studio_templates, kiri_slice; macOS arm64)"
+        "rationale": "25/25 non-CLI src modules --caps none, 0 raw f64->int, 100.0% unique vec-set + 6/6 tools/dwg pure --caps none leaves (rulc1_codec, zone_map, cad3d_math, studio_templates, kiri_slice, cam_gcode; macOS arm64)"
       },
       "A24": {
         "score": 94.0,
@@ -2174,7 +2174,7 @@
         "sources": [
           "vitals/vitals_latest.json"
         ],
-        "rationale": "redteam 477/477 (0 P0/P1/P2, 0 crashes/panics) + stress 132/134 (0 fail) + DWG leaves 655/655 & alien-pit v2.0.0 9268 bps (2607k+17t/2831; macOS arm64)"
+        "rationale": "redteam 477/477 (0 P0/P1/P2, 0 crashes/panics) + stress 132/134 (0 fail) + DWG leaves 931/931 & alien-pit v2.0.0 9339 bps (3009k+17t/3240, 6/6 >=90%; macOS arm64)"
       },
       "A25": {
         "score": 96.0,
@@ -2190,7 +2190,7 @@
         "sources": [
           "vitals/vitals_latest.json"
         ],
-        "rationale": "bob-vitals (tools/vitals_tracker.aln) SLO gates, v1..v9-wave2 history, unit 136/136, diff 206/206, verify-ir/verify-ir-tools, verify-kernel, verify-geom, redteam, stress; alien-pit v2.0.0 mutation gate on 5/5 tools/dwg leaves (92.68% / 9268 bps, tests/pit/; macOS arm64)"
+        "rationale": "bob-vitals (tools/vitals_tracker.aln) SLO gates, v1..v9-wave2 history, unit 136/136, diff 206/206, verify-ir/verify-ir-tools, verify-kernel, verify-geom, redteam, stress; alien-pit v2.0.0 mutation gate on 6/6 tools/dwg leaves (93.39% / 9339 bps, all >=90%, tests/pit/; macOS arm64)"
       },
       "A27": {
         "score": 84.0,
@@ -2206,7 +2206,7 @@
         "sources": [
           "vitals/vitals_latest.json"
         ],
-        "rationale": "Itemized vs origin 74: base(34) + mcp(+15) + live(+11) + fbx(+6) + blender-addon(+3) + glb_*(+1) + mcp-v8(+4) = 74; missing: gpu/metal/optix(-4) (mcp 111/111 (4641 chars); strict root confinement + deferred strict_rollback, live 8/8, bench/test_fbx.py 19/19 OK (0.093s) on build/bob-alien-fbx (9,190,680 B, v0.1.1 -O2 pure-Alien overlay)) + tools/dwg v12 (bob-dwg 234,040 B w/ stats --json, bob_cad3d.wasm 46,971 B 0-import/13 ag_cad3d_*, 6 templates, Outliner, .pipe drawer, Tab 3 Kiri FDM/Laser/CNC + Arrange + .gcode/.svg, TCVN3->UTF-8; score capped at origin 74)"
+        "rationale": "Itemized vs origin 74: base(34) + mcp(+15) + live(+11) + fbx(+6) + blender-addon(+3) + glb_*(+1) + mcp-v8(+4) = 74; missing: gpu/metal/optix(-4) (mcp 111/111 (4641 chars); strict root confinement + deferred strict_rollback, live 8/8, bench/test_fbx.py 19/19 OK (0.093s) on build/bob-alien-fbx (9,190,680 B, v0.1.1 -O2 pure-Alien overlay)) + tools/dwg v13 (bob-dwg 234,040 B w/ stats --json, bob_cad3d.wasm 49,582 B 0-import/15 ag_cad3d_*, 6 templates, Tab 3 Kiri FDM/Laser/CNC + Arrange + .gcode/.svg, G1-G10 UI/UX doctrine, TCVN3->UTF-8; score capped at origin 74)"
       },
       "A29": {
         "score": 97.0,

@@ -832,6 +832,7 @@
                           (sh/file-p (sh/path-join repo-root "tools/dwg/cad3d_math.aln"))
                           (sh/file-p (sh/path-join repo-root "tools/dwg/studio_templates.aln"))
                           (sh/file-p (sh/path-join repo-root "tools/dwg/kiri_slice.aln"))
+                          (sh/file-p (sh/path-join repo-root "tools/dwg/cam_gcode.aln"))
                           (sh/file-p (sh/path-join repo-root "tools/dwg/test_dwg_leaves.aln"))))
          (dwg-wasm (sh/file-p (sh/path-join repo-root "tools/dwg/bob_cad3d.wasm")))
          (dwg-viewer (sh/file-p (sh/path-join repo-root "tools/dwg/bob-dwg-viewer.html")))
@@ -1864,7 +1865,7 @@
          ;; A14 Zero-Dependency Portability
          (m144 (mset m143 "A14" "bob-alien" 92.0 "LIVE_MEASURED" (list (src-vitals))
                    (if (ecoprobe-dwg-wasm eco)
-                     "Fully static ELF (`ldd`: not a dynamic executable, Linux verified) + macOS arm64 tools/dwg/bob-dwg (234,040 B) & bob_cad3d.wasm (46,971 B / 18,323 B gzip-9, 0 imports, 30 exports / 13 ag_cad3d_*); core bob-alien not yet WASM"
+                     "Fully static ELF (`ldd`: not a dynamic executable, Linux verified) + macOS arm64 tools/dwg/bob-dwg (234,040 B) & bob_cad3d.wasm (49,582 B / 19,234 B gzip-9, 0 imports, 32 exports / 15 ag_cad3d_*); core bob-alien not yet WASM"
                      "Fully static ELF (`ldd`: not a dynamic executable); zero runtime deps; Linux verified")))
          (m145 (mset m144 "A14" "bob-v1.3.1" 97.0 "LIVE_MEASURED" (list (src-ref-readme) (src-blender-json)) "Static zero-dep binaries for Linux (x64/noavx), macOS & Windows"))
          (m146 (mset m145 "A14" "sculta-0.5.1" 92.0 "DOCS_VERIFIED" (list (src-sculta-gh) (src-blender-json)) "4 libc-class libs on Linux + zero-install npx WASM + Cloudflare Workers"))
@@ -2031,7 +2032,7 @@
                         " non-CLI src modules --caps none, 0 raw f64->int, "
                         (fmt-fixed (jv-get-f64 hyg "unique_vec_set_pct" 0.0) 1) "% unique vec-set"
                         (if (ecoprobe-dwg-leaves eco)
-                          " + 5/5 tools/dwg pure --caps none leaves (rulc1_codec, zone_map, cad3d_math, studio_templates, kiri_slice; macOS arm64)"
+                          " + 6/6 tools/dwg pure --caps none leaves (rulc1_codec, zone_map, cad3d_math, studio_templates, kiri_slice, cam_gcode; macOS arm64)"
                           ""))))
          (m244 (mset m243 "A23" "bob-v1.3.1" 95.0 "DOCS_VERIFIED" (list (src-ref-readme)) "Only cli.rt does IO; all other modules confined in memory-safe Rattle"))
          (m245 (mset m244 "A23" "sculta-0.5.1" 88.0 "DOCS_VERIFIED" (list (src-sculta-gh)) "Pure safe Rust core + --root path confinement in MCP/CLI"))
@@ -2050,7 +2051,7 @@
                         (jv-get-raw-num-str up "stress_passed") "/" (jv-get-raw-num-str up "stress_total") " (0 fail)"
                         (if rt-v9-ok " + redteam_v9_independent 114 pass, 1 info, 0 fail" "")
                         (if (ecoprobe-pit-reports eco)
-                          " + DWG leaves 655/655 & alien-pit v2.0.0 9268 bps (2607k+17t/2831; macOS arm64)"
+                          " + DWG leaves 931/931 & alien-pit v2.0.0 9339 bps (3009k+17t/3240, 6/6 >=90%; macOS arm64)"
                           ""))))
          (m255 (mset m254 "A24" "bob-v1.3.1" 86.0 "DOCS_VERIFIED" (list (src-ref-readme) (src-vitals)) "Strong --strict & checked casts; aggressive stress caught 2 BigInt panics fixed in bob-alien"))
          (m256 (mset m255 "A24" "sculta-0.5.1" 80.0 "DOCS_VERIFIED" (list (src-sculta-gh)) "Strict transactional rollback, approximation errors, bounded WASM/ZIP checks"))
@@ -2084,7 +2085,7 @@
                         (if geom-ver-ok ", verify-geom" "")
                         ", redteam, stress"
                         (if (ecoprobe-pit-reports eco)
-                          "; alien-pit v2.0.0 mutation gate on 5/5 tools/dwg leaves (92.68% / 9268 bps, tests/pit/; macOS arm64)"
+                          "; alien-pit v2.0.0 mutation gate on 6/6 tools/dwg leaves (93.39% / 9339 bps, all >=90%, tests/pit/; macOS arm64)"
                           ""))))
          (m277 (mset m276 "A26" "bob-v1.3.1" 78.0 "DOCS_VERIFIED" (list (src-ref-readme) (src-blender-md)) "compare.py, blender_bench.py, steps.json & byte-exact cross-OS release gate"))
          (m278 (mset m277 "A26" "sculta-0.5.1" 74.0 "DOCS_VERIFIED" (list (src-sculta-gh) (src-sculta-agents)) "Published Blender benchmarks, strict lint, MCP conformance"))
@@ -2136,7 +2137,7 @@
                      (cat "Itemized vs origin 74: " eco-desc " = " (fmt-fixed bob-alien-eco 0)
                           "; missing: " miss-desc " (" eco-ver ")"
                           (if (and (ecoprobe-dwg-cli eco) (ecoprobe-dwg-wasm eco) (ecoprobe-dwg-viewer eco))
-                            " + tools/dwg v12 (bob-dwg 234,040 B w/ stats --json, bob_cad3d.wasm 46,971 B 0-import/13 ag_cad3d_*, 6 templates, Outliner, .pipe drawer, Tab 3 Kiri FDM/Laser/CNC + Arrange + .gcode/.svg, TCVN3->UTF-8; score capped at origin 74)"
+                            " + tools/dwg v13 (bob-dwg 234,040 B w/ stats --json, bob_cad3d.wasm 49,582 B 0-import/15 ag_cad3d_*, 6 templates, Tab 3 Kiri FDM/Laser/CNC + Arrange + .gcode/.svg, G1-G10 UI/UX doctrine, TCVN3->UTF-8; score capped at origin 74)"
                             "")))))
          (m299 (mset m298 "A28" "bob-v1.3.1" 74.0 "DOCS_VERIFIED" (list (src-ref-readme)) "bob-mcp, bob-live (+HTML/LAN), Blender addon, bob-fbx, bob-gpu/metal/optix, glb_* helpers, Claude skill"))
          (m300 (mset m299 "A28" "sculta-0.5.1" 72.0 "DOCS_VERIFIED" (list (src-sculta-gh) (src-sculta-agents)) "sculta-mcp (4-tool), npx sculta-3d, Cloudflare Workers, sculta.org web UI, GBNF, goal planner"))
@@ -3251,7 +3252,7 @@
                          ""
                          "### Measurement Methodology & Caveats"
                          "- **Zero fabricated timings:** Competitors not installed locally (`OpenSCAD`, `CadQuery`, `Build123d`, `FreeCAD`, `JSCAD`, `Manifold`, `Zoo KCL`) are tagged `DOCS_VERIFIED` or `EST_ARCH` — never assigned fake local millisecond measurements."
-                         "- **Platform provenance (macOS arm64 vs Linux x86_64):** Core `bob-alien` `v9-wave2` vitals (`A01`–`A13`, `A15`–`A22`, `A25`, `A29`, `A30`), `vs_v131_snapshot`, `v8_verify_snapshot`, and `blender.json`-derived competitor cells (`bob-v1.3.1`, `sculta-0.5.1`, `blender-4.0.2`) are **preserved verbatim from Linux x86_64 snapshots** (no score inflation). `kiri-moto-4.2` (11th competitor, `12` engines / `360` cells) uses exclusively `DOCS_VERIFIED` (`21`) / `EST_ARCH` (`9`) tags (`0` fabricated timings). New `tools/dwg/` Wave v12 artifacts (`bob-dwg` `234,040 B` w/ `stats --json`, `bob_cad3d.wasm` `46,971 B` / `18,323 B` gzip-9 / `0` imports / `30` exports / `13` `ag_cad3d_*` / `0 B` base+10k mem growth vs v11 / `kiri_slice` `0.0033–0.0065 ms` `house_1f`, `0.1044–0.1454 ms` `stress_1000`, `test-dwg-leaves` `655/655`, `alien-pit v2.0.0` `92.68%` / `9268 bps` [`kiri_slice` `88.04%`, `studio_templates` `99.06%`, `cad3d_math` `87.56%`], viewer `3,191` lines / `164,354 B` / Tab 3 `Slice / CAM (Kiri)` / FDM `18===18`, Laser `24===24`, CNC `36===36` / `39/39` labels / `0` console+404 errors) were **measured live on macOS 27.2.1 arm64 M1 Max** (`Node v24.19.0`). Standalone macOS `build/bob-alien` Mach-O (`6,178,424 B`, cold RSS `2.609 MB`) is not directly comparable to Linux ELF (`8,379,304 B`, `2.404 MB`)."
+                         "- **Platform provenance (macOS arm64 vs Linux x86_64):** Core `bob-alien` `v9-wave2` vitals (`A01`–`A13`, `A15`–`A22`, `A25`, `A29`, `A30`), `vs_v131_snapshot`, `v8_verify_snapshot`, and `blender.json`-derived competitor cells (`bob-v1.3.1`, `sculta-0.5.1`, `blender-4.0.2`) are **preserved verbatim from Linux x86_64 snapshots** (no score inflation). `kiri-moto-4.2` (11th competitor, `12` engines / `360` cells) uses exclusively `DOCS_VERIFIED` (`21`) / `EST_ARCH` (`9`) tags (`0` fabricated timings). **Wave v13 live macOS 27.2.1 arm64 M1 Max measurements** (`Node v24.19.0`, Alien `v0.1.1`): (a) PR #3 `G1–G10` UI/UX doctrine (`3,270` lines / `169,675 B`, `0` physical CSS, `0` contrast/target/overflow fails at `1280×800` & `390×844`, `0` console/404 errors); (b) PR #4 `cam_gcode.aln` 6th pure leaf + `bob_cad3d.wasm` `49,582 B` / `19,234 B` gzip-9 / `0` imports / `32` exports / `15` `ag_cad3d_*` (`0 B` base+10k mem growth vs v11; `arrange_stats` `0.0033 ms` `h1f`, `0.0992 ms` `1k`, `pack_sheet` `0.0005 ms`), `test-dwg-leaves` **`931/931`**, `alien-pit v2.0.0` **6/6 leaves `>= 90%`** (**`93.39%` / `9339 bps`**, `3,240` gen, `3,009k+17t/214s`, `0` unviable); (c) PR #5 `bob_render`/`bob_render_bvh` `-O2` `6,063,224→6,046,696 B` (`-16,528 B`, `__text -13,056 B`), `-Os __text -10,524 B`, cold `version` `instr -11.23%` / `cycles -32.99%` / `rss -0.60%` / `fp 0.00%`, 5 render scenes bit-exact (`MAE=0.0`, `sha_match=True`, **`instructions` 5/5 strictly disjoint `-3.38%..-4.63%`, `cycles` 4/5 strictly disjoint `-11.40%..-16.16%`** [studio `dn_off` slightly overlaps under load 80–177], `user_ms -11.70%..-15.69%`, `+0.29%/+0.32%` peak FP on 2 studio scenes). Linux `ISSUE-02`/`ISSUE-04` gates remain **OPEN** pending Linux x86_64 re-measure."
                          "- **Launcher overhead differences:** `vitals_latest.json` uses a `vfork()`+`wait4()` C runner (`384 KB` RSS floor); `blender.json` uses GNU `time %M`. Direct 9-rep `subprocess` cold-start check measured `bob-v1.3.1 = 0.173 ms` vs `bob-alien = 0.258 ms`."
                          a10-line
                          (cat "- **Re-running after future vitals runs:** Run `build/bob-matrix --refresh --bob-alien-vitals vitals/vitals_latest.json --vs-v131 <perf_json> --v8-verify-json <v8_json>` to persist fresh speeds/RSS & verified v8 probes; bare `--check` validates and matches saved snapshots bit-for-bit." snap-note v8-note)

@@ -13,6 +13,8 @@ BOB_DWG="${BOB_DWG:-$REPO_ROOT/build/bob-dwg}"
 BOB_ALIEN="${BOB_ALIEN:-$REPO_ROOT/build/bob-alien}"
 WASM_PATH="${WASM_PATH:-$REPO_ROOT/tools/dwg/bob_cad3d.wasm}"
 STORES_ROOT="${STORES_ROOT:-}"
+SET_A_DIR="${SET_A_DIR:-set_a}"
+SET_B_DIR="${SET_B_DIR:-set_b}"
 ALIEN_HOME="${ALIEN_HOME:-$HOME/.alien/toolchains/v0.1.1.WJlVP7}"
 RUNS=7
 LABEL="run"
@@ -50,7 +52,7 @@ if [ -x "$HOME/.alien/bin/alien-verify" ]; then
   VK_ALT_OUT="$("$ALIEN_HOME/bin/alien" --verify-native --verify-bin "$HOME/.alien/bin/alien-verify" --strict-types --caps none --lib-dir "$REPO_ROOT/src" --lib-dir "$ALIEN_HOME/lib" --file "$REPO_ROOT/src/bob_kernel.aln" 2>&1)" || VK_ALT_RC=$?
 fi
 
-python3 - "$LABEL" "$RUNS" "$BOB_DWG" "$BOB_ALIEN" "$STORES_ROOT" "$WASM_JSON" "$OUT_JSON" "$TMP_DIR" "$KERNEL_SHA" "$VK_DEFAULT_RC" "$VK_DEFAULT_OUT" "$VK_ALT_RC" "$VK_ALT_OUT" <<'PY'
+python3 - "$LABEL" "$RUNS" "$BOB_DWG" "$BOB_ALIEN" "$STORES_ROOT" "$SET_A_DIR" "$SET_B_DIR" "$WASM_JSON" "$OUT_JSON" "$TMP_DIR" "$KERNEL_SHA" "$VK_DEFAULT_RC" "$VK_DEFAULT_OUT" "$VK_ALT_RC" "$VK_ALT_OUT" <<'PY'
 import json
 import os
 import platform
@@ -66,6 +68,8 @@ import time
     bob_dwg,
     bob_alien,
     stores_root,
+    set_a_dir,
+    set_b_dir,
     wasm_json_path,
     out_json_path,
     tmp_dir,
@@ -144,47 +148,48 @@ def bench_cmd(name, cmd, allow_nonzero=False):
     out["stdout_lines"] = m_lines
     return out
 
-nh = os.path.join(stores_root, "nha_hieu_bo")
-nd = os.path.join(stores_root, "nha_dan")
+set_a = os.path.join(stores_root, set_a_dir) if stores_root else ""
+set_b = os.path.join(stores_root, set_b_dir) if stores_root else ""
 svg_out = os.path.join(tmp_dir, "dense.svg")
 
 dwg_results = {}
 dwg_results["cold"] = bench_cmd("cold", [bob_dwg], allow_nonzero=True)
-dwg_results["inspect_nha_hieu_bo"] = bench_cmd("inspect_nha_hieu_bo", [bob_dwg, "inspect", nh])
-dwg_results["inspect_nha_dan"] = bench_cmd("inspect_nha_dan", [bob_dwg, "inspect", nd])
-# Sculta-style structured stats --json (Wave v11)
-for sname, spath in [("nha_hieu_bo", nh), ("nha_dan", nd)]:
-    probe = subprocess.run([bob_dwg, "stats", "--json", spath], capture_output=True, text=True)
-    if probe.returncode == 0:
-        parsed = json.loads(probe.stdout)
-        res = bench_cmd(f"stats_json_{sname}", [bob_dwg, "stats", "--json", spath])
-        res["json_valid"] = True
-        res["json_bytes"] = len(probe.stdout.encode("utf-8"))
-        res["primitives"] = parsed.get("primitives")
-        res["ratio"] = parsed.get("ratio")
-        dwg_results[f"stats_json_{sname}"] = res
-dwg_results["layers_nha_hieu_bo"] = bench_cmd("layers_nha_hieu_bo", [bob_dwg, "layers", nh])
-dwg_results["layers_nha_dan"] = bench_cmd("layers_nha_dan", [bob_dwg, "layers", nd])
-dwg_results["search_nha_hieu_bo"] = bench_cmd("search_nha_hieu_bo", [bob_dwg, "search", nh, "tầng"])
-dwg_results["search_nha_dan"] = bench_cmd("search_nha_dan", [bob_dwg, "search", nd, "tầng"])
-dwg_results["viewport_sparse_nha_hieu_bo"] = bench_cmd(
-    "viewport_sparse_nha_hieu_bo",
-    [bob_dwg, "viewport", nh, "1393942", "1334437", "1394000", "1334500"],
-)
-dwg_results["viewport_sparse_nha_dan"] = bench_cmd(
-    "viewport_sparse_nha_dan",
-    [bob_dwg, "viewport", nd, "2513619", "2054991", "2514000", "2055500"],
-)
-dwg_results["viewport_dense_nha_hieu_bo"] = bench_cmd(
-    "viewport_dense_nha_hieu_bo",
-    [bob_dwg, "viewport", nh, "1407539", "-79285", "1462974", "-10407"],
-)
-dwg_results["export_svg_dense_nha_hieu_bo"] = bench_cmd(
-    "export_svg_dense_nha_hieu_bo",
-    [bob_dwg, "export-svg", nh, "1407539", "-79285", "1462974", "-10407", "-o", svg_out],
-)
-if os.path.exists(svg_out):
-    dwg_results["export_svg_dense_nha_hieu_bo"]["svg_bytes"] = os.path.getsize(svg_out)
+if stores_root and os.path.isdir(set_a) and os.path.isdir(set_b):
+    dwg_results["inspect_set_a"] = bench_cmd("inspect_set_a", [bob_dwg, "inspect", set_a])
+    dwg_results["inspect_set_b"] = bench_cmd("inspect_set_b", [bob_dwg, "inspect", set_b])
+    # Sculta-style structured stats --json (Wave v11)
+    for sname, spath in [("set_a", set_a), ("set_b", set_b)]:
+        probe = subprocess.run([bob_dwg, "stats", "--json", spath], capture_output=True, text=True)
+        if probe.returncode == 0:
+            parsed = json.loads(probe.stdout)
+            res = bench_cmd(f"stats_json_{sname}", [bob_dwg, "stats", "--json", spath])
+            res["json_valid"] = True
+            res["json_bytes"] = len(probe.stdout.encode("utf-8"))
+            res["primitives"] = parsed.get("primitives")
+            res["ratio"] = parsed.get("ratio")
+            dwg_results[f"stats_json_{sname}"] = res
+    dwg_results["layers_set_a"] = bench_cmd("layers_set_a", [bob_dwg, "layers", set_a])
+    dwg_results["layers_set_b"] = bench_cmd("layers_set_b", [bob_dwg, "layers", set_b])
+    dwg_results["search_set_a"] = bench_cmd("search_set_a", [bob_dwg, "search", set_a, "tầng"])
+    dwg_results["search_set_b"] = bench_cmd("search_set_b", [bob_dwg, "search", set_b, "tầng"])
+    dwg_results["viewport_sparse_set_a"] = bench_cmd(
+        "viewport_sparse_set_a",
+        [bob_dwg, "viewport", set_a, "1393942", "1334437", "1394000", "1334500"],
+    )
+    dwg_results["viewport_sparse_set_b"] = bench_cmd(
+        "viewport_sparse_set_b",
+        [bob_dwg, "viewport", set_b, "2513619", "2054991", "2514000", "2055500"],
+    )
+    dwg_results["viewport_dense_set_a"] = bench_cmd(
+        "viewport_dense_set_a",
+        [bob_dwg, "viewport", set_a, "1407539", "-79285", "1462974", "-10407"],
+    )
+    dwg_results["export_svg_dense_set_a"] = bench_cmd(
+        "export_svg_dense_set_a",
+        [bob_dwg, "export-svg", set_a, "1407539", "-79285", "1462974", "-10407", "-o", svg_out],
+    )
+    if os.path.exists(svg_out):
+        dwg_results["export_svg_dense_set_a"]["svg_bytes"] = os.path.getsize(svg_out)
 
 # Audit build/bob-alien
 alien_cold = bench_cmd("bob_alien_cold", [bob_alien, "version"])
