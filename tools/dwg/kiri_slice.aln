@@ -1,0 +1,290 @@
+;;; tools/dwg/kiri_slice.aln -- Pure --caps none --strict-types horizontal Z-plane slicing,
+;;; clipped local-frame grid infill, and deterministic FDM/Laser/CNC stats (0 imports).
+;;;
+;;; Box layout (CAD units, e.g. metres): (x0, y0, x1, y1, z0, h, t0).
+;;; Segments layout in `!f64-vec`: 4 floats [sx0, sy0, sx1, sy1] per segment.
+
+(module kiri_slice
+  (export f64-finite-p
+          box-valid-for-slice-p
+          box-spans-z-p
+          box-perim-units
+          dist-2d
+          slice-args-ok-p
+          calc-layer-count
+          layer-z-at
+          box-layer-hits
+          calc-filament-m
+          calc-time-s
+          slice-box-contour-count
+          slice-box-contour-into
+          slice-box-infill-count
+          slice-box-infill-into)
+
+  (def- clamp-f64 ((x f64) (lo f64) (hi f64)) -> f64
+    (cond
+      ((or (not (f64= x x)) (f64< x lo)) lo)
+      ((f64> x hi) hi)
+      (t x)))
+
+  (def- f64<= ((a f64) (b f64)) -> bool
+    (or (f64< a b) (f64= a b)))
+
+  (def- f64>= ((a f64) (b f64)) -> bool
+    (or (f64> a b) (f64= a b)))
+
+  ;; True iff x is finite (neither NaN nor +/-Inf).
+  (def f64-finite-p ((x f64)) -> bool
+    (f64= (f64- x x) 0.0))
+
+  ;; True iff all 7 box fields are finite and height/thickness are strictly positive.
+  (def box-valid-for-slice-p ((x0 f64) (y0 f64) (x1 f64) (y1 f64)
+                              (z0 f64) (h f64) (t0 f64)) -> bool
+    (and (f64-finite-p x0) (f64-finite-p y0)
+         (f64-finite-p x1) (f64-finite-p y1)
+         (f64-finite-p z0) (f64-finite-p h) (f64-finite-p t0)
+         (f64> h 0.0) (f64> t0 0.0)))
+
+  ;; True iff finite `z-plane` intersects the box's closed Z interval [z0, z0 + clamp(h, 0.01, 500)].
+  (def box-spans-z-p ((z0 f64) (h f64) (z-plane f64)) -> bool
+    (if (or (not (f64-finite-p z0)) (not (f64-finite-p h))
+            (not (f64-finite-p z-plane)) (f64<= h 0.0))
+      nil
+      (let ((hh (clamp-f64 h 0.01 500.0)))
+        (and (f64>= z-plane z0) (f64<= z-plane (f64+ z0 hh))))))
+
+  ;; Perimeter (in CAD units) of the box's rotated rectangular XY footprint.
+  (def box-perim-units ((x0 f64) (y0 f64) (x1 f64) (y1 f64) (t0 f64)) -> f64
+    (if (or (not (f64-finite-p x0)) (not (f64-finite-p y0))
+            (not (f64-finite-p x1)) (not (f64-finite-p y1))
+            (not (f64-finite-p t0)) (f64<= t0 0.0))
+      0.0
+      (let* ((dx (f64- x1 x0))
+             (dy (f64- y1 y0))
+             (len2 (f64+ (f64* dx dx) (f64* dy dy)))
+             (seg-len (if (f64> len2 0.0) (f64sqrt len2) 0.0))
+             (ht (clamp-f64 (f64* t0 0.5) 0.005 50.0))
+             (hl (if (f64< seg-len 0.0001) ht (f64* seg-len 0.5))))
+        (f64* 4.0 (f64+ hl ht)))))
+
+  ;; Euclidean 2D distance between (ax, ay) and (bx, by).
+  (def dist-2d ((ax f64) (ay f64) (bx f64) (by f64)) -> f64
+    (let* ((dx (f64- bx ax))
+           (dy (f64- by ay))
+           (d2 (f64+ (f64* dx dx) (f64* dy dy))))
+      (if (f64> d2 0.0) (f64sqrt d2) 0.0)))
+
+  ;; True iff slice stats parameters are all valid and strictly positive where required.
+  (def slice-args-ok-p ((count i64) (layer-h-mm f64) (scale-mm f64) (feed-mm-min f64)) -> bool
+    (and (fx>= count 0)
+         (f64-finite-p layer-h-mm) (f64> layer-h-mm 0.0)
+         (f64-finite-p scale-mm) (f64> scale-mm 0.0)
+         (f64-finite-p feed-mm-min) (f64> feed-mm-min 0.0)))
+
+  ;; Deterministic ceiling helper returning >= 0 for finite non-negative x.
+  (def- f64-ceil-i64 ((x f64)) -> i64
+    (if (or (not (f64-finite-p x)) (f64<= x 0.0))
+      0
+      (let ((k (f64->int x)))
+        (if (f64> x (f64 k)) (fx+ k 1) k))))
+
+  ;; Total number of Z layers spanning [min-z, max-z] (capped at 10,000 for safety).
+  (def calc-layer-count ((min-z f64) (max-z f64) (layer-h-mm f64) (scale-mm f64)) -> i64
+    (if (or (not (f64-finite-p min-z)) (not (f64-finite-p max-z))
+            (not (f64-finite-p layer-h-mm)) (not (f64-finite-p scale-mm))
+            (f64<= layer-h-mm 0.0) (f64<= scale-mm 0.0) (f64< max-z min-z))
+      0
+      (let* ((span-mm (f64* (f64- max-z min-z) scale-mm))
+             (raw (f64-ceil-i64 (f64- (f64/ span-mm layer-h-mm) 0.00001)))
+             (cnt (if (fx<= raw 0) 1 raw)))
+        (if (fx> cnt 10000) 10000 cnt))))
+
+  ;; Mid-plane Z coordinate (in CAD units) for 0-based layer `layer-idx`.
+  (def layer-z-at ((min-z f64) (layer-idx i64) (layer-h-mm f64) (scale-mm f64)) -> f64
+    (if (or (not (f64-finite-p min-z)) (not (f64-finite-p layer-h-mm))
+            (not (f64-finite-p scale-mm)) (f64<= layer-h-mm 0.0) (f64<= scale-mm 0.0))
+      min-z
+      (let ((dz (f64/ layer-h-mm scale-mm)))
+        (f64+ min-z (f64* (f64+ (f64 layer-idx) 0.5) dz)))))
+
+  ;; O(1) count of layers k in [0, total-layers-1] whose midpoint hits [z0, z0 + clamp(h, 0.01, 500)].
+  (def box-layer-hits ((z0 f64) (h f64) (min-z f64) (layer-h-mm f64)
+                       (scale-mm f64) (total-layers i64)) -> i64
+    (if (or (fx<= total-layers 0) (f64<= h 0.0)
+            (f64<= layer-h-mm 0.0) (f64<= scale-mm 0.0)
+            (not (f64-finite-p z0)) (not (f64-finite-p h))
+            (not (f64-finite-p min-z)))
+      0
+      (let* ((dz (f64/ layer-h-mm scale-mm))
+             (z1 (f64+ z0 (clamp-f64 h 0.01 500.0)))
+             (lo-f (f64- (f64/ (f64- z0 min-z) dz) 0.5))
+             (hi-f (f64- (f64/ (f64- z1 min-z) dz) 0.5))
+             (k0-raw (f64-ceil-i64 lo-f))
+             (k0 (if (fx< k0-raw 0) 0 k0-raw))
+             (k1-raw (if (f64< hi-f 0.0) -1 (f64->int hi-f)))
+             (k1 (if (fx>= k1-raw total-layers) (fx- total-layers 1) k1-raw)))
+        (if (fx< k1 k0) 0 (fx+ (fx- k1 k0) 1)))))
+
+  ;; Estimated 1.75 mm FDM filament length (metres) assuming 0.4 mm nozzle extrusion width.
+  ;; Cross-section of 1.75 mm filament = pi * (0.875)^2 = 2.405281875 mm^2.
+  (def calc-filament-m ((cut-mm f64) (layer-h-mm f64)) -> f64
+    (if (or (not (f64-finite-p cut-mm)) (not (f64-finite-p layer-h-mm))
+            (f64<= cut-mm 0.0) (f64<= layer-h-mm 0.0))
+      0.0
+      (let ((vol-mm3 (f64* cut-mm (f64* layer-h-mm 0.4))))
+        (f64/ vol-mm3 2405.281875))))
+
+  ;; Estimated fabrication time (seconds) with travel at 2x cut feedrate.
+  (def calc-time-s ((cut-mm f64) (travel-mm f64) (feed-mm-min f64)) -> f64
+    (if (or (not (f64-finite-p cut-mm)) (not (f64-finite-p travel-mm))
+            (not (f64-finite-p feed-mm-min)) (f64<= feed-mm-min 0.0))
+      0.0
+      (let* ((c (if (f64> cut-mm 0.0) cut-mm 0.0))
+             (tr (if (f64> travel-mm 0.0) travel-mm 0.0))
+             (cut-min (f64/ c feed-mm-min))
+             (trav-min (f64/ tr (f64* feed-mm-min 2.0))))
+        (f64* (f64+ cut-min trav-min) 60.0))))
+
+  ;; Write one 4-float segment [ax, ay, bx, by] at slot `idx` if within `max-segs` and vector bounds.
+  (def- put-seg ((out !f64-vec) (idx i64) (max-segs i64)
+                 (ax f64) (ay f64) (bx f64) (by f64)) -> !f64-vec
+    (if (or (fx< idx 0) (fx>= idx max-segs))
+      out
+      (let ((b (fxshl idx 2)))
+        (if (fx> (fx+ b 4) (f64-vec-len out))
+          out
+          (let* (((o1 !f64-vec) (f64-vec-set out b ax))
+                 ((o2 !f64-vec) (f64-vec-set o1 (fx+ b 1) ay))
+                 ((o3 !f64-vec) (f64-vec-set o2 (fx+ b 2) bx)))
+            (f64-vec-set o3 (fx+ b 3) by))))))
+
+  ;; Exact number of contour segments added when slicing one box at `z-plane` (0 or up to 4).
+  (def slice-box-contour-count ((x0 f64) (y0 f64) (x1 f64) (y1 f64)
+                                (z0 f64) (h f64) (t0 f64) (z-plane f64)
+                                (seg-idx i64) (max-segs i64)) -> i64
+    (if (or (fx< seg-idx 0) (fx>= seg-idx max-segs)
+            (not (box-valid-for-slice-p x0 y0 x1 y1 z0 h t0))
+            (not (box-spans-z-p z0 h z-plane)))
+      0
+      (let ((room (fx- max-segs seg-idx)))
+        (if (fx< room 4) room 4))))
+
+  ;; Emit 4 rotated contour segments (matching cad3d_math XY footprint) into `!f64-vec`.
+  (def slice-box-contour-into ((x0 f64) (y0 f64) (x1 f64) (y1 f64)
+                               (z0 f64) (h f64) (t0 f64) (z-plane f64)
+                               (out !f64-vec) (seg-idx i64) (max-segs i64)) -> !f64-vec
+    (if (fx<= (slice-box-contour-count x0 y0 x1 y1 z0 h t0 z-plane seg-idx max-segs) 0)
+      out
+      (let* ((dx (f64- x1 x0))
+             (dy (f64- y1 y0))
+             (len2 (f64+ (f64* dx dx) (f64* dy dy)))
+             (seg-len (if (f64> len2 0.0) (f64sqrt len2) 0.0))
+             (is-col (f64< seg-len 0.0001))
+             (ht (clamp-f64 (f64* t0 0.5) 0.005 50.0))
+             (ux (if is-col 1.0 (f64/ dx seg-len)))
+             (uy (if is-col 0.0 (f64/ dy seg-len)))
+             (px (f64* uy -1.0))
+             (py ux)
+             (ax (if is-col (f64- x0 ht) x0))
+             (ay y0)
+             (bx (if is-col (f64+ x0 ht) x1))
+             (by y1)
+             (c0x (f64- ax (f64* px ht))) (c0y (f64- ay (f64* py ht)))
+             (c1x (f64- bx (f64* px ht))) (c1y (f64- by (f64* py ht)))
+             (c2x (f64+ bx (f64* px ht))) (c2y (f64+ by (f64* py ht)))
+             (c3x (f64+ ax (f64* px ht))) (c3y (f64+ ay (f64* py ht)))
+             ((o1 !f64-vec) (put-seg out seg-idx max-segs c0x c0y c1x c1y))
+             ((o2 !f64-vec) (put-seg o1 (fx+ seg-idx 1) max-segs c1x c1y c2x c2y))
+             ((o3 !f64-vec) (put-seg o2 (fx+ seg-idx 2) max-segs c2x c2y c3x c3y)))
+        (put-seg o3 (fx+ seg-idx 3) max-segs c3x c3y c0x c0y))))
+
+  ;; Count interior grid lines fitting strictly inside (-half, +half) at spacing `sp` (cap 256).
+  (def- count-axis-lines ((half f64) (sp f64)) -> i64
+    (if (or (f64<= sp 0.0) (f64<= half 0.0))
+      0
+      (let* ((span (f64* half 2.0))
+             (q (f64/ span sp))
+             (k (f64-ceil-i64 q))
+             (interior (if (fx<= k 1) 0 (fx- k 1))))
+        (if (fx> interior 256) 256 interior))))
+
+  ;; Exact number of clipped grid infill segments emitted for one box at `z-plane`.
+  (def slice-box-infill-count ((x0 f64) (y0 f64) (x1 f64) (y1 f64)
+                               (z0 f64) (h f64) (t0 f64) (z-plane f64)
+                               (spacing f64) (max-segs i64)) -> i64
+    (if (or (fx<= max-segs 0)
+            (not (f64-finite-p spacing)) (f64<= spacing 0.0)
+            (not (box-valid-for-slice-p x0 y0 x1 y1 z0 h t0))
+            (not (box-spans-z-p z0 h z-plane)))
+      0
+      (let* ((dx (f64- x1 x0))
+             (dy (f64- y1 y0))
+             (len2 (f64+ (f64* dx dx) (f64* dy dy)))
+             (seg-len (if (f64> len2 0.0) (f64sqrt len2) 0.0))
+             (is-col (f64< seg-len 0.0001))
+             (ht (clamp-f64 (f64* t0 0.5) 0.005 50.0))
+             (hl (if is-col ht (f64* seg-len 0.5)))
+             (nu (count-axis-lines hl spacing))
+             (nv (count-axis-lines ht spacing))
+             (tot (fx+ nu nv)))
+        (if (fx> tot max-segs) max-segs tot))))
+
+  ;; Emit lines along local V axis at u = -hl + k * sp for k = 1..nu.
+  (def- emit-infill-u ((out !f64-vec) (idx i64) (lim i64)
+                       (k i64) (nu i64)
+                       (cx f64) (cy f64) (ux f64) (uy f64) (px f64) (py f64)
+                       (hl f64) (ht f64) (sp f64)) -> !f64-vec
+    (if (or (fx> k nu) (fx>= idx lim))
+      out
+      (let* ((u (f64+ (f64* hl -1.0) (f64* (f64 k) sp)))
+             (mx (f64+ cx (f64* u ux)))
+             (my (f64+ cy (f64* u uy)))
+             (ox (f64* px ht))
+             (oy (f64* py ht))
+             ((o1 !f64-vec) (put-seg out idx lim (f64- mx ox) (f64- my oy) (f64+ mx ox) (f64+ my oy))))
+        (emit-infill-u o1 (fx+ idx 1) lim (fx+ k 1) nu cx cy ux uy px py hl ht sp))))
+
+  ;; Emit lines along local U axis at v = -ht + k * sp for k = 1..nv.
+  (def- emit-infill-v ((out !f64-vec) (idx i64) (lim i64)
+                       (k i64) (nv i64)
+                       (cx f64) (cy f64) (ux f64) (uy f64) (px f64) (py f64)
+                       (hl f64) (ht f64) (sp f64)) -> !f64-vec
+    (if (or (fx> k nv) (fx>= idx lim))
+      out
+      (let* ((v (f64+ (f64* ht -1.0) (f64* (f64 k) sp)))
+             (mx (f64+ cx (f64* v px)))
+             (my (f64+ cy (f64* v py)))
+             (ox (f64* ux hl))
+             (oy (f64* uy hl))
+             ((o1 !f64-vec) (put-seg out idx lim (f64- mx ox) (f64- my oy) (f64+ mx ox) (f64+ my oy))))
+        (emit-infill-v o1 (fx+ idx 1) lim (fx+ k 1) nv cx cy ux uy px py hl ht sp))))
+
+  ;; Emit clipped local-frame grid infill segments for one box at `z-plane` into `!f64-vec`.
+  (def slice-box-infill-into ((x0 f64) (y0 f64) (x1 f64) (y1 f64)
+                              (z0 f64) (h f64) (t0 f64) (z-plane f64)
+                              (spacing f64) (out !f64-vec) (seg-idx i64) (max-segs i64)) -> !f64-vec
+    (if (or (fx< seg-idx 0) (fx>= seg-idx max-segs)
+            (not (f64-finite-p spacing)) (f64<= spacing 0.0)
+            (not (box-valid-for-slice-p x0 y0 x1 y1 z0 h t0))
+            (not (box-spans-z-p z0 h z-plane)))
+      out
+      (let* ((dx (f64- x1 x0))
+             (dy (f64- y1 y0))
+             (len2 (f64+ (f64* dx dx) (f64* dy dy)))
+             (seg-len (if (f64> len2 0.0) (f64sqrt len2) 0.0))
+             (is-col (f64< seg-len 0.0001))
+             (ht (clamp-f64 (f64* t0 0.5) 0.005 50.0))
+             (hl (if is-col ht (f64* seg-len 0.5)))
+             (ux (if is-col 1.0 (f64/ dx seg-len)))
+             (uy (if is-col 0.0 (f64/ dy seg-len)))
+             (px (f64* uy -1.0))
+             (py ux)
+             (cx (f64* (f64+ x0 x1) 0.5))
+             (cy (f64* (f64+ y0 y1) 0.5))
+             (nu (count-axis-lines hl spacing))
+             (nv (count-axis-lines ht spacing))
+             ((o1 !f64-vec) (emit-infill-u out seg-idx max-segs 1 nu cx cy ux uy px py hl ht spacing))
+             (after-u (fx+ seg-idx nu)))
+        (if (fx>= after-u max-segs)
+          o1
+          (emit-infill-v o1 after-u max-segs 1 nv cx cy ux uy px py hl ht spacing))))))

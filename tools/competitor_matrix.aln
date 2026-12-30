@@ -1,4 +1,4 @@
-;;; competitor_matrix.aln -- Pure-Alien 10-Competitor x 30-Axis Benchmark Scorecard.
+;;; competitor_matrix.aln -- Pure-Alien 11-Competitor x 30-Axis Benchmark Scorecard.
 ;;;
 ;;; Ports tools/competitor_matrix.py to a static zero-dependency ELF (build/bob-matrix).
 ;;; Compares bob-alien (vitals/vitals_latest.json) against 10 real 3D/CAD/CSG engines
@@ -597,7 +597,7 @@
   (make-cell (r1 (bb/f64-clamp sc 0.0 100.0)) ev srcs rat))
 
 ;; --------------------------------------------------------------------------
-;; Hierarchy & entity definitions (exact 6 pillars / 12 dims / 30 axes / 11 engines)
+;; Hierarchy & entity definitions (exact 6 pillars / 12 dims / 30 axes / 12 engines)
 ;; --------------------------------------------------------------------------
 
 (def- pillars-list () -> (list Pillar)
@@ -743,7 +743,12 @@
                  "KCL 3.0 / Design Studio 1.5.3 (Oct 2026)" "Rust/TS/WASM client + KCL DSL"
                  "Proprietary cloud GPU B-Rep engine"
                  "MIT (client/lang) + Closed (engine)"
-                 "https://zoo.dev/blog/kcl-3")))
+                 "https://zoo.dev/blog/kcl-3")
+    (make-entity "kiri-moto-4.2" "Kiri:Moto 4.2 (GridSpace)" "competitor"
+                 "4.2 series (Dec 2026)" "JS / WebGL / Web Workers / manifold.wasm"
+                 "Manifold WASM + FDM/Laser/CNC/SLA slicer"
+                 "MIT"
+                 "https://grid.space/kiri/")))
 
 (def- entity-short-name ((eid str)) -> str
   (cond
@@ -758,6 +763,7 @@
     ((equal eid "jscad-2.13") "jscad")
     ((equal eid "manifold-4.0") "manifold")
     ((equal eid "zoo-kcl-3.0") "zoo-kcl")
+    ((equal eid "kiri-moto-4.2") "kiri")
     (t eid)))
 
 ;; Reference sources
@@ -787,6 +793,8 @@
 (def- src-zoo-import () -> str "https://zoo.dev/docs/zoo-design-studio/features/data-management/import")
 (def- src-zoo-nov () -> str "https://zoo.dev/blog/whats-new-november")
 (def- src-blender-org () -> str "https://www.blender.org/")
+(def- src-kiri-web () -> str "https://grid.space/kiri/")
+(def- src-kiri-gh () -> str "https://github.com/GridSpace/grid-apps")
 
 ;; --------------------------------------------------------------------------
 ;; Ecosystem probe (pure-Alien binaries ONLY; zero reliance on retired .py scripts)
@@ -823,6 +831,7 @@
                           (sh/file-p (sh/path-join repo-root "tools/dwg/zone_map.aln"))
                           (sh/file-p (sh/path-join repo-root "tools/dwg/cad3d_math.aln"))
                           (sh/file-p (sh/path-join repo-root "tools/dwg/studio_templates.aln"))
+                          (sh/file-p (sh/path-join repo-root "tools/dwg/kiri_slice.aln"))
                           (sh/file-p (sh/path-join repo-root "tools/dwg/test_dwg_leaves.aln"))))
          (dwg-wasm (sh/file-p (sh/path-join repo-root "tools/dwg/bob_cad3d.wasm")))
          (dwg-viewer (sh/file-p (sh/path-join repo-root "tools/dwg/bob-dwg-viewer.html")))
@@ -1275,6 +1284,40 @@
            (m19 (restore-saved-cell m18 saved-mat t "blender-4.0.2" "A29"))
            (m20 (restore-saved-cell m19 saved-mat t "bob-alien" "A29")))
       m20)))
+
+(def- add-kiri-moto ((m0 (map str (map str Cell)))) -> (map str (map str Cell))
+  (let* ((e "kiri-moto-4.2")
+         (k1 (mset m0 "A01" e 40.0 "EST_ARCH" (list (src-kiri-web)) "Browser app cold start + WebGL/WASM/module load; not installed locally"))
+         (k2 (mset k1 "A02" e 42.0 "EST_ARCH" (list (src-kiri-web) (src-kiri-gh)) "Interactive browser JS mesh prep & slicing; no native CLI script eval"))
+         (k3 (mset k2 "A03" e 76.0 "DOCS_VERIFIED" (list (src-kiri-gh)) "Bundles manifold.wasm for fast mesh CSG booleans (single-threaded WASM vs native TBB)"))
+         (k4 (mset k3 "A04" e 62.0 "DOCS_VERIFIED" (list (src-kiri-gh)) "Mesh:Tool repair/simplify/split/arrange ops in browser JS/WASM"))
+         (k5 (mset k4 "A05" e 0.0 "DOCS_VERIFIED" (list (src-kiri-web)) "No CPU raytracer or path tracer"))
+         (k6 (mset k5 "A06" e 72.0 "DOCS_VERIFIED" (list (src-kiri-gh)) "Web Worker pool parallelizes slicing, infill, and CAM toolpath generation"))
+         (k7 (mset k6 "A07" e 78.0 "DOCS_VERIFIED" (list (src-kiri-gh)) "v3/v4 WASM pipeline significantly lowers memory & speeds large-mesh slicing"))
+         (k8 (mset k7 "A08" e 22.0 "DOCS_VERIFIED" (list (src-kiri-web)) "WebGL preview rendering only; no CUDA/OptiX/HIP/Metal compute kernels"))
+         (k9 (mset k8 "A09" e 38.0 "EST_ARCH" (list (src-kiri-web)) "Browser tab + WebGL + WebWorker WASM heap typically ~100-200 MB RSS"))
+         (k10 (mset k9 "A10" e 54.0 "EST_ARCH" (list (src-kiri-gh)) "v3/v4 WASM memory reductions help multi-part beds within browser tab limits"))
+         (k11 (mset k10 "A11" e 48.0 "EST_ARCH" (list (src-kiri-web)) "Lightweight WebGL slicer/toolpath preview; no denoiser overhead"))
+         (k12 (mset k11 "A12" e 64.0 "DOCS_VERIFIED" (list (src-kiri-gh)) "Browser/WASM heap cap + Web Worker isolation bounds crash blast radius"))
+         (k13 (mset k12 "A13" e 46.0 "EST_ARCH" (list (src-kiri-gh)) "Compact web bundle (~few MB) requires browser or Electron/Node host runtime"))
+         (k14 (mset k13 "A14" e 90.0 "DOCS_VERIFIED" (list (src-kiri-web) (src-kiri-gh)) "Zero-install browser app + Electron/Docker/Engine API across OSes"))
+         (k15 (mset k14 "A15" e 90.0 "DOCS_VERIFIED" (list (src-kiri-gh)) "Manifold WASM backend ensures valid watertight boolean geometry"))
+         (k16 (mset k15 "A16" e 34.0 "DOCS_VERIFIED" (list (src-kiri-gh)) "Mesh-based slicer/CAM engine; no analytic B-Rep or STEP kernel"))
+         (k17 (mset k16 "A17" e 56.0 "DOCS_VERIFIED" (list (src-kiri-gh)) "Mesh:Tool repair/boolean/split/supports/holding tabs; no CAD bevel/subsurf"))
+         (k18 (mset k17 "A18" e 36.0 "DOCS_VERIFIED" (list (src-kiri-web)) "Bed arrange & slicing/CAM focus, not 2D parametric constraint sketch CAD"))
+         (k19 (mset k18 "A19" e 84.0 "DOCS_VERIFIED" (list (src-kiri-web)) "Interactive real-time WebGL layer & toolpath preview with animation scrubber"))
+         (k20 (mset k19 "A20" e 0.0 "DOCS_VERIFIED" (list (src-kiri-web)) "No path tracer or denoiser"))
+         (k21 (mset k20 "A21" e 10.0 "DOCS_VERIFIED" (list (src-kiri-web)) "Layer/toolpath playback animation only; no PBR shaders, weather, or rigging"))
+         (k22 (mset k21 "A22" e 22.0 "DOCS_VERIFIED" (list (src-kiri-gh)) "JavaScript codebase with manifold.wasm; no machine-checked formal proofs"))
+         (k23 (mset k22 "A23" e 76.0 "DOCS_VERIFIED" (list (src-kiri-web) (src-kiri-gh)) "Memory-safe JS + browser/WebWorker sandbox confinement"))
+         (k24 (mset k23 "A24" e 64.0 "EST_ARCH" (list (src-kiri-gh)) "Mesh:Tool repair & Manifold hardening; limited public fuzzing benchmarks"))
+         (k25 (mset k24 "A25" e 78.0 "DOCS_VERIFIED" (list (src-kiri-gh)) "Deterministic JS/WASM slicing with pinned machine/material profiles"))
+         (k26 (mset k25 "A26" e 52.0 "EST_ARCH" (list (src-kiri-gh)) "Active GitHub releases/CI; no public continuous perf/RSS SLO dashboard"))
+         (k27 (mset k26 "A27" e 88.0 "DOCS_VERIFIED" (list (src-kiri-web) (src-kiri-gh)) "STL/OBJ/3MF/SVG/PNG in -> G-code/SVG/DXF/3MF out (FDM/Laser/CNC/SLA)"))
+         (k28 (mset k27 "A28" e 86.0 "DOCS_VERIFIED" (list (src-kiri-gh)) "Mesh:Tool, Void:Form, Onshape integration, Electron, Docker, Engine API"))
+         (k29 (mset k28 "A29" e 42.0 "EST_ARCH" (list (src-kiri-web)) "GUI-first browser workflow; not a token-minimal agent DSL"))
+         (k30 (mset k29 "A30" e 60.0 "DOCS_VERIFIED" (list (src-kiri-gh)) "Stable v4 profile/G-code output & live toolpath preview; small LLM DSL corpus")))
+    k30))
 
 (def- build-matrix ((vitals JV) (blender JV) (steps JV) (ref-bob-bin str) (repo-root str)
                     (has-vs bool) (vs JV) (has-v8 bool) (v8 JV)
@@ -1821,7 +1864,7 @@
          ;; A14 Zero-Dependency Portability
          (m144 (mset m143 "A14" "bob-alien" 92.0 "LIVE_MEASURED" (list (src-vitals))
                    (if (ecoprobe-dwg-wasm eco)
-                     "Fully static ELF (`ldd`: not a dynamic executable, Linux verified) + macOS arm64 tools/dwg/bob-dwg (234,040 B) & bob_cad3d.wasm (36,617 B / 14,343 B gzip-9, 0 imports, 27 exports / 10 ag_cad3d_*); core bob-alien not yet WASM"
+                     "Fully static ELF (`ldd`: not a dynamic executable, Linux verified) + macOS arm64 tools/dwg/bob-dwg (234,040 B) & bob_cad3d.wasm (46,971 B / 18,323 B gzip-9, 0 imports, 30 exports / 13 ag_cad3d_*); core bob-alien not yet WASM"
                      "Fully static ELF (`ldd`: not a dynamic executable); zero runtime deps; Linux verified")))
          (m145 (mset m144 "A14" "bob-v1.3.1" 97.0 "LIVE_MEASURED" (list (src-ref-readme) (src-blender-json)) "Static zero-dep binaries for Linux (x64/noavx), macOS & Windows"))
          (m146 (mset m145 "A14" "sculta-0.5.1" 92.0 "DOCS_VERIFIED" (list (src-sculta-gh) (src-blender-json)) "4 libc-class libs on Linux + zero-install npx WASM + Cloudflare Workers"))
@@ -1988,7 +2031,7 @@
                         " non-CLI src modules --caps none, 0 raw f64->int, "
                         (fmt-fixed (jv-get-f64 hyg "unique_vec_set_pct" 0.0) 1) "% unique vec-set"
                         (if (ecoprobe-dwg-leaves eco)
-                          " + 4/4 tools/dwg pure --caps none leaves (rulc1_codec, zone_map, cad3d_math, studio_templates; macOS arm64)"
+                          " + 5/5 tools/dwg pure --caps none leaves (rulc1_codec, zone_map, cad3d_math, studio_templates, kiri_slice; macOS arm64)"
                           ""))))
          (m244 (mset m243 "A23" "bob-v1.3.1" 95.0 "DOCS_VERIFIED" (list (src-ref-readme)) "Only cli.rt does IO; all other modules confined in memory-safe Rattle"))
          (m245 (mset m244 "A23" "sculta-0.5.1" 88.0 "DOCS_VERIFIED" (list (src-sculta-gh)) "Pure safe Rust core + --root path confinement in MCP/CLI"))
@@ -2007,7 +2050,7 @@
                         (jv-get-raw-num-str up "stress_passed") "/" (jv-get-raw-num-str up "stress_total") " (0 fail)"
                         (if rt-v9-ok " + redteam_v9_independent 114 pass, 1 info, 0 fail" "")
                         (if (ecoprobe-pit-reports eco)
-                          " + DWG leaves 504/504 & alien-pit v2.0.0 9412 bps (2020k+15t/2162; macOS arm64)"
+                          " + DWG leaves 655/655 & alien-pit v2.0.0 9268 bps (2607k+17t/2831; macOS arm64)"
                           ""))))
          (m255 (mset m254 "A24" "bob-v1.3.1" 86.0 "DOCS_VERIFIED" (list (src-ref-readme) (src-vitals)) "Strong --strict & checked casts; aggressive stress caught 2 BigInt panics fixed in bob-alien"))
          (m256 (mset m255 "A24" "sculta-0.5.1" 80.0 "DOCS_VERIFIED" (list (src-sculta-gh)) "Strict transactional rollback, approximation errors, bounded WASM/ZIP checks"))
@@ -2041,7 +2084,7 @@
                         (if geom-ver-ok ", verify-geom" "")
                         ", redteam, stress"
                         (if (ecoprobe-pit-reports eco)
-                          "; alien-pit v2.0.0 mutation gate on 4/4 tools/dwg leaves (94.12% / 9412 bps, tests/pit/; macOS arm64)"
+                          "; alien-pit v2.0.0 mutation gate on 5/5 tools/dwg leaves (92.68% / 9268 bps, tests/pit/; macOS arm64)"
                           ""))))
          (m277 (mset m276 "A26" "bob-v1.3.1" 78.0 "DOCS_VERIFIED" (list (src-ref-readme) (src-blender-md)) "compare.py, blender_bench.py, steps.json & byte-exact cross-OS release gate"))
          (m278 (mset m277 "A26" "sculta-0.5.1" 74.0 "DOCS_VERIFIED" (list (src-sculta-gh) (src-sculta-agents)) "Published Blender benchmarks, strict lint, MCP conformance"))
@@ -2059,7 +2102,7 @@
                         (if fbx-ok " + bob-alien-fbx" " (no bob-fbx binary yet)")
                         (if step-all-4 "; analytic STEP AP214 mode (scored in A16)" "")
                         (if (ecoprobe-dwg-cli eco)
-                          "; tools/dwg plugin adds local AC1021 .dwg->rul-sqlite(RULC1)->SVG/stats JSON + viewer 6-format export (GLB/OBJ/binary STL/UTF-8 DXF/PIPE/bobproj; LibreDWG WASM decodes .dwg)"
+                          "; tools/dwg adds local AC1021 .dwg->rul-sqlite(RULC1)->SVG/stats JSON + viewer 6-format CAD + Kiri FDM/Laser/CNC .gcode & Laser .svg cut-sheet (LibreDWG WASM decodes .dwg)"
                           ""))))
          (m288 (mset m287 "A27" "bob-v1.3.1" 84.0 "DOCS_VERIFIED" (list (src-ref-readme)) "Same 13 exports + SVG/PNG/GIF/Y4M + bob-fbx (rigs/clips/blendshapes) + 7 imports; faceted STEP"))
          (m289 (mset m288 "A27" "sculta-0.5.1" 74.0 "DOCS_VERIFIED" (list (src-sculta-agents)) "GLB(PBR+LSCM UVs), analytic STEP AP214, 3MF, STL, OBJ, SVG, .blend bridge; no USDZ/FBX/Y4M"))
@@ -2093,7 +2136,7 @@
                      (cat "Itemized vs origin 74: " eco-desc " = " (fmt-fixed bob-alien-eco 0)
                           "; missing: " miss-desc " (" eco-ver ")"
                           (if (and (ecoprobe-dwg-cli eco) (ecoprobe-dwg-wasm eco) (ecoprobe-dwg-viewer eco))
-                            " + tools/dwg v11 Studio (bob-dwg 234,040 B w/ stats --json, bob_cad3d.wasm 36,617 B 0-import/10 ag_cad3d_*, 6 templates, Outliner, Draw Room B, Measure M, Ctrl+K, .pipe drawer, 6-format export, TCVN3->UTF-8; score capped at origin 74)"
+                            " + tools/dwg v12 (bob-dwg 234,040 B w/ stats --json, bob_cad3d.wasm 46,971 B 0-import/13 ag_cad3d_*, 6 templates, Outliner, .pipe drawer, Tab 3 Kiri FDM/Laser/CNC + Arrange + .gcode/.svg, TCVN3->UTF-8; score capped at origin 74)"
                             "")))))
          (m299 (mset m298 "A28" "bob-v1.3.1" 74.0 "DOCS_VERIFIED" (list (src-ref-readme)) "bob-mcp, bob-live (+HTML/LAN), Blender addon, bob-fbx, bob-gpu/metal/optix, glb_* helpers, Claude skill"))
          (m300 (mset m299 "A28" "sculta-0.5.1" 72.0 "DOCS_VERIFIED" (list (src-sculta-gh) (src-sculta-agents)) "sculta-mcp (4-tool), npx sculta-3d, Cloudflare Workers, sculta.org web UI, GBNF, goal planner"))
@@ -2165,7 +2208,8 @@
          (steps-avail (if has-blender-file
                         (jv-is-truthy (if (jv-has steps "parts") (jv-get steps "parts") (jv-null)))
                         (jv-get-bool saved-meta "steps_bench_available" nil)))
-         (m-final (if has-blender-file m330 (restore-saved-blender-cells m330 saved-mat has-saved-mat)))
+         (m331 (add-kiri-moto m330))
+         (m-final (if has-blender-file m331 (restore-saved-blender-cells m331 saved-mat has-saved-mat)))
          (meta (make-matrixmeta
                  (parityprobe-label par) vts has-vts vscore has-vscore
                  bob-alien-bytes (ecoprobe-has-small-bin eco) (ecoprobe-small-bin-bytes eco)
@@ -2273,7 +2317,7 @@
       ((not (fx= (len ps) 6)) (Err "expected 6 pillars"))
       ((not (fx= (len ds) 12)) (Err "expected 12 dimensions"))
       ((not (fx= (len ax) 30)) (Err "expected 30 axes"))
-      ((not (fx= (len es) 11)) (Err "expected 11 entities"))
+      ((not (fx= (len es) 12)) (Err "expected 12 entities"))
       ((not (f64< (bb/f64-abs (f64- psum 100.0)) 1.0e-9)) (Err (cat "pillar weights sum to " (bb/fmt-f64 psum))))
       ((not (f64< (bb/f64-abs (f64- dsum 100.0)) 1.0e-9)) (Err (cat "dim weights sum to " (bb/fmt-f64 dsum))))
       ((not (f64< (bb/f64-abs (f64- asum 100.0)) 1.0e-9)) (Err (cat "axis weights sum to " (bb/fmt-f64 asum))))
@@ -2289,7 +2333,7 @@
                ((Ok ev)
                 (let ((tot (fx+ (fx+ (evcounts-docs ev) (evcounts-est ev))
                                 (fx+ (evcounts-live ev) (evcounts-up ev)))))
-                  (if (fx= tot 330) (Ok ev) (Err "evidence total != 330")))))))))))))
+                  (if (fx= tot 360) (Ok ev) (Err "evidence total != 360")))))))))))))
 
 (def- weighted-dim-score ((row (map str Cell)) (axes (list Axis)) (did str) (acc f64)) -> f64
   (cond
@@ -2429,6 +2473,19 @@
             (match (jv-parse-matrix-axes eid row-jv (axes-list) (make-map))
               ((Err e) (Err e))
               ((Ok row) (jv-parse-matrix mat-jv (cdr ents) (map-put acc eid row))))))))))
+
+(def- jv-parse-matrix-partial ((mat-jv JV) (ents (list Entity)) (acc (map str (map str Cell)))) -> (map str (map str Cell))
+  (if (null ents)
+    acc
+    (let ((eid (entity-id (car ents))))
+      (if (not (and (jv-has mat-jv eid) (mapp (jv-get mat-jv eid))))
+        (jv-parse-matrix-partial mat-jv (cdr ents) acc)
+        (let ((row-jv (jv-get mat-jv eid)))
+          (if (not (fx= (len (jv-keys row-jv)) 30))
+            (jv-parse-matrix-partial mat-jv (cdr ents) acc)
+            (match (jv-parse-matrix-axes eid row-jv (axes-list) (make-map))
+              ((Err _e) (jv-parse-matrix-partial mat-jv (cdr ents) acc))
+              ((Ok row) (jv-parse-matrix-partial mat-jv (cdr ents) (map-put acc eid row))))))))))
 
 (def- chk-rollup-pillars-jv ((pj JV) (pvec (&vec f64)) (rem (list Pillar)) (i i64)) -> bool
   (if (null rem)
@@ -3115,7 +3172,7 @@
          (v8-note (if (fx> (len v8-src) 0) (cat " Saved `v8_verify`: `" v8-src "`.") ""))
          (prof-rows (md-prof-rows es))
          (head-lines (list
-                       "# 10-Competitor × 30-Axis Benchmark Scorecard (`bob-alien`)"
+                       "# 11-Competitor × 30-Axis Benchmark Scorecard (`bob-alien`)"
                        ""
                        "> Generated deterministically by `build/bob-matrix --refresh` · Schema `1.0.0` · Date `2026-12-27`"
                        (cat "> Live `bob-alien` snapshot: **`" (matrixmeta-bob-alien-vitals-label meta) "`** (`"
@@ -3131,7 +3188,7 @@
                        "|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---|"))
          (mid1 (list
                  ""
-                 (cat "> **Evidence tag totals (`330` cells = `11 × 30`):** `LIVE_MEASURED="
+                 (cat "> **Evidence tag totals (`360` cells = `12 × 30`):** `LIVE_MEASURED="
                       (number-to-string (evcounts-live ev)) "` · `UPSTREAM_BENCH="
                       (number-to-string (evcounts-up ev)) "` · `DOCS_VERIFIED="
                       (number-to-string (evcounts-docs ev)) "` · `EST_ARCH="
@@ -3194,7 +3251,7 @@
                          ""
                          "### Measurement Methodology & Caveats"
                          "- **Zero fabricated timings:** Competitors not installed locally (`OpenSCAD`, `CadQuery`, `Build123d`, `FreeCAD`, `JSCAD`, `Manifold`, `Zoo KCL`) are tagged `DOCS_VERIFIED` or `EST_ARCH` — never assigned fake local millisecond measurements."
-                         "- **Platform provenance (macOS arm64 vs Linux x86_64):** Core `bob-alien` `v9-wave2` vitals (`A01`–`A13`, `A15`–`A22`, `A25`, `A29`, `A30`), `vs_v131_snapshot`, `v8_verify_snapshot`, and `blender.json`-derived competitor cells (`bob-v1.3.1`, `sculta-0.5.1`, `blender-4.0.2`) are **preserved verbatim from Linux x86_64 snapshots** (no score inflation). New `tools/dwg/` Wave v11 artifacts (`bob-dwg` `234,040 B` w/ `stats --json` [`+7.60%` vs v10, `+0.00 MB` RSS], `bob_cad3d.wasm` `36,617 B` / `14,343 B` gzip-9 / `0` imports / `27` exports / `10` `ag_cad3d_*` / `0.0014–0.0024 ms` templates [note v10→v11 `extrude10k` `2.86→5.07 ms` regression disclosed], dense `query_time_us` `33,360 us`, `export-svg` `55.78 ms`, `test-dwg-leaves` `504/504`, `alien-pit v2.0.0` `94.12%` / `9412 bps` [`studio_templates` `99.06%`, `cad3d_math` `87.56%`], viewer `2,565` lines / `132,691 B` / `0` console errors / `22/22` labels / `0` failed reqs) were **measured live on macOS 27.2.1 arm64 M1 Max** (`Node v24.19.0`). Standalone macOS `build/bob-alien` Mach-O (`6,178,424 B`, cold RSS `2.609 MB`) is not directly comparable to Linux ELF (`8,379,304 B`, `2.404 MB`)."
+                         "- **Platform provenance (macOS arm64 vs Linux x86_64):** Core `bob-alien` `v9-wave2` vitals (`A01`–`A13`, `A15`–`A22`, `A25`, `A29`, `A30`), `vs_v131_snapshot`, `v8_verify_snapshot`, and `blender.json`-derived competitor cells (`bob-v1.3.1`, `sculta-0.5.1`, `blender-4.0.2`) are **preserved verbatim from Linux x86_64 snapshots** (no score inflation). `kiri-moto-4.2` (11th competitor, `12` engines / `360` cells) uses exclusively `DOCS_VERIFIED` (`21`) / `EST_ARCH` (`9`) tags (`0` fabricated timings). New `tools/dwg/` Wave v12 artifacts (`bob-dwg` `234,040 B` w/ `stats --json`, `bob_cad3d.wasm` `46,971 B` / `18,323 B` gzip-9 / `0` imports / `30` exports / `13` `ag_cad3d_*` / `0 B` base+10k mem growth vs v11 / `kiri_slice` `0.0033–0.0065 ms` `house_1f`, `0.1044–0.1454 ms` `stress_1000`, `test-dwg-leaves` `655/655`, `alien-pit v2.0.0` `92.68%` / `9268 bps` [`kiri_slice` `88.04%`, `studio_templates` `99.06%`, `cad3d_math` `87.56%`], viewer `3,191` lines / `164,354 B` / Tab 3 `Slice / CAM (Kiri)` / FDM `18===18`, Laser `24===24`, CNC `36===36` / `39/39` labels / `0` console+404 errors) were **measured live on macOS 27.2.1 arm64 M1 Max** (`Node v24.19.0`). Standalone macOS `build/bob-alien` Mach-O (`6,178,424 B`, cold RSS `2.609 MB`) is not directly comparable to Linux ELF (`8,379,304 B`, `2.404 MB`)."
                          "- **Launcher overhead differences:** `vitals_latest.json` uses a `vfork()`+`wait4()` C runner (`384 KB` RSS floor); `blender.json` uses GNU `time %M`. Direct 9-rep `subprocess` cold-start check measured `bob-v1.3.1 = 0.173 ms` vs `bob-alien = 0.258 ms`."
                          a10-line
                          (cat "- **Re-running after future vitals runs:** Run `build/bob-matrix --refresh --bob-alien-vitals vitals/vitals_latest.json --vs-v131 <perf_json> --v8-verify-json <v8_json>` to persist fresh speeds/RSS & verified v8 probes; bare `--check` validates and matches saved snapshots bit-for-bit." snap-note v8-note)
@@ -3224,7 +3281,7 @@
        "                  [--steps-json PATH] [--vs-v131 PATH] [--v8-verify-json PATH]\n"
        "                  [--ref-bob-bin PATH] [--json-out PATH] [--md-out PATH]\n"
        "                  [--out-json PATH] [--out-md PATH] [--refresh] [--check]\n\n"
-       "Build/refresh 10-competitor x 30-axis benchmark scorecard (pure static Alien).\n\n"
+       "Build/refresh 11-competitor x 30-axis benchmark scorecard (pure static Alien).\n\n"
        "options:\n"
        "  -h, --help                show this help message and exit\n"
        "  --bob-alien-vitals PATH   path to vitals_latest.json\n"
@@ -3396,7 +3453,7 @@
       ((not (f64< (bb/f64-abs (f64- wsum 100.0)) 1.0e-9)) (Err (cat "saved JSON axis weight sum = " (bb/fmt-f64 wsum))))
       ((not (fx= (vec-len p-jv) 6)) (Err "saved JSON pillars != 6"))
       ((not (fx= (vec-len d-jv) 12)) (Err "saved JSON dimensions != 12"))
-      ((not (fx= (vec-len e-jv) 11)) (Err "saved JSON entities != 11"))
+      ((not (fx= (vec-len e-jv) 12)) (Err "saved JSON entities != 12"))
       ((not (and (jv-has existing "matrix") (mapp (jv-get existing "matrix")))) (Err "saved JSON missing matrix"))
       (t
        (match (jv-parse-matrix (jv-get existing "matrix") (entities-list) (make-map))
@@ -3426,7 +3483,7 @@
                             (fmt-fixed (rolluprec-total-score bob-r) 2) ", saved="
                             (fmt-fixed (rolluprec-total-score bob-s) 2) ")")))
                  (t
-                  (Ok (cat "[OK] Validated 6 pillars / 12 dims / 30 axes (sum=100.0000%) / 11 entities "
+                  (Ok (cat "[OK] Validated 6 pillars / 12 dims / 30 axes (sum=100.0000%) / 12 entities "
                            "(bob-alien=" (fmt-fixed (rolluprec-total-score bob-s) 2)
                            ", bob-v1.3.1=" (fmt-fixed (rolluprec-total-score ref-s) 2)
                            ", vs_v131=" (if vs-yes "yes" "no")
@@ -3472,11 +3529,10 @@
                                         (read-json-file (opts-steps-json o))
                                         (Ok (jv-empty-map))))
                            (steps (match steps-res ((Ok v) v) ((Err _e) (jv-empty-map))))
-                           (saved-mat-res (if (and has-existing (jv-has existing "matrix") (mapp (jv-get existing "matrix")))
-                                            (jv-parse-matrix (jv-get existing "matrix") (entities-list) (make-map))
-                                            (Err "none")))
-                           (has-saved-mat (match saved-mat-res ((Ok _m) t) ((Err _e) nil)))
-                           (saved-mat (match saved-mat-res ((Ok m) m) ((Err _e) (make-map))))
+                           (saved-mat (if (and has-existing (jv-has existing "matrix") (mapp (jv-get existing "matrix")))
+                                        (jv-parse-matrix-partial (jv-get existing "matrix") (entities-list) (make-map))
+                                        (make-map)))
+                           (has-saved-mat (fx> (len (map-keys saved-mat)) 0))
                            (vlabel (jv-get-str vitals "label" ""))
                            (ex-meta (if has-existing (jv-get-or-map existing "meta") (jv-empty-map)))
                            (ex-label (jv-get-str ex-meta "bob_alien_vitals_label" ""))
@@ -3542,7 +3598,7 @@
                                           ((Ok msg) (let ((_ (print-line msg))) 0)))
                                         (let* ((br (find-rollup ranking "bob-alien"))
                                                (rr (find-rollup ranking "bob-v1.3.1"))
-                                               (_ (print-line (cat "[OK] Validated 6 pillars / 12 dims / 30 axes (sum=100.0000%) / 11 entities "
+                                               (_ (print-line (cat "[OK] Validated 6 pillars / 12 dims / 30 axes (sum=100.0000%) / 12 entities "
                                                                    "(bob-alien=" (fmt-fixed (rolluprec-total-score br) 2)
                                                                    ", bob-v1.3.1=" (fmt-fixed (rolluprec-total-score rr) 2) ")"))))
                                           0))

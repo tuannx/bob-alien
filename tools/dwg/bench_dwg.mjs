@@ -311,6 +311,115 @@ function benchTemplates(mod, runs) {
   return { template_count: tcount, mem_bytes: memBytes, templates };
 }
 
+function benchSliceCase(mod, name, fillFn, zPlane, spacing, layerH, scaleMm, feedMmMin, maxSegs, runs) {
+  const ex = instantiate(mod);
+  if (
+    typeof ex.ag_cad3d_slice_stats !== "function" ||
+    typeof ex.ag_cad3d_slice_layer !== "function" ||
+    typeof ex.ag_cad3d_slice_infill !== "function"
+  ) {
+    return null;
+  }
+  const { ptr: inPtr, count } = fillFn(ex);
+  const statsPtr = ex.alien_wasm_alloc(48); // 6 f64
+  const segsPtr = ex.alien_wasm_alloc(maxSegs * 16); // 4 f32 per seg
+
+  // Warmup & read checksums
+  const nl = ex.ag_cad3d_slice_stats(inPtr, count, layerH, scaleMm, feedMmMin, statsPtr);
+  const sf = new Float64Array(ex.memory.buffer, statsPtr, 6);
+  const statsOut = {
+    layers: sf[0],
+    total_segs: sf[1],
+    cut_mm: Number(sf[2].toFixed(2)),
+    travel_mm: Number(sf[3].toFixed(2)),
+    est_filament_m: Number(sf[4].toFixed(4)),
+    est_time_s: Number(sf[5].toFixed(2)),
+  };
+  const layerSegs = ex.ag_cad3d_slice_layer(inPtr, count, zPlane, segsPtr, maxSegs);
+  const infillSegs = ex.ag_cad3d_slice_infill(inPtr, count, zPlane, spacing, segsPtr, maxSegs);
+  if (nl < 0 || layerSegs < 0 || infillSegs < 0) {
+    throw new Error(`slice benchmark failed for ${name}: nl=${nl}, layerSegs=${layerSegs}, infillSegs=${infillSegs}`);
+  }
+
+  const tStats = [];
+  const tLayer = [];
+  const tInfill = [];
+  for (let r = 0; r < runs; r++) {
+    let t0 = performance.now();
+    ex.ag_cad3d_slice_stats(inPtr, count, layerH, scaleMm, feedMmMin, statsPtr);
+    tStats.push(performance.now() - t0);
+
+    t0 = performance.now();
+    ex.ag_cad3d_slice_layer(inPtr, count, zPlane, segsPtr, maxSegs);
+    tLayer.push(performance.now() - t0);
+
+    t0 = performance.now();
+    ex.ag_cad3d_slice_infill(inPtr, count, zPlane, spacing, segsPtr, maxSegs);
+    tInfill.push(performance.now() - t0);
+  }
+  const memBytes = ex.memory.buffer.byteLength;
+  ex.alien_wasm_free(segsPtr);
+  ex.alien_wasm_free(statsPtr);
+  ex.alien_wasm_free(inPtr);
+
+  return {
+    name,
+    boxes: count,
+    z_plane: zPlane,
+    spacing,
+    layer_h_mm: layerH,
+    scale_mm_per_unit: scaleMm,
+    feed_mm_min: feedMmMin,
+    mem_bytes: memBytes,
+    stats_out: statsOut,
+    layer_segs: layerSegs,
+    infill_segs: infillSegs,
+    slice_stats: stats(tStats),
+    slice_layer: stats(tLayer),
+    slice_infill: stats(tInfill),
+  };
+}
+
+function benchSlice(mod, runs) {
+  const probe = instantiate(mod);
+  if (typeof probe.ag_cad3d_slice_stats !== "function") return null;
+
+  const h1 = benchSliceCase(
+    mod,
+    "house_1f",
+    (ex) => {
+      const p = ex.alien_wasm_alloc(64 * 32);
+      const n = ex.ag_cad3d_gen_template(0, 3.0, 0.2, p, 64);
+      return { ptr: p, count: n };
+    },
+    1.5, 0.5, 2.0, 20.0, 1800.0, 1024, runs
+  );
+  const h2 = benchSliceCase(
+    mod,
+    "house_2f",
+    (ex) => {
+      const p = ex.alien_wasm_alloc(64 * 32);
+      const n = ex.ag_cad3d_gen_template(1, 3.0, 0.2, p, 64);
+      return { ptr: p, count: n };
+    },
+    1.5, 0.5, 2.0, 20.0, 1800.0, 1024, runs
+  );
+  const w1k = benchSliceCase(
+    mod,
+    "stress_1000",
+    (ex) => {
+      const walls = makeWallsBuffer(1000);
+      const p = ex.alien_wasm_alloc(walls.byteLength);
+      new Uint8Array(ex.memory.buffer, p, walls.byteLength).set(
+        new Uint8Array(walls.buffer, walls.byteOffset, walls.byteLength)
+      );
+      return { ptr: p, count: 1000 };
+    },
+    1.5, 0.5, 2.0, 20.0, 1800.0, 8192, runs
+  );
+  return { house_1f: h1, house_2f: h2, stress_1000: w1k };
+}
+
 function main() {
   const opts = parseArgs(process.argv.slice(2));
   const raw = fs.readFileSync(opts.wasm);
@@ -370,14 +479,26 @@ function main() {
   if (tmpl) {
     result.templates = tmpl;
   }
+  const sl = benchSlice(mod, opts.runs);
+  if (sl) {
+    result.slice = sl;
+  }
 
   const json = JSON.stringify(result, null, 2);
   if (opts.out) {
     fs.mkdirSync(path.dirname(opts.out), { recursive: true });
     fs.writeFileSync(opts.out, json + "\n");
-    const extra = tmpl
-      ? `, tmpls=${tmpl.template_count}, val10k=${result.validate_batch[10000].median_ms}ms, ov512=${result.overlap_count[512].median_ms}ms`
-      : "";
+    const extraParts = [];
+    if (tmpl) extraParts.push(`tmpls=${tmpl.template_count}`);
+    if (result.validate_batch) extraParts.push(`val10k=${result.validate_batch[10000].median_ms}ms`);
+    if (result.overlap_count) extraParts.push(`ov512=${result.overlap_count[512].median_ms}ms`);
+    if (sl) {
+      extraParts.push(
+        `slice_h2f=${sl.house_2f.slice_stats.median_ms}/${sl.house_2f.slice_layer.median_ms}/${sl.house_2f.slice_infill.median_ms}ms`,
+        `slice_1k=${sl.stress_1000.slice_stats.median_ms}/${sl.stress_1000.slice_layer.median_ms}/${sl.stress_1000.slice_infill.median_ms}ms`
+      );
+    }
+    const extra = extraParts.length ? `, ${extraParts.join(", ")}` : "";
     process.stdout.write(
       `[bench_dwg.mjs] ${opts.label}: ${raw.length} B (gzip9 ${gzip.length} B), ` +
       `imports=${imports.length}, ` +

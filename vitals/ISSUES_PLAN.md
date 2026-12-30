@@ -1,8 +1,8 @@
 # bob-alien Comprehensive Issues Plan
 
-- **Synced Snapshot**: `v11-studio-wave` (`2026-12-30T05:20:00Z`; core Linux x86_64 vitals remain `v9-wave2` `2026-12-28T15:11:42Z`)
+- **Synced Snapshot**: `v12-kiri-wave` (`2026-12-30T08:31:00Z`; core Linux x86_64 vitals remain `v9-wave2` `2026-12-28T15:11:42Z`)
 - **Current Vitals Score**: **`96.24 / 100.0`** (closing all open issues recovers **`+3.36 pts`** -> **`99.60 / 100.0`**)
-- **Ticket Status**: `2` **OPEN**, `20` **CLOSED** (total `22`)
+- **Ticket Status**: `2` **OPEN**, `23` **CLOSED** (total `25`)
 
 ## 1. Executive Ticket Tracker
 
@@ -30,6 +30,9 @@
 | **ISSUE-20** | `P2` | `v11-UX` | **CLOSED** | `viewer-polish` | 3/3 | 0.00 pts | CadQuery 2.8.0: Level Selector + `+ Nhân bản tầng`, Linear Array repeat, commented `.pipe` by level |
 | **ISSUE-21** | `P2` | `v11-UX` | **CLOSED** | `viewer-polish` | 3/3 | 0.00 pts | FreeCAD 26.3: 3D Measure tool (`M`), `.bobproj.json` Save/Open + `localStorage` autosave, 6-format export hub |
 | **ISSUE-22** | `P1` | `v11-WASM` | **CLOSED** | `leaf-codec`, `viewer-polish` | 3/3 | 0.00 pts | JSCAD 2.13: 6 Alien WASM templates (`studio_templates.aln`), full-window drag-and-drop, `Ctrl+K` Command Palette |
+| **ISSUE-23** | `P2` | `CI` | **CLOSED** | `matrix-issues` | 2/2 | 0.00 pts | Add Kiri:Moto 4.2 (GridSpace) as 11th competitor (`12` engines, `360` cells, #7 at `56.62`, `21D/9E/0L/0U`) in 30-axis matrix |
+| **ISSUE-24** | `P1` | `DWG` | **CLOSED** | `leaf-codec`, `pit-qa`, `perf-mem` | 3/3 | 0.00 pts | Pure leaf `tools/dwg/kiri_slice.aln` + 3 WASM exports (`46,971 B`, `0` imp, `13` `ag_cad3d_*`, `f32` guard) + `alien-pit` `92.68%` (`kiri_slice` `88.04%`) |
+| **ISSUE-25** | `P2` | `DWG` | **CLOSED** | `viewer-polish` | 2/2 | 0.00 pts | Tab 3 `Slice / CAM (Kiri)` in `bob-dwg-viewer.html` (`3,191` lines): FDM `18/18`, Laser `24/24`, CNC `36/36`, scrubber, Arrange, `.gcode` & `.svg` |
 
 ## 2. Detailed Issue Dossiers & Measurable Acceptance Criteria
 
@@ -160,8 +163,8 @@
 
 - **Status**: **CLOSED** | **Pillar**: `DWG` | **Owners**: `perf-mem`, `leaf-codec` | **Remaining Score Upside**: `+0.00 pts`
 - **Files in Scope**: `tools/dwg/bench_dwg.mjs`, `tools/dwg/bench_dwg.sh`, `tools/dwg/bob_dwg.aln`, `tools/dwg/bob_cad3d_wasm.aln`, `tools/dwg/bob_cad3d.wasm`
-- **Summary**: Reproducible BEFORE/AFTER benchmarks on `macOS 27.2.1 arm64 M1 Max` (`Node v24.19.0`, `9` WASM / `7` CLI medians): `bob_cad3d.wasm` `25,378 → 24,602 B` (`-3.06%`), gzip-9 `11,342 → 10,827 B` (`-4.54%`), base mem `10.68 → 8.39 MB` (`-21.47%`), mem@10k `19.33 → 9.70 MB` (`-49.83%`), `init 9.31×`, `extrude10k 1.62×`, `vol10k 5.03×`, `ray-OBB 100k 1.24×`; `bob-dwg` dense `query_time_us` `116,880 → 38,505 us` (`3.04×`), sparse `nha_hieu_bo` `2,302 → 512 us` (`4.50×`), `export-svg` dense `145.20 → 70.63 ms` (`2.06×`) and MaxRSS `41.94 → 36.80 MB` (`-5.14 MB`). All parity checksums match 100%.
-- **Honest Regressions / Notes**: `build/bob-dwg` grew `200,776 → 217,512 B` (`+16,736 B`, `+8.34%`) and small CLI commands rose `+0.03–0.17 MB` MaxRSS from leaf-module code pages. `<30 ms` CLI wall fluctuations (`layers nha_dan` `0.74×`, `search nha_hieu_bo` `0.54×`) fall within macOS spawn jitter (unmodified `bob-alien` control moved `31.055 → 12.286 ms`). macOS arm64 `build/bob-alien` Mach-O (`6,178,424 B`, cold RSS `2.609 MB`) is **not** directly comparable to Linux x86_64 `v9-wave2` ELF (`8,379,304 B`, `2.404 MB`).
+- **Summary**: Reproducible BEFORE/AFTER benchmarks on `macOS 27.2.1 arm64 M1 Max` (`Node v24.19.0`, `9` WASM / `7` CLI medians): `bob_cad3d.wasm` `25,378 → 24,602 B` (`-3.06%`), gzip-9 `11,342 → 10,827 B` (`-4.54%`), base mem `10.68 → 8.39 MB` (`-21.47%`), mem@10k `19.33 → 9.70 MB` (`-49.83%`), `init 9.31×`, `extrude10k 1.62×`, `vol10k 5.03×`, `ray-OBB 100k 1.24×`; `bob-dwg` dense `query_time_us` `116,880 → 38,505 us` (`3.04×`), sparse Set A `2,302 → 512 us` (`4.50×`), `export-svg` dense `145.20 → 70.63 ms` (`2.06×`) and MaxRSS `41.94 → 36.80 MB` (`-5.14 MB`). All parity checksums match 100%.
+- **Honest Regressions / Notes**: `build/bob-dwg` grew `200,776 → 217,512 B` (`+16,736 B`, `+8.34%`) and small CLI commands rose `+0.03–0.17 MB` MaxRSS from leaf-module code pages. `<30 ms` CLI wall fluctuations (`layers Set B` `0.74×`, `search Set A` `0.54×`) fall within macOS spawn jitter (unmodified `bob-alien` control moved `31.055 → 12.286 ms`). macOS arm64 `build/bob-alien` Mach-O (`6,178,424 B`, cold RSS `2.609 MB`) is **not** directly comparable to Linux x86_64 `v9-wave2` ELF (`8,379,304 B`, `2.404 MB`).
 - **Repro / Measure**: `node tools/dwg/bench_dwg.mjs && bash tools/dwg/bench_dwg.sh`
 
 | Criterion | Before | Current | Target | State |
