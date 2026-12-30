@@ -1,8 +1,8 @@
 {
   "schema_version": "1.0.0",
   "project": "bob-alien",
-  "updated_at": "2026-12-30T08:38:00Z",
-  "latest_snapshot_label": "v12-kiri-wave",
+  "updated_at": "2026-12-30T10:16:00Z",
+  "latest_snapshot_label": "v13-doctrine-perf-wave",
   "issues": [
     {
       "id": "ISSUE-01",
@@ -131,7 +131,11 @@
           "passed": true
         }
       ],
-      "remaining_score_upside_pts": 3.36
+      "remaining_score_upside_pts": 3.36,
+      "audit_notes": [
+        "macOS arm64 Mach-O (PR #5, 5f53cdd, Alien v0.1.1): -O2 build/bob-alien 6,063,224 -> 6,046,696 B (-16,528 B, -0.27%; __text -13,056 B); -Os __text -10,524 B; cold version instr -11.23% (18.45M->16.38M), cycles -32.99% (13.41M->8.99M), maxRSS -0.60% (2.74->2.72 MB), peak_fp 0.00% (1.87 MB).",
+        "Platform provenance: macOS Mach-O numbers are NOT directly comparable to Linux x86_64 ELF (8.379 MB -> <=6.0 MB). ISSUE-02 remains OPEN pending Linux x86_64 re-measure and compiler-side .lambda dedupe / CoW slow-path work."
+      ]
     },
     {
       "id": "ISSUE-03",
@@ -271,7 +275,12 @@
           "passed": false
         }
       ],
-      "remaining_score_upside_pts": 0.0
+      "remaining_score_upside_pts": 0.0,
+      "audit_notes": [
+        "macOS arm64 M1 Max (PR #5, 5f53cdd, Alien v0.1.1): Bvh.node-box f32->f64 (48 B/node), native u64 hash3-mix-i64, unboxed reg-carried loops, copy-ray-tpl-loop. All 5 render scenes bit-exact (MAE=0.0, RMSE=0.0, max_abs_diff=0, sha_match=True).",
+        "Statistical nuance (#73): instructions 5/5 strictly disjoint (-3.38%..-4.63%), cycles 4/5 strictly disjoint (-11.40%..-16.16%; studio_160x120_spp16_dn_off slightly overlaps under load avg 80-177), user_ms -11.70%..-15.69%, peak FP +0.29%/+0.32% on 2 studio scenes.",
+        "Platform provenance: Linux x86_64 render_user_ratio <= 2.0x gate remains OPEN pending Linux re-measure (baseline 2.004x)."
+      ]
     },
     {
       "id": "ISSUE-05",
@@ -1494,6 +1503,261 @@
         "Tab 3 Slice / CAM (Kiri) landed in tools/dwg/bob-dwg-viewer.html (3,191 lines, 164,354 B): FDM/Laser Stack/CNC Router modes, interactive Layer scrubber + Play/Pause, Arrange (Auto-Center, Drop Z=0, Rotate 90, Scale to Bed), live WASM estimates, Marlin/GRBL .gcode, multi-layer Laser .svg cut-sheet, 8 Ctrl+K commands.",
         "Post-fix headless Chrome CDP verified (house_1f, 1:50): FDM 18===18===18, Laser 24===24===24, CNC 36===36===36 (agree=true); 39/39 labels linked, 45/45 controls labeled, 0 dup IDs, 0 console/404/GL errors."
       ]
+    },
+    {
+      "id": "ISSUE-26",
+      "severity": "P1",
+      "pillar": "UI/UX",
+      "title": "G1-G10 UI/UX Doctrine compliance on tools/dwg/bob-dwg-viewer.html (PR #3)",
+      "owners": [
+        "viewer-polish"
+      ],
+      "status": "CLOSED",
+      "linked_slo_metrics": [],
+      "files_in_scope": [
+        "tools/dwg/bob-dwg-viewer.html"
+      ],
+      "root_cause": "Viewer lacked logical CSS layout properties, motion tokens, mobile >=44x44px touch targets, inline on-blur numeric validation, skip link/landmarks, and full AA contrast on #kiri-only-cur.",
+      "remediation_plan": "Align bob-dwg-viewer.html to docs/ui-ux-doctrine.md G1-G10 (preserving :focus-visible and prefers-reduced-motion from PR #1) and verify via automated headless Chrome CDP audit at 1280x800 and 390x844.",
+      "repro_cmd": "Headless Chrome CDP STRICT_UI=1 audit on tools/dwg/bob-dwg-viewer.html",
+      "audit_notes": [
+        "Merged as PR #3 (477cd8d): 3,270 lines / 169,675 B (+151/-75). Physical CSS 6->0, contrast fails 0/0 desktop & mobile, target fails 0/0 (>=24x24 desktop, >=44x44 mobile), overflowX=0 at 390x844 & 1280x800, 65ch prose measure, on-blur numeric validation (aria-invalid/role=alert), skip link/<main>/<aside>/aria-live, data-state cues, 0 console/404/GL errors."
+      ],
+      "acceptance_criteria": [
+        {
+          "id": "v13_ui_logical_motion_contrast",
+          "label": "0 physical CSS hits, motion tokens + reduced-motion preserved, 0 AA contrast fails",
+          "metric": "v13.ui_p0_visual",
+          "op": "==",
+          "target": true,
+          "unit": "bool",
+          "current": true,
+          "passed": true
+        },
+        {
+          "id": "v13_ui_targets_reflow",
+          "label": "0 target-size fails (>=24x24 desktop / >=44x44 mobile) and 0 horizontal overflow at 390x844",
+          "metric": "v13.ui_targets_reflow",
+          "op": "==",
+          "target": true,
+          "unit": "bool",
+          "current": true,
+          "passed": true
+        },
+        {
+          "id": "v13_ui_forms_landmarks_e2e",
+          "label": "On-blur numeric validation, skip link/landmarks/aria-live, and Tab 1-3 E2E PASS with 0 errors",
+          "metric": "v13.ui_forms_e2e",
+          "op": "==",
+          "target": true,
+          "unit": "bool",
+          "current": true,
+          "passed": true
+        }
+      ],
+      "remaining_score_upside_pts": 0.0
+    },
+    {
+      "id": "ISSUE-27",
+      "severity": "P1",
+      "pillar": "DWG",
+      "title": "Extract pure leaf tools/dwg/cam_gcode.aln + 15-export WASM + all 6/6 leaves >= 90% alien-pit v2.0.0 (PR #4)",
+      "owners": [
+        "leaf-codec",
+        "pit-qa",
+        "perf-mem"
+      ],
+      "status": "CLOSED",
+      "linked_slo_metrics": [],
+      "files_in_scope": [
+        "tools/dwg/cam_gcode.aln",
+        "tools/dwg/bob_cad3d_wasm.aln",
+        "tools/dwg/bob_cad3d.wasm",
+        "tools/dwg/test_dwg_leaves.aln",
+        "tools/dwg/pit_dwg.sh",
+        "tests/pit/",
+        "Makefile"
+      ],
+      "root_cause": "Arrange/packing/holding-tab/kerf/E-mm CAM helpers were not isolated as a pure leaf lib, and cad3d_math.aln (87.56%) + kiri_slice.aln (88.04%) were slightly below 90% mutation score.",
+      "remediation_plan": "Extract cam_gcode.aln (0 imports), add ag_cad3d_arrange_stats & ag_cad3d_pack_sheet (<= +3 KB WASM), expand test_dwg_leaves.aln to kill remaining survivors across cad3d_math, kiri_slice, and cam_gcode, and verify all 6/6 leaves >= 90% under alien-pit v2.0.0.",
+      "repro_cmd": "make test-dwg ALIEN_HOME=$HOME/.alien/toolchains/v0.1.1.WJlVP7 && bash tools/dwg/pit_dwg.sh",
+      "audit_notes": [
+        "Merged as PR #4 (77e89bf): cam_gcode.aln pure 0-import leaf; bob_cad3d.wasm 49,582 B (+2,611 B <= +3 KB), 19,234 B gzip-9, 0 imports, 32 exports (15 ag_cad3d_*), 0 B base+10k mem growth vs v11; arrange_stats 0.0033 ms (h1f) / 0.0992 ms (1k), pack_sheet 0.0005 ms.",
+        "test_dwg_leaves.aln 931/931 PASS; alien-pit v2.0.0 ALL 6/6 >= 90%: rulc1_codec 92.37%, zone_map 97.04%, cad3d_math 90.05%, studio_templates 99.06%, kiri_slice 90.58%, cam_gcode 90.70% (total 3,240 gen | 3,009k+17t/214s | 9339 bps / 93.39%, 0 unviable)."
+      ],
+      "acceptance_criteria": [
+        {
+          "id": "v13_cam_leaf_wasm15",
+          "label": "cam_gcode.aln pure clean + bob_cad3d.wasm 49,582 B (+2,611 B <= +3 KB), 0 imports, 15 ag_cad3d_*",
+          "metric": "v13.cam_leaf_wasm15",
+          "op": "==",
+          "target": true,
+          "unit": "bool",
+          "current": true,
+          "passed": true
+        },
+        {
+          "id": "v13_leaves_931_tests",
+          "label": "make test-dwg PASS (6/6 pure leaves 0 warnings, 931/931 assertions)",
+          "metric": "v13.leaves_931_tests",
+          "op": "==",
+          "target": true,
+          "unit": "bool",
+          "current": true,
+          "passed": true
+        },
+        {
+          "id": "v13_pit_all_6_ge90",
+          "label": "alien-pit v2.0.0 ALL 6/6 leaves strictly >= 90.00% (total 93.39% / 9339 bps, 0 unviable)",
+          "metric": "v13.pit_all_6_ge90",
+          "op": "==",
+          "target": true,
+          "unit": "bool",
+          "current": true,
+          "passed": true
+        }
+      ],
+      "remaining_score_upside_pts": 0.0
+    },
+    {
+      "id": "ISSUE-28",
+      "severity": "P1",
+      "pillar": "P6",
+      "title": "macOS arm64 binary size & cold-start footprint optimization in bob_render/bob_render_bvh (PR #5)",
+      "owners": [
+        "core-perf",
+        "perf-mem"
+      ],
+      "status": "CLOSED",
+      "linked_slo_metrics": [],
+      "files_in_scope": [
+        "src/bob_render.aln",
+        "src/bob_render_bvh.aln"
+      ],
+      "root_cause": "16-bit split multiplies in hash3-mix-i64, f32->f64 conversions per BVH node, and boxed helpers inflated Mach-O __text and cold-start instruction count.",
+      "remediation_plan": "Use native u64 hash3-mix-i64, f64 Bvh.node-box, unboxed register-carried helpers, and single-callsite copy-ray-tpl-loop; measure honest macOS arm64 deltas without fabricating Linux ELF figures.",
+      "repro_cmd": "size -m wt-perf/build/bob-alien && /usr/bin/time -l build/bob-alien version",
+      "audit_notes": [
+        "Merged as PR #5 (5f53cdd): -O2 Mach-O 6,063,224 -> 6,046,696 B (-16,528 B, __text -13,056 B); -Os __text -10,524 B; cold version instr -11.23% (18.45M->16.38M), cycles -32.99% (13.41M->8.99M), maxRSS -0.60% (2.74->2.72 MB), peak_fp 0.00% (1.87 MB). ISSUE-02 (Linux ELF 8.38 -> <=6.0 MB) remains OPEN."
+      ],
+      "acceptance_criteria": [
+        {
+          "id": "v13_macos_bin_shrink",
+          "label": "-O2 Mach-O reduced -16,528 B (__text -13,056 B) and -Os __text reduced -10,524 B",
+          "metric": "v13.macos_bin_shrink",
+          "op": "==",
+          "target": true,
+          "unit": "bool",
+          "current": true,
+          "passed": true
+        },
+        {
+          "id": "v13_macos_cold_drop",
+          "label": "Cold version instr -11.23%, cycles -32.99%, maxRSS -0.60% (zero regression; Linux ISSUE-02 stays OPEN)",
+          "metric": "v13.macos_cold_drop",
+          "op": "==",
+          "target": true,
+          "unit": "bool",
+          "current": true,
+          "passed": true
+        }
+      ],
+      "remaining_score_upside_pts": 0.0
+    },
+    {
+      "id": "ISSUE-29",
+      "severity": "P1",
+      "pillar": "P3",
+      "title": "macOS arm64 path-tracer single-core optimization with bit-exact SHA-256 parity (PR #5)",
+      "owners": [
+        "core-perf",
+        "perf-mem"
+      ],
+      "status": "CLOSED",
+      "linked_slo_metrics": [],
+      "files_in_scope": [
+        "src/bob_render.aln",
+        "src/bob_render_bvh.aln"
+      ],
+      "root_cause": "24 fcvt d,s per internal BVH node, 16-bit split hash multiplies, and boxed fbm/fresnel/pdf loops wasted CPU cycles in single-core path tracing.",
+      "remediation_plan": "Replace Bvh.node-box with f64-vec (48 B/node, outward pad), native u64 hash3-mix-i64, unboxed register-carried fbm/fresnel/pdf loops, and NEON-friendly copy-ray-tpl-loop; revert non-beneficial shared copy-stk-span.",
+      "repro_cmd": "core_perf_{before,after}.json (5 scenes, 5-7 runs each, macOS arm64)",
+      "audit_notes": [
+        "Merged as PR #5 (5f53cdd): +132/-195 net -63 lines, all 5 scenes bit-exact (MAE=0.0, RMSE=0.0, max_abs_diff=0, sha_match=True).",
+        "Statistical nuance (#73): instructions 5/5 strictly disjoint (-3.38%..-4.63%); cycles 4/5 strictly disjoint (-11.40%..-16.16%; studio_160x120_spp16_dn_off slightly overlaps under shared load 80-177); user_ms -11.70%..-15.69%; peak FP +0.29%/+0.32% on 2 studio scenes. Linux ISSUE-04 remains OPEN."
+      ],
+      "acceptance_criteria": [
+        {
+          "id": "v13_pt_bit_exact",
+          "label": "All 5 render scenes bit-exact (MAE=0.0, unique_shas=1, exact_sha_match=True) + unit/step tests PASS",
+          "metric": "v13.pt_bit_exact",
+          "op": "==",
+          "target": true,
+          "unit": "bool",
+          "current": true,
+          "passed": true
+        },
+        {
+          "id": "v13_pt_hw_speedup",
+          "label": "instructions 5/5 strictly disjoint (-3.38%..-4.63%), cycles 4/5 disjoint (-11.40%..-16.16%), user_ms -11.70%..-15.69%",
+          "metric": "v13.pt_hw_speedup",
+          "op": "==",
+          "target": true,
+          "unit": "bool",
+          "current": true,
+          "passed": true
+        }
+      ],
+      "remaining_score_upside_pts": 0.0
+    },
+    {
+      "id": "ISSUE-30",
+      "severity": "P2",
+      "pillar": "CI",
+      "title": "Wave v13 11-competitor (12-engine, 360-cell) matrix/vitals/README refresh & PR #1-#6 + Pages rollout (PR #6)",
+      "owners": [
+        "matrix-issues",
+        "release-pr"
+      ],
+      "status": "CLOSED",
+      "linked_slo_metrics": [],
+      "files_in_scope": [
+        "tools/competitor_matrix.aln",
+        "vitals/competitor_matrix_30_axes.json",
+        "vitals/COMPETITOR_BENCHMARK_30_AXES.md",
+        "vitals/issues.json",
+        "vitals/ISSUES_PLAN.md",
+        "tools/dwg/README.md"
+      ],
+      "root_cause": "Docs, issue ledger, and 30-axis scorecard needed syncing after PRs #1-#5 landed G1-G10 UI doctrine, 6/6 >=90% leaves + 15-export WASM, and macOS core-perf improvements.",
+      "remediation_plan": "Update dwg_leaves probe to include cam_gcode.aln, refresh matrix rationales & Section 5 provenance (zero score inflation), update tools/dwg/README.md and vitals/{issues.json,ISSUES_PLAN.md}, run build/bob-matrix --refresh + make matrix-check, merge PR #6, and verify GitHub Pages HTTP 200.",
+      "repro_cmd": "make matrix-check ALIEN_HOME=$HOME/.alien/toolchains/v0.1.1.WJlVP7",
+      "audit_notes": [
+        "Matrix refreshed on v0.1.1 (12 engines, 360 cells, sum=100.0000%, bob-alien=84.03, bob-v1.3.1=86.71, kiri-moto-4.2=56.62 #7, delta=0.00 zero inflation). Strict macOS arm64 vs Linux x86_64 provenance preserved."
+      ],
+      "acceptance_criteria": [
+        {
+          "id": "v13_matrix_refreshed",
+          "label": "build/bob-matrix rebuilt, --refresh & make matrix-check PASS (12 entities, 360 cells, sum=100.0000%)",
+          "metric": "v13.matrix_refreshed",
+          "op": "==",
+          "target": true,
+          "unit": "bool",
+          "current": true,
+          "passed": true
+        },
+        {
+          "id": "v13_docs_privacy_clean",
+          "label": "issues.json (28 CLOSED / 2 OPEN), ISSUES_PLAN.md, tools/dwg/README.md synced & privacy-clean",
+          "metric": "v13.docs_privacy_clean",
+          "op": "==",
+          "target": true,
+          "unit": "bool",
+          "current": true,
+          "passed": true
+        }
+      ],
+      "remaining_score_upside_pts": 0.0
     }
   ]
 }
